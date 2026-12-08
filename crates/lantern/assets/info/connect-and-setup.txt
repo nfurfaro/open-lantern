@@ -1,0 +1,24 @@
+1. Connect to this hub (no internet needed)
+On your phone, tablet, or laptop, open Wi-Fi settings and join the network named:
+
+  LANTERN-HALL
+
+The Lantern board should pop open automatically. If it does not open on its own, open any web browser and visit:
+
+  http://lantern.local   (or http://10.0.0.1)
+
+Note: Use "http://" (not "https://"). If your phone says "No internet connection", choose "Keep Wi-Fi connection" or "Stay connected". This hub is completely offline and local to your municipality or community hall.
+
+2. Verify & install an Android app (.apk)
+1. Download the .apk file listed under "Apps" above.
+2. Every file pinned to this hub carries a 64-character BLAKE3 fingerprint signed by your local coordinator.
+3. Open the downloaded .apk on Android and, if prompted, allow your browser or file manager to "Install unknown apps".
+
+3. Flash a LoRa radio (.uf2)
+For nRF52840-based LoRa radios (Seeed Wio Tracker L1 Pro or LilyGO T-Echo):
+1. Download the matching .uf2 firmware file from "Radio Firmware" above.
+2. Connect the radio with a USB data cable (charge-only cables will not mount the drive).
+3. Double-press RESET quickly until a removable USB drive appears (e.g. WIO_BOOT or TECHO).
+4. Copy the .uf2 file onto that drive and wait for the radio to reboot automatically.
+
+Need a hand? Ask a volunteer or coordinator at the hub desk.

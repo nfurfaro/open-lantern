@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# Blackfeather v2 — Spine 5 (`blackfeather-ops`) Spec Mutation Suite (`docs/spec/mutate_ops.sh`)
+# Strict /spine Phase 5 rules:
+# 1. Every mutant MUST pass `quint typecheck` (parse/type/runtime crashes NEVER count as killed).
+# 2. A mutant counts as KILLED only on a real `[violation]` of `inv` (or lost `wit_*` witness).
+
+set -euo pipefail
+
+SPEC="docs/spec/ops_spine.qnt"
+TMP_DIR="$(mktemp -d /tmp/bf_quint_ops_mut.XXXXXX)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+killed=0
+survived=0
+total=0
+
+run_mutant() {
+  local id="$1"
+  local desc="$2"
+  local py_patch="$3"
+  local check_mode="${4:-inv}"
+  local budget="${5:-450:35}"
+  local samples="${budget%%:*}"
+  local steps="${budget##*:}"
+
+  total=$((total + 1))
+  local mut_file="$TMP_DIR/${id}.qnt"
+  python3 -c "
+import sys
+s = open('$SPEC').read()
+old, new = $py_patch
+assert old in s, f'Target string not found for $id: {old!r}'
+assert s.count(old) == 1, f'Target string ambiguous ({s.count(old)} matches) for $id'
+open('$mut_file', 'w').write(s.replace(old, new, 1))
+"
+
+  if ! quint typecheck "$mut_file" >/dev/null 2>&1; then
+    echo "BROKEN MUTANT (typecheck failed!): $id — $desc"
+    exit 2
+  fi
+
+  local out_file="$TMP_DIR/${id}.out"
+  if [[ "$check_mode" == "inv" ]]; then
+    if quint run --backend=typescript "$mut_file" --invariant=inv --max-samples="$samples" --max-steps="$steps" --seed=0x42 >"$out_file" 2>&1; then
+      echo "[SURVIVED] $id — $desc"
+      survived=$((survived + 1))
+    else
+      if grep -q "\[violation\]" "$out_file"; then
+        echo "[KILLED]   $id — $desc"
+        killed=$((killed + 1))
+      else
+        echo "BROKEN MUTANT (runtime crash, not violation!): $id"
+        cat "$out_file"
+        exit 2
+      fi
+    fi
+  else
+    local wit="${check_mode#lost_wit:}"
+    if quint run --backend=typescript "$mut_file" --invariant="not($wit)" --max-samples=800 --max-steps=45 --seed=0x42 >"$out_file" 2>&1; then
+      echo "[KILLED (lost witness $wit)] $id — $desc"
+      killed=$((killed + 1))
+    else
+      echo "[SURVIVED (witness $wit still reached)] $id — $desc"
+      survived=$((survived + 1))
+    fi
+  fi
+}
+
+echo "=== Blackfeather v2 Spine 5 (blackfeather-ops) Mutation Suite (21 Mutants) ==="
+
+run_mutant "OM01_broadcast_before_wal_commit" \
+  "P4: Emit BroadcastOpsFrame immediately on LocalPublishTx before DiskCommitOk" \
+  '("commit_effects: Set(BroadcastOpsFrame(op)),\n        })\n        ({ ...node, staged: stg }, Set(PersistOpsDelta))", "commit_effects: Set(),\n        })\n        ({ ...node, staged: stg }, Set(PersistOpsDelta, BroadcastOpsFrame(op)))")'
+
+run_mutant "OM02_partial_tx_on_invalid_atom" \
+  "P4: Apply valid atoms of a multi-op OpsTx when another atom in the batch is unauthorized" \
+  '("op.atoms.foldl(true, (acc, at) => acc and atom_authorized(op.signer, at))", "op.atoms.foldl(false, (acc, at) => acc or atom_authorized(op.signer, at))")'
+
+run_mutant "OM03_regular_member_closes_others_post" \
+  "C1: Allow any regular Flock member to Close another author's board post" \
+  '("((signer == c.target_author) or COORDINATORS.contains(signer)) and", "true and")'
+
+run_mutant "OM04_hub_spoofs_member_checkin" \
+  "P2: Allow Shelter Hub keys to publish keyed Member Roll Call rows" \
+  '("| AtomMemberCheckIn(_) =>\n          // P2: Only keyed Flock members can update Member Roll Call rows; Hubs cannot!\n          MEMBERS.contains(signer)", "| AtomMemberCheckIn(_) =>\n          ALL_PRINCIPALS.contains(signer)")'
+
+run_mutant "OM05_hub_evicts_help_guest_before_safe" \
+  "C2 / P5: Overwrite active Help guest slot when a Safe guest slot is available on the same Hub" \
+  '("} else if ((r0.status == StatusHelp) and (r1.status != StatusHelp)) {\n        1", "} else if ((r0.status == StatusHelp) and (r1.status != StatusHelp)) {\n        0")'
+
+run_mutant "OM06_hub_block_leaves_guests_unquarantined" \
+  "C2 / P6: BlockPeer(hub) fails to quarantine prior [Guest via Hub] rows" \
+  '("if (blk.contains(g.hub) and (rec.cleared_by.exclude(blk).size() == 0)) TrustQuarantined", "if (false and blk.contains(g.hub) and (rec.cleared_by.exclude(blk).size() == 0)) TrustQuarantined")'
+
+run_mutant "OM07_carrier_sig_accepted_without_author_sig" \
+  "C3 / P2: Trust valid outer carrier signature without verifying inner author_sig_valid" \
+  '("op.author_sig_valid and", "true and")'
+
+run_mutant "OM08_backup_restore_skips_incarnation_bump" \
+  "C4 / P3: RecoverIncarnation resets local_seq to 0 without incrementing local_inc" \
+  '("local_inc: node.committed.local_inc + 1,\n        local_seq: 0,", "local_inc: node.committed.local_inc,\n        local_seq: 0,")'
+
+run_mutant "OM09_wallclock_epoch_overrides_seq" \
+  "P3 / C4: Order Member Roll Call by coarse epoch_day instead of clockless (inc, seq)" \
+  '("// C4 + P3: Strictly lexicographic (inc, seq), NEVER wall-clock epoch_day!\n              if (pair_gt(incoming.inc, incoming.seq, cur.inc, cur.seq)) {", "if (incoming.epoch_day > cur.epoch_day) {")'
+
+run_mutant "OM10_slot_reuse_overwrites_open_need_over_offer" \
+  "C5 / P5: Local slot allocator reuses Open Need slot ahead of Open Offer slot" \
+  '("else if (rec.post_kind == PostOffer) 3\n      else 4", "else if (rec.post_kind == PostOffer) 5\n      else 4")'
+
+run_mutant "OM11_stale_usb_open_resurrects_closed_post" \
+  "C5 / P1: Incoming AtomOpenPost clears author_closed / coord_closers at equal (slot_inc, slot_seq)" \
+  '("val merged: PostSlotRecord = {\n              ...cur,\n              has_open_body: true,\n              post_kind: merged_kind,\n              q_code: if (cur.has_open_body) max_int(cur.q_code, op_post.q_code) else op_post.q_code,\n              epoch_day: if (cur.has_open_body) max_int(cur.epoch_day, op.epoch_day) else op.epoch_day,\n            }", "val merged: PostSlotRecord = {\n              ...cur,\n              has_open_body: true,\n              post_kind: merged_kind,\n              q_code: op_post.q_code,\n              epoch_day: op.epoch_day,\n              author_closed: false,\n              coord_closers: Set(),\n            }")'
+
+run_mutant "OM12_member_block_keeps_answered_vouch" \
+  "C6 / P6: Fail to strip blocked members from active Answered responder sets" \
+  '("val live_resps = rec.responders.exclude(blk)", "val live_resps = rec.responders")' \
+  inv 1200:45
+
+run_mutant "OM13_dead_clock_sos_dropped_by_epoch_floor" \
+  "C7 / P3: Reject welfare check-ins/posts with dead-RTC epoch_day = 0" \
+  '("op.author_sig_valid and", "(op.epoch_day >= 99) and op.author_sig_valid and")' \
+  "lost_wit:wit_c7_dead_clock_sos_and_age"
+
+run_mutant "OM14_epoch_spike_unquarantined" \
+  "C7: Auto-advance epoch_floor across >30d clock spikes without ConfirmEpochJump" \
+  '("else if (observed_epoch <= node.committed.epoch_floor + MAX_EPOCH_STEP_DAYS) {", "else if (true) {")'
+
+# C8 pinned coordinator bulletin (`inv_c8_bulletin_authority`, `P1`).
+run_mutant "OM15_non_coordinator_pins_bulletin" \
+  "C8 / P2: Allow any Flock member (not only Coordinators) to pin a bulletin" \
+  '("COORDINATORS.contains(signer) and (b.lamport >= 1)", "MEMBERS.contains(signer) and (b.lamport >= 1)")'
+
+run_mutant "OM16_blocked_coordinator_bulletin_still_pinned" \
+  "C8 / P6: Keep showing a blocked Coordinator's bulletin" \
+  '("val live_bulletin_authors = st.bulletins.keys().exclude(blk)", "val live_bulletin_authors = st.bulletins.keys()")'
+
+run_mutant "OM17_stale_bulletin_overwrites_register" \
+  "C8 / C4: Older (inc, seq) bulletin from the same Coordinator overwrites a newer one" \
+  '("pair_gt(op.inc, op.seq, store.bulletins.get(op.signer).inc, store.bulletins.get(op.signer).seq)", "true")' \
+  inv 3000:45
+
+run_mutant "OM18_oldest_bulletin_wins" \
+  "C8: Project the lowest (lamport, coord_rank) bulletin instead of the newest" \
+  '("(b == a) or bulletin_beats(st.bulletins.get(a).lamport, a, st.bulletins.get(b).lamport, b)", "(b == a) or bulletin_beats(st.bulletins.get(b).lamport, b, st.bulletins.get(a).lamport, a)")'
+
+run_mutant "OM19_clear_falls_back_to_older_bulletin" \
+  "C8: A winning clear falls back to an older non-empty bulletin instead of hiding it" \
+  '("val live_bulletin_authors = st.bulletins.keys().exclude(blk)", "val live_bulletin_authors = st.bulletins.keys().exclude(blk).filter(a => st.bulletins.get(a).msg != \"\")")' \
+  inv 3000:45
+
+# C10 out-of-order ClearQuarantine commutativity (`P1`) & blocked-coordinator clear strip (`C6`).
+run_mutant "OM20_ooo_clear_quarantine_dropped" \
+  "C10 / P1: Drop ClearGuestQuarantine when arriving before GuestCheckIn instead of pre-staging" \
+  '("{ ...store, roll_call: store.roll_call.put(subj, pre_clear) }", "store")' \
+  inv 1500:45
+
+run_mutant "OM21_blocked_coord_clear_keeps_counting" \
+  "C10 / C6: Keep counting a blocked Coordinator's ClearGuestQuarantine vouch" \
+  '("if (blk.contains(g.hub) and (rec.cleared_by.exclude(blk).size() == 0)) TrustQuarantined", "if (blk.contains(g.hub) and (rec.cleared_by.size() == 0)) TrustQuarantined")' \
+  inv 1500:45
+
+echo "=== Summary: $killed / $total killed ($survived survived) ==="
+test "$survived" -eq 0

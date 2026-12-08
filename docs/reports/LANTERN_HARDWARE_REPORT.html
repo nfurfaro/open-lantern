@@ -1,0 +1,515 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Lantern Hardware &amp; Off-Grid Power Reference</title>
+<style>
+  :root {
+    --bg: #14110f;
+    --bg-grad: radial-gradient(880px 460px at 50% -10%, rgba(245,158,11,0.13), transparent 62%),
+               radial-gradient(560px 360px at 90% 22%, rgba(56,189,248,0.06), transparent 60%);
+    --surface: #1d1815;
+    --surface-2: #26201c;
+    --border: rgba(255,235,210,0.10);
+    --border-hi: rgba(255,235,210,0.22);
+    --text: #f7f1e8;
+    --muted: #b0a394;
+    --amber: #f59e0b;
+    --amber-soft: #fbbf24;
+    --orange: #f97316;
+    --orange-soft: #fdba74;
+    --glacier: #38bdf8;
+    --glacier-soft: #7dd3fc;
+    --radius: 16px;
+    --font-display: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+    --font-body: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    background-image: var(--bg-grad);
+    background-attachment: fixed;
+    color: var(--text);
+    font-family: var(--font-body);
+    font-size: 15px;
+    line-height: 1.58;
+  }
+  .wrap { max-width: 1060px; margin: 0 auto; padding: 36px 24px 84px; }
+
+  header {
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 24px; margin-bottom: 36px;
+  }
+  .kicker {
+    font-family: var(--font-mono); font-size: 11px; font-weight: 700;
+    letter-spacing: 0.1em; text-transform: uppercase;
+    color: var(--amber-soft); margin-bottom: 10px;
+  }
+  h1 {
+    font-family: var(--font-display); font-size: clamp(28px, 4vw, 42px);
+    line-height: 1.1; letter-spacing: -0.02em; margin-bottom: 12px;
+  }
+  .lead { color: var(--muted); font-size: 16px; max-width: 720px; }
+
+  h2 {
+    font-family: var(--font-display); font-size: 23px;
+    letter-spacing: -0.01em; margin: 42px 0 8px;
+  }
+  .sec-sub { color: var(--muted); font-size: 14px; margin-bottom: 16px; max-width: 740px; }
+
+  /* Tables */
+  .table-wrap {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); overflow-x: auto; margin-bottom: 20px;
+  }
+  table { width: 100%; border-collapse: collapse; min-width: 680px; }
+  th, td {
+    text-align: left; padding: 13px 15px; vertical-align: top;
+    border-bottom: 1px solid var(--border); font-size: 13.5px;
+  }
+  tr:last-child td { border-bottom: 0; }
+  th {
+    font-family: var(--font-mono); font-size: 11px; font-weight: 700;
+    letter-spacing: 0.08em; text-transform: uppercase;
+    color: var(--amber-soft); background: var(--surface-2);
+  }
+  td strong { color: var(--text); }
+  .muted { color: var(--muted); font-size: 12.5px; }
+
+  .pill {
+    display: inline-block; font-family: var(--font-mono); font-size: 10.5px;
+    font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase;
+    padding: 2px 8px; border-radius: 999px; margin-bottom: 4px;
+  }
+  .pill-rec { background: rgba(245,158,11,0.18); color: var(--amber-soft); border: 1px solid rgba(245,158,11,0.42); }
+  .pill-ok  { background: rgba(56,189,248,0.16); color: var(--glacier-soft); border: 1px solid rgba(56,189,248,0.38); }
+  .pill-warn { background: rgba(249,115,22,0.16); color: var(--orange-soft); border: 1px solid rgba(249,115,22,0.40); }
+  .pill-no  { background: rgba(176,163,148,0.12); color: var(--muted); border: 1px solid var(--border-hi); }
+
+  /* Cards & Callouts */
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 22px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 22px; }
+  @media (max-width: 820px) { .grid-2, .grid-4 { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-left: 4px solid var(--ac, var(--amber));
+    border-radius: var(--radius); padding: 18px;
+  }
+  .card h3 { font-family: var(--font-display); font-size: 16.5px; margin-bottom: 6px; }
+  .card p, .card li { font-size: 13.5px; color: var(--muted); }
+  .card ul { padding-left: 18px; margin-top: 8px; }
+  .card li { margin-bottom: 5px; }
+
+  .callout {
+    background: rgba(249,115,22,0.10);
+    border: 1px solid rgba(249,115,22,0.36);
+    border-left: 4px solid var(--orange);
+    border-radius: 12px; padding: 14px 16px; margin: 16px 0 24px;
+    font-size: 13.5px;
+  }
+  .callout strong { color: var(--orange-soft); }
+
+  .bom-price { font-family: var(--font-mono); font-size: 12px; color: var(--amber-soft); font-weight: 700; }
+  .bom-name { font-weight: 700; font-size: 14.5px; margin: 4px 0; color: var(--text); }
+
+  code {
+    font-family: var(--font-mono); font-size: 12.5px;
+    background: var(--surface-2); padding: 1px 6px; border-radius: 5px;
+    color: var(--text);
+  }
+  a { color: var(--glacier-soft); text-decoration: none; font-weight: 600; }
+  a:hover { text-decoration: underline; }
+
+  footer {
+    margin-top: 48px; padding-top: 18px; border-top: 1px solid var(--border);
+    display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    font-size: 12.5px; color: var(--muted);
+  }
+
+  @media print {
+    body { background: #fff; color: #111; }
+    .table-wrap, .card, .callout { background: #fff; border-color: #ccc; }
+    th { background: #f3f3f3; color: #111; }
+    .muted, .card p, .card li, .lead, .sec-sub { color: #333; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div class="kicker">OpenLantern.ca · Hardware &amp; Power Reference</div>
+    <h1>Lantern Hardware &amp; Off-Grid Power Guide</h1>
+    <p class="lead">
+      Lantern uses roughly <strong>15–30 MB of RAM</strong> and minimal CPU, so almost any modern 64-bit Raspberry Pi
+      or spare Linux laptop can run the &lt;4 KB zero-JS Hub and verified offline shelf. The real design trade-offs
+      are <strong>power draw during a blackout</strong>, <strong>USB-C vs. Micro-USB power</strong>, and <strong>available ports</strong>.
+    </p>
+  </header>
+
+  <!-- 1. RASPBERRY PI COMPARISON -->
+  <section>
+    <h2>1. Which Raspberry Pi Models Work?</h2>
+    <p class="sec-sub">All models below run 64-bit Raspberry Pi OS Lite with built-in Wi-Fi AP + captive portal (<code>LANTERN-HALL</code> → auto-popup or <code>http://lantern.local</code>).</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Raspberry Pi Model</th>
+            <th>RAM</th>
+            <th>Power Input &amp; Draw</th>
+            <th>Ports</th>
+            <th>Blackout Verdict</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><span class="pill pill-rec">Recommended</span><br><strong>Pi 4B (2 GB or 4 GB)</strong></td>
+            <td>2–4 GB<br><span class="muted">2 GB is plenty</span></td>
+            <td><strong>USB-C <code>5V / 3A</code></strong><br>~3–3.5 W with radio attached.<br><span class="muted">Runs straight off any USB-C power bank (no mains needed).</span></td>
+            <td>Dual-band Wi-Fi,<br><strong>4× USB-A</strong> (radio + front UF2 flash port),<br>Gigabit Ethernet (HaLow).</td>
+            <td><strong>Best all-around.</strong> ~18–21h on a 20,000 mAh bank. Built-in Wi-Fi serves about 8 phones at once, or 19–20 with the "minimal" firmware. Plenty of ports for MeshCore/Blackfeather USB radio + HaLow bridge + spare flash port.</td>
+          </tr>
+          <tr>
+            <td><span class="pill pill-ok">Ultra-Low Power</span><br><strong>Pi Zero 2 W</strong></td>
+            <td>512 MB</td>
+            <td><strong>Micro-USB <code>5V / 2A</code></strong><br>~1.5–2 W with Wi-Fi AP and radio.<br><span class="muted">Estimate; Lantern is untested on this board.</span></td>
+            <td>2.4 GHz Wi-Fi,<br><strong>1× Micro-USB OTG</strong> (needs a $5 OTG adapter/hub for radio),<br>No Ethernet.</td>
+            <td><strong>Best manpack / small group.</strong> ~30–40h on a 20,000 mAh bank. Built-in Wi-Fi serves about 8 phones at once, so it is not a shelter Hub. Should run the prebuilt ARM64 <code>lantern</code> binary (don't compile Rust on it — cross-compile on a laptop).</td>
+          </tr>
+          <tr>
+            <td><span class="pill pill-ok">Reuse If Owned</span><br><strong>Pi 3B / 3B+</strong></td>
+            <td>1 GB</td>
+            <td><strong>Micro-USB <code>5V / 2.5A</code></strong><br>~2–3 W with radio attached.</td>
+            <td>Wi-Fi, 4× USB-A, Ethernet.</td>
+            <td><strong>Great zero-cost option</strong> if you already have one in a drawer. ~20–30h on a 20,000 mAh power bank. Built-in Wi-Fi serves about 8 phones at once by default.</td>
+          </tr>
+          <tr>
+            <td><span class="pill pill-warn">Overkill on Battery</span><br><strong>Pi 5 (4 GB / 8 GB)</strong></td>
+            <td>4–8 GB</td>
+            <td><strong>USB-C PD <code>5V / 5A</code></strong><br>~4–6 W idle/hub load.</td>
+            <td>Dual-band Wi-Fi, 4× USB-A, Gigabit Ethernet.</td>
+            <td><strong>Fine on generator/mains, poor on power banks.</strong> Picky about 5V/5A PD negotiation and drains ~2× faster than a Pi 4B.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="muted" style="margin:-8px 0 24px"><strong>About these numbers:</strong> power draw and runtime are estimates, not measurements. Runtimes assume the radio is attached, the built-in Wi-Fi is the access point, and about 85% of the battery's rated energy reaches the Pi. Phone limits come from community reports about the Wi-Fi chip, not an official figure. For more than about 20 phones, add a USB Wi-Fi adapter (Section 5).</p>
+
+    <div class="card" style="--ac:var(--glacier)">
+      <h3>Storage Requirement (All Pi Models)</h3>
+      <p>
+        Use a <strong>32–64 GB High-Endurance microSD</strong> (SanDisk MAX Endurance or Samsung PRO Endurance).
+        Standard consumer SD cards wear out or corrupt quickly on sudden blackout power pulls; endurance cards
+        handle repeated hard shutdowns and hold regional <code>.pmtiles</code> offline maps, Android <code>.apk</code> apps,
+        radio <code>.uf2</code> firmware, and municipal PDFs with room to spare.
+      </p>
+    </div>
+  </section>
+
+  <!-- 2. NON-PI ALTERNATIVES -->
+  <section>
+    <h2>2. Non-Pi Builds (Use What You Already Own)</h2>
+    <p class="sec-sub">You do not need to buy a Raspberry Pi to test or deploy Lantern in a community hall.</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Hardware</th>
+            <th>Cost</th>
+            <th>Power / Runtime</th>
+            <th>Captive-Portal Wi-Fi?</th>
+            <th>Best Use Case</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Spare Linux Laptop</strong><br><span class="muted">Old ThinkPad, Dell, etc.</span></td>
+            <td><strong>$0</strong></td>
+            <td>6–15 W · <strong>4–10h</strong> on built-in battery</td>
+            <td><strong>Yes</strong> (same Linux hotspot + <code>dnsmasq</code> setup)</td>
+            <td>Zero-budget volunteer setup with a built-in screen &amp; keyboard for the hall check-in desk.</td>
+          </tr>
+          <tr>
+            <td><strong>MacBook / Mac mini</strong><br><span class="muted">Apple Silicon</span></td>
+            <td><strong>$0</strong><br><span class="muted">(+ $25 router)</span></td>
+            <td>4–8 W · <strong>12–18h</strong> (MacBook) or UPS (mini)</td>
+            <td><strong>Needs $25 travel router</strong><br><span class="muted">(macOS won't share offline Wi-Fi cleanly)</span></td>
+            <td>Fixed community hall with a GL.iNet travel router and a small UPS or generator.</td>
+          </tr>
+          <tr>
+            <td><span class="pill pill-no">Skip as Hub</span><br><strong>Android Phone / Tablet</strong></td>
+            <td>$0</td>
+            <td>1–2 W · 12–24h</td>
+            <td><strong>No</strong> (no captive DNS without root; OS kills background servers; flaky OTG + charge)</td>
+            <td><strong>Keep Android as a citizen/volunteer client</strong> (joins <code>LANTERN-HALL</code>, downloads <code>.apk</code>/<code>.uf2</code>, flashes radios via USB-OTG).</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 3. OFF-GRID POWER & BATTERIES -->
+  <section>
+    <h2>3. Off-Grid Power Options (USB-C, 12V, 6V, Solar &amp; Generator)</h2>
+    <p class="sec-sub">Because a Pi 4B / Zero 2 W only draws <code>1.5–3.5 W</code> at <code>5V</code>, you can power a Lantern from almost any emergency battery you have on hand.</p>
+
+    <div class="grid-2">
+      <div class="card" style="--ac:var(--amber)">
+        <h3>USB-C Power Bank (Simplest)</h3>
+        <p>Standard <strong>20,000 mAh (74 Wh)</strong> USB-C power bank rated <code>5V / 3A</code>.</p>
+        <ul>
+          <li><strong>Pi 4B:</strong> ~18–21 hours continuous.</li>
+          <li><strong>Pi Zero 2 W:</strong> ~30–40 hours continuous.</li>
+          <li>Zero wiring, swaps in 2 seconds, recharges from any car or generator.</li>
+        </ul>
+      </div>
+
+      <div class="card" style="--ac:var(--glacier)">
+        <h3>12V LiFePO4 / Car / Solar Battery (Multi-Day)</h3>
+        <p>Pair any 12V battery with a <strong>$10 12V→5V USB-C PD car socket</strong> or buck converter.</p>
+        <ul>
+          <li><strong>12V 12Ah LiFePO4 (153 Wh):</strong> ~1.5–2 days on Pi 4B (~2.5–3.5 days on Pi Zero 2 W).</li>
+          <li><strong>12V 20Ah LiFePO4 (256 Wh):</strong> ~2.5–3 days on Pi 4B.</li>
+          <li>Charges cleanly from a portable 30–50W folding solar panel.</li>
+        </ul>
+      </div>
+
+      <div class="card" style="--ac:var(--orange)">
+        <h3>6V Battery / Radio Manpack</h3>
+        <p>Popular Canadian-available 6V rechargeable packs:</p>
+        <ul>
+          <li><strong>Bioenno Power 6V 12Ah LiFePO4 (<code>BLF-0612C</code>):</strong> Ultra-lightweight, 2,000+ cycles, flat voltage curve (<a href="https://www.bioennopower.com/" target="_blank" rel="noopener">bioennopower.com</a> · Canadian dealer: <a href="https://www.modernoutpost.com/" target="_blank" rel="noopener">modernoutpost.com</a>).</li>
+          <li><strong>Power-Sonic 6V 12Ah SLA (<code>PS-6100</code>):</strong> Budget ~$35–50 CAD sealed lead-acid, heavier (~1.85 kg), widely stocked in Canada (<a href="https://www.bbmbattery.ca/" target="_blank" rel="noopener">bbmbattery.ca</a> · <a href="https://www.vancouverbattery.com/" target="_blank" rel="noopener">vancouverbattery.com</a>).</li>
+        </ul>
+      </div>
+
+      <div class="card" style="--ac:var(--amber-soft)">
+        <h3>Generator or Wall Outlet</h3>
+        <p>Any standard <code>5V / 3A</code> USB-C power brick or laptop charger works seamlessly.</p>
+        <ul>
+          <li>For brownout immunity on a generator, plug the Pi into a <strong>pass-through USB-C power bank</strong> (or small UPS) so the hub never reboots when refuelling the generator.</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="callout">
+      <strong>Important Engineering Note on 6V Batteries:</strong>
+      A 6V battery sits at <code>6.0–6.6 V</code> — right above a Raspberry Pi's <code>5.0 V</code> rail. Standard step-down (buck)
+      converters often brown out the Pi once the battery dips under load below <code>~5.8 V</code>. If powering a Pi from 6V,
+      use a dedicated <strong>buck-boost <code>5V / 3A</code> regulator</strong>. If buying a fresh field battery specifically for Lantern,
+      a <strong>12V LiFePO4</strong> (with a cheap 12V→USB-C socket) or a <strong>20,000 mAh USB-C power bank</strong> is simpler and zero-soldering.
+    </div>
+
+    <h3 style="font-family:var(--font-display);font-size:18px;margin:24px 0 8px">Compact 12V LiFePO4 Sizing (Paperback-to-Lunchbox Sized, Available in Canada)</h3>
+    <p class="sec-sub" style="margin-bottom:12px">Small 12V LiFePO4 packs are nowhere near car-battery sized — snap a $10 F2-spade-to-12V-socket cable + USB-C car charger straight onto the terminals with zero soldering.</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Pack Size</th>
+            <th>Dimensions &amp; Weight</th>
+            <th>Approx. CAD</th>
+            <th>Pi 4B Runtime</th>
+            <th>Pi Zero 2 W Runtime</th>
+            <th>Canadian Sources</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>12V 6–7 Ah</strong><br><span class="muted">~85 Wh</span></td>
+            <td>15 × 6.5 × 9.5 cm · <strong>~0.8 kg</strong><br><span class="muted">Thick paperback</span></td>
+            <td>~$40–$55</td>
+            <td>~20–24 hrs</td>
+            <td>~36–48 hrs</td>
+            <td><a href="https://ca.eco-worthy.com/" target="_blank" rel="noopener">ca.eco-worthy.com</a></td>
+          </tr>
+          <tr>
+            <td><span class="pill pill-rec">Sweet Spot</span><br><strong>12V 10–12 Ah</strong><br><span class="muted">128–154 Wh</span></td>
+            <td>15 × 9.8 × 9.5 cm · <strong>~1.3–1.5 kg</strong><br><span class="muted">Fits in one hand</span></td>
+            <td>~$60–$85<br><span class="muted">(Bioenno higher)</span></td>
+            <td><strong>~31–44 hrs (~1.5–2 days)</strong></td>
+            <td><strong>~2.5–3.5 days</strong></td>
+            <td><a href="https://ca.litime.com/" target="_blank" rel="noopener">LiTime Canada</a> · <a href="https://ca.eco-worthy.com/" target="_blank" rel="noopener">Eco-Worthy CA</a> · <a href="https://www.modernoutpost.com/" target="_blank" rel="noopener">Modern Outpost (Bioenno)</a></td>
+          </tr>
+          <tr>
+            <td><span class="pill pill-ok">Multi-Day Kit</span><br><strong>12V 20 Ah</strong><br><span class="muted">256 Wh</span></td>
+            <td>18 × 7.7 × 17 cm · <strong>~2.3 kg</strong><br><span class="muted">Small lunchbox</span></td>
+            <td>~$95–$130</td>
+            <td><strong>~2.5–3 days</strong></td>
+            <td><strong>~4.5–6 days</strong></td>
+            <td><a href="https://ca.litime.com/" target="_blank" rel="noopener">LiTime Canada</a> · <a href="https://ca.eco-worthy.com/" target="_blank" rel="noopener">Eco-Worthy CA</a></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="muted" style="margin:-8px 0 8px"><strong>How runtimes are estimated:</strong> about 85% of the rated energy reaches the Pi after the 12V→5V converter (or the power bank's own electronics). Draw is taken as 3–3.5 W for a Pi 4B and 1.5–2 W for a Pi Zero 2 W, each with a radio attached and the built-in Wi-Fi as the access point. A USB Wi-Fi adapter adds 1–2.5 W (Section 5). None of these have been measured yet.</p>
+    <p class="muted" style="margin:0 0 24px"><strong>Canadian winter note:</strong> LiFePO4 discharges cleanly down to <code>-20 °C</code>, so it runs fine in an unheated hall — just warm the pack above <code>0 °C</code> indoors before recharging from solar or a generator.</p>
+  </section>
+
+  <!-- 4. $115 GRAB-AND-GO KIT BOM -->
+  <section>
+    <h2>4. Dedicated $115 Grab-and-Go Kit Parts List</h2>
+    <p class="sec-sub">Off-the-shelf hardware for a fanless, silent closet kit (prices approximate USD; Canada ISED RSS-247 / US 915 MHz ISM).</p>
+
+    <div class="grid-4">
+      <div class="card" style="--ac:var(--amber)">
+        <div class="bom-price">~$50</div>
+        <div class="bom-name">Raspberry Pi 4B (2/4 GB)</div>
+        <p>Built-in Wi-Fi AP, 4× USB-A, Ethernet for optional HaLow bridge.</p>
+      </div>
+      <div class="card" style="--ac:var(--glacier)">
+        <div class="bom-price">~$12</div>
+        <div class="bom-name">Endurance microSD</div>
+        <p>32–64 GB rated for sudden blackout power pulls.</p>
+      </div>
+      <div class="card" style="--ac:var(--orange)">
+        <div class="bom-price">~$15</div>
+        <div class="bom-name">Passive Aluminum Case</div>
+        <p>Zero fan noise, zero moving parts, rugged heatsink shell.</p>
+      </div>
+      <div class="card" style="--ac:var(--amber-soft)">
+        <div class="bom-price">~$35</div>
+        <div class="bom-name">20,000 mAh Power Bank</div>
+        <p>5V/3A USB-C; optional ~$50 Heltec HT-H7608 Wi-Fi HaLow bridge.</p>
+      </div>
+    </div>
+
+    <div class="card" style="--ac:var(--orange)">
+      <h3>Recommended Companion Radios (915 MHz LoRa)</h3>
+      <ul>
+        <li><strong>Seeed Wio Tracker L1 Pro</strong> (nRF52840 + SX1262, USB-C / BLE) — runs stock MeshCore Companion USB/BLE or Blackfeather Stealth firmware.</li>
+        <li><strong>LilyGO T-Echo</strong> (nRF52840 + SX1262, USB-C / BLE) — works great as a USB Companion radio attached to the Lantern Hub (verified live on <code>/dev/ttyACM0</code>) or as a solar repeater.</li>
+        <li><strong>Optional Multi-Hall Bridge:</strong> Heltec HT-H7608 Wi-Fi HaLow (~$50, 1–3 km UDP sync over Ethernet) with automatic LoRa fallback when out of HaLow range.</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- 5. SHELTER BUILD: AMMO-CAN HUB -->
+  <section>
+    <h2>5. Shelter Build: Ammo-Can Hub (Dozens of Phones)</h2>
+    <p class="sec-sub">A self-contained Hub for a hall of 50–100 people: one plastic can holding the Pi, a 12V battery and the cabling, with the Wi-Fi antenna on the outside and the LoRa radio on a USB cable. This is a design, not a tested build. The runtime, Wi-Fi range and heat figures below are estimates until measured.</p>
+
+    <div class="callout">
+      <strong>Why not the Pi's built-in Wi-Fi?</strong> The Wi-Fi chip on a Pi 4B serves about <strong>8 phones at once</strong> by default, and about <strong>19–20</strong> after switching to the alternative "minimal" firmware (<code>update-alternatives</code>, then reboot). These numbers come from community reports, not an official figure. A Pi Zero 2 W is reported at about 8. For a shelter, use a USB Wi-Fi adapter as the access point. That also makes a full-aluminum Pi case safe to use, because the case only weakens the built-in antenna.
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Part</th>
+            <th>What to Buy</th>
+            <th>Notes</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Enclosure</strong></td>
+            <td>Plastic ammo can with a gasketed lid</td>
+            <td>Plastic lets Wi-Fi through; a steel can blocks it. Every hole weakens the water seal, so use gasketed panel connectors or treat the can as splash-resistant only.</td>
+          </tr>
+          <tr>
+            <td><strong>Computer</strong></td>
+            <td>Raspberry Pi 4B (2/4 GB), passive aluminum case, endurance microSD</td>
+            <td>The aluminum case spreads heat inside the closed can. Check the Pi's temperature after a few hours with the lid shut.</td>
+          </tr>
+          <tr>
+            <td><strong>Wi-Fi access point</strong></td>
+            <td>USB Wi-Fi adapter with a screw-on (RP-SMA) antenna and a Linux built-in driver</td>
+            <td>MediaTek <code>MT7612U</code> (for example Alfa AWUS036ACM) or Atheros <code>AR9271</code> (Alfa AWUS036NHA, 2.4 GHz only). Avoid Realtek adapters that need a compiled driver. Mount the antenna outside the can on a short RP-SMA bulkhead extension.</td>
+          </tr>
+          <tr>
+            <td><strong>LoRa radio</strong></td>
+            <td>Wio Tracker L1 Pro or T-Echo (MeshCore Companion) on a 3–5 m USB cable</td>
+            <td>Keep the antenna on the radio and raise the whole radio to a window. USB loses no radio signal; thin antenna cable loses about 1 dB per metre at 915 MHz. The radio and cable pack inside the can for transport.</td>
+          </tr>
+          <tr>
+            <td><strong>Battery</strong></td>
+            <td>12V 12 Ah LiFePO4 (154 Wh), or two matched 12V 6 Ah packs in parallel</td>
+            <td>About 1.5 kg. Strap it down or foam it in so it can't crush the Pi in transit.</td>
+          </tr>
+          <tr>
+            <td><strong>Power wiring</strong></td>
+            <td>12V→5V USB-C converter rated 3 A (15 W), inline blade fuse holder with a 3 A fuse, power switch, two F2 spade connectors</td>
+            <td>Example converter: <strong>Konnected <code>USB-CONV-F</code></strong> (8–23 V in, 5 V / 3 A out, right-angle USB-C plug, bare red and black input leads, 46 × 27 × 14 mm, about $25 CAD in December 2026). F2 battery terminals take <code>6.35 mm (0.250")</code> female spade connectors; check the battery listing, because some packs use the narrower F1 (<code>4.75 mm</code>) or bolts. Fuse holders often ship with a 10 A or larger fuse, so swap in a 3 A one. A small voltage display is optional.</td>
+          </tr>
+          <tr>
+            <td><strong>Panel ports</strong></td>
+            <td>Charging port (Anderson Powerpole or SAE), 2–3 panel-mount USB ports</td>
+            <td>Charge from mains, solar or a car without opening the can. One USB port takes the radio cable; the others are for flashing radios.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="grid-2">
+      <div class="card" style="--ac:var(--amber)">
+        <h3>Estimated Runtime (12V 12 Ah)</h3>
+        <p>About <strong>130 Wh</strong> is usable after the 12V→5V converter loses roughly 15%.</p>
+        <ul>
+          <li><strong>Pi 4B + radio + USB Wi-Fi adapter</strong> (about 4–5.5 W): roughly <strong>1–1.5 days</strong>.</li>
+          <li><strong>Pi 4B + radio, built-in Wi-Fi</strong> (about 3–3.5 W): roughly <strong>1.5–2 days</strong>.</li>
+        </ul>
+        <p>The second figure matches Section 3; the adapter is what shortens the first. Measure the real draw before promising a runtime.</p>
+      </div>
+      <div class="card" style="--ac:var(--glacier)">
+        <h3>Two 6 Ah Packs in Parallel</h3>
+        <ul>
+          <li><strong>Match them:</strong> same brand, model, capacity and age.</li>
+          <li><strong>Equalize first:</strong> charge each pack fully on its own so their voltages are within about 0.1 V before joining them.</li>
+          <li><strong>Check the datasheet:</strong> most LiFePO4 packs with a built-in protection board allow parallel use.</li>
+          <li><strong>Wire evenly:</strong> equal-length cables and a fuse on each pack's positive lead.</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="card" style="--ac:var(--amber-soft);margin-bottom:22px">
+      <h3>Wiring the Battery to the Pi</h3>
+      <p>The battery never connects to the Pi directly. The converter turns 12 V into the 5 V the Pi takes on its USB-C power port.</p>
+      <p style="margin-top:8px"><code>battery (+) → fuse → switch → converter red lead</code> &nbsp;·&nbsp; <code>battery (−) → converter black lead</code> &nbsp;·&nbsp; <code>converter USB-C plug → Pi</code></p>
+      <ol style="padding-left:18px;margin-top:8px">
+        <li><strong>Leave the battery disconnected</strong> until everything else is wired.</li>
+        <li><strong>Positive side:</strong> join the fuse holder, then the switch, then the converter's red lead. Crimp an F2 spade connector on the free end of the fuse holder, so the fuse sits close to the battery.</li>
+        <li><strong>Negative side:</strong> crimp an F2 spade connector onto the converter's black lead.</li>
+        <li><strong>Connect the battery</strong> with the switch off: red to positive, black to negative. Check this twice. Reversed polarity can destroy the converter.</li>
+        <li><strong>Test before plugging in the Pi:</strong> switch on and read the converter's output with a USB power meter or multimeter. It should be about 5.0–5.2 V.</li>
+        <li><strong>Plug the USB-C lead into the Pi's power port</strong>, not the GPIO pins. Powering through the pins bypasses the Pi's input protection.</li>
+        <li><strong>Check under load:</strong> with the radio and Wi-Fi adapter attached, run <code>vcgencmd get_throttled</code>. <code>throttled=0x0</code> means the supply is holding up. Anything else means undervoltage.</li>
+      </ol>
+      <ul>
+        <li><strong>Wire size:</strong> 18 AWG is plenty. The whole system draws under 1.5 A from the battery.</li>
+        <li><strong>No headroom:</strong> 15 W is the Pi 4B's maximum. It covers the Pi, a radio and a USB Wi-Fi adapter, but not charging other devices from the Pi's USB ports.</li>
+        <li><strong>Charging:</strong> wire the charging port to the battery side, after the fuse, and use a LiFePO4 charger. Never charge through the converter.</li>
+      </ul>
+    </div>
+
+    <div class="card" style="--ac:var(--orange)">
+      <h3>Setting Up On Site</h3>
+      <ul>
+        <li><strong>Put the can on a table</strong>, not the floor. Furniture and people block Wi-Fi from floor level.</li>
+        <li><strong>Raise the radio</strong> to a window or outside wall on its USB cable. Getting it to a window matters more than extra height indoors.</li>
+        <li><strong>Add a repeater</strong> (battery or solar MeshCore repeater on the roof or upstairs) where the building blocks the signal.</li>
+        <li><strong>Label the lid</strong> with the Wi-Fi name and the Hub's address. Don't print a QR code: a fake sticker placed over it could send people to the wrong site.</li>
+        <li><strong>Not usable as the radio:</strong> USB sticks with only an SX1262 and a USB-to-SPI bridge (such as the MeshStick). They have no processor to run MeshCore firmware.</li>
+      </ul>
+    </div>
+
+    <p class="sec-sub"><strong>Still to verify:</strong> Lantern with a USB Wi-Fi adapter as the access point, the radio on a 5 m USB cable, Wi-Fi range through the closed can, and temperature over a multi-day run.</p>
+  </section>
+
+  <footer>
+    <span><strong>Lantern</strong> (<a href="https://openlantern.ca" target="_blank" rel="noopener">openlantern.ca</a>) · Hardware &amp; Off-Grid Power Reference</span>
+    <span>Generated for local reference · Zero JS · Print-friendly</span>
+  </footer>
+
+</div>
+</body>
+</html>

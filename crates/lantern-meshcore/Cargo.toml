@@ -1,0 +1,10 @@
+[package]
+name = "lantern-meshcore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust MeshCore Companion serial protocol framing/codec and POSIX USB-C serial driver"
+
+[dependencies]
+libc.workspace = true
+thiserror.workspace = true

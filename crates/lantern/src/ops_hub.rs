@@ -1,0 +1,6982 @@
+//! Zero-JS Shelter Wi-Fi Hub (`blackfeather ops hub`, `OPS-WP5`).
+//!
+//! Pure `tokio::net::TcpListener` HTTP/1.1 server:
+//! - Strict `<= 8,192`-byte HTTP request size cap (`413 Payload Too Large`).
+//! - Per-IP token-bucket rate limiter (`429 Too Many Requests`).
+//! - Form CSRF nonce validation (`403 Forbidden` on missing/invalid nonce).
+//! - ZERO JavaScript, HTML-escaping all untrusted user input. A first visit to `GET /`
+//!   (page + stylesheet + logo + radar) fits [`FIRST_LOAD_BUDGET_BYTES`] on the wire:
+//!   every list on the overview is count-capped and text bodies are gzip-encoded when the
+//!   client accepts it. Filtering and search are plain `GET` query strings (`/roll?s=help&q=jo`).
+//! - `GET /blob/<blake3_hex>` serves files from `--blob-dir` ONLY when
+//!   `BlobPinView.trust == TrustBadge::Verified` (`C6`) AND streaming BLAKE3 matches
+//!   the pinned 32-byte digest (rejects quarantined, unpinned, path-traversal, or
+//!   hash-mismatched files with `403`/`404`).
+//! - Stock Meshtastic/MeshCore plain-text bridge parser (`parse_stock_radio_ops_text`).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use lantern_crypto::derive_key;
+use lantern_ops::{
+    BlobHash, BoardKey, CheckInView, ClockBadge, GeoPoint, MAX_ASSIGNED_UNIT_LEN,
+    MAX_GUEST_HANDLE_LEN, MAX_GUEST_NOTE_LEN, MAX_POST_BODY_LEN, MAX_POST_PLACE_LEN,
+    MAX_TEAM_CALLSIGN_LEN, MAX_TEAM_SECTOR_LEN, OpHash, OpsAtom, OpsEvent, OpsHalfReassembler,
+    OpsWireFrame, PeerId, PostKind, PostLifecycleView, PostView, ProjectedView, QCode,
+    SignedOpsTxV1, SubjectKey, TaskState, TeamKey, TrustBadge, Urgency, WelfareStatus,
+    compute_repair_ops, compute_sync_digest, encode_tx_for_mtu,
+};
+use lantern_meshcore::meshcore::{
+    MAX_RAW_PAYLOAD_LEN, MeshCoreCommand, MeshCoreEvent, MeshCoreStreamDecoder,
+};
+use lantern_meshcore::serial::SerialPort;
+use rand::RngCore;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::Notify;
+
+use crate::current_utc_day_epoch;
+use crate::fuzzy::{Score, fuzzy_score};
+use crate::hub_access::{
+    BROWSER_COOKIE, BROWSER_COOKIE_MAX_AGE_SECS, CloseRights, CookieSecret, DESK_COOKIE,
+    DESK_SESSION_TTL, DeskAccess, DeskLogin, DeskPin, Fingerprint, GuestOrigin, GuestRows,
+    HubCookies, HubTheme, OwnerFileError, PostOwners, SameSite, Viewer, expire_cookie, handle_key,
+    set_cookie, set_theme_cookie,
+};
+pub use crate::lantern_vault::LanternPeerInvite;
+use crate::lantern_vault::{LanternVault, LanternVaultPersistence};
+use crate::ops_runtime::{
+    HubFreshness, HubTelemetry, OpsPersistence, OpsRuntime, OpsRuntimeError, hub_freshness,
+    parse_qcode, parse_task_state, parse_urgency, parse_welfare_status,
+};
+use crate::pack::{
+    self, BAKED_INFO_SHEETS, PackManifestV1, is_pack_manifest_pin, parse_pack_manifest_v1,
+};
+use crate::sanitize_observed_epoch;
+use crate::vault_container::{VaultFileLock, VaultSessionKey, sync_parent_dir};
+
+/// Maximum accepted raw HTTP/1.1 request size for general guest routes (`<= 8,192` bytes).
+pub const MAX_REQUEST_BYTES: usize = 8_192;
+
+/// Maximum accepted HTTP/1.1 request size for authenticated Desk `.bfferry` bundle uploads (`256 KiB`).
+pub const MAX_DESK_FERRY_REQUEST_BYTES: usize = 256 * 1024;
+
+/// Suppression window for identical stock-radio `NEED`/`OFFER` echoes across multiple repeaters on one Hub.
+pub const RADIO_AID_ECHO_TTL: Duration = Duration::from_secs(180);
+
+/// Wire-byte budget for a first visit to `GET /`: page + `/s.css` + `/logo.jpg` + `/radar.svg`,
+/// gzip-encoded. ~16 KB is roughly what a server sends in its first TCP flight (10 x MSS), so
+/// a cold load completes in one round trip even on a congested shelter Wi-Fi.
+pub const FIRST_LOAD_BUDGET_BYTES: usize = 16_384;
+
+/// Roll Call tiles shown on `GET /` (HELP sorts first); the rest live on `GET /roll`.
+pub const OVERVIEW_MAX_TILES: usize = 48;
+
+/// Board posts shown on `GET /` (unanswered NEED sorts first); the rest live on `GET /board`.
+pub const OVERVIEW_MAX_POSTS: usize = 12;
+
+/// Verified files shown on `GET /`; the rest live on `GET /info`.
+pub const OVERVIEW_MAX_FILES: usize = 6;
+
+/// Bodies smaller than this are sent uncompressed (gzip framing would not pay for itself).
+const GZIP_MIN_BYTES: usize = 512;
+
+/// Default per-IP rate-limiter burst capacity.
+pub const DEFAULT_RATE_LIMIT_BURST: f64 = 24.0;
+
+/// Default per-IP rate-limiter steady refill rate (requests per second).
+pub const DEFAULT_RATE_LIMIT_REFILL_PER_SEC: f64 = 4.0;
+
+/// Maximum tracked IPs in the per-IP rate-limiter map (bounds memory under spoofed floods).
+const MAX_TRACKED_IPS: usize = 1024;
+
+/// Configuration for the `<4 KB` Zero-JS Shelter Hub server.
+#[derive(Debug, Clone)]
+pub struct HubConfig {
+    pub listen_addr: String,
+    pub blob_dir: Option<PathBuf>,
+    /// Optional directory of offline `{z}/{x}/{y}.png` raster map tiles (+ optional `center.txt`).
+    pub map_tiles_dir: Option<PathBuf>,
+    pub rate_limit_burst: f64,
+    pub rate_limit_refill_per_sec: f64,
+    pub csrf_nonce: String,
+    /// Desk PIN unlocking desk mode; `None` disables desk mode.
+    pub desk_pin: Option<DeskPin>,
+}
+
+impl HubConfig {
+    /// Construct a default production Hub config with a random 128-bit hex CSRF nonce.
+    pub fn new(listen_addr: String, blob_dir: Option<PathBuf>, rng: &mut impl RngCore) -> Self {
+        let mut nonce_bytes = [0u8; 16];
+        rng.fill_bytes(&mut nonce_bytes);
+        Self {
+            listen_addr,
+            blob_dir,
+            map_tiles_dir: None,
+            rate_limit_burst: DEFAULT_RATE_LIMIT_BURST,
+            rate_limit_refill_per_sec: DEFAULT_RATE_LIMIT_REFILL_PER_SEC,
+            csrf_nonce: hex::encode(nonce_bytes),
+            desk_pin: None,
+        }
+    }
+}
+
+/// Per-IP token-bucket rate limiter (`BTreeMap`, deterministic & memory-bounded).
+#[derive(Debug)]
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+#[derive(Debug)]
+struct RateLimiter {
+    burst: f64,
+    refill_per_sec: f64,
+    buckets: BTreeMap<IpAddr, TokenBucket>,
+}
+
+impl RateLimiter {
+    fn new(burst: f64, refill_per_sec: f64) -> Self {
+        Self {
+            burst: burst.max(1.0),
+            refill_per_sec: refill_per_sec.max(0.0),
+            buckets: BTreeMap::new(),
+        }
+    }
+
+    fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if self.buckets.len() >= MAX_TRACKED_IPS && !self.buckets.contains_key(&ip) {
+            // Evict the stalest bucket to keep memory strictly bounded.
+            if let Some((&oldest_ip, _)) = self
+                .buckets
+                .iter()
+                .min_by_key(|(_, b)| b.last_refill)
+            {
+                self.buckets.remove(&oldest_ip);
+            }
+        }
+        let bucket = self.buckets.entry(ip).or_insert_with(|| TokenBucket {
+            tokens: self.burst,
+            last_refill: now,
+        });
+        let elapsed = now.saturating_duration_since(bucket.last_refill).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.burst);
+        bucket.last_refill = now;
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Bounded cache of verified `(canonical_path, byte_len, mtime) -> BlobHash` entries so repeated
+/// downloads of large `.apk`/`.pmtiles`/`.uf2` files stream immediately without re-hashing or
+/// holding `HubServerState`'s mutex, with single-flight deduplication preventing cold-cache
+/// thundering herds when dozens of phones tap Download simultaneously.
+const MAX_VERIFIED_BLOB_CACHE_ENTRIES: usize = 256;
+
+type BlobCacheKey = (PathBuf, u64, Option<SystemTime>);
+type BlobFlightOutcome = Result<BlobHash, &'static str>;
+
+#[derive(Debug, Default)]
+struct VerifiedBlobCache {
+    entries: BTreeMap<BlobCacheKey, BlobHash>,
+    in_flight: BTreeMap<BlobCacheKey, tokio::sync::watch::Receiver<Option<BlobFlightOutcome>>>,
+    hash_computations: u64,
+}
+
+impl VerifiedBlobCache {
+    fn get(&self, key: &BlobCacheKey) -> Option<BlobHash> {
+        self.entries.get(key).copied()
+    }
+
+    fn insert(&mut self, key: BlobCacheKey, hash: BlobHash) {
+        if self.entries.len() >= MAX_VERIFIED_BLOB_CACHE_ENTRIES && !self.entries.contains_key(&key)
+        {
+            self.entries.clear();
+        }
+        self.entries.insert(key, hash);
+    }
+}
+
+enum BlobCacheLookup {
+    Hit,
+    Mismatch,
+    Wait(tokio::sync::watch::Receiver<Option<BlobFlightOutcome>>),
+    Leader(InFlightBlobGuard),
+}
+
+struct InFlightBlobGuard {
+    cache: Arc<Mutex<VerifiedBlobCache>>,
+    key: BlobCacheKey,
+    tx: Option<tokio::sync::watch::Sender<Option<BlobFlightOutcome>>>,
+}
+
+impl InFlightBlobGuard {
+    fn finish(mut self, outcome: BlobFlightOutcome) {
+        if let Ok(mut g) = self.cache.lock() {
+            g.in_flight.remove(&self.key);
+            if let Ok(hash) = outcome {
+                g.insert(self.key.clone(), hash);
+            }
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(outcome));
+        }
+    }
+}
+
+impl Drop for InFlightBlobGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            if let Ok(mut g) = self.cache.lock() {
+                g.in_flight.remove(&self.key);
+            }
+            let _ = tx.send(Some(Err("cancelled")));
+        }
+    }
+}
+
+const COOKIELESS_DOUBLE_TAP_TTL: Duration = Duration::from_secs(10);
+const MAX_COOKIELESS_SUBMIT_CACHE: usize = 128;
+
+#[derive(Debug, Clone, Copy)]
+enum CoalescedTarget {
+    CheckIn { slot: u8, inc: u32, seq: u64 },
+    Post { slot: u8, inc: u32, seq: u32 },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CookielessSubmitRecord {
+    at: Instant,
+    browser_secret: CookieSecret,
+    target: CoalescedTarget,
+}
+
+fn cookieless_submit_digest(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"lantern-cookieless-double-tap-v1:");
+    h.update(&(domain.len() as u32).to_le_bytes());
+    h.update(domain);
+    for p in parts {
+        h.update(&(p.len() as u32).to_le_bytes());
+        h.update(p);
+    }
+    *h.finalize().as_bytes()
+}
+
+/// Callback sink invoked when a local or network [`SignedOpsTxV1`] newly commits in the Hub.
+pub type OutboundTxSink = Box<dyn FnMut(&SignedOpsTxV1) + Send>;
+
+/// Shared mutable state served by the `<4 KB` Zero-JS Shelter Hub.
+pub struct HubServerState {
+    pub runtime: OpsRuntime,
+    pub petnames: BTreeMap<PeerId, String>,
+    pub config: HubConfig,
+    pub observed_epoch: u32,
+    pub persistence: Option<Box<dyn OpsPersistence>>,
+    /// Optional carrier sink invoked whenever a local or network [`SignedOpsTxV1`] newly commits.
+    pub outbound_tx_sink: Option<OutboundTxSink>,
+    /// Radio + mesh activity shown as header chips.
+    pub link: HubLinkTracker,
+    /// Desk PIN, desk sessions and PIN-failure lockouts.
+    pub desk: DeskAccess,
+    /// Which browser made each Hub-authored Board post.
+    pub post_owners: PostOwners,
+    /// Which browser+name or radio sender wrote each guest row.
+    pub guest_rows: GuestRows,
+    /// Where the ownership tables are saved after every change (`None`: memory only).
+    owner_files: Option<OwnerFiles>,
+    rate_limiter: RateLimiter,
+    /// Independent mutex for lock-free disk streaming verification outside `HubServerState`.
+    blob_cache: Arc<Mutex<VerifiedBlobCache>>,
+    /// Stateless `0x22` 2-half reassembler for `173..=240B` `SignedOpsTxV1`s over `172B` MeshCore.
+    pub half_reassembler: OpsHalfReassembler,
+    /// Bounded outbound queue for immediate (<10ms) UDP eager push on local Hub commits.
+    eager_udp_queue: Vec<SignedOpsTxV1>,
+    /// Bounded outbound queue for immediate MeshCore `0x19` eager push on local Hub commits.
+    eager_rf_queue: Vec<SignedOpsTxV1>,
+    /// Wakes the async UDP sync loop immediately when a local write commits.
+    udp_notify: Arc<Notify>,
+    /// `RFC 6206` Trickle pending RF repairs `(due_at, tx)` keyed by `OpHash` so overheard peer
+    /// transmissions cancel duplicate broadcasts before `due_at`.
+    trickle_repairs: BTreeMap<OpHash, (Instant, SignedOpsTxV1)>,
+    /// Recently overheard `OpHash`es on RF (pruned after `TRICKLE_OVERHEARD_TTL`) to suppress echoes.
+    overheard_rf_ops: BTreeMap<OpHash, Instant>,
+    /// Optional 32-byte `.bfferry` AEAD secret enabling Desk Mode USB/phone sync bundle export & import.
+    pub ferry_secret: Option<[u8; 32]>,
+    /// Bounded `(origin_key, kind, q_code, body) -> seen_at` dedup cache preventing multi-repeater
+    /// echoes of a single citizen `NEED`/`OFFER` from exhausting this Hub's Board post slots.
+    recent_radio_aid_posts: BTreeMap<(String, u8, u8, String), Instant>,
+    /// Bounded buffer of pre-encoded RF wire frames salvaged when a USB serial write fails mid-burst.
+    unsent_rf_wire_queue: VecDeque<Vec<u8>>,
+    /// Per-`(SocketAddr, OpHash)` repair counter + cooldown timestamp preventing infinite 60s UDP
+    /// repair storms when a spoke Hub has not yet imported the latest team roster.
+    udp_repair_cooldown: BTreeMap<(SocketAddr, OpHash), (u8, Instant)>,
+    /// Per-`OpHash` RF repair counter + cooldown timestamp preventing infinite LoRa repair storms.
+    rf_repair_backoff: BTreeMap<OpHash, (u8, Instant)>,
+    /// Short-window (`10s`) idempotency table coalescing rapid cookie-less double/triple-taps on
+    /// laggy shelter Wi-Fi before the first HTTP `303 Set-Cookie: bf_id=...` arrives at the phone.
+    recent_cookieless_submits: BTreeMap<(IpAddr, [u8; 32]), CookielessSubmitRecord>,
+    /// Bounded shell-side telemetry for Synced Hubs freshness and Field Team check-in clocks.
+    pub telemetry: HubTelemetry,
+}
+
+/// Radio link lifecycle as observed by the Hub shell (explicit states, no boolean flags).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadioLink {
+    /// No radio configured: Wi-Fi portal (and optional UDP sync) only.
+    NotConfigured,
+    /// Serial port opened; waiting for the first bytes from the companion radio.
+    Starting,
+    /// The companion radio has sent data since the port opened.
+    Up,
+    /// Opening or reading the serial port failed (e.g. unplugged).
+    Down,
+}
+
+/// How long an author's update counts toward "Updates from N people today".
+pub const AUTHOR_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Shell-side mesh activity tracker. The wall clock lives here (imperative shell), never in
+/// `lantern-ops`; every method takes `now` so tests drive it deterministically.
+#[derive(Debug, Clone)]
+pub struct HubLinkTracker {
+    radio: RadioLink,
+    last_heard: Option<Instant>,
+    /// Verified op authors heard from the network, pruned to [`AUTHOR_WINDOW`] (bounded).
+    authors_heard: BTreeMap<PeerId, Instant>,
+}
+
+/// Pure snapshot of [`HubLinkTracker`] at one instant, rendered into header chips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HubStatusView {
+    pub radio: RadioLink,
+    pub last_heard_secs: Option<u64>,
+    pub people_today: usize,
+}
+
+impl HubLinkTracker {
+    pub fn new(radio: RadioLink) -> Self {
+        Self {
+            radio,
+            last_heard: None,
+            authors_heard: BTreeMap::new(),
+        }
+    }
+
+    pub fn set_radio(&mut self, radio: RadioLink) {
+        self.radio = radio;
+    }
+
+    /// Any inbound packet from the mesh or the UDP sync peer.
+    pub fn note_heard(&mut self, now: Instant) {
+        self.last_heard = Some(now);
+    }
+
+    /// Record the author of a verified op received from the network.
+    pub fn note_author(&mut self, now: Instant, author: PeerId) {
+        self.authors_heard.insert(author, now);
+        self.authors_heard
+            .retain(|_, t| now.saturating_duration_since(*t) < AUTHOR_WINDOW);
+    }
+
+    pub fn view(&self, now: Instant) -> HubStatusView {
+        HubStatusView {
+            radio: self.radio,
+            last_heard_secs: self
+                .last_heard
+                .map(|t| now.saturating_duration_since(t).as_secs()),
+            people_today: self
+                .authors_heard
+                .values()
+                .filter(|t| now.saturating_duration_since(**t) < AUTHOR_WINDOW)
+                .count(),
+        }
+    }
+}
+
+/// Plain-language "how long ago" for non-technical readers.
+fn ago_label(secs: u64) -> String {
+    match secs {
+        0..60 => "just now".to_string(),
+        60..3_600 => format!("{} min ago", secs / 60),
+        3_600..86_400 => format!("{} h ago", secs / 3_600),
+        _ => format!("{} days ago", secs / 86_400),
+    }
+}
+
+/// Header status chips (plain language). Never claims more than the shell observed: "people"
+/// counts authors of verified updates received, not radios in range.
+pub fn render_status_chips(s: &HubStatusView) -> String {
+    let mut out = String::new();
+    match s.radio {
+        RadioLink::NotConfigured => out.push_str("<span class=ch>Wi-Fi only</span>"),
+        RadioLink::Starting => out.push_str("<span class=\"ch wn\"><i></i>Radio starting</span>"),
+        RadioLink::Up => out.push_str("<span class=\"ch ok\"><i></i>Radio connected</span>"),
+        RadioLink::Down => out.push_str(
+            "<span class=\"ch wn\"><i></i>Radio offline</span><span class=ch>Your posts are saved here</span>",
+        ),
+    }
+    match (s.radio, s.last_heard_secs) {
+        (_, Some(secs)) => out.push_str(&format!(
+            "<span class=ch>Heard from mesh {}</span>",
+            ago_label(secs)
+        )),
+        (RadioLink::NotConfigured, None) => {}
+        (_, None) => out.push_str("<span class=ch>No mesh messages yet</span>"),
+    }
+    match s.people_today {
+        0 => {}
+        1 => out.push_str("<span class=ch>Updates from 1 person today</span>"),
+        n => out.push_str(&format!("<span class=ch>Updates from {n} people today</span>")),
+    }
+    out
+}
+
+impl HubServerState {
+    /// Construct an in-memory Hub state (ideal for tests and embedded runners).
+    pub fn new(
+        mut runtime: OpsRuntime,
+        petnames: BTreeMap<PeerId, String>,
+        config: HubConfig,
+        observed_epoch: u32,
+        persistence: Option<Box<dyn OpsPersistence>>,
+    ) -> Self {
+        // Ensure this Hub's own PeerId is authorized in `hub_relays` so local guest check-ins
+        // (`C2`) are accepted immediately.
+        let self_id = runtime.state.config.self_id;
+        if !runtime.state.config.hub_relays.contains(&self_id) {
+            let mut members = runtime.state.config.members.clone();
+            members.insert(self_id);
+            let coordinators = runtime.state.config.coordinators.clone();
+            let mut hub_relays = runtime.state.config.hub_relays.clone();
+            hub_relays.insert(self_id);
+            let _ = runtime.drive_event_with_persist(
+                OpsEvent::ConfigureRoster {
+                    members,
+                    coordinators,
+                    hub_relays,
+                },
+                |_| Ok(()),
+            );
+        }
+
+        let rate_limiter =
+            RateLimiter::new(config.rate_limit_burst, config.rate_limit_refill_per_sec);
+        let desk = DeskAccess::new(config.desk_pin.clone());
+        let observed_epoch =
+            sanitize_observed_epoch(observed_epoch, runtime.state.committed.epoch_floor);
+        Self {
+            runtime,
+            petnames,
+            config,
+            observed_epoch,
+            persistence,
+            outbound_tx_sink: None,
+            link: HubLinkTracker::new(RadioLink::NotConfigured),
+            desk,
+            post_owners: PostOwners::default(),
+            guest_rows: GuestRows::default(),
+            owner_files: None,
+            rate_limiter,
+            blob_cache: Arc::new(Mutex::new(VerifiedBlobCache::default())),
+            half_reassembler: OpsHalfReassembler::default(),
+            eager_udp_queue: Vec::new(),
+            eager_rf_queue: Vec::new(),
+            udp_notify: Arc::new(Notify::new()),
+            trickle_repairs: BTreeMap::new(),
+            overheard_rf_ops: BTreeMap::new(),
+            ferry_secret: None,
+            recent_radio_aid_posts: BTreeMap::new(),
+            unsent_rf_wire_queue: VecDeque::new(),
+            udp_repair_cooldown: BTreeMap::new(),
+            rf_repair_backoff: BTreeMap::new(),
+            recent_cookieless_submits: BTreeMap::new(),
+            telemetry: HubTelemetry::default(),
+        }
+    }
+
+    /// Sign a live `lantern1:` team invite containing this Hub's `PeerId` and all currently
+    /// authorized unblocked channel peers.
+    pub fn export_live_team_invite(&self) -> Result<String, OpsRuntimeError> {
+        let ferry_secret = self.ferry_secret.unwrap_or_else(|| {
+            derive_key(
+                crate::ops_runtime::DOMAIN_V2_OPS_FERRY_CHANNEL_SECRET,
+                &[&self.runtime.state.config.channel_id],
+            )
+        });
+        let cfg = &self.runtime.state.config;
+        let blk = &self.runtime.state.blocked_latch;
+        let peers: BTreeSet<PeerId> = cfg
+            .members
+            .iter()
+            .chain(cfg.hub_relays.iter())
+            .copied()
+            .filter(|p| *p != cfg.self_id && !blk.contains(p))
+            .collect();
+        LanternPeerInvite::sign_with_peers(
+            &self.runtime.local_kp,
+            &self.runtime.channel_name,
+            cfg.channel_id,
+            ferry_secret,
+            &peers,
+        )
+    }
+
+    /// Authorize a peer Hub `64`-hex public key OR merge a signed `lantern1:` team invite from an
+    /// already-trusted Hub on this channel, persisting the updated roster to the vault and clearing
+    /// anti-entropy repair cooldowns. Returns the number of newly added peer Hubs.
+    pub fn pair_peer_or_invite(&mut self, raw_input: &str) -> Result<usize, OpsRuntimeError> {
+        let trimmed = raw_input.trim();
+        if trimmed.is_empty() {
+            return Err(OpsRuntimeError::Operation(
+                "enter a lantern1:... team invite or 64-hex Hub ID".into(),
+            ));
+        }
+        let cfg = &self.runtime.state.config;
+        let blk = &self.runtime.state.blocked_latch;
+        let to_add: BTreeSet<PeerId> = if trimmed.starts_with("lantern1:") {
+            let invite = LanternPeerInvite::verify_and_decode(trimmed)?;
+            if invite.channel_id != cfg.channel_id {
+                return Err(OpsRuntimeError::Operation(
+                    "that invite belongs to a different Lantern channel".into(),
+                ));
+            }
+            if !cfg.members.contains(&invite.inviter_pk) || blk.contains(&invite.inviter_pk) {
+                return Err(OpsRuntimeError::Operation(
+                    "team invite signer is not an authorized member of this Hub's channel".into(),
+                ));
+            }
+            if self.ferry_secret.is_none() {
+                self.ferry_secret = Some(invite.ferry_secret);
+            }
+            invite
+                .all_peers()
+                .into_iter()
+                .filter(|p| !blk.contains(p))
+                .collect()
+        } else {
+            let pid = PeerId::from_hex(trimmed)
+                .map_err(|e| OpsRuntimeError::Operation(format!("invalid Hub ID hex: {e}")))?;
+            if blk.contains(&pid) {
+                return Err(OpsRuntimeError::Operation(
+                    "that Hub ID is blocked on this node".into(),
+                ));
+            }
+            BTreeSet::from([pid])
+        };
+
+        let before_count = cfg.members.len();
+        let mut members = cfg.members.clone();
+        let mut coordinators = cfg.coordinators.clone();
+        let mut hub_relays = cfg.hub_relays.clone();
+        for p in to_add {
+            members.insert(p);
+            coordinators.insert(p);
+            hub_relays.insert(p);
+        }
+        let added = members.len().saturating_sub(before_count);
+        self.runtime.drive_event_with_persist(
+            OpsEvent::ConfigureRoster {
+                members,
+                coordinators,
+                hub_relays,
+            },
+            |_| Ok(()),
+        )?;
+        if let Some(ref mut p) = self.persistence {
+            p.sync_runtime(&self.runtime)?;
+        }
+        self.udp_repair_cooldown.clear();
+        self.rf_repair_backoff.clear();
+        Ok(added)
+    }
+
+    /// Attach the channel's 32-byte `.bfferry` AEAD secret for Desk Mode USB/phone bundle sync.
+    pub fn set_ferry_secret(&mut self, ferry_secret: [u8; 32]) {
+        self.ferry_secret = Some(ferry_secret);
+    }
+
+    /// Refresh the Hub's advisory UTC-day clock from a shell wall-clock reading:
+    /// - Rewound or pre-2026 clocks (`< MIN_PLAUSIBLE_EPOCH_DAY` or `< committed.epoch_floor`)
+    ///   yield `observed_epoch = 0` (`ClockBadge::Unverified` -> `"Date unknown"`), never fabricating
+    ///   stale multi-hundred-day ages after an off-grid Raspberry Pi battery swap!
+    /// - Midnight rollovers advance `committed.epoch_floor` through the `P4` WAL gate (`ConfirmEpochJump`
+    ///   when bootstrapping from `0`, or `AdvanceEpoch` within `+30d`).
+    pub fn observe_wall_epoch(&mut self, raw_wall_epoch: u32) -> Result<(), OpsRuntimeError> {
+        let floor = self.runtime.state.committed.epoch_floor;
+        let effective = sanitize_observed_epoch(raw_wall_epoch, floor);
+        self.observed_epoch = effective;
+        if effective > floor {
+            let ev = if floor == 0 {
+                OpsEvent::ConfirmEpochJump {
+                    confirmed_epoch: effective,
+                }
+            } else {
+                OpsEvent::AdvanceEpoch {
+                    observed_epoch: effective,
+                }
+            };
+            let mut persistence = self.persistence.take();
+            let fid = self.runtime.flock_id_hex.clone();
+            let res = self.runtime.drive_event_with_persist(ev, |pending| {
+                if let Some(ref mut p) = persistence {
+                    p.save_pending_ops(&fid, pending)?;
+                }
+                Ok(())
+            });
+            self.persistence = persistence;
+            res?;
+        }
+        Ok(())
+    }
+
+    /// Export all unblocked committed ops as an encrypted `.bfferry` bundle for USB/phone sneakernet.
+    pub fn export_ferry_bytes<R: RngCore + rand::CryptoRng>(
+        &self,
+        rng: &mut R,
+    ) -> Result<Vec<u8>, OpsRuntimeError> {
+        let secret = self.ferry_secret.ok_or_else(|| {
+            OpsRuntimeError::Operation("ferry sync secret is not configured on this Hub".into())
+        })?;
+        self.runtime.export_ferry_bundle(&secret, rng)
+    }
+
+    /// Decrypt, verify, and merge an inbound `.bfferry` USB/phone bundle into the live Hub through
+    /// the `P4` WAL gate, immediately queueing any newly committed ops for eager RF + UDP relay!
+    ///
+    /// Returns `(decoded_ops_in_bundle, newly_committed_ops)`.
+    pub fn import_ferry_bytes(
+        &mut self,
+        bundle_bytes: &[u8],
+        now: Instant,
+    ) -> Result<(usize, usize), OpsRuntimeError> {
+        let secret = self.ferry_secret.ok_or_else(|| {
+            OpsRuntimeError::Operation("ferry sync secret is not configured on this Hub".into())
+        })?;
+        let before: BTreeSet<OpHash> = self
+            .runtime
+            .state
+            .committed
+            .op_log
+            .keys()
+            .copied()
+            .collect();
+        let mut persistence = self.persistence.take();
+        let fid = self.runtime.flock_id_hex.clone();
+        let res = self
+            .runtime
+            .import_ferry_bundle(bundle_bytes, &secret, |pending| {
+                if let Some(ref mut p) = persistence {
+                    p.save_pending_ops(&fid, pending)?;
+                }
+                Ok(())
+            });
+        self.persistence = persistence;
+        let decoded = res?;
+
+        let self_id = self.runtime.state.config.self_id;
+        let newly_added: Vec<SignedOpsTxV1> = self
+            .runtime
+            .state
+            .committed
+            .op_log
+            .iter()
+            .filter(|(h, _)| !before.contains(h))
+            .map(|(_, tx)| tx.clone())
+            .collect();
+        if !newly_added.is_empty() {
+            self.link.note_heard(now);
+        }
+        for tx in &newly_added {
+            if tx.signer != self_id {
+                self.link.note_author(now, tx.signer);
+            }
+            enqueue_eager_tx(self, tx.clone());
+        }
+        Ok((decoded, newly_added.len()))
+    }
+
+    /// Project the Hub's view, collapsing identical multi-Hub stock-radio echoes (`B6`) across
+    /// distinct `hub_relays` with zero timers or wire changes while preserving local browser
+    /// ownership (`post_owners`) so guests never lose their Close button.
+    pub fn project_deduped_view(&self) -> ProjectedView {
+        let raw = self.runtime.project_view();
+        dedup_multi_hub_echoes(
+            &raw,
+            self.runtime.state.config.self_id,
+            &self.runtime.state.config.hub_relays,
+            &self.post_owners,
+        )
+    }
+
+    /// Drain newly committed local transactions queued for eager UDP push (`<= 64` bounded).
+    pub fn drain_eager_udp_txs(&mut self) -> Vec<SignedOpsTxV1> {
+        std::mem::take(&mut self.eager_udp_queue)
+    }
+
+    /// Handle to the async UDP wakeup primitive so multi-task sync loops wake on local writes.
+    pub fn udp_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.udp_notify)
+    }
+
+    /// Total full-file BLAKE3 verification passes executed across `/blob/<hash>` requests.
+    pub fn blob_hash_computations(&self) -> u64 {
+        self.blob_cache
+            .lock()
+            .map(|g| g.hash_computations)
+            .unwrap_or(0)
+    }
+
+    /// Drain newly committed local transactions (plus any salvaged frames from an interrupted USB
+    /// write burst) queued for eager MeshCore RF push, encoded into `<= max_mtu` frames.
+    pub fn drain_eager_rf_frames(&mut self, max_mtu: usize) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = self.unsent_rf_wire_queue.drain(..).collect();
+        for tx in std::mem::take(&mut self.eager_rf_queue) {
+            if let Ok(chunks) = encode_tx_for_mtu(&tx, max_mtu) {
+                out.extend(chunks);
+            }
+        }
+        out
+    }
+
+    /// Re-queue unsent pre-encoded RF wire frames when a USB serial write fails mid-burst so they
+    /// transmit immediately upon USB cable reconnect without waiting 60s for a peer digest timer.
+    pub fn requeue_unsent_rf_frames(&mut self, unsent: &[Vec<u8>]) {
+        for frame in unsent.iter().rev() {
+            if self.unsent_rf_wire_queue.len() >= 128 {
+                self.unsent_rf_wire_queue.pop_back();
+            }
+            self.unsent_rf_wire_queue.push_front(frame.clone());
+        }
+    }
+
+    /// Flush up to `max_txs` Trickle-scheduled RF repairs whose polite-listen window has elapsed
+    /// at `now`, encoding oversized ops via `0x22` halves so `<= max_mtu` is always honoured.
+    pub fn flush_due_rf_repairs(
+        &mut self,
+        now: Instant,
+        max_mtu: usize,
+        max_txs: usize,
+    ) -> Vec<Vec<u8>> {
+        self.overheard_rf_ops
+            .retain(|_, t| now.saturating_duration_since(*t) < TRICKLE_OVERHEARD_TTL);
+        self.rf_repair_backoff
+            .retain(|_, (_, t)| now.saturating_duration_since(*t) < REPAIR_UNACCEPTED_COOLDOWN);
+        let due_hashes: Vec<OpHash> = self
+            .trickle_repairs
+            .iter()
+            .filter(|(h, (due, _))| *due <= now && !self.overheard_rf_ops.contains_key(h))
+            .map(|(h, _)| *h)
+            .take(max_txs.max(1))
+            .collect();
+        // Drop any queued entry that WAS overheard before its timer fired!
+        let overheard_keys: Vec<OpHash> = self.overheard_rf_ops.keys().copied().collect();
+        for h in overheard_keys {
+            self.trickle_repairs.remove(&h);
+        }
+        let mut out = Vec::new();
+        for h in due_hashes {
+            if let Some((_, tx)) = self.trickle_repairs.remove(&h)
+                && let Ok(chunks) = encode_tx_for_mtu(&tx, max_mtu)
+            {
+                if self.rf_repair_backoff.len() >= 256 && !self.rf_repair_backoff.contains_key(&h)
+                    && let Some((&oldest_h, _)) =
+                        self.rf_repair_backoff.iter().min_by_key(|(_, (_, t))| *t)
+                {
+                    self.rf_repair_backoff.remove(&oldest_h);
+                }
+                self.rf_repair_backoff
+                    .entry(h)
+                    .and_modify(|(cnt, ts)| {
+                        *cnt = cnt.saturating_add(1);
+                        *ts = now;
+                    })
+                    .or_insert((1, now));
+                out.extend(chunks);
+            }
+        }
+        out
+    }
+
+    /// Load the saved ownership tables next to `vault_path` (`<vault>.guests` and
+    /// `<vault>.posts`; a missing file is an empty table) and save them after every change, so
+    /// returning guests keep their row and can still close their posts across restarts.
+    ///
+    /// A file that exists but does not parse is an error: the Hub refuses to guess.
+    pub fn persist_ownership_next_to(&mut self, vault_path: &Path) -> Result<(), OpsRuntimeError> {
+        let files = OwnerFiles::next_to(vault_path);
+        self.guest_rows = load_owner_file(&files.guests, GuestRows::parse)?;
+        self.post_owners = load_owner_file(&files.posts, PostOwners::parse)?;
+        self.owner_files = Some(files);
+        Ok(())
+    }
+
+    /// Feed one inbound `SignedOpsTxV1` through Spine 5 with `P4` WAL persistence, update
+    /// activity chips, and invoke `outbound_tx_sink` when newly committed.
+    ///
+    /// Returns `Ok(true)` if the transaction is newly committed in `op_log`.
+    pub fn ingest_signed_tx(
+        &mut self,
+        tx: SignedOpsTxV1,
+        now: Instant,
+    ) -> Result<bool, OpsRuntimeError> {
+        let author = tx.signer;
+        let op_hash = tx.op_hash().ok();
+        let already_had =
+            op_hash.is_some_and(|h| self.runtime.state.committed.op_log.contains_key(&h));
+        if already_had {
+            if author != self.runtime.state.config.self_id {
+                self.link.note_author(now, author);
+                let now_secs = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                self.telemetry.record_hub_heard(author, now_secs, None, None);
+            }
+            return Ok(false);
+        }
+        let tx_for_sink = tx.clone();
+        let ev = OpsEvent::ReceiveOpsBatch {
+            carrier: author,
+            carrier_sig_valid: true,
+            ops: vec![tx],
+        };
+        let mut persistence = self.persistence.take();
+        let fid = self.runtime.flock_id_hex.clone();
+        let res = self.runtime.drive_event_with_persist(ev, |pending| {
+            if let Some(ref mut p) = persistence {
+                p.save_pending_ops(&fid, pending)?;
+            }
+            Ok(())
+        });
+        self.persistence = persistence;
+        res?;
+        let now_committed =
+            op_hash.is_some_and(|h| self.runtime.state.committed.op_log.contains_key(&h));
+        if now_committed && author != self.runtime.state.config.self_id {
+            self.link.note_author(now, author);
+            let now_secs = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            self.telemetry.record_hub_heard(author, now_secs, None, None);
+        }
+        let newly_committed = !already_had && now_committed;
+        if newly_committed
+            && let Some(ref mut sink) = self.outbound_tx_sink
+        {
+            sink(&tx_for_sink);
+        }
+        Ok(newly_committed)
+    }
+
+    fn check_rate_limit(&mut self, ip: IpAddr) -> bool {
+        self.rate_limiter.allow(ip, Instant::now())
+    }
+}
+
+// ============================================================================
+// HTML Escaping & `<4 KB` Zero-JS Index Renderer
+// ============================================================================
+
+/// Escape untrusted text for safe inclusion in HTML text nodes and double-quoted attributes.
+pub fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn short_peer(peer: &PeerId, petnames: &BTreeMap<PeerId, String>) -> String {
+    if let Some(name) = petnames.get(peer) {
+        return name.clone();
+    }
+    let h = peer.to_hex();
+    format!("{}..", &h[..8])
+}
+
+fn format_trust(t: TrustBadge) -> &'static str {
+    match t {
+        TrustBadge::Verified => "Verified",
+        TrustBadge::GuestViaHub => "[Guest via Hub]",
+        TrustBadge::Quarantined => "<span class=q>Quarantined</span>",
+    }
+}
+
+fn format_clock(c: ClockBadge) -> String {
+    match c {
+        ClockBadge::Unverified => "Clock Unverified".to_string(),
+        ClockBadge::AgeDays(0) => "0d old".to_string(),
+        ClockBadge::AgeDays(d) => format!("{d}d old"),
+    }
+}
+
+/// Plain-language bulletin age for non-technical readers (day granularity, clockless `C7`).
+fn bulletin_age_label(c: ClockBadge) -> String {
+    match c {
+        ClockBadge::Unverified => "Date unknown".to_string(),
+        ClockBadge::AgeDays(0) => "Posted today".to_string(),
+        ClockBadge::AgeDays(1) => "Posted yesterday".to_string(),
+        ClockBadge::AgeDays(d) => format!("Posted {d} days ago"),
+    }
+}
+
+/// Pinned coordinator bulletin card (`C8`), or empty when nothing is pinned.
+///
+/// Worst case ~880 B (112 B body fully entity-escaped), always rendered ahead of the
+/// size-capped Roll Call / Board sections so it can never be truncated away.
+pub fn render_bulletin_card(view: &ProjectedView, petnames: &BTreeMap<PeerId, String>) -> String {
+    let Some(b) = &view.bulletin else {
+        return String::new();
+    };
+    format!(
+        "<div class=pin><div class=ph>📌 FROM COORDINATOR · {}<span>{} · Verified</span></div><p>{}</p></div>",
+        html_escape(&short_peer(&b.author, petnames)),
+        bulletin_age_label(b.clock),
+        html_escape(&b.body),
+    )
+}
+
+/// Plain-language age for tiles and cards (day granularity, clockless `C7`).
+fn age_word(c: ClockBadge) -> String {
+    match c {
+        ClockBadge::Unverified => "Date unknown".to_string(),
+        ClockBadge::AgeDays(0) => "Today".to_string(),
+        ClockBadge::AgeDays(1) => "Yesterday".to_string(),
+        ClockBadge::AgeDays(d) => format!("{d} days ago"),
+    }
+}
+
+/// `n` followed by the singular or plural noun.
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Versioned stylesheet URL (`/s.css?v=<blake3 prefix>`), so browsers may cache it forever and
+/// a new build still busts the cache.
+fn stylesheet_href() -> &'static str {
+    static HREF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HREF.get_or_init(|| {
+        let digest = blake3::hash(HUB_STYLESHEET_CSS.as_bytes()).to_hex();
+        format!("/s.css?v={}", &digest[..10])
+    })
+}
+
+/// `<head>` shared by every Hub page. `title` must already be HTML-safe.
+fn page_head_themed(title: &str, theme: HubTheme) -> String {
+    let (cls, scheme) = match theme {
+        HubTheme::Dark => ("", "dark"),
+        HubTheme::Light => (" class=light", "light"),
+    };
+    format!(
+        "<!doctype html><html lang=en-CA{cls}><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><meta name=color-scheme content={scheme}><title>{title}</title><link rel=stylesheet href=\"{}\">",
+        stylesheet_href()
+    )
+}
+
+fn page_head(title: &str) -> String {
+    page_head_themed(title, HubTheme::Dark)
+}
+
+/// Headline counts shown as the header's stat tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HubCounts {
+    /// Roll Call rows pinned for HELP.
+    pub need_help: usize,
+    /// Board NEEDs with no responder yet.
+    pub open_needs: usize,
+    /// Open NEEDs that share a category with at least one open OFFER.
+    pub possible_matches: usize,
+    /// The Triage Rose category furthest short (see [`most_needed`]); `None` when nothing is.
+    pub most_needed: Option<CategoryTally>,
+}
+
+impl HubCounts {
+    pub fn of(view: &ProjectedView) -> Self {
+        Self {
+            need_help: view
+                .roll_call_sorted
+                .iter()
+                .filter(|r| r.help_pinned_top)
+                .count(),
+            open_needs: view
+                .board_sorted
+                .iter()
+                .filter(|p| p.unanswered_need_top)
+                .count(),
+            possible_matches: match_groups(view).iter().map(|g| g.needs.len()).sum(),
+            most_needed: most_needed(view),
+        }
+    }
+}
+
+/// The category with the most needs no offer covers ([`CategoryTally::short`]), from the same
+/// tallies as the Triage Rose. Ties go to the category with more needs overall, then to Triage
+/// Rose order, so the answer is deterministic. `None` when no category is short.
+pub fn most_needed(view: &ProjectedView) -> Option<CategoryTally> {
+    category_tallies(view)
+        .into_iter()
+        .filter(|t| t.short() > 0)
+        .fold(None, |best: Option<CategoryTally>, t| match best {
+            Some(b) if (b.short(), b.needs) >= (t.short(), t.needs) => Some(b),
+            _ => Some(t),
+        })
+}
+
+/// Per-request context shared by every page renderer.
+#[derive(Clone, Copy)]
+pub struct PageCtx<'a> {
+    pub channel_name: &'a str,
+    pub petnames: &'a BTreeMap<PeerId, String>,
+    pub csrf_nonce: &'a str,
+    pub status: HubStatusView,
+    /// Who is viewing, and which posts they may close.
+    pub rights: CloseRights<'a>,
+    /// Whether this Hub has a desk PIN configured.
+    pub desk_enabled: bool,
+    /// Lantern Warm UI theme (`Dark` default; `Light` for outdoor daylight).
+    pub theme: HubTheme,
+    /// Optional shell-side synced hub telemetry for the Synced Hubs strip.
+    pub telemetry: Option<&'a HubTelemetry>,
+    /// Queued outbound LoRa/UDP frames waiting for TX.
+    pub outbox_queued: usize,
+    /// Shell-injected epoch seconds for pure freshness/overdue rendering.
+    pub now_epoch_secs: u64,
+    /// Whether offline `--map-tiles` are configured (shows a quiet `Map` link in the header).
+    pub has_map_tiles: bool,
+}
+
+impl PageCtx<'_> {
+    fn is_desk(&self) -> bool {
+        self.rights.viewer == Viewer::Desk
+    }
+}
+
+/// Site header shared by every page: brand row with live radio chips, then four stat tiles
+/// that double as navigation (each count links to the filtered view behind it).
+pub fn render_header(ctx: &PageCtx<'_>, counts: &HubCounts) -> String {
+    let desk_chip = if ctx.is_desk() {
+        "<a class=\"ch dk\" href=/desk><i></i>Desk mode</a>"
+    } else if ctx.desk_enabled {
+        "<a class=\"ch inf\" href=/desk>Hub desk</a>"
+    } else {
+        ""
+    };
+    let tone = |n: usize, hot: &'static str| if n > 0 { hot } else { "z" };
+    let most = match counts.most_needed {
+        Some(t) => format!(
+            "<a class=\"k o mn\" href=\"{}\"><b>{}</b><span>most needed<span class=sx>{} short</span></span></a>",
+            board_href(Some(PostKind::Need), Some(BoardCategory::Rose(t.q_code)), None),
+            html_escape(qcode_short_name(t.q_code)),
+            t.short(),
+        ),
+        None => "<a class=\"k z mn\" href=/rose><b>—</b>nothing short</a>".to_string(),
+    };
+    let theme_chip = match ctx.theme {
+        HubTheme::Dark => "<a class=\"ch inf\" href=\"/theme?m=light\">☀ Daylight</a>",
+        HubTheme::Light => "<a class=\"ch inf\" href=\"/theme?m=dark\">☾ Night</a>",
+    };
+    format!(
+        "<header class=hb><div class=w><div class=hr><a class=brand href=/><img class=lg src=/logo.jpg alt=\"\" width=36 height=36>Lantern</a><span class=chn>{}</span><div class=st>{}{theme_chip}<a class=\"ch inf\" href=/guide>Quickstart</a><a class=\"ch inf\" href=/summary>Shift summary</a><a class=\"ch inf\" href=/info>⇩ Info &amp; files</a>{desk_chip}</div></div></div></header><div class=sb><nav class=\"w kp\" aria-label=Summary><a class=\"k {}\" href=\"/roll?s=help\"><b>{}</b>need help</a>{most}<a class=\"k {}\" href=\"/board?k=need\"><b>{}</b>{}</a><a class=\"k {}\" href=/matches><b>{}</b>{}</a></nav></div>",
+        html_escape(ctx.channel_name),
+        render_status_chips(&ctx.status),
+        tone(counts.need_help, "r"),
+        counts.need_help,
+        tone(counts.open_needs, "o"),
+        counts.open_needs,
+        if counts.open_needs == 1 { "open need" } else { "open needs" },
+        tone(counts.possible_matches, "m"),
+        counts.possible_matches,
+        if counts.possible_matches == 1 { "possible match" } else { "possible matches" },
+    )
+}
+
+// ============================================================================
+// Roll Call tiles, filter & search (`GET /roll?s=<status>&q=<text>`)
+// ============================================================================
+
+/// Longest accepted search text (bytes); longer input is truncated on a char boundary.
+pub const MAX_ROLL_QUERY_LEN: usize = MAX_GUEST_NOTE_LEN;
+
+/// Parsed `GET /roll` query: optional status filter plus optional case-insensitive search
+/// over names and notes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RollFilter {
+    pub status: Option<WelfareStatus>,
+    /// Trimmed, non-empty, at most [`MAX_ROLL_QUERY_LEN`] bytes.
+    pub query: Option<String>,
+}
+
+/// Rejected `GET /roll` / `GET /board` query string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HubQueryError {
+    UnknownStatus(String),
+    UnknownPostKind(String),
+    UnknownCategory(String),
+}
+
+impl std::fmt::Display for HubQueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownStatus(s) => write!(f, "unknown status filter '{s}' (use help, safe or away)"),
+            Self::UnknownPostKind(k) => write!(f, "unknown post filter '{k}' (use need or offer)"),
+            Self::UnknownCategory(c) => write!(
+                f,
+                "unknown category '{c}' (use med, h2o, pwr, shl, sar, tool, haz, com or other)"
+            ),
+        }
+    }
+}
+
+/// Parse a raw `/roll` query string (`s=help&q=john`). An empty `s` means "all".
+pub fn parse_roll_filter(raw_query: &str) -> Result<RollFilter, HubQueryError> {
+    let params = parse_form_urlencoded(raw_query);
+    let status = match params.get("s").map(|s| s.trim()) {
+        None | Some("") => None,
+        Some("help") => Some(WelfareStatus::Help),
+        Some("safe") => Some(WelfareStatus::Safe),
+        Some("away") => Some(WelfareStatus::Away),
+        Some(other) => return Err(HubQueryError::UnknownStatus(other.to_string())),
+    };
+    let query = params
+        .get("q")
+        .map(|q| truncate_utf8(q.trim(), MAX_ROLL_QUERY_LEN))
+        .filter(|q| !q.is_empty());
+    Ok(RollFilter { status, query })
+}
+
+/// A Board category filter: one of the eight Triage Rose categories, or everything else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardCategory {
+    Rose(QCode),
+    /// Posts tagged with no category (or a code outside the eight).
+    Other,
+}
+
+impl BoardCategory {
+    fn admits(self, post: &PostView) -> bool {
+        match self {
+            Self::Rose(q) => post.q_code == q,
+            Self::Other => !CATEGORIES.contains(&post.q_code),
+        }
+    }
+
+    fn slug(self) -> String {
+        match self {
+            Self::Rose(q) => q.mnemonic().to_ascii_lowercase(),
+            Self::Other => "other".to_string(),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Rose(q) => qcode_plain_name(q),
+            Self::Other => "Other",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Rose(q) => qcode_description(q),
+            Self::Other => "Anything that doesn't fit the categories above",
+        }
+    }
+
+    /// Every filterable category, in Triage Rose order, then Other.
+    pub fn all() -> impl Iterator<Item = BoardCategory> {
+        CATEGORIES.into_iter().map(Self::Rose).chain([Self::Other])
+    }
+}
+
+/// Parsed `GET /board` query: kind (`k=need|offer`), category (`c=med|h2o|...|other`) and
+/// typo-tolerant search text (`q=`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BoardFilter {
+    pub kind: Option<PostKind>,
+    pub category: Option<BoardCategory>,
+    /// Trimmed, non-empty, at most [`MAX_ROLL_QUERY_LEN`] bytes.
+    pub query: Option<String>,
+}
+
+impl BoardFilter {
+    /// `None` if filtered out; otherwise the search score ([`Score::Phrase`] with no query).
+    /// Search covers the post text, its kind and category, and who posted it.
+    fn score(&self, post: &PostView, author: &str) -> Option<Score> {
+        if self.kind.is_some_and(|k| post.post_kind != k)
+            || self.category.is_some_and(|c| !c.admits(post))
+        {
+            return None;
+        }
+        let Some(q) = &self.query else {
+            return Some(Score::Phrase);
+        };
+        let kind = match post.post_kind {
+            PostKind::Need => "need",
+            PostKind::Offer => "offer",
+        };
+        let category = if post.q_code == QCode::NONE { "" } else { qcode_plain_name(post.q_code) };
+        fuzzy_score(q, &format!("{} {kind} {category} {author}", post.body))
+    }
+
+    /// `/board` URL for this filter with the kind and category replaced (HTML-attribute safe).
+    fn href_with(&self, kind: Option<PostKind>, category: Option<BoardCategory>) -> String {
+        board_href(kind, category, self.query.as_deref())
+    }
+}
+
+/// Parse a raw `/board` query string (`k=need&c=h2o&q=insulin`). Empty values mean "all";
+/// unknown kinds and categories are rejected.
+pub fn parse_board_filter(raw_query: &str) -> Result<BoardFilter, HubQueryError> {
+    let params = parse_form_urlencoded(raw_query);
+    let kind = match params.get("k").map(|s| s.trim()) {
+        None | Some("") => None,
+        Some("need") => Some(PostKind::Need),
+        Some("offer") => Some(PostKind::Offer),
+        Some(other) => return Err(HubQueryError::UnknownPostKind(other.to_string())),
+    };
+    let category = match params.get("c").map(|s| s.trim()) {
+        None | Some("") => None,
+        Some(code) => Some(
+            BoardCategory::all()
+                .find(|c| c.slug().eq_ignore_ascii_case(code))
+                .ok_or_else(|| HubQueryError::UnknownCategory(code.to_string()))?,
+        ),
+    };
+    let query = params
+        .get("q")
+        .map(|q| truncate_utf8(q.trim(), MAX_ROLL_QUERY_LEN))
+        .filter(|q| !q.is_empty());
+    Ok(BoardFilter {
+        kind,
+        category,
+        query,
+    })
+}
+
+/// `/board` URL for a kind, category and search text (HTML-attribute safe).
+fn board_href(
+    kind: Option<PostKind>,
+    category: Option<BoardCategory>,
+    query: Option<&str>,
+) -> String {
+    let mut params = Vec::new();
+    match kind {
+        Some(PostKind::Need) => params.push("k=need".to_string()),
+        Some(PostKind::Offer) => params.push("k=offer".to_string()),
+        None => {}
+    }
+    if let Some(c) = category {
+        params.push(format!("c={}", c.slug()));
+    }
+    if let Some(q) = query {
+        params.push(format!("q={}", percent_encode_query(q)));
+    }
+    if params.is_empty() {
+        "/board".to_string()
+    } else {
+        format!("/board?{}", params.join("&amp;"))
+    }
+}
+
+fn status_slug(s: WelfareStatus) -> &'static str {
+    match s {
+        WelfareStatus::Help => "help",
+        WelfareStatus::Safe => "safe",
+        WelfareStatus::Away => "away",
+    }
+}
+
+/// Percent-encode a query value (RFC 3986 unreserved characters pass through).
+fn percent_encode_query(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+impl RollFilter {
+    /// `None` if the row is filtered out; otherwise how well it matched the search (rows match
+    /// as [`Score::Phrase`] when there is no search text).
+    fn score(&self, row: &CheckInView, name: &str) -> Option<Score> {
+        if self.status.is_some_and(|s| row.status != s) {
+            return None;
+        }
+        match &self.query {
+            None => Some(Score::Phrase),
+            Some(q) => fuzzy_score(q, &format!("{name} {}", row.note)),
+        }
+    }
+
+    /// `/roll` URL for `status`, keeping this filter's search text. HTML-attribute safe.
+    fn href_with_status(&self, status: Option<WelfareStatus>) -> String {
+        let mut params = Vec::new();
+        if let Some(s) = status {
+            params.push(format!("s={}", status_slug(s)));
+        }
+        if let Some(q) = &self.query {
+            params.push(format!("q={}", percent_encode_query(q)));
+        }
+        if params.is_empty() {
+            "/roll".to_string()
+        } else {
+            format!("/roll?{}", params.join("&amp;"))
+        }
+    }
+}
+
+/// Display name for a Roll Call row (unescaped).
+fn roll_name(row: &CheckInView, petnames: &BTreeMap<PeerId, String>) -> String {
+    match row.subject {
+        SubjectKey::Member(pid) => short_peer(&pid, petnames),
+        SubjectKey::Guest { .. } => row.handle.clone(),
+    }
+}
+
+/// One Roll Call tile: status, name, the note (at most 32 bytes, so it always fits) and age +
+/// origin, all visible at once; nothing to tap open.
+pub fn render_roll_tile(row: &CheckInView, petnames: &BTreeMap<PeerId, String>) -> String {
+    let (cls, word) = if row.trust == TrustBadge::Quarantined {
+        ("q", "Unverified")
+    } else {
+        match row.status {
+            WelfareStatus::Help => ("h", "Need help"),
+            WelfareStatus::Safe => ("s", "Safe"),
+            WelfareStatus::Away => ("a", "Away"),
+        }
+    };
+    let via = match row.trust {
+        TrustBadge::Verified => "member",
+        TrustBadge::GuestViaHub => "at a Hub",
+        TrustBadge::Quarantined => "sender not verified",
+    };
+    let note = if row.note.is_empty() {
+        String::new()
+    } else {
+        format!("<p>{}</p>", html_escape(&row.note))
+    };
+    format!(
+        "<div class=\"t {cls}\"><i>{word}</i><b>{}</b>{note}<small>{} · {via}</small></div>",
+        html_escape(&roll_name(row, petnames)),
+        age_word(row.clock),
+    )
+}
+
+/// Filter chips (with live counts) and the search box shared by `GET /` and `GET /roll`.
+/// `active` highlights the current chip; `None` means no chip is selected (overview).
+fn render_roll_controls(
+    view: &ProjectedView,
+    filter: &RollFilter,
+    active: Option<Option<WelfareStatus>>,
+) -> String {
+    let count = |s: WelfareStatus| view.roll_call_sorted.iter().filter(|r| r.status == s).count();
+    let chip = |status: Option<WelfareStatus>, cls: &str, label: &str, n: usize| {
+        let on = if active == Some(status) { " on" } else { "" };
+        format!(
+            "<a class=\"fc{cls}{on}\" href=\"{}\">{label} <b>{n}</b></a>",
+            filter.href_with_status(status)
+        )
+    };
+    let hidden_status = filter
+        .status
+        .filter(|_| active.is_some())
+        .map(|s| format!("<input type=hidden name=s value={}>", status_slug(s)))
+        .unwrap_or_default();
+    format!(
+        "<nav class=fl>{}{}{}{}</nav><form class=sr method=get action=/roll role=search>{hidden_status}<input type=search name=q value=\"{}\" placeholder=\"Find a name or note (typos OK)\" maxlength={MAX_ROLL_QUERY_LEN} aria-label=\"Search roll call\"><button>Find</button></form>",
+        chip(None, "", "All", view.roll_call_sorted.len()),
+        chip(Some(WelfareStatus::Help), " h", "Need help", count(WelfareStatus::Help)),
+        chip(Some(WelfareStatus::Safe), " s", "Safe", count(WelfareStatus::Safe)),
+        chip(Some(WelfareStatus::Away), " a", "Away", count(WelfareStatus::Away)),
+        html_escape(filter.query.as_deref().unwrap_or("")),
+    )
+}
+
+/// "See all" link closing a capped overview section.
+fn see_all(href: &str, label: &str) -> String {
+    format!("<a class=more href={href}>{label} →</a>")
+}
+
+/// Render the zero-JS Shelter Hub overview (`GET /`).
+///
+/// Every list is count-capped ([`OVERVIEW_MAX_TILES`], [`OVERVIEW_MAX_POSTS`],
+/// [`OVERVIEW_MAX_FILES`]) so the page stays inside [`FIRST_LOAD_BUDGET_BYTES`] regardless of
+/// how busy the shelter is; HELP tiles and unanswered NEEDs sort first so they are never the
+/// ones pushed to the "See all" pages.
+pub fn render_hub_index_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String {
+    let (petnames, csrf_nonce) = (ctx.petnames, ctx.csrf_nonce);
+    let csrf_esc = html_escape(csrf_nonce);
+    let counts = HubCounts::of(view);
+    let mut out = String::with_capacity(8 * 1024);
+    out.push_str(&page_head_themed("Lantern", ctx.theme));
+    out.push_str(&render_header(ctx, &counts));
+    out.push_str("<main class=w>");
+    out.push_str(&render_bulletin_card(view, petnames));
+    out.push_str("<div class=qs><span><b>New here?</b> No internet needed — check in, post a need or offer, or message by radio.</span><a href=/guide>Quickstart &amp; radio cheat sheet →</a></div>");
+
+    out.push_str("<div class=top><div class=forms>");
+    out.push_str(&format!(
+        "<form method=post action=/checkin><input type=hidden name=csrf value=\"{csrf_esc}\"><div class=ft>Check-In</div><input name=handle placeholder=Name maxlength=20 required><select name=status><option value=safe>Safe</option><option value=help>Need Help</option><option value=away>Away</option></select><input name=note placeholder=Note maxlength=32><button>Send</button></form>"
+    ));
+    out.push_str(&format!(
+        "<form method=post action=/post><input type=hidden name=csrf value=\"{csrf_esc}\"><div class=ft>Post to Board<a class=fh href=/rose#cats>What's each category?</a></div><select name=kind><option value=need>Need</option><option value=offer>Offer</option></select><select name=code aria-label=Category><option value=none>Other</option><option value=med>Medical</option><option value=h2o>Water</option><option value=pwr>Power</option><option value=shl>Shelter</option><option value=sar>Search &amp; rescue</option><option value=tool>Tools</option><option value=haz>Hazard</option><option value=com>Comms</option></select><select name=urgency aria-label=Urgency><option value=standard>Standard</option><option value=urgent>Urgent</option><option value=emergency>Emergency</option></select><input name=place placeholder=Where maxlength=20><input name=text placeholder=Details maxlength=64 required><button>Post</button></form>"
+    ));
+    out.push_str("</div><a class=rcard href=/rose><div class=rhead><span>TRIAGE ROSE</span><span class=rx>EXPAND ⤢</span></div><img class=rad src=/radar.svg width=340 height=314 alt=\"Triage Rose: needs and offers by category. Open for details.\"></a></div>");
+
+    // 0a. Synced Hubs freshness strip (shown when peer hubs have been heard or outbox is non-empty).
+    if let Some(tel) = ctx.telemetry
+        && (!tel.hub_links.is_empty() || ctx.outbox_queued > 0)
+    {
+        let live_cnt = tel
+            .hub_links
+            .values()
+            .filter(|s| hub_freshness(s.last_heard_secs, ctx.now_epoch_secs) == HubFreshness::Live)
+            .count();
+        out.push_str(&format!(
+            "<div class=hs><span class=hsl>SYNCED HUBS ({}/{} live)</span><span class=\"ch ok\"><i></i>{} · HERE</span>",
+            live_cnt + 1,
+            tel.hub_links.len() + 1,
+            html_escape(ctx.channel_name),
+        ));
+        for (peer, stats) in tel.hub_links.iter().take(6) {
+            let age_m = ctx.now_epoch_secs.saturating_sub(stats.last_heard_secs) / 60;
+            let (cls, age_txt) = match hub_freshness(stats.last_heard_secs, ctx.now_epoch_secs) {
+                HubFreshness::Live => ("ok", format!("{age_m}m")),
+                HubFreshness::Stale => ("wn", format!("{age_m}m old")),
+                HubFreshness::Silent => ("rd", format!("{}h silent", (age_m / 60).max(1))),
+            };
+            out.push_str(&format!(
+                "<span class=\"ch {cls}\"><i></i>{} · {age_txt}</span>",
+                html_escape(&short_peer(peer, petnames)),
+            ));
+        }
+        if ctx.outbox_queued > 0 {
+            out.push_str(&format!(
+                "<span class=\"ch wn\"><i></i>Outbox: {} queued</span>",
+                ctx.outbox_queued
+            ));
+        }
+        out.push_str("</div>");
+    }
+
+    // 0b. Field Teams (0x0B TeamCheckIn), shown when any teams are active.
+    if !view.teams_sorted.is_empty() {
+        out.push_str(&format!(
+            "<section id=teams><h2>Field Teams <span>{}</span></h2><div class=g>",
+            view.teams_sorted.len()
+        ));
+        for team in view.teams_sorted.iter().take(12) {
+            let (cls, st) = match team.status {
+                WelfareStatus::Help => ("h", "NEED HELP"),
+                WelfareStatus::Safe => ("s", "SAFE"),
+                WelfareStatus::Away => ("a", "AWAY"),
+            };
+            let cs = html_escape(&team.callsign);
+            let sec = html_escape(&team.sector);
+            let pax = if team.headcount > 0 {
+                format!(" ({})", team.headcount)
+            } else {
+                String::new()
+            };
+            out.push_str(&format!(
+                "<div class=\"t {cls}\"><i>{st}</i><b>{cs}{pax}</b><p>{sec}</p><small>{}</small></div>",
+                age_word(team.clock)
+            ));
+        }
+        out.push_str("</div></section>");
+    }
+
+    // 1. Roll Call tiles (HELP-first), capped.
+    let total = view.roll_call_sorted.len();
+    out.push_str(&format!(
+        "<section id=roll><h2>Roll Call <span>{total}</span></h2>"
+    ));
+    out.push_str(&render_roll_controls(view, &RollFilter::default(), None));
+    if total == 0 {
+        out.push_str("<p class=empty>No check-ins yet.</p>");
+    } else {
+        out.push_str("<div class=g>");
+        for row in view.roll_call_sorted.iter().take(OVERVIEW_MAX_TILES) {
+            out.push_str(&render_roll_tile(row, petnames));
+        }
+        out.push_str("</div>");
+        if total > OVERVIEW_MAX_TILES {
+            out.push_str(&see_all("/roll", &format!("See all {total} people")));
+        }
+    }
+    out.push_str("</section>");
+
+    // 2. Mutual-Aid Board (unanswered NEED-first), capped.
+    let posts = view.board_sorted.len();
+    out.push_str(&format!(
+        "<section id=board><h2>Board <span>{posts}</span></h2>"
+    ));
+    if posts == 0 {
+        out.push_str("<p class=empty>No posts yet.</p>");
+    } else {
+        let matched = matched_need_offer_codes(view);
+        out.push_str("<div class=pg>");
+        for post in view.board_sorted.iter().take(OVERVIEW_MAX_POSTS) {
+            out.push_str(&render_board_card(post, petnames, &matched, &ctx.rights, csrf_nonce));
+        }
+        out.push_str("</div>");
+        if posts > OVERVIEW_MAX_POSTS {
+            out.push_str(&see_all("/board", &format!("See all {}", plural(posts, "post", "posts"))));
+        }
+    }
+    out.push_str("</section>");
+    // Single shared hidden Close form referenced by `form=cl` buttons (zero JS, saves ~220B/card).
+    out.push_str(&format!(
+        "<form id=cl class=cf method=post action=/close><input type=hidden name=csrf value=\"{csrf_esc}\"></form>"
+    ));
+
+    // 3. Verified File Shelf (`GET /blob/<blake3_hex>`), capped.
+    if !view.blob_sorted.is_empty() {
+        out.push_str("<h2>Files</h2>");
+        for pin in view.blob_sorted.iter().take(OVERVIEW_MAX_FILES) {
+            let fname = html_escape(&pin.filename);
+            let sz = format_human_size(pin.size);
+            let role = file_role_label(&pin.filename);
+            if pin.trust == TrustBadge::Verified {
+                out.push_str(&format!(
+                    "<div class=c style=\"--ac:var(--k)\"><div class=l>Verified</div><div><a href=\"/blob/{}\">{fname}</a><div class=sub>{sz}{role}</div></div></div>",
+                    pin.blob_hash.to_hex(),
+                ));
+            } else {
+                out.push_str(&format!(
+                    "<div class=c style=\"--ac:var(--r)\"><div class=l>Quarantined</div><div>{fname}<div class=sub>{sz}{role}</div></div></div>",
+                ));
+            }
+        }
+        if view.blob_sorted.len() > OVERVIEW_MAX_FILES {
+            out.push_str(&see_all("/info", "All files"));
+        }
+    }
+    out.push_str("</main>");
+    out.push_str(&render_footer(ctx));
+    out
+}
+
+/// Small footer: sign-out shortcut when Desk mode is active (Hub desk lives in the top bar).
+fn render_footer(ctx: &PageCtx<'_>) -> String {
+    if ctx.desk_enabled && ctx.is_desk() {
+        "<footer class=w><a href=/desk>Desk mode is on · sign out</a></footer>".to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Render `GET /roll`: the full Roll Call as tiles, filtered by status and/or search text.
+pub fn render_roll_page_html(ctx: &PageCtx<'_>, view: &ProjectedView, filter: &RollFilter) -> String {
+    let petnames = ctx.petnames;
+    // Best matches first; ties keep the view's HELP-first order (stable sort).
+    let mut scored: Vec<(Score, &CheckInView)> = view
+        .roll_call_sorted
+        .iter()
+        .filter_map(|r| filter.score(r, &roll_name(r, petnames)).map(|s| (s, r)))
+        .collect();
+    scored.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+    let shown: Vec<&CheckInView> = scored.into_iter().map(|(_, r)| r).collect();
+    let total = view.roll_call_sorted.len();
+    let mut out = String::with_capacity(8 * 1024);
+    out.push_str(&page_head("Lantern · Roll Call"));
+    out.push_str(&render_header(ctx, &HubCounts::of(view)));
+    out.push_str("<main class=w><a class=back href=/>← Overview</a>");
+    out.push_str(&format!(
+        "<section id=roll><h2>Roll Call <span>{total}</span></h2>"
+    ));
+    out.push_str(&render_roll_controls(view, filter, Some(filter.status)));
+    let filtered = filter.status.is_some() || filter.query.is_some();
+    if filtered {
+        let mut what = Vec::new();
+        if let Some(s) = filter.status {
+            what.push(
+                match s {
+                    WelfareStatus::Help => "needing help",
+                    WelfareStatus::Safe => "safe",
+                    WelfareStatus::Away => "away",
+                }
+                .to_string(),
+            );
+        }
+        if let Some(q) = &filter.query {
+            what.push(format!("matching “{}”", html_escape(q)));
+        }
+        out.push_str(&format!(
+            "<p class=rs>{} of {total} {} · <a href=/roll>Clear</a></p>",
+            shown.len(),
+            what.join(", "),
+        ));
+    }
+    if shown.is_empty() {
+        out.push_str(if total == 0 {
+            "<p class=empty>No check-ins yet.</p>"
+        } else {
+            "<p class=empty>No one matches. Try another name, or clear the filter.</p>"
+        });
+    } else {
+        out.push_str("<div class=g>");
+        for row in shown {
+            out.push_str(&render_roll_tile(row, petnames));
+        }
+        out.push_str("</div>");
+    }
+    out.push_str("</section></main>");
+    out
+}
+
+// ============================================================================
+// Stock Meshtastic/MeshCore Plain-Text Bridge Parser (`C2`)
+// ============================================================================
+
+/// Parsed inbound plain-text ops message from a stock Meshtastic or MeshCore radio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StockRadioOpsSubmission {
+    /// `HELP` / `SAFE` / `AWAY` (and synonyms): a Roll Call check-in via the Hub's
+    /// `[Guest via Hub]` slot (`C2`).
+    GuestCheckIn {
+        status: WelfareStatus,
+        q_code: QCode,
+        note: String,
+    },
+    /// `NEED` / `OFFER`: a Mutual-Aid Board post published under the Hub's own key.
+    /// Invariant: `q_code != QCode::NONE || !note.is_empty()` (a bare keyword is chatter).
+    AidPost {
+        kind: PostKind,
+        q_code: QCode,
+        note: String,
+    },
+}
+
+impl StockRadioOpsSubmission {
+    /// Format a `GuestCheckIn` note bounded to `MAX_GUEST_NOTE_LEN` (`32` UTF-8 bytes).
+    fn guest_note(q_code: QCode, note: &str) -> String {
+        let raw = if q_code == QCode::NONE {
+            note.to_string()
+        } else if note.is_empty() {
+            format!("[{}]", q_code.mnemonic())
+        } else {
+            format!("[{}] {}", q_code.mnemonic(), note)
+        };
+        truncate_utf8(&raw, MAX_GUEST_NOTE_LEN)
+    }
+
+    /// Format an `AidPost` board body (`"<handle>: <note>"`) bounded to `MAX_POST_BODY_LEN`.
+    fn aid_post_body(handle: &str, note: &str) -> String {
+        let raw = if note.is_empty() {
+            handle.to_string()
+        } else {
+            format!("{handle}: {note}")
+        };
+        truncate_utf8(&raw, MAX_POST_BODY_LEN)
+    }
+}
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes on a valid character boundary.
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+/// Separator punctuation tolerated after a keyword or Q-Code token (`NEED:`, `MED:`, `HELP!`).
+const STOCK_RADIO_TOKEN_SEPARATORS: [char; 4] = [':', '-', '!', ','];
+
+/// Split `s` into its first whitespace-delimited token and the trimmed remainder.
+fn split_first_token(s: &str) -> (&str, &str) {
+    match s.find(char::is_whitespace) {
+        Some(idx) => (&s[..idx], s[idx..].trim()),
+        None => (s, ""),
+    }
+}
+
+/// Parse a single Q-Code token (`MED`, `med:`, `water`), rejecting `NONE` and bare digits so
+/// house numbers (`HELP 42 Oak St`) stay in the note.
+fn parse_qcode_token(tok: &str) -> Option<QCode> {
+    let tok = tok.trim_end_matches(STOCK_RADIO_TOKEN_SEPARATORS);
+    if tok.is_empty() || tok.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    QCode::from_mnemonic(tok).filter(|q| *q != QCode::NONE)
+}
+
+/// Parse an inbound stock Meshtastic/MeshCore plain-text frame (`"SAFE ..."`, `"HELP ..."`,
+/// `"AWAY ..."`, `"NEED ..."`, `"OFFER ..."`) into a structured [`StockRadioOpsSubmission`].
+///
+/// Accepted shapes (keyword and Q-Code are case-insensitive):
+/// - `NEED insulin`, `NEED MED insulin`, `NEED MED: insulin`, `NEED: MED insulin`
+/// - `NEED[MED] insulin`, `NEED[MED]: insulin`
+/// - A keyword restated at the start of the free text is dropped once
+///   (`NEED MED NEED insulin` -> note `insulin`), so it is not duplicated on display.
+///
+/// Returns `None` for non-ops chatter (and for a bare `NEED`/`OFFER` with neither Q-Code nor
+/// text) so normal mesh chat is ignored safely.
+pub fn parse_stock_radio_ops_text(raw: &str) -> Option<StockRadioOpsSubmission> {
+    enum Target {
+        CheckIn(WelfareStatus),
+        Aid(PostKind),
+    }
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (first_raw, rest_raw) = split_first_token(trimmed);
+    let first = first_raw.trim_end_matches(STOCK_RADIO_TOKEN_SEPARATORS);
+
+    // Optional bracketed Q-Code glued to the keyword: `NEED[MED]` / `NEED[MED]:`.
+    let (keyword_raw, bracket_q) = match first.split_once('[') {
+        Some((kw, tail)) => {
+            let inner = tail.strip_suffix(']')?;
+            (kw, Some(parse_qcode_token(inner)?))
+        }
+        None => (first, None),
+    };
+    let target = match keyword_raw.to_ascii_uppercase().as_str() {
+        "SAFE" | "OK" => Target::CheckIn(WelfareStatus::Safe),
+        "HELP" | "SOS" => Target::CheckIn(WelfareStatus::Help),
+        "AWAY" | "EVAC" => Target::CheckIn(WelfareStatus::Away),
+        "NEED" => Target::Aid(PostKind::Need),
+        "OFFER" => Target::Aid(PostKind::Offer),
+        _ => return None,
+    };
+
+    // Q-Code: bracketed form wins; otherwise optionally peel one leading Q-Code token.
+    let (q_code, after_q) = match bracket_q {
+        Some(q) => (q, rest_raw),
+        None => {
+            let (tok, rem) = split_first_token(rest_raw);
+            match parse_qcode_token(tok) {
+                Some(q) => (q, rem),
+                None => (QCode::NONE, rest_raw),
+            }
+        }
+    };
+
+    // Drop leading separator punctuation, then a single restated keyword
+    // (`NEED MED NEED insulin`, `OFFER PWR: offer solar`).
+    let after_q = after_q
+        .trim_start_matches(STOCK_RADIO_TOKEN_SEPARATORS)
+        .trim_start();
+    let (tok, rem) = split_first_token(after_q);
+    let restates_keyword = !tok.is_empty()
+        && tok
+            .trim_end_matches(STOCK_RADIO_TOKEN_SEPARATORS)
+            .eq_ignore_ascii_case(keyword_raw);
+    let note = if restates_keyword {
+        rem.trim_start_matches(STOCK_RADIO_TOKEN_SEPARATORS)
+            .trim_start()
+    } else {
+        after_q
+    }
+    .to_string();
+
+    match target {
+        Target::CheckIn(status) => Some(StockRadioOpsSubmission::GuestCheckIn {
+            status,
+            q_code,
+            note,
+        }),
+        Target::Aid(_) if q_code == QCode::NONE && note.is_empty() => None,
+        Target::Aid(kind) => Some(StockRadioOpsSubmission::AidPost {
+            kind,
+            q_code,
+            note,
+        }),
+    }
+}
+
+/// Non-name English words that can follow `FOR` in normal check-in prose (`"SAFE for now"`,
+/// `"AWAY for 3 days"`), excluded from unpunctuated inline `FOR <Name>` proxy detection.
+const NON_SUBJECT_WORDS_AFTER_FOR: &[&str] = &[
+    "now", "today", "tonight", "tomorrow", "here", "there", "good", "us", "all", "everyone",
+    "me", "help", "water", "food", "fuel", "power", "days", "hours", "weeks", "a", "an", "the",
+];
+
+fn clean_proxy_subject(raw_subj: &str) -> Option<String> {
+    let s = raw_subj
+        .trim_matches(|c: char| {
+            matches!(c, ':' | '-' | '!' | ',' | '|' | '[' | ']' | '@') || c.is_whitespace()
+        })
+        .trim();
+    if s.is_empty() || s.len() > MAX_GUEST_HANDLE_LEN * 2 || s.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if parse_qcode_token(s).is_some() {
+        return None;
+    }
+    Some(truncate_utf8(s, MAX_GUEST_HANDLE_LEN))
+}
+
+fn peel_inline_proxy_subject(note: &str) -> Option<(String, String)> {
+    let trimmed = note.trim();
+    if let Some(after_at) = trimmed.strip_prefix('@') {
+        let (tok, rem) = split_first_token(after_at);
+        let subj = clean_proxy_subject(tok)?;
+        let clean_rem = rem
+            .trim_start_matches(STOCK_RADIO_TOKEN_SEPARATORS)
+            .trim_start()
+            .to_string();
+        return Some((subj, clean_rem));
+    }
+    if let Some(after_br) = trimmed.strip_prefix('[')
+        && let Some((inner, rem)) = after_br.split_once(']')
+        && inner.len() <= 32
+    {
+        let subj = clean_proxy_subject(inner)?;
+        let clean_rem = rem
+            .trim_start_matches(STOCK_RADIO_TOKEN_SEPARATORS)
+            .trim_start()
+            .to_string();
+        return Some((subj, clean_rem));
+    }
+    let (first_tok, after_for) = split_first_token(trimmed);
+    if first_tok.eq_ignore_ascii_case("for") && !after_for.is_empty() {
+        // Multi-word `FOR Auntie Rose: warm by stove` / `FOR Sam | kids ok`
+        for sep in [':', '|'] {
+            if let Some((cand, rem)) = after_for.split_once(sep)
+                && cand.len() <= 28
+                && let Some(subj) = clean_proxy_subject(cand)
+            {
+                return Some((subj, rem.trim_start().to_string()));
+            }
+        }
+        // Single-token `FOR Sam kids ok` (excluding prose words like `for now`, `for 3 days`).
+        let (cand_tok, rem) = split_first_token(after_for);
+        let cand_clean = cand_tok.trim_end_matches(STOCK_RADIO_TOKEN_SEPARATORS);
+        if !NON_SUBJECT_WORDS_AFTER_FOR
+            .iter()
+            .any(|w| cand_clean.eq_ignore_ascii_case(w))
+            && let Some(subj) = clean_proxy_subject(cand_clean)
+        {
+            let clean_rem = rem
+                .trim_start_matches(STOCK_RADIO_TOKEN_SEPARATORS)
+                .trim_start()
+                .to_string();
+            return Some((subj, clean_rem));
+        }
+    }
+    None
+}
+
+/// Parse a stock-radio ops text frame together with an optional proxy neighbor name so multiple
+/// rural households sharing ONE physical radio (`BobCabin`) can each check in under their own row:
+/// - Prefix forms: `"FOR Maria: HELP insulin"`, `"@Maria HELP insulin"`, `"[Auntie Rose] SAFE warm"`
+/// - Inline forms: `"HELP @Maria insulin"`, `"SAFE FOR Sam kids ok"`, `"HELP [Elena] tree on roof"`
+///
+/// Plain messages without a proxy subject (`"SAFE generator running"`) return `(None, submission)`
+/// and continue updating the radio owner's own row.
+pub fn parse_stock_radio_ops_proxy(
+    raw: &str,
+) -> Option<(Option<String>, StockRadioOpsSubmission)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Check prefix subject BEFORE the ops keyword (`@Name ...`, `[Name] ...`, `FOR Name: ...`).
+    if let Some(after_at) = trimmed.strip_prefix('@') {
+        let (tok, tail) = split_first_token(after_at);
+        let tail = tail
+            .trim_start_matches(STOCK_RADIO_TOKEN_SEPARATORS)
+            .trim_start();
+        if let (Some(subj), Some(sub)) = (clean_proxy_subject(tok), parse_stock_radio_ops_text(tail))
+        {
+            return Some((Some(subj), sub));
+        }
+    }
+    if let Some(after_br) = trimmed.strip_prefix('[')
+        && let Some((inner, tail)) = after_br.split_once(']')
+        && inner.len() <= 32
+    {
+        let tail = tail
+            .trim_start_matches(STOCK_RADIO_TOKEN_SEPARATORS)
+            .trim_start();
+        if let (Some(subj), Some(sub)) =
+            (clean_proxy_subject(inner), parse_stock_radio_ops_text(tail))
+        {
+            return Some((Some(subj), sub));
+        }
+    }
+    let (first_tok, after_for) = split_first_token(trimmed);
+    if first_tok.eq_ignore_ascii_case("for") && !after_for.is_empty() {
+        for sep in [':', '|'] {
+            if let Some((cand, tail)) = after_for.split_once(sep)
+                && cand.len() <= 28
+                && let (Some(subj), Some(sub)) = (
+                    clean_proxy_subject(cand),
+                    parse_stock_radio_ops_text(tail.trim_start()),
+                )
+            {
+                return Some((Some(subj), sub));
+            }
+        }
+        let (cand_tok, tail) = split_first_token(after_for);
+        let tail = tail
+            .trim_start_matches(STOCK_RADIO_TOKEN_SEPARATORS)
+            .trim_start();
+        if let (Some(subj), Some(sub)) = (
+            clean_proxy_subject(cand_tok),
+            parse_stock_radio_ops_text(tail),
+        ) {
+            return Some((Some(subj), sub));
+        }
+    }
+
+    // 2. Parse standard keyword-first submission and inspect its note for an inline proxy subject.
+    let sub = parse_stock_radio_ops_text(trimmed)?;
+    match sub {
+        StockRadioOpsSubmission::GuestCheckIn {
+            status,
+            q_code,
+            note,
+        } => {
+            if let Some((subj, clean_note)) = peel_inline_proxy_subject(&note) {
+                Some((
+                    Some(subj),
+                    StockRadioOpsSubmission::GuestCheckIn {
+                        status,
+                        q_code,
+                        note: clean_note,
+                    },
+                ))
+            } else {
+                Some((
+                    None,
+                    StockRadioOpsSubmission::GuestCheckIn {
+                        status,
+                        q_code,
+                        note,
+                    },
+                ))
+            }
+        }
+        StockRadioOpsSubmission::AidPost {
+            kind,
+            q_code,
+            note,
+        } => {
+            if let Some((subj, clean_note)) = peel_inline_proxy_subject(&note)
+                && (q_code != QCode::NONE || !clean_note.is_empty())
+            {
+                Some((
+                    Some(subj),
+                    StockRadioOpsSubmission::AidPost {
+                        kind,
+                        q_code,
+                        note: clean_note,
+                    },
+                ))
+            } else {
+                Some((
+                    None,
+                    StockRadioOpsSubmission::AidPost {
+                        kind,
+                        q_code,
+                        note,
+                    },
+                ))
+            }
+        }
+    }
+}
+
+/// Commit a locally signed Hub transaction through the P4 WAL gate, sync the vault, and enqueue
+/// the newly committed transaction for eager UDP + RF push (`<10ms` LAN / `<2s` LoRa latency).
+fn commit_hub_local_tx(hub: &mut HubServerState, tx: SignedOpsTxV1) -> Result<(), OpsRuntimeError> {
+    let eager_copy = tx.clone();
+    if hub.persistence.is_none() {
+        hub.runtime
+            .drive_event_with_persist(OpsEvent::LocalPublishTx { tx }, |_| Ok(()))?;
+        enqueue_eager_tx(hub, eager_copy);
+        return Ok(());
+    }
+    // Split borrow via temporary persistence extraction to satisfy P4 WAL gate.
+    let mut persistence = hub.persistence.take();
+    let fid = hub.runtime.flock_id_hex.clone();
+    let res = hub
+        .runtime
+        .drive_event_with_persist(OpsEvent::LocalPublishTx { tx }, |pending| {
+            if let Some(ref mut p) = persistence {
+                p.save_pending_ops(&fid, pending)?;
+            }
+            Ok(())
+        });
+    hub.persistence = persistence;
+    res?;
+    enqueue_eager_tx(hub, eager_copy);
+    Ok(())
+}
+
+const MAX_EAGER_QUEUE_LEN: usize = 64;
+
+fn enqueue_eager_udp_only(hub: &mut HubServerState, tx: SignedOpsTxV1) {
+    let Ok(h) = tx.op_hash() else {
+        return;
+    };
+    if !hub.runtime.state.committed.op_log.contains_key(&h) {
+        return;
+    }
+    if hub.eager_udp_queue.len() >= MAX_EAGER_QUEUE_LEN {
+        hub.eager_udp_queue.remove(0);
+    }
+    hub.eager_udp_queue.push(tx);
+    hub.udp_notify.notify_one();
+}
+
+fn enqueue_eager_rf_only(hub: &mut HubServerState, tx: SignedOpsTxV1) {
+    let Ok(h) = tx.op_hash() else {
+        return;
+    };
+    if !hub.runtime.state.committed.op_log.contains_key(&h) {
+        return;
+    }
+    if hub.eager_rf_queue.len() >= MAX_EAGER_QUEUE_LEN {
+        hub.eager_rf_queue.remove(0);
+    }
+    hub.eager_rf_queue.push(tx);
+}
+
+fn enqueue_eager_tx(hub: &mut HubServerState, tx: SignedOpsTxV1) {
+    let Ok(h) = tx.op_hash() else {
+        return;
+    };
+    if !hub.runtime.state.committed.op_log.contains_key(&h) {
+        return;
+    }
+    if let Some(ref mut sink) = hub.outbound_tx_sink {
+        sink(&tx);
+    }
+    enqueue_eager_rf_only(hub, tx.clone());
+    enqueue_eager_udp_only(hub, tx);
+}
+
+/// Committed `(inc, seq)` of this Hub's guest row in `slot`.
+fn guest_row_version(hub: &HubServerState, slot: u8) -> Option<(u32, u64)> {
+    let hub_id = hub.runtime.state.config.self_id;
+    hub.runtime
+        .state
+        .committed
+        .roll_call
+        .get(&SubjectKey::Guest { hub: hub_id, slot })
+        .map(|r| (r.inc, r.seq))
+}
+
+/// Sign a guest check-in. It overwrites `origin`'s previous row when that row is still theirs
+/// (one row per person); otherwise the engine's `C2` slot policy picks a fresh or evictable row.
+/// Returns the signed tx and the chosen slot.
+fn build_guest_checkin_tx(
+    hub: &HubServerState,
+    origin: Option<&GuestOrigin>,
+    status: WelfareStatus,
+    handle: String,
+    note: String,
+) -> Result<(SignedOpsTxV1, u8), lantern_ops::WireError> {
+    let hub_id = hub.runtime.state.config.self_id;
+    let slot = origin
+        .and_then(|o| hub.guest_rows.reusable_slot(o, |s| guest_row_version(hub, s)))
+        .unwrap_or_else(|| hub.runtime.state.select_guest_slot(hub_id));
+    let atom = OpsAtom::GuestCheckIn {
+        slot,
+        status,
+        handle,
+        note,
+    };
+    let tx = hub
+        .runtime
+        .state
+        .build_local_tx(&hub.runtime.local_kp, hub.observed_epoch, &[atom])?;
+    Ok((tx, slot))
+}
+
+/// After a committed check-in, remember which origin wrote `slot` (and at which version), and
+/// save the table if the Hub persists it (a failed save is logged; see [`save_owner_file`]).
+fn remember_guest_origin(hub: &mut HubServerState, slot: u8, origin: Option<GuestOrigin>) {
+    let (Some(o), Some((inc, seq))) = (origin, guest_row_version(hub, slot)) else {
+        return;
+    };
+    hub.guest_rows.record(slot, inc, seq, o);
+    if let Some(files) = &hub.owner_files {
+        save_owner_file(&files.guests, &hub.guest_rows.to_text());
+    }
+}
+
+/// After a committed Board post, remember which browser made it, and save the table if the
+/// Hub persists it (same failure policy as [`remember_guest_origin`]).
+fn remember_post_owner(hub: &mut HubServerState, slot: u8, slot_inc: u32, slot_seq: u32, owner: Fingerprint) {
+    hub.post_owners.record(slot, slot_inc, slot_seq, owner);
+    if let Some(files) = &hub.owner_files {
+        save_owner_file(&files.posts, &hub.post_owners.to_text());
+    }
+}
+
+/// Where a Hub saves its ownership tables: the vault path with `.guests` / `.posts` appended
+/// (next to `.desk`).
+#[derive(Debug, Clone)]
+struct OwnerFiles {
+    guests: PathBuf,
+    posts: PathBuf,
+}
+
+impl OwnerFiles {
+    fn next_to(vault_path: &Path) -> Self {
+        let with = |ext: &str| {
+            let mut p = vault_path.as_os_str().to_owned();
+            p.push(ext);
+            PathBuf::from(p)
+        };
+        Self { guests: with(".guests"), posts: with(".posts") }
+    }
+}
+
+fn load_owner_file<T: Default>(
+    path: &Path,
+    parse: impl Fn(&str) -> Result<T, OwnerFileError>,
+) -> Result<T, OpsRuntimeError> {
+    match fs::read_to_string(path) {
+        Ok(text) => parse(text.trim_end_matches('\0')).map_err(|e| {
+            OpsRuntimeError::Operation(format!(
+                "ownership file {} is unreadable ({e}); delete it to start fresh (guests then lose their link to older rows and posts)",
+                path.display()
+            ))
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The change is already committed, so a failed save is logged rather than failing the
+/// request: the next change rewrites the whole file.
+fn save_owner_file(path: &Path, text: &str) {
+    if let Err(e) = write_private_file_atomically(path, text.as_bytes()) {
+        eprintln!("lantern: could not save ownership table to {}: {e}", path.display());
+    }
+}
+
+static SIDECAR_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Write `bytes` to `path` via a uniquely named synced temp file and rename, so a crash or
+/// concurrent writer leaves either the old or the new file, never a torn one or a `.tmp` collision.
+/// The file is owner-only (0600) on Unix.
+fn write_private_file_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let seq = SIDECAR_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    sync_parent_dir(path);
+    Ok(())
+}
+
+/// [`ingest_stock_radio_ops_text_as`] with the display handle doubling as the sender identity.
+pub fn ingest_stock_radio_ops_text(
+    hub: &mut HubServerState,
+    sender_handle: &str,
+    raw_text: &str,
+) -> Result<bool, OpsRuntimeError> {
+    ingest_stock_radio_ops_text_as(hub, sender_handle, Some(sender_handle), raw_text)
+}
+
+/// Submit a parsed stock-radio plain-text frame to the Hub (wall-clock `Instant::now()` wrapper
+/// around [`ingest_stock_radio_ops_text_at`]).
+pub fn ingest_stock_radio_ops_text_as(
+    hub: &mut HubServerState,
+    sender_handle: &str,
+    sender_identity: Option<&str>,
+    raw_text: &str,
+) -> Result<bool, OpsRuntimeError> {
+    ingest_stock_radio_ops_text_at(
+        hub,
+        sender_handle,
+        sender_identity,
+        raw_text,
+        Instant::now(),
+    )
+}
+
+/// Submit a parsed stock-radio plain-text frame to the Hub at explicit instant `now`:
+/// - `HELP` / `SAFE` / `AWAY` -> Roll Call check-in in the Hub's `[Guest via Hub]` slot (`C2`).
+///   Supports multi-neighbor proxy syntax (`@Name`, `FOR Name`, `[Name]`) so households sharing
+///   one rural radio each receive and update their own slot (`(radio_id, subject_name)`).
+/// - `NEED` / `OFFER` -> Mutual-Aid Board `OpenPost` signed by the Hub key, deduplicating
+///   multi-repeater echoes of the same `(sender, kind, q_code, body)` within [`RADIO_AID_ECHO_TTL`].
+pub fn ingest_stock_radio_ops_text_at(
+    hub: &mut HubServerState,
+    sender_handle: &str,
+    sender_identity: Option<&str>,
+    raw_text: &str,
+    now: Instant,
+) -> Result<bool, OpsRuntimeError> {
+    let Some((proxy_subject, parsed)) = parse_stock_radio_ops_proxy(raw_text) else {
+        return Ok(false);
+    };
+    let base_handle = truncate_utf8(sender_handle.trim(), MAX_GUEST_HANDLE_LEN);
+    let base_handle = if base_handle.is_empty() {
+        "radio-guest".to_string()
+    } else {
+        base_handle
+    };
+    let (handle, sub_key_opt) = match proxy_subject {
+        Some(subj) => {
+            let sk = handle_key(&subj);
+            let same_as_owner = sk.is_some() && sk == handle_key(&base_handle);
+            (subj, if same_as_owner { None } else { sk })
+        }
+        None => (base_handle, None),
+    };
+
+    let combined_radio_id = sender_identity.and_then(handle_key).map(|base_id| match &sub_key_opt {
+        Some(sk) => handle_key(&format!("{base_id}/{sk}")).unwrap_or(base_id),
+        None => base_id,
+    });
+
+    let epoch = hub.observed_epoch;
+    let tx = match parsed {
+        StockRadioOpsSubmission::GuestCheckIn {
+            status,
+            q_code,
+            note,
+        } => {
+            let note = StockRadioOpsSubmission::guest_note(q_code, &note);
+            let origin = combined_radio_id.map(|sender| GuestOrigin::Radio { sender });
+            let (tx, slot) = build_guest_checkin_tx(hub, origin.as_ref(), status, handle, note)?;
+            commit_hub_local_tx(hub, tx)?;
+            remember_guest_origin(hub, slot, origin);
+            return Ok(true);
+        }
+        StockRadioOpsSubmission::AidPost {
+            kind,
+            q_code,
+            note,
+        } => {
+            let self_id = hub.runtime.state.config.self_id;
+            let body = StockRadioOpsSubmission::aid_post_body(&handle, &note);
+            let dedup_sender = combined_radio_id
+                .clone()
+                .or_else(|| handle_key(&handle))
+                .unwrap_or_default();
+            let dedup_key = (dedup_sender, kind.rank(), q_code.to_byte(), body.clone());
+
+            hub.recent_radio_aid_posts
+                .retain(|_, seen| now.saturating_duration_since(*seen) < RADIO_AID_ECHO_TTL);
+            let still_open_on_hub = hub.runtime.state.committed.board.iter().any(|(bk, rec)| {
+                bk.author == self_id
+                    && rec.has_open_body
+                    && !rec.author_closed
+                    && rec.coord_closers.is_empty()
+                    && rec.post_kind == kind
+                    && rec.q_code == q_code
+                    && rec.body == body
+            });
+            if still_open_on_hub && hub.recent_radio_aid_posts.contains_key(&dedup_key) {
+                return Ok(false);
+            }
+            if hub.recent_radio_aid_posts.len() >= 128
+                && let Some((oldest_k, _)) = hub
+                    .recent_radio_aid_posts
+                    .iter()
+                    .min_by_key(|(_, t)| *t)
+                    .map(|(k, t)| (k.clone(), *t))
+            {
+                hub.recent_radio_aid_posts.remove(&oldest_k);
+            }
+            hub.recent_radio_aid_posts.insert(dedup_key, now);
+
+            let (slot, slot_inc, slot_seq) = hub.runtime.state.select_post_slot(self_id);
+            let atom = OpsAtom::OpenPost {
+                slot,
+                slot_inc,
+                slot_seq,
+                post_kind: kind,
+                q_code,
+                body,
+            };
+            hub.runtime
+                .state
+                .build_local_tx(&hub.runtime.local_kp, epoch, &[atom])?
+        }
+    };
+    commit_hub_local_tx(hub, tx)?;
+    Ok(true)
+}
+
+// ============================================================================
+// HTTP/1.1 Parsing, Routing & Verified Blob Shelf (`C6`)
+// ============================================================================
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    /// Raw query string after `?` (without the `?`), parsed per-route.
+    query: String,
+    /// Optional `Content-Type` header value (for `multipart/form-data` boundary parsing).
+    content_type: String,
+    /// Client listed `gzip` (with non-zero q) in `Accept-Encoding`.
+    accepts_gzip: bool,
+    /// Hub cookies (`bf_id`, `bf_desk`); foreign or malformed cookies are dropped.
+    cookies: HubCookies,
+    body: String,
+    /// Exact raw HTTP body bytes (preserving binary `.bfferry` uploads without UTF-8 lossy corruption).
+    raw_body: Vec<u8>,
+}
+
+/// Whether an `Accept-Encoding` header value accepts `gzip` (honours an explicit `q=0`).
+fn accept_encoding_allows_gzip(value: &str) -> bool {
+    value.split(',').any(|item| {
+        let mut parts = item.split(';').map(str::trim);
+        let coding = parts.next().unwrap_or("");
+        if !coding.eq_ignore_ascii_case("gzip") {
+            return false;
+        }
+        !parts.any(|p| {
+            p.strip_prefix("q=")
+                .is_some_and(|q| q.trim().parse::<f32>().is_ok_and(|q| q <= 0.0))
+        })
+    })
+}
+
+struct HttpResponse {
+    status: &'static str,
+    content_type: &'static str,
+    extra_headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn text(status: &'static str, msg: &str) -> Self {
+        Self {
+            status,
+            content_type: "text/plain; charset=utf-8",
+            extra_headers: Vec::new(),
+            body: msg.as_bytes().to_vec(),
+        }
+    }
+
+    fn html(html: String) -> Self {
+        Self {
+            status: "200 OK",
+            content_type: "text/html; charset=utf-8",
+            extra_headers: vec![
+                ("X-Content-Type-Options".into(), "nosniff".into()),
+                (
+                    "Content-Security-Policy".into(),
+                    "default-src 'none'; style-src 'self' 'unsafe-inline'; object-src 'self'; frame-src 'self'; img-src 'self'; form-action 'self'".into(),
+                ),
+            ],
+            body: html.into_bytes(),
+        }
+    }
+
+    fn with_header(mut self, name: &str, value: String) -> Self {
+        self.extra_headers.push((name.to_string(), value));
+        self
+    }
+
+    fn redirect(location: &str) -> Self {
+        Self {
+            status: "303 See Other",
+            content_type: "text/plain; charset=utf-8",
+            extra_headers: vec![("Location".into(), location.to_string())],
+            body: Vec::new(),
+        }
+    }
+
+    /// Gzip text/SVG bodies for clients that accept it. Binary bodies (logo, blobs) and tiny
+    /// bodies are left as-is.
+    fn gzip_if_accepted(mut self, accepts_gzip: bool) -> Self {
+        let compressible = self.content_type.starts_with("text/")
+            || self.content_type.starts_with("image/svg+xml");
+        if !accepts_gzip || !compressible || self.body.len() < GZIP_MIN_BYTES {
+            return self;
+        }
+        self.body = gzip_bytes(&self.body);
+        self.extra_headers
+            .push(("Content-Encoding".into(), "gzip".into()));
+        self.extra_headers
+            .push(("Vary".into(), "Accept-Encoding".into()));
+        self
+    }
+
+    fn to_wire_bytes(&self) -> Vec<u8> {
+        let mut hdr = format!(
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            self.status,
+            self.content_type,
+            self.body.len()
+        );
+        for (k, v) in &self.extra_headers {
+            hdr.push_str(&format!("{k}: {v}\r\n"));
+        }
+        hdr.push_str("\r\n");
+        let mut out = hdr.into_bytes();
+        out.extend_from_slice(&self.body);
+        out
+    }
+}
+
+/// Gzip `body` at maximum compression (hub pages are small; CPU is cheap next to airtime).
+pub fn gzip_bytes(body: &[u8]) -> Vec<u8> {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+    let mut enc = GzEncoder::new(Vec::with_capacity(body.len() / 2), Compression::best());
+    enc.write_all(body).expect("gzip into Vec<u8> cannot fail");
+    enc.finish().expect("gzip into Vec<u8> cannot fail")
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_form_urlencoded(body: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for pair in body.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (percent_decode(k), percent_decode(v)),
+            None => (percent_decode(pair), String::new()),
+        };
+        map.insert(k, v);
+    }
+    map
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+}
+
+fn parse_content_length(header_str: &str) -> Result<usize, ()> {
+    for line in header_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            return v.trim().parse::<usize>().map_err(|_| ());
+        }
+    }
+    Ok(0)
+}
+
+async fn read_bounded_request<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<HttpRequest, HttpResponse> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 2048];
+    let mut header_end: Option<usize> = None;
+    let mut expected_total: Option<usize> = None;
+    let mut max_allowed: usize = MAX_REQUEST_BYTES;
+
+    let read_res = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let n = stream.read(&mut tmp).await.map_err(|_| {
+                HttpResponse::text("400 Bad Request", "socket read error")
+            })?;
+            if n == 0 {
+                break;
+            }
+            if header_end.is_none() && buf.len().saturating_add(n) > MAX_REQUEST_BYTES {
+                return Err(HttpResponse::text(
+                    "413 Payload Too Large",
+                    "request exceeds 8192 byte cap",
+                ));
+            }
+            if buf.len().saturating_add(n) > max_allowed {
+                return Err(HttpResponse::text(
+                    "413 Payload Too Large",
+                    "request exceeds 8192 byte cap",
+                ));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+
+            if header_end.is_none()
+                && let Some(hend) = find_header_end(&buf)
+            {
+                header_end = Some(hend);
+                let hdr_str = std::str::from_utf8(&buf[..hend])
+                    .map_err(|_| HttpResponse::text("400 Bad Request", "non-UTF-8 headers"))?;
+                let cl = parse_content_length(hdr_str)
+                    .map_err(|_| HttpResponse::text("400 Bad Request", "invalid Content-Length"))?;
+                if is_authenticated_desk_ferry_upload_header(hdr_str) {
+                    max_allowed = MAX_DESK_FERRY_REQUEST_BYTES;
+                }
+                let total = hend.saturating_add(cl);
+                if total > max_allowed {
+                    return Err(HttpResponse::text(
+                        "413 Payload Too Large",
+                        "request exceeds 8192 byte cap",
+                    ));
+                }
+                expected_total = Some(total);
+            }
+
+            if let Some(total) = expected_total
+                && buf.len() >= total
+            {
+                break;
+            }
+        }
+        Ok::<(), HttpResponse>(())
+    })
+    .await;
+
+    match read_res {
+        Ok(Ok(())) => {}
+        Ok(Err(resp)) => return Err(resp),
+        Err(_) => return Err(HttpResponse::text("408 Request Timeout", "read timeout")),
+    }
+
+    let Some(hend) = header_end else {
+        return Err(HttpResponse::text("400 Bad Request", "incomplete HTTP headers"));
+    };
+    let hdr_str = std::str::from_utf8(&buf[..hend])
+        .map_err(|_| HttpResponse::text("400 Bad Request", "invalid header UTF-8"))?;
+    let mut lines = hdr_str.lines();
+    let req_line = lines
+        .next()
+        .ok_or_else(|| HttpResponse::text("400 Bad Request", "empty request"))?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| HttpResponse::text("400 Bad Request", "missing method"))?
+        .to_string();
+    let target = parts
+        .next()
+        .ok_or_else(|| HttpResponse::text("400 Bad Request", "missing path"))?;
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.to_string(), String::new()),
+    };
+    let mut content_type = String::new();
+    let mut accepts_gzip = false;
+    let mut cookies = HubCookies::default();
+    for line in lines {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let k = k.trim();
+        if k.eq_ignore_ascii_case("accept-encoding") {
+            accepts_gzip |= accept_encoding_allows_gzip(v);
+        } else if k.eq_ignore_ascii_case("cookie") {
+            cookies.absorb_header(v);
+        } else if k.eq_ignore_ascii_case("content-type") {
+            content_type = v.trim().to_string();
+        }
+    }
+
+    let body_end = expected_total.unwrap_or(buf.len()).min(buf.len());
+    let raw_body = buf[hend..body_end].to_vec();
+    let body = String::from_utf8_lossy(&raw_body).into_owned();
+
+    Ok(HttpRequest {
+        method,
+        path,
+        query,
+        content_type,
+        accepts_gzip,
+        cookies,
+        body,
+        raw_body,
+    })
+}
+
+/// Only `POST /desk/ferry` carrying a valid-shape `bf_desk` cookie may exceed `MAX_REQUEST_BYTES`
+/// (up to `MAX_DESK_FERRY_REQUEST_BYTES`), keeping all unauthenticated guest routes strictly `<= 8 KB`.
+fn is_authenticated_desk_ferry_upload_header(hdr_str: &str) -> bool {
+    let mut lines = hdr_str.lines();
+    let Some(req_line) = lines.next() else {
+        return false;
+    };
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let path = target.split('?').next().unwrap_or("");
+    if !method.eq_ignore_ascii_case("POST") || path != "/desk/ferry" {
+        return false;
+    }
+    let mut cookies = HubCookies::default();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("cookie")
+        {
+            cookies.absorb_header(v);
+        }
+    }
+    cookies.desk.is_some()
+}
+
+/// Parse an RFC 7578 `multipart/form-data` body for `POST /desk/ferry`, preserving exact binary
+/// `.bfferry` bytes (`name="bundle"`) alongside the hidden `name="csrf"` field.
+fn parse_multipart_ferry_form(content_type: &str, raw_body: &[u8]) -> Option<(String, Vec<u8>)> {
+    let mut parts_iter = content_type.split(';').map(str::trim);
+    let mime = parts_iter.next()?;
+    if !mime.eq_ignore_ascii_case("multipart/form-data") {
+        return None;
+    }
+    let boundary = parts_iter.find_map(|param| {
+        let (k, v) = param.split_once('=')?;
+        if k.trim().eq_ignore_ascii_case("boundary") {
+            let b = v.trim().trim_matches('"');
+            (!b.is_empty() && b.len() <= 128).then_some(b)
+        } else {
+            None
+        }
+    })?;
+
+    let mut delim = Vec::with_capacity(boundary.len() + 2);
+    delim.extend_from_slice(b"--");
+    delim.extend_from_slice(boundary.as_bytes());
+
+    let mut csrf_val: Option<String> = None;
+    let mut bundle_bytes: Option<Vec<u8>> = None;
+
+    let mut pos = find_subslice(raw_body, &delim)?;
+    loop {
+        let after_delim = pos + delim.len();
+        if raw_body.get(after_delim..after_delim + 2) == Some(b"--") {
+            break;
+        }
+        let part_start = if raw_body.get(after_delim..after_delim + 2) == Some(b"\r\n") {
+            after_delim + 2
+        } else if raw_body.get(after_delim) == Some(&b'\n') {
+            after_delim + 1
+        } else {
+            return None;
+        };
+        let rest = &raw_body[part_start..];
+        let (part_len, next_delim_rel) = find_next_multipart_boundary(rest, &delim)?;
+        let part_slice = &rest[..part_len];
+
+        if let Some(hend) = find_header_end(part_slice) {
+            let part_hdr = std::str::from_utf8(&part_slice[..hend]).ok()?;
+            let part_data = &part_slice[hend..];
+            let field_name = extract_multipart_field_name(part_hdr);
+            match field_name.as_deref() {
+                Some("csrf") => {
+                    csrf_val = Some(std::str::from_utf8(part_data).ok()?.trim().to_string());
+                }
+                Some("bundle") => {
+                    bundle_bytes = Some(part_data.to_vec());
+                }
+                _ => {}
+            }
+        }
+        pos = part_start + next_delim_rel;
+    }
+
+    Some((csrf_val?, bundle_bytes?))
+}
+
+/// Locate the RFC 7578 line-prefixed multipart delimiter (`\r\n--<boundary>` or `\n--<boundary>`)
+/// so `--<boundary>` occurring by chance inside uniform AEAD ciphertext never truncates a binary upload!
+/// Returns `(part_end_offset_before_eol, delimiter_start_offset)`.
+fn find_next_multipart_boundary(rest: &[u8], delim: &[u8]) -> Option<(usize, usize)> {
+    let mut search_from = 0usize;
+    while search_from < rest.len() {
+        let rel = find_subslice(&rest[search_from..], delim)?;
+        let idx = search_from + rel;
+        if idx >= 2 && &rest[idx - 2..idx] == b"\r\n" {
+            return Some((idx - 2, idx));
+        }
+        if idx >= 1 && rest[idx - 1] == b'\n' {
+            return Some((idx - 1, idx));
+        }
+        search_from = idx + 1;
+    }
+    None
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn extract_multipart_field_name(part_hdr: &str) -> Option<String> {
+    for line in part_hdr.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        if !k.trim().eq_ignore_ascii_case("content-disposition") {
+            continue;
+        }
+        for seg in v.split(';').map(str::trim) {
+            if let Some((pk, pv)) = seg.split_once('=')
+                && pk.trim().eq_ignore_ascii_case("name")
+            {
+                return Some(pv.trim().trim_matches('"').to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_safe_single_filename(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+/// Maximum manifest file size read when resolving `PackManifestV1` JSON (`128 KiB`).
+const MAX_PACK_MANIFEST_BYTES: u64 = 128 * 1024;
+
+/// Streaming chunk size for BLAKE3 verification and HTTP body transfer (`16 KiB`).
+const BLOB_STREAM_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Resolved, authorized file-streaming plan produced under `HubServerState`'s lock and executed
+/// completely outside the lock so large `.apk`/`.pmtiles`/`.uf2` downloads never block the hub.
+struct BlobServePlan {
+    canon_file: PathBuf,
+    expected_hash: BlobHash,
+    disp_name: String,
+}
+
+fn sanitize_disp_name(filename: &str, hash: BlobHash) -> String {
+    let safe: String = filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    if safe.is_empty() {
+        hash.to_hex()
+    } else {
+        safe
+    }
+}
+
+fn resolve_safe_blob_file(
+    blob_dir: &Path,
+    filename: &str,
+    blob_hash: BlobHash,
+) -> Result<PathBuf, HttpResponse> {
+    if !is_safe_single_filename(filename) {
+        return Err(HttpResponse::text("403 Forbidden", "unsafe pinned filename"));
+    }
+    let Ok(canon_dir) = fs::canonicalize(blob_dir) else {
+        return Err(HttpResponse::text(
+            "404 Not Found",
+            "blob directory unavailable",
+        ));
+    };
+    let cand_by_name = blob_dir.join(filename);
+    let cand_by_hex = blob_dir.join(blob_hash.to_hex());
+    let candidate = if cand_by_name.exists() {
+        cand_by_name
+    } else if cand_by_hex.exists() {
+        cand_by_hex
+    } else {
+        return Err(HttpResponse::text(
+            "404 Not Found",
+            "pinned file not present on disk",
+        ));
+    };
+    let Ok(canon_file) = fs::canonicalize(&candidate) else {
+        return Err(HttpResponse::text(
+            "404 Not Found",
+            "cannot resolve pinned file",
+        ));
+    };
+    if !canon_file.starts_with(&canon_dir) {
+        return Err(HttpResponse::text(
+            "403 Forbidden",
+            "path traversal outside blob_dir rejected",
+        ));
+    }
+    Ok(canon_file)
+}
+
+static PACK_MANIFEST_DISK_READS: AtomicU64 = AtomicU64::new(0);
+
+/// Total physical disk read + BLAKE3 + JSON parse passes executed for `PackManifestV1` files.
+pub fn pack_manifest_disk_reads() -> u64 {
+    PACK_MANIFEST_DISK_READS.load(AtomicOrdering::Relaxed)
+}
+
+const MAX_VERIFIED_MANIFEST_CACHE_ENTRIES: usize = 32;
+type ManifestCacheKey = (PathBuf, u64, Option<SystemTime>, BlobHash);
+
+static VERIFIED_MANIFEST_CACHE: std::sync::LazyLock<
+    Mutex<BTreeMap<ManifestCacheKey, PackManifestV1>>,
+> = std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Read, BLAKE3-verify, and parse a pinned `PackManifestV1` JSON file on disk, caching verified
+/// `(canon_path, file_len, mtime, expected_hash)` results and capping reads with `.take()` so
+/// concurrent `GET /info` and pack-child `/blob/` requests neither re-hash from SD card inside
+/// `HubServerState`'s mutex nor read unbounded bytes if a file grows after `metadata()`.
+fn load_verified_manifest_file(
+    blob_dir: &Path,
+    filename: &str,
+    expected_hash: BlobHash,
+) -> Option<PackManifestV1> {
+    let canon = resolve_safe_blob_file(blob_dir, filename, expected_hash).ok()?;
+    let meta = fs::metadata(&canon).ok()?;
+    if meta.len() > MAX_PACK_MANIFEST_BYTES {
+        return None;
+    }
+    let cache_key = (canon.clone(), meta.len(), meta.modified().ok(), expected_hash);
+    if let Ok(guard) = VERIFIED_MANIFEST_CACHE.lock()
+        && let Some(cached) = guard.get(&cache_key)
+    {
+        return Some(cached.clone());
+    }
+
+    PACK_MANIFEST_DISK_READS.fetch_add(1, AtomicOrdering::Relaxed);
+    let f = File::open(&canon).ok()?;
+    let cap = MAX_PACK_MANIFEST_BYTES.saturating_add(1);
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_PACK_MANIFEST_BYTES as usize));
+    f.take(cap).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_PACK_MANIFEST_BYTES {
+        return None;
+    }
+    let digest = blake3::hash(&bytes);
+    if digest.as_bytes() != expected_hash.as_bytes() {
+        return None;
+    }
+    let parsed = parse_pack_manifest_v1(&bytes).ok()?;
+    if let Ok(mut guard) = VERIFIED_MANIFEST_CACHE.lock() {
+        if guard.len() >= MAX_VERIFIED_MANIFEST_CACHE_ENTRIES && !guard.contains_key(&cache_key) {
+            guard.clear();
+        }
+        guard.insert(cache_key, parsed.clone());
+    }
+    Some(parsed)
+}
+
+/// Load all live `TrustBadge::Verified` pack manifests (`C6`) from `view` + `blob_dir`.
+fn load_live_pack_manifests(
+    view: &ProjectedView,
+    blob_dir: Option<&Path>,
+) -> Vec<(BlobHash, PackManifestV1)> {
+    let Some(dir) = blob_dir else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for pin in &view.blob_sorted {
+        if pin.trust == TrustBadge::Verified
+            && is_pack_manifest_pin(pin.kind, &pin.filename)
+            && let Some(manifest) = load_verified_manifest_file(dir, &pin.filename, pin.blob_hash)
+        {
+            out.push((pin.blob_hash, manifest));
+        }
+    }
+    out
+}
+
+/// Authorize `GET /blob/<blake3_hex>` under the short `HubServerState` lock without reading the
+/// target blob into memory.
+fn authorize_verified_blob(
+    state: &HubServerState,
+    raw_hex_segment: &str,
+) -> Result<BlobServePlan, HttpResponse> {
+    // Reject any path traversal or extra path segments immediately (`403 Forbidden`).
+    if raw_hex_segment.contains("..")
+        || raw_hex_segment.contains('/')
+        || raw_hex_segment.contains('\\')
+        || raw_hex_segment.contains('%')
+    {
+        return Err(HttpResponse::text(
+            "403 Forbidden",
+            "path traversal rejected",
+        ));
+    }
+
+    let Ok(blob_hash) = BlobHash::from_hex(raw_hex_segment) else {
+        return Err(HttpResponse::text(
+            "400 Bad Request",
+            "invalid 64-hex BLAKE3 digest",
+        ));
+    };
+
+    let view = state.runtime.project_view();
+
+    // 1. Direct BlobPin check.
+    if let Some(pin) = view.blob_view.get(&blob_hash) {
+        // C6: Strictly require TrustBadge::Verified (at least one unblocked active pinner).
+        if pin.trust != TrustBadge::Verified {
+            return Err(HttpResponse::text(
+                "403 Forbidden",
+                "blob pin is quarantined (no active unblocked pinners)",
+            ));
+        }
+        let Some(ref blob_dir) = state.config.blob_dir else {
+            return Err(HttpResponse::text(
+                "404 Not Found",
+                "blob shelf not configured",
+            ));
+        };
+        let canon_file = resolve_safe_blob_file(blob_dir, &pin.filename, blob_hash)?;
+        return Ok(BlobServePlan {
+            canon_file,
+            expected_hash: blob_hash,
+            disp_name: sanitize_disp_name(&pin.filename, blob_hash),
+        });
+    }
+
+    // 2. Child file covered by a live `TrustBadge::Verified` PackManifestV1 (`C6`).
+    let Some(ref blob_dir) = state.config.blob_dir else {
+        return Err(HttpResponse::text("404 Not Found", "blob not pinned"));
+    };
+
+    let mut quarantined_child = false;
+    for pin in &view.blob_sorted {
+        if !is_pack_manifest_pin(pin.kind, &pin.filename) {
+            continue;
+        }
+        let Some(manifest) = load_verified_manifest_file(blob_dir, &pin.filename, pin.blob_hash)
+        else {
+            continue;
+        };
+        if let Some(item) = manifest.items.iter().find(|it| it.blake3 == blob_hash) {
+            if pin.trust == TrustBadge::Verified {
+                let canon_file = resolve_safe_blob_file(blob_dir, &item.filename, blob_hash)?;
+                return Ok(BlobServePlan {
+                    canon_file,
+                    expected_hash: blob_hash,
+                    disp_name: sanitize_disp_name(&item.filename, blob_hash),
+                });
+            }
+            quarantined_child = true;
+        }
+    }
+
+    if quarantined_child {
+        return Err(HttpResponse::text(
+            "403 Forbidden",
+            "pack manifest is quarantined (no active unblocked pinners)",
+        ));
+    }
+
+    Err(HttpResponse::text("404 Not Found", "blob not pinned"))
+}
+
+/// Maximum simultaneous HTTP/1.1 client connections served before backpressuring accept/spawn.
+pub const MAX_CONCURRENT_HTTP_CONNECTIONS: usize = 128;
+
+/// Per-write / per-16 KiB-chunk TCP send timeout so half-dead captive-portal sockets (phones
+/// walking out of Wi-Fi range without sending `FIN`/`RST`) cannot leak tasks or open FDs.
+const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn write_all_bounded<S: AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8]) -> bool {
+    matches!(
+        tokio::time::timeout(HTTP_WRITE_TIMEOUT, stream.write_all(bytes)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn shutdown_bounded<S: AsyncWrite + Unpin>(stream: &mut S) {
+    let _ = tokio::time::timeout(Duration::from_secs(1), stream.shutdown()).await;
+}
+
+/// Stream a verified blob directly from disk to the HTTP client **outside** `HubServerState`'s
+/// mutex, using single-flight `(path, len, mtime) -> BlobHash` verification and 16 KiB chunks so
+/// large `.apk`/`.pmtiles`/`.uf2` downloads never freeze the hub, saturate SD I/O under cold-cache
+/// thundering herds, or hang on half-dead captive-portal sockets.
+async fn stream_verified_blob<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    plan: BlobServePlan,
+    cache: &Arc<Mutex<VerifiedBlobCache>>,
+) {
+    let Ok(mut file) = File::open(&plan.canon_file) else {
+        let resp = HttpResponse::text("404 Not Found", "failed to open pinned file");
+        let _ = write_all_bounded(stream, &resp.to_wire_bytes()).await;
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        let resp = HttpResponse::text("500 Internal Server Error", "file metadata error");
+        let _ = write_all_bounded(stream, &resp.to_wire_bytes()).await;
+        return;
+    };
+    let file_len = meta.len();
+    let cache_key = (plan.canon_file.clone(), file_len, meta.modified().ok());
+
+    let lookup = {
+        let mut guard = match cache.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(cached_hash) = guard.get(&cache_key) {
+            if cached_hash == plan.expected_hash {
+                BlobCacheLookup::Hit
+            } else {
+                BlobCacheLookup::Mismatch
+            }
+        } else if let Some(rx) = guard.in_flight.get(&cache_key) {
+            BlobCacheLookup::Wait(rx.clone())
+        } else {
+            guard.hash_computations = guard.hash_computations.saturating_add(1);
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            guard.in_flight.insert(cache_key.clone(), rx);
+            BlobCacheLookup::Leader(InFlightBlobGuard {
+                cache: Arc::clone(cache),
+                key: cache_key.clone(),
+                tx: Some(tx),
+            })
+        }
+    };
+
+    match lookup {
+        BlobCacheLookup::Hit => {}
+        BlobCacheLookup::Mismatch => {
+            let resp = HttpResponse::text(
+                "403 Forbidden",
+                "BLAKE3 digest mismatch against verified pin",
+            );
+            let _ = write_all_bounded(stream, &resp.to_wire_bytes()).await;
+            return;
+        }
+        BlobCacheLookup::Wait(mut rx) => {
+            let outcome = loop {
+                if let Some(res) = *rx.borrow_and_update() {
+                    break res;
+                }
+                if rx.changed().await.is_err() {
+                    break Err("cancelled");
+                }
+            };
+            match outcome {
+                Ok(h) if h == plan.expected_hash => {}
+                Ok(_) | Err("mismatch") => {
+                    let resp = HttpResponse::text(
+                        "403 Forbidden",
+                        "BLAKE3 digest mismatch against verified pin",
+                    );
+                    let _ = write_all_bounded(stream, &resp.to_wire_bytes()).await;
+                    return;
+                }
+                Err(_) => {
+                    let resp =
+                        HttpResponse::text("500 Internal Server Error", "file verification error");
+                    let _ = write_all_bounded(stream, &resp.to_wire_bytes()).await;
+                    return;
+                }
+            }
+        }
+        BlobCacheLookup::Leader(flight_guard) => {
+            let expected = plan.expected_hash;
+            let verify_res =
+                tokio::task::spawn_blocking(move || -> Result<(File, BlobHash), &'static str> {
+                    let mut hasher = blake3::Hasher::new();
+                    let mut buf = [0u8; BLOB_STREAM_CHUNK_BYTES];
+                    let mut hashed_len = 0u64;
+                    loop {
+                        match file.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                hasher.update(&buf[..n]);
+                                hashed_len = hashed_len.saturating_add(n as u64);
+                            }
+                            Err(_) => return Err("read_err"),
+                        }
+                    }
+                    let digest = hasher.finalize();
+                    if hashed_len != file_len || digest.as_bytes() != expected.as_bytes() {
+                        return Err("mismatch");
+                    }
+                    file.seek(SeekFrom::Start(0)).map_err(|_| "seek_err")?;
+                    Ok((file, expected))
+                })
+                .await;
+
+            match verify_res {
+                Ok(Ok((verified_file, verified_hash))) => {
+                    file = verified_file;
+                    flight_guard.finish(Ok(verified_hash));
+                }
+                Ok(Err("mismatch")) => {
+                    flight_guard.finish(Err("mismatch"));
+                    let resp = HttpResponse::text(
+                        "403 Forbidden",
+                        "BLAKE3 digest mismatch against verified pin",
+                    );
+                    let _ = write_all_bounded(stream, &resp.to_wire_bytes()).await;
+                    return;
+                }
+                _ => {
+                    flight_guard.finish(Err("io_err"));
+                    let resp =
+                        HttpResponse::text("500 Internal Server Error", "file verification error");
+                    let _ = write_all_bounded(stream, &resp.to_wire_bytes()).await;
+                    return;
+                }
+            }
+        }
+    }
+
+    let head = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: application/octet-stream\r\n\
+         Content-Length: {file_len}\r\n\
+         Connection: close\r\n\
+         Content-Disposition: attachment; filename=\"{}\"\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         \r\n",
+        plan.disp_name
+    );
+    if !write_all_bounded(stream, head.as_bytes()).await {
+        return;
+    }
+
+    let mut remaining = file_len;
+    let mut buf = [0u8; BLOB_STREAM_CHUNK_BYTES];
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        match file.read(&mut buf[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if !write_all_bounded(stream, &buf[..n]).await {
+                    return;
+                }
+                remaining -= n as u64;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+/// Render `GET /info`: zero-JS Offline Info Pack & Verified App/Firmware Shelf.
+///
+/// Combines baked Canada-wide setup/orientation sheets (always available even with an empty
+/// `--blob-dir`, with zero self-authored medical advice and zero QR codes in print) plus
+/// coordinator-pinned `PackManifestV1` sections (`C6` verified) and standalone verified pins.
+pub fn render_info_page_html(
+    ctx: &PageCtx<'_>,
+    view: &ProjectedView,
+    blob_dir: Option<&Path>,
+) -> String {
+    let mut out = String::with_capacity(4096);
+    out.push_str(&page_head("Lantern · Info &amp; Files"));
+    out.push_str(&render_header(ctx, &HubCounts::of(view)));
+    out.push_str("<main class=w><a class=back href=/>← Overview</a>");
+
+    // 1. Coordinator-pinned Verified Info Packs (`PackManifestV1`).
+    let manifests = load_live_pack_manifests(view, blob_dir);
+    let mut covered_hashes: BTreeSet<BlobHash> = BTreeSet::new();
+    for (manifest_hash, manifest) in &manifests {
+        covered_hashes.insert(*manifest_hash);
+        let pack_title = html_escape(&manifest.title);
+        out.push_str(&format!("<h2>Verified Pack · {pack_title}</h2>"));
+        let mut by_section: BTreeMap<&str, Vec<&pack::PackItemV1>> = BTreeMap::new();
+        for item in &manifest.items {
+            covered_hashes.insert(item.blake3);
+            by_section.entry(item.section.as_str()).or_default().push(item);
+        }
+        for (section, items) in by_section {
+            out.push_str(&format!("<div class=cat>{}</div>", html_escape(section)));
+            for item in items {
+                let hex = item.blake3.to_hex();
+                let short_hex = &hex[..12];
+                let sz = format_human_size(item.size.min(u32::MAX as u64) as u32);
+                let kind_label = item.kind.as_str().to_ascii_uppercase();
+                out.push_str(&format!(
+                    "<div class=c style=\"--ac:var(--k)\"><div class=l>{kind_label}</div><div class=br><div><a href=\"/blob/{hex}\">{}</a><div class=sub>{} · {sz} · blake3:{short_hex}</div></div><a class=mc href=\"/blob/{hex}\">Download</a></div></div>",
+                    html_escape(&item.title),
+                    html_escape(&item.filename),
+                ));
+            }
+        }
+    }
+
+    // 2. Standalone Verified Files not already inside a pack manifest.
+    let standalone: Vec<_> = view
+        .blob_sorted
+        .iter()
+        .filter(|p| {
+            p.trust == TrustBadge::Verified
+                && !covered_hashes.contains(&p.blob_hash)
+                && !is_pack_manifest_pin(p.kind, &p.filename)
+        })
+        .collect();
+    if !standalone.is_empty() {
+        out.push_str("<h2>Verified Files</h2>");
+        for pin in standalone {
+            let hex = pin.blob_hash.to_hex();
+            let short_hex = &hex[..12];
+            let fname = html_escape(&pin.filename);
+            let sz = format_human_size(pin.size);
+            let role = file_role_label(&pin.filename);
+            out.push_str(&format!(
+                "<div class=c style=\"--ac:var(--k)\"><div class=l>Verified</div><div class=br><div><a href=\"/blob/{hex}\">{fname}</a><div class=sub>{sz}{role} · blake3:{short_hex}</div></div><a class=mc href=\"/blob/{hex}\">Download</a></div></div>"
+            ));
+        }
+    }
+
+    // 3. Baked Core Guides (always present, zero JS collapsible <details>, zero self-authored medical advice).
+    out.push_str("<h2>Offline Basics (Built-In)</h2>");
+    for (idx, sheet) in BAKED_INFO_SHEETS.iter().enumerate() {
+        let open_attr = if idx == 0 { " open" } else { "" };
+        let body_html = html_escape(sheet.body.trim()).replace('\n', "<br>");
+        out.push_str(&format!(
+            "<details class=pin{open_attr}><summary class=ph>{}<span>{}</span></summary><p class=info-b>{body_html}</p></details>",
+            html_escape(sheet.title),
+            html_escape(sheet.section),
+        ));
+    }
+    out.push_str("</main>");
+    out
+}
+
+/// Who sent this request: a live desk session, or a guest (with their browser id if any).
+fn viewer_of(state: &HubServerState, cookies: &HubCookies, now: Instant) -> Viewer {
+    if state.desk.is_desk(cookies.desk, now) {
+        Viewer::Desk
+    } else {
+        Viewer::Guest {
+            browser: cookies.browser.map(|b| b.fingerprint()),
+        }
+    }
+}
+
+/// Build the per-request page context for `viewer`.
+fn page_ctx<'a>(
+    state: &'a HubServerState,
+    viewer: Viewer,
+    theme: HubTheme,
+    now: Instant,
+) -> PageCtx<'a> {
+    let cfg = &state.runtime.state.config;
+    PageCtx {
+        channel_name: &state.runtime.channel_name,
+        petnames: &state.petnames,
+        csrf_nonce: &state.config.csrf_nonce,
+        status: state.link.view(now),
+        rights: CloseRights {
+            viewer,
+            hub_id: cfg.self_id,
+            hub_is_coordinator: cfg.coordinators.contains(&cfg.self_id),
+            owners: &state.post_owners,
+        },
+        desk_enabled: state.desk.enabled(),
+        theme,
+        telemetry: Some(&state.telemetry),
+        outbox_queued: state.eager_rf_queue.len() + state.unsent_rf_wire_queue.len(),
+        now_epoch_secs: SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        has_map_tiles: state.config.map_tiles_dir.is_some(),
+    }
+}
+
+/// `GET /desk` notice (`?e=pin|locked|ferry|pair` or `?ok=ferry|pair&n=<added>&t=<total>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeskNotice {
+    None,
+    WrongPin,
+    LockedOut,
+    FerryImported { added: usize, total: usize },
+    FerryInvalid,
+    PeersPaired { added: usize },
+    PairInvalid,
+}
+
+/// Parse the `/desk` query string. Unknown notices are rejected, not ignored.
+pub fn parse_desk_notice(raw_query: &str) -> Result<DeskNotice, HubQueryError> {
+    let params = parse_form_urlencoded(raw_query);
+    if let Some(ok) = params.get("ok").map(|s| s.trim())
+        && !ok.is_empty()
+    {
+        return match ok {
+            "ferry" => {
+                let added = params
+                    .get("n")
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let total = params
+                    .get("t")
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(added);
+                Ok(DeskNotice::FerryImported { added, total })
+            }
+            "pair" => {
+                let added = params
+                    .get("n")
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                Ok(DeskNotice::PeersPaired { added })
+            }
+            other => Err(HubQueryError::UnknownStatus(other.to_string())),
+        };
+    }
+    match params.get("e").map(|s| s.trim()) {
+        None | Some("") => Ok(DeskNotice::None),
+        Some("pin") => Ok(DeskNotice::WrongPin),
+        Some("locked") => Ok(DeskNotice::LockedOut),
+        Some("ferry") => Ok(DeskNotice::FerryInvalid),
+        Some("pair") => Ok(DeskNotice::PairInvalid),
+        Some(other) => Err(HubQueryError::UnknownStatus(other.to_string())),
+    }
+}
+
+/// Render `GET /desk`: PIN form, or the signed-in desk panel (including live Team Pairing & USB `.bfferry` sync).
+pub fn render_desk_page_html(ctx: &PageCtx<'_>, view: &ProjectedView, notice: DeskNotice) -> String {
+    let csrf_esc = html_escape(ctx.csrf_nonce);
+    let hub_id_hex = ctx.rights.hub_id.to_hex();
+    let mut out = String::with_capacity(4096);
+    out.push_str(&page_head("Lantern · Hub desk"));
+    out.push_str(&render_header(ctx, &HubCounts::of(view)));
+    out.push_str("<main class=w><a class=back href=/>← Overview</a><h2>Hub desk</h2>");
+    if !ctx.desk_enabled {
+        out.push_str("<p class=empty>Desk mode isn't set up on this Hub. Start Lantern with <code>--init</code> to create a desk PIN.</p></main>");
+        return out;
+    }
+    if ctx.is_desk() {
+        let scope = if ctx.rights.hub_is_coordinator {
+            "any post on the Board"
+        } else {
+            "any post made at this Hub (posts from the mesh can only be closed by their author, because this Hub isn't a coordinator)"
+        };
+        let status_banner = match notice {
+            DeskNotice::FerryImported { added, total } => format!(
+                "<p class=rs><b>Sync bundle merged:</b> {added} new update(s) imported ({total} verified in file) and queued for local radio/Wi-Fi relay.</p>"
+            ),
+            DeskNotice::FerryInvalid => {
+                "<p class=bad>That sync bundle couldn't be opened. Make sure both Hubs joined the same channel invite and select a <code>.bfferry</code> file.</p>".to_string()
+            }
+            DeskNotice::PeersPaired { added } => format!(
+                "<p class=rs><b>Team updated:</b> {added} new Hub(s) added to this channel's trusted roster.</p>"
+            ),
+            DeskNotice::PairInvalid => {
+                "<p class=bad>That Hub ID or team invite couldn't be verified for this channel.</p>".to_string()
+            }
+            _ => String::new(),
+        };
+        out.push_str(&format!(
+            "<div class=desk><p><b>Desk mode is on in this browser.</b> You can close {scope}. It turns off by itself after {} hours, or when you sign out.</p>{status_banner}<form method=post action=/desk/logout><input type=hidden name=csrf value=\"{csrf_esc}\"><button>Sign out of desk mode</button></form></div>",
+            DESK_SESSION_TTL.as_secs() / 3600
+        ));
+        out.push_str(&format!(
+            "<h2>Team Hubs</h2><div class=desk><p>This Hub's ID: <code>{hub_id_hex}</code></p><p><a class=mc href=/desk/invite.txt>View / Copy Team Invite</a></p><form method=post action=/desk/pair><input type=hidden name=csrf value=\"{csrf_esc}\"><input name=peer placeholder=\"Paste lantern1:... team invite or 64-hex Hub ID\" autocomplete=off maxlength=3000 required aria-label=\"Team invite or Hub ID\"><button>Add to Team</button></form></div>"
+        ));
+        out.push_str(&format!(
+            "<h2>Field Team Check-In</h2><div class=desk><form method=post action=/team><input type=hidden name=csrf value=\"{csrf_esc}\"><input name=callsign placeholder=\"Team (e.g. SAR Team 2)\" maxlength=16 required><input name=sector placeholder=\"Sector / Area\" maxlength=24><input name=headcount type=number min=1 max=99 value=4 aria-label=People style=\"width:68px\"><select name=status><option value=safe>Safe</option><option value=help>Need Help</option><option value=away>Away</option></select><input name=interval type=number min=0 max=240 value=30 aria-label=\"Check-in minutes\" style=\"width:72px\"><button>Log Team</button></form></div>"
+        ));
+        out.push_str(&format!(
+            "<h2>USB / Phone Hub Sync</h2><div class=desk><p>Carry updates between Hubs out of radio range on a USB drive or phone file (encrypted <code>.bfferry</code> bundle).</p><p><a class=mc href=/desk/ferry.bfferry>Download Sync Bundle (.bfferry)</a></p><form method=post action=/desk/ferry enctype=multipart/form-data><input type=hidden name=csrf value=\"{csrf_esc}\"><input type=file name=bundle accept=.bfferry,application/octet-stream required aria-label=\"Sync bundle file\"><button>Upload Sync Bundle</button></form></div></main>"
+        ));
+        return out;
+    }
+    let msg = match notice {
+        DeskNotice::WrongPin => "<p class=bad>That PIN didn't work. Check the PIN file on the Hub and try again.</p>",
+        DeskNotice::LockedOut => "<p class=bad>Too many wrong PINs from this device. Wait 10 minutes, then try again.</p>",
+        _ => "",
+    };
+    out.push_str(&format!(
+        "<div class=desk><p>For shelter staff. The desk PIN is in the <code>.desk</code> file next to the Hub's vault.</p>{msg}<form method=post action=/desk/login><input type=hidden name=csrf value=\"{csrf_esc}\"><input name=name placeholder=\"Your name (optional)\" maxlength=24 aria-label=\"Coordinator name\"><input name=pin placeholder=\"Desk PIN\" autocomplete=off autocapitalize=characters maxlength=16 required aria-label=\"Desk PIN\"><button>Sign in</button></form></div></main>"
+    ));
+    out
+}
+
+/// Select a bounded local team slot in `0..max_teams_per_hub`: reuses a slot with the same
+/// case-insensitive callsign first, then an empty slot, then the oldest non-`Help` slot.
+fn select_local_team_slot(state: &HubServerState, hub: PeerId, callsign: &str) -> u8 {
+    let cap = state.runtime.state.config.max_teams_per_hub.max(1);
+    let teams = &state.runtime.state.committed.teams;
+    for slot in 0..cap {
+        if let Some(rec) = teams.get(&TeamKey { hub, slot })
+            && rec.callsign.eq_ignore_ascii_case(callsign)
+        {
+            return slot;
+        }
+    }
+    for slot in 0..cap {
+        if !teams.contains_key(&TeamKey { hub, slot }) {
+            return slot;
+        }
+    }
+    let mut best_slot = 0u8;
+    let mut best_is_help = true;
+    let mut best_ver = (u32::MAX, u64::MAX);
+    for slot in 0..cap {
+        let rec = &teams[&TeamKey { hub, slot }];
+        let is_help = rec.status == WelfareStatus::Help;
+        let ver = (rec.inc, rec.seq);
+        let better = (!is_help && best_is_help) || (is_help == best_is_help && ver < best_ver);
+        if better {
+            best_slot = slot;
+            best_is_help = is_help;
+            best_ver = ver;
+        }
+    }
+    best_slot
+}
+
+/// Checks the form's CSRF nonce; `Err` carries the ready 403.
+fn require_csrf(state: &HubServerState, form: &BTreeMap<String, String>) -> Result<(), HttpResponse> {
+    let csrf = form.get("csrf").map(String::as_str).unwrap_or("");
+    if ct_eq(csrf, &state.config.csrf_nonce) {
+        Ok(())
+    } else {
+        Err(HttpResponse::text("403 Forbidden", "invalid or missing CSRF nonce"))
+    }
+}
+
+/// The browser's identity, minting one (and its `Set-Cookie`) if it has none yet.
+fn browser_identity(cookies: &HubCookies) -> (CookieSecret, Option<String>) {
+    match cookies.browser {
+        Some(b) => (b, None),
+        None => {
+            let b = CookieSecret::generate(&mut rand::rngs::OsRng);
+            let cookie = set_cookie(BROWSER_COOKIE, &b, BROWSER_COOKIE_MAX_AGE_SECS, SameSite::Lax);
+            (b, Some(cookie))
+        }
+    }
+}
+
+/// `303 → location`, setting the browser cookie when one was just minted.
+fn redirect_with(location: &str, new_cookie: Option<String>) -> HttpResponse {
+    match new_cookie {
+        Some(c) => HttpResponse::redirect(location).with_header("Set-Cookie", c),
+        None => HttpResponse::redirect(location),
+    }
+}
+
+/// Parse the Close form's target `(author, slot, slot_inc, slot_seq)`.
+fn parse_close_target(
+    state: &HubServerState,
+    form: &BTreeMap<String, String>,
+) -> Result<(PeerId, u8, u32, u32), HttpResponse> {
+    let bad = |m: &str| HttpResponse::text("400 Bad Request", m);
+    if let Some(k) = form.get("k") {
+        let parts: Vec<&str> = k.split(':').collect();
+        if parts.len() != 4 {
+            return Err(bad("invalid close key"));
+        }
+        let pfx = hex::decode(parts[0]).map_err(|_| bad("invalid author prefix"))?;
+        let slot = parts[1].parse::<u8>().map_err(|_| bad("invalid slot"))?;
+        let slot_inc = parts[2].parse::<u32>().map_err(|_| bad("invalid slot_inc"))?;
+        let slot_seq = parts[3].parse::<u32>().map_err(|_| bad("invalid slot_seq"))?;
+        let author = state
+            .runtime
+            .state
+            .config
+            .members
+            .iter()
+            .find(|p| p.0.starts_with(&pfx))
+            .copied()
+            .ok_or_else(|| HttpResponse::text("404 Not Found", "author not found"))?;
+        Ok((author, slot, slot_inc, slot_seq))
+    } else {
+        let author_bytes = hex::decode(form.get("a").map(String::as_str).unwrap_or(""))
+            .map_err(|_| bad("invalid author"))?;
+        let author: [u8; 32] = author_bytes
+            .try_into()
+            .map_err(|_| bad("invalid author length"))?;
+        let num = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
+        let slot = num("s").parse::<u8>().map_err(|_| bad("invalid slot"))?;
+        let slot_inc = num("i").parse::<u32>().map_err(|_| bad("invalid slot_inc"))?;
+        let slot_seq = num("q").parse::<u32>().map_err(|_| bad("invalid slot_seq"))?;
+        Ok((PeerId(author), slot, slot_inc, slot_seq))
+    }
+}
+
+fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest) -> HttpResponse {
+    if !state.check_rate_limit(peer_ip) {
+        return HttpResponse::text("429 Too Many Requests", "rate limit exceeded");
+    }
+    let now = Instant::now();
+    let viewer = viewer_of(state, &req.cookies, now);
+    let theme = req.cookies.theme;
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => {
+            let view = state.project_deduped_view();
+            HttpResponse::html(render_hub_index_html(&page_ctx(state, viewer, theme, now), &view))
+        }
+        ("GET", "/theme") => {
+            let mut next_theme = HubTheme::Dark;
+            for pair in req.query.split('&') {
+                if let Some(("m", v)) = pair.split_once('=')
+                    && let Some(parsed) = HubTheme::parse(v)
+                {
+                    next_theme = parsed;
+                }
+            }
+            HttpResponse {
+                status: "303 See Other",
+                content_type: "text/plain; charset=utf-8",
+                extra_headers: vec![
+                    ("Location".into(), "/".into()),
+                    ("Set-Cookie".into(), set_theme_cookie(next_theme)),
+                    ("Cache-Control".into(), "no-store".into()),
+                ],
+                body: Vec::new(),
+            }
+        }
+        ("GET", "/summary") => {
+            let view = state.project_deduped_view();
+            HttpResponse::html(render_shift_summary_html(
+                &page_ctx(state, viewer, theme, now),
+                &view,
+            ))
+        }
+        ("GET", "/guide") => {
+            let view = state.project_deduped_view();
+            HttpResponse::html(render_guide_page_html(
+                &page_ctx(state, viewer, theme, now),
+                &view,
+            ))
+        }
+        ("GET", "/map") => {
+            let view = state.project_deduped_view();
+            let tile_vp = state
+                .config
+                .map_tiles_dir
+                .as_deref()
+                .and_then(|dir| resolve_tile_viewport(dir, &req.query));
+            HttpResponse::html(render_map_page_html(
+                &page_ctx(state, viewer, theme, now),
+                &view,
+                tile_vp,
+            ))
+        }
+        ("GET", path) if path.starts_with("/tile/") => {
+            let Some((z, x, y)) = parse_tile_path(path) else {
+                return HttpResponse::text("400 Bad Request", "invalid tile coordinates");
+            };
+            let Some(ref dir) = state.config.map_tiles_dir else {
+                return HttpResponse::text("404 Not Found", "offline map tiles not configured");
+            };
+            let tile_path = dir.join(z.to_string()).join(x.to_string()).join(format!("{y}.png"));
+            match fs::metadata(&tile_path) {
+                Ok(m) if m.is_file() && m.len() <= 512 * 1024 => match fs::read(&tile_path) {
+                    Ok(bytes) => {
+                        let ct = if bytes.starts_with(&[0xFF, 0xD8]) {
+                            "image/jpeg"
+                        } else {
+                            "image/png"
+                        };
+                        HttpResponse {
+                            status: "200 OK",
+                            content_type: ct,
+                            extra_headers: vec![
+                                ("Cache-Control".into(), "public, max-age=86400".into()),
+                                ("X-Content-Type-Options".into(), "nosniff".into()),
+                            ],
+                            body: bytes,
+                        }
+                    }
+                    Err(_) => HttpResponse::text("404 Not Found", "tile unreadable"),
+                },
+                _ => HttpResponse::text("404 Not Found", "tile not found"),
+            }
+        }
+        ("GET", "/map.svg") => HttpResponse::text("404 Not Found", "not found"),
+        ("GET", "/roll") => {
+            let filter = match parse_roll_filter(&req.query) {
+                Ok(f) => f,
+                Err(e) => return HttpResponse::text("400 Bad Request", &e.to_string()),
+            };
+            let view = state.project_deduped_view();
+            HttpResponse::html(render_roll_page_html(
+                &page_ctx(state, viewer, theme, now),
+                &view,
+                &filter,
+            ))
+        }
+        ("GET", "/board") => {
+            let filter = match parse_board_filter(&req.query) {
+                Ok(f) => f,
+                Err(e) => return HttpResponse::text("400 Bad Request", &e.to_string()),
+            };
+            let view = state.project_deduped_view();
+            HttpResponse::html(render_full_board_html(
+                &page_ctx(state, viewer, theme, now),
+                &view,
+                filter,
+            ))
+        }
+        ("GET", "/matches") => {
+            let view = state.project_deduped_view();
+            HttpResponse::html(render_matches_html(
+                &page_ctx(state, viewer, theme, now),
+                &view,
+            ))
+        }
+        ("GET", "/info") => {
+            let view = state.project_deduped_view();
+            HttpResponse::html(render_info_page_html(
+                &page_ctx(state, viewer, theme, now),
+                &view,
+                state.config.blob_dir.as_deref(),
+            ))
+        }
+        ("GET", "/rose") => {
+            let view = state.project_deduped_view();
+            HttpResponse::html(render_rose_page_html(
+                &page_ctx(state, viewer, theme, now),
+                &view,
+            ))
+        }
+        ("GET", "/desk") => {
+            let notice = match parse_desk_notice(&req.query) {
+                Ok(n) => n,
+                Err(e) => return HttpResponse::text("400 Bad Request", &e.to_string()),
+            };
+            let view = state.project_deduped_view();
+            HttpResponse::html(render_desk_page_html(
+                &page_ctx(state, viewer, theme, now),
+                &view,
+                notice,
+            ))
+        }
+        ("GET", "/s.css") => {
+            // The page links a content-hashed URL, so that exact version never changes.
+            let versioned = stylesheet_href().strip_prefix("/s.css?") == Some(req.query.as_str());
+            let cache = if versioned {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-cache"
+            };
+            HttpResponse {
+                status: "200 OK",
+                content_type: "text/css; charset=utf-8",
+                extra_headers: vec![
+                    ("Cache-Control".into(), cache.into()),
+                    ("X-Content-Type-Options".into(), "nosniff".into()),
+                ],
+                body: HUB_STYLESHEET_CSS.as_bytes().to_vec(),
+            }
+        }
+        ("GET", "/logo.jpg") => HttpResponse {
+            status: "200 OK",
+            content_type: "image/jpeg",
+            extra_headers: vec![
+                ("Cache-Control".into(), "public, max-age=86400".into()),
+                ("X-Content-Type-Options".into(), "nosniff".into()),
+            ],
+            body: HUB_LOGO_JPG.to_vec(),
+        },
+        ("GET", "/radar.svg") => {
+            let view = state.project_deduped_view();
+            let svg = render_needs_offers_radar_svg(&view);
+            HttpResponse {
+                status: "200 OK",
+                content_type: "image/svg+xml; charset=utf-8",
+                extra_headers: vec![
+                    ("Cache-Control".into(), "no-store".into()),
+                    ("X-Content-Type-Options".into(), "nosniff".into()),
+                ],
+                body: svg.into_bytes(),
+            }
+        }
+        ("GET", path) if path.starts_with("/blob/") => {
+            HttpResponse::text("500 Internal Server Error", "blob route must stream")
+        }
+        ("POST", "/checkin") => {
+            let form = parse_form_urlencoded(&req.body);
+            if let Err(resp) = require_csrf(state, &form) {
+                return resp;
+            }
+            let handle = form
+                .get("handle")
+                .map(|s| truncate_utf8(s.trim(), MAX_GUEST_HANDLE_LEN))
+                .unwrap_or_default();
+            if handle.is_empty() {
+                return HttpResponse::text("400 Bad Request", "handle is required");
+            }
+            let status_raw = form.get("status").map(String::as_str).unwrap_or("safe");
+            let Ok(status) = parse_welfare_status(status_raw) else {
+                return HttpResponse::text("400 Bad Request", "invalid status");
+            };
+            let note = form
+                .get("note")
+                .map(|s| truncate_utf8(s.trim(), MAX_GUEST_NOTE_LEN))
+                .unwrap_or_default();
+            let norm_name = handle_key(&handle);
+            let tap_key = if req.cookies.browser.is_none() {
+                let key_name = norm_name.as_deref().unwrap_or(handle.as_str());
+                let digest = cookieless_submit_digest(
+                    b"checkin",
+                    &[key_name.as_bytes(), &[status.to_byte()], note.as_bytes()],
+                );
+                state
+                    .recent_cookieless_submits
+                    .retain(|_, r| now.saturating_duration_since(r.at) < COOKIELESS_DOUBLE_TAP_TTL);
+                if let Some(&rec) = state.recent_cookieless_submits.get(&(peer_ip, digest))
+                    && let CoalescedTarget::CheckIn { slot, inc, seq } = rec.target
+                    && guest_row_version(state, slot) == Some((inc, seq))
+                {
+                    let cookie = set_cookie(
+                        BROWSER_COOKIE,
+                        &rec.browser_secret,
+                        BROWSER_COOKIE_MAX_AGE_SECS,
+                        SameSite::Lax,
+                    );
+                    return redirect_with("/", Some(cookie));
+                }
+                Some((peer_ip, digest))
+            } else {
+                None
+            };
+            // Same browser + same name updates that person's row instead of adding another.
+            let (browser, new_cookie) = browser_identity(&req.cookies);
+            let origin = norm_name.map(|name| GuestOrigin::Browser {
+                browser: browser.fingerprint(),
+                name,
+            });
+            let (tx, slot) = match build_guest_checkin_tx(state, origin.as_ref(), status, handle, note) {
+                Ok(t) => t,
+                Err(e) => return HttpResponse::text("400 Bad Request", &format!("invalid check-in: {e}")),
+            };
+            if let Err(e) = commit_hub_local_tx(state, tx) {
+                return HttpResponse::text("500 Internal Server Error", &format!("checkin failed: {e}"));
+            }
+            remember_guest_origin(state, slot, origin);
+            if let Some(k) = tap_key
+                && let Some((inc, seq)) = guest_row_version(state, slot)
+            {
+                if state.recent_cookieless_submits.len() >= MAX_COOKIELESS_SUBMIT_CACHE
+                    && !state.recent_cookieless_submits.contains_key(&k)
+                    && let Some((&oldest_k, _)) =
+                        state.recent_cookieless_submits.iter().min_by_key(|(_, r)| r.at)
+                {
+                    state.recent_cookieless_submits.remove(&oldest_k);
+                }
+                state.recent_cookieless_submits.insert(
+                    k,
+                    CookielessSubmitRecord {
+                        at: now,
+                        browser_secret: browser,
+                        target: CoalescedTarget::CheckIn { slot, inc, seq },
+                    },
+                );
+            }
+            redirect_with("/", new_cookie)
+        }
+        ("POST", "/post") => {
+            let form = parse_form_urlencoded(&req.body);
+            if let Err(resp) = require_csrf(state, &form) {
+                return resp;
+            }
+            let kind = match form
+                .get("kind")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("need") => PostKind::Need,
+                Some("offer") => PostKind::Offer,
+                _ => return HttpResponse::text("400 Bad Request", "invalid post kind"),
+            };
+            let q_code = match parse_qcode(form.get("code").map(String::as_str)) {
+                Ok(q) => q,
+                Err(_) => return HttpResponse::text("400 Bad Request", "invalid Q-Code"),
+            };
+            let text = form
+                .get("text")
+                .map(|s| truncate_utf8(s.trim(), MAX_POST_BODY_LEN))
+                .unwrap_or_default();
+            if text.is_empty() {
+                return HttpResponse::text("400 Bad Request", "post text is required");
+            }
+            let self_id = state.runtime.state.config.self_id;
+            let tap_key = if req.cookies.browser.is_none() {
+                let kind_b = match kind {
+                    PostKind::Need => 0u8,
+                    PostKind::Offer => 1u8,
+                };
+                let digest = cookieless_submit_digest(
+                    b"post",
+                    &[&[kind_b], &[q_code.to_byte()], text.as_bytes()],
+                );
+                state
+                    .recent_cookieless_submits
+                    .retain(|_, r| now.saturating_duration_since(r.at) < COOKIELESS_DOUBLE_TAP_TTL);
+                if let Some(&rec) = state.recent_cookieless_submits.get(&(peer_ip, digest))
+                    && let CoalescedTarget::Post { slot, inc, seq } = rec.target
+                    && state
+                        .runtime
+                        .project_view()
+                        .board_view
+                        .get(&BoardKey {
+                            author: self_id,
+                            slot,
+                        })
+                        .is_some_and(|p| {
+                            p.slot_inc == inc
+                                && p.slot_seq == seq
+                                && !matches!(p.lifecycle, PostLifecycleView::Closed)
+                        })
+                {
+                    let cookie = set_cookie(
+                        BROWSER_COOKIE,
+                        &rec.browser_secret,
+                        BROWSER_COOKIE_MAX_AGE_SECS,
+                        SameSite::Lax,
+                    );
+                    return redirect_with("/", Some(cookie));
+                }
+                Some((peer_ip, digest))
+            } else {
+                None
+            };
+            let (browser, new_cookie) = browser_identity(&req.cookies);
+            let (slot, slot_inc, slot_seq) = state.runtime.state.select_post_slot(self_id);
+            let urgency = parse_urgency(form.get("urgency").map(String::as_str));
+            let place = truncate_utf8(
+                form.get("place").map(String::as_str).unwrap_or("").trim(),
+                MAX_POST_PLACE_LEN,
+            );
+            let geo = form.get("coords").and_then(|s| parse_geo_coords(s));
+            let atom = if urgency != Urgency::Standard
+                || !place.is_empty()
+                || geo.is_some()
+                || viewer == Viewer::Desk
+            {
+                OpsAtom::OpenPostV2 {
+                    slot,
+                    slot_inc,
+                    slot_seq,
+                    post_kind: kind,
+                    q_code,
+                    urgency,
+                    confirmed: viewer == Viewer::Desk,
+                    geo,
+                    place,
+                    body: text,
+                }
+            } else {
+                OpsAtom::OpenPost {
+                    slot,
+                    slot_inc,
+                    slot_seq,
+                    post_kind: kind,
+                    q_code,
+                    body: text,
+                }
+            };
+            let tx = match state.runtime.state.build_local_tx(
+                &state.runtime.local_kp,
+                state.observed_epoch,
+                &[atom],
+            ) {
+                Ok(t) => t,
+                Err(e) => return HttpResponse::text("400 Bad Request", &format!("invalid post: {e}")),
+            };
+            if let Err(e) = commit_hub_local_tx(state, tx) {
+                return HttpResponse::text("500 Internal Server Error", &format!("post failed: {e}"));
+            }
+            remember_post_owner(state, slot, slot_inc, slot_seq, browser.fingerprint());
+            if let Some(k) = tap_key {
+                if state.recent_cookieless_submits.len() >= MAX_COOKIELESS_SUBMIT_CACHE
+                    && !state.recent_cookieless_submits.contains_key(&k)
+                    && let Some((&oldest_k, _)) =
+                        state.recent_cookieless_submits.iter().min_by_key(|(_, r)| r.at)
+                {
+                    state.recent_cookieless_submits.remove(&oldest_k);
+                }
+                state.recent_cookieless_submits.insert(
+                    k,
+                    CookielessSubmitRecord {
+                        at: now,
+                        browser_secret: browser,
+                        target: CoalescedTarget::Post {
+                            slot,
+                            inc: slot_inc,
+                            seq: slot_seq,
+                        },
+                    },
+                );
+            }
+            redirect_with("/", new_cookie)
+        }
+        ("POST", "/close") => {
+            let form = parse_form_urlencoded(&req.body);
+            if let Err(resp) = require_csrf(state, &form) {
+                return resp;
+            }
+            let (target_author, slot, slot_inc, slot_seq) = match parse_close_target(state, &form) {
+                Ok(t) => t,
+                Err(resp) => return resp,
+            };
+            let view = state.runtime.project_view();
+            let Some(post) = view
+                .board_view
+                .get(&BoardKey {
+                    author: target_author,
+                    slot,
+                })
+                .filter(|p| p.slot_inc == slot_inc && p.slot_seq == slot_seq)
+            else {
+                return HttpResponse::text("404 Not Found", "post not found (it may have been replaced)");
+            };
+            // Authorize before the Hub signs anything with its (coordinator) key.
+            if !page_ctx(state, viewer, theme, now).rights.may_close(post) {
+                return HttpResponse::text(
+                    "403 Forbidden",
+                    "Only the person who posted this, from the same phone, or the Hub desk can close it.",
+                );
+            }
+            let atom = OpsAtom::ClosePost {
+                target_author,
+                slot,
+                slot_inc,
+                slot_seq,
+            };
+            let tx = match state.runtime.state.build_local_tx(
+                &state.runtime.local_kp,
+                state.observed_epoch,
+                &[atom],
+            ) {
+                Ok(t) => t,
+                Err(e) => return HttpResponse::text("403 Forbidden", &format!("close denied: {e}")),
+            };
+            if let Err(e) = commit_hub_local_tx(state, tx) {
+                return HttpResponse::text("500 Internal Server Error", &format!("close failed: {e}"));
+            }
+            HttpResponse::redirect("/")
+        }
+        ("POST", "/assign") => {
+            let form = parse_form_urlencoded(&req.body);
+            if let Err(resp) = require_csrf(state, &form) {
+                return resp;
+            }
+            if viewer != Viewer::Desk {
+                return HttpResponse::text(
+                    "403 Forbidden",
+                    "Coordinator Desk login is required to assign or confirm posts.",
+                );
+            }
+            let (target_author, slot, slot_inc, slot_seq) = match parse_close_target(state, &form) {
+                Ok(t) => t,
+                Err(resp) => return resp,
+            };
+            let bkey = BoardKey {
+                author: target_author,
+                slot,
+            };
+            let Some(rec) = state.runtime.state.committed.board.get(&bkey) else {
+                return HttpResponse::text("404 Not Found", "post not found");
+            };
+            if rec.slot_inc != slot_inc || rec.slot_seq != slot_seq {
+                return HttpResponse::text("404 Not Found", "post version mismatch");
+            }
+            let next_lamport = rec
+                .assignments
+                .iter()
+                .filter(|(c, _)| !state.runtime.state.blocked_latch.contains(c))
+                .map(|(_, a)| a.lamport)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let task_state = parse_task_state(form.get("state").map(String::as_str));
+            let unit = truncate_utf8(
+                form.get("unit").map(String::as_str).unwrap_or("").trim(),
+                MAX_ASSIGNED_UNIT_LEN,
+            );
+            let confirmed = form
+                .get("confirmed")
+                .map(|v| !v.is_empty() && v != "0" && v != "false")
+                .unwrap_or(true);
+            let atom = OpsAtom::AssignPost {
+                target_author,
+                slot,
+                slot_inc,
+                slot_seq,
+                lamport: next_lamport,
+                state: task_state,
+                confirmed,
+                unit,
+            };
+            let tx = match state.runtime.state.build_local_tx(
+                &state.runtime.local_kp,
+                state.observed_epoch,
+                &[atom],
+            ) {
+                Ok(t) => t,
+                Err(e) => return HttpResponse::text("400 Bad Request", &format!("invalid assign: {e}")),
+            };
+            if let Err(e) = commit_hub_local_tx(state, tx) {
+                return HttpResponse::text("500 Internal Server Error", &format!("assign failed: {e}"));
+            }
+            HttpResponse::redirect("/")
+        }
+        ("POST", "/team") => {
+            let form = parse_form_urlencoded(&req.body);
+            if let Err(resp) = require_csrf(state, &form) {
+                return resp;
+            }
+            let callsign = truncate_utf8(
+                form.get("callsign").map(String::as_str).unwrap_or("").trim(),
+                MAX_TEAM_CALLSIGN_LEN,
+            );
+            if callsign.is_empty() {
+                return HttpResponse::text("400 Bad Request", "team callsign is required");
+            }
+            let status = match parse_welfare_status(
+                form.get("status").map(String::as_str).unwrap_or("safe"),
+            ) {
+                Ok(s) => s,
+                Err(e) => return HttpResponse::text("400 Bad Request", &e.to_string()),
+            };
+            let headcount: u8 = form
+                .get("headcount")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(1);
+            let interval_mins: u8 = form
+                .get("interval")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(30);
+            let sector = truncate_utf8(
+                form.get("sector").map(String::as_str).unwrap_or("").trim(),
+                MAX_TEAM_SECTOR_LEN,
+            );
+            let active_in_field = form
+                .get("active")
+                .map(|v| v != "0" && v != "false")
+                .unwrap_or(true);
+            let geo = form.get("coords").and_then(|s| parse_geo_coords(s));
+            let self_id = state.runtime.state.config.self_id;
+            let slot = select_local_team_slot(state, self_id, &callsign);
+            let atom = OpsAtom::TeamCheckIn {
+                slot,
+                status,
+                active_in_field,
+                headcount,
+                interval_mins,
+                geo,
+                callsign,
+                sector,
+            };
+            let tx = match state.runtime.state.build_local_tx(
+                &state.runtime.local_kp,
+                state.observed_epoch,
+                &[atom],
+            ) {
+                Ok(t) => t,
+                Err(e) => return HttpResponse::text("400 Bad Request", &format!("invalid team check-in: {e}")),
+            };
+            if let Err(e) = commit_hub_local_tx(state, tx) {
+                return HttpResponse::text("500 Internal Server Error", &format!("team check-in failed: {e}"));
+            }
+            let now_secs = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            state
+                .telemetry
+                .record_team_heard(TeamKey { hub: self_id, slot }, now_secs);
+            HttpResponse::redirect("/")
+        }
+        ("POST", "/desk/login") => {
+            let form = parse_form_urlencoded(&req.body);
+            if let Err(resp) = require_csrf(state, &form) {
+                return resp;
+            }
+            let attempt = form.get("pin").map(String::as_str).unwrap_or("");
+            let coord_name = form.get("name").map(String::as_str);
+            match state
+                .desk
+                .login_with_name(peer_ip, attempt, coord_name, now, &mut rand::rngs::OsRng)
+            {
+                DeskLogin::Granted(session) => HttpResponse::redirect("/").with_header(
+                    "Set-Cookie",
+                    set_cookie(DESK_COOKIE, &session, DESK_SESSION_TTL.as_secs(), SameSite::Strict),
+                ),
+                DeskLogin::WrongPin => HttpResponse::redirect("/desk?e=pin"),
+                DeskLogin::LockedOut => HttpResponse::redirect("/desk?e=locked"),
+                DeskLogin::NotConfigured => HttpResponse::redirect("/desk"),
+            }
+        }
+        ("POST", "/desk/logout") => {
+            let form = parse_form_urlencoded(&req.body);
+            if let Err(resp) = require_csrf(state, &form) {
+                return resp;
+            }
+            state.desk.logout(req.cookies.desk);
+            HttpResponse::redirect("/").with_header("Set-Cookie", expire_cookie(DESK_COOKIE))
+        }
+        ("GET", "/desk/ferry.bfferry") => {
+            if !matches!(viewer, Viewer::Desk) {
+                return HttpResponse::text(
+                    "403 Forbidden",
+                    "Sign in at /desk first to export a Hub sync bundle.",
+                );
+            }
+            let bytes = match state.export_ferry_bytes(&mut rand::rngs::OsRng) {
+                Ok(b) => b,
+                Err(e) => {
+                    return HttpResponse::text(
+                        "500 Internal Server Error",
+                        &format!("ferry export failed: {e}"),
+                    );
+                }
+            };
+            let slug: String = state
+                .runtime
+                .channel_name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+                .collect();
+            HttpResponse {
+                status: "200 OK",
+                content_type: "application/octet-stream",
+                extra_headers: vec![
+                    ("Cache-Control".into(), "no-store".into()),
+                    ("X-Content-Type-Options".into(), "nosniff".into()),
+                    (
+                        "Content-Disposition".into(),
+                        format!("attachment; filename=\"lantern-{slug}.bfferry\""),
+                    ),
+                ],
+                body: bytes,
+            }
+        }
+        ("POST", "/desk/ferry") => {
+            if !matches!(viewer, Viewer::Desk) {
+                return HttpResponse::text(
+                    "403 Forbidden",
+                    "Sign in at /desk first to import a Hub sync bundle.",
+                );
+            }
+            let is_multipart = req
+                .content_type
+                .to_ascii_lowercase()
+                .starts_with("multipart/form-data");
+            let (csrf_str, bundle_bytes) = if is_multipart {
+                match parse_multipart_ferry_form(&req.content_type, &req.raw_body) {
+                    Some(pair) => pair,
+                    None => return HttpResponse::redirect("/desk?e=ferry"),
+                }
+            } else {
+                let qmap = parse_form_urlencoded(&req.query);
+                let csrf = qmap.get("csrf").cloned().unwrap_or_default();
+                (csrf, req.raw_body)
+            };
+            if !ct_eq(&csrf_str, &state.config.csrf_nonce) {
+                return HttpResponse::text("403 Forbidden", "invalid or missing CSRF nonce");
+            }
+            if bundle_bytes.is_empty() {
+                return if is_multipart {
+                    HttpResponse::redirect("/desk?e=ferry")
+                } else {
+                    HttpResponse::text("400 Bad Request", "empty .bfferry bundle")
+                };
+            }
+            match state.import_ferry_bytes(&bundle_bytes, now) {
+                Ok((total, added)) => HttpResponse::redirect(&format!(
+                    "/desk?ok=ferry&n={added}&t={total}"
+                )),
+                Err(e) => {
+                    if is_multipart {
+                        HttpResponse::redirect("/desk?e=ferry")
+                    } else {
+                        HttpResponse::text("400 Bad Request", &format!("invalid .bfferry: {e}"))
+                    }
+                }
+            }
+        }
+        ("GET", "/desk/invite.txt") => {
+            if !matches!(viewer, Viewer::Desk) {
+                return HttpResponse::text(
+                    "403 Forbidden",
+                    "Sign in at /desk first to view this Hub's team invite.",
+                );
+            }
+            match state.export_live_team_invite() {
+                Ok(invite) => {
+                    let self_hex = state.runtime.state.config.self_id.to_hex();
+                    let peer_count = state.runtime.state.config.members.len();
+                    HttpResponse::text(
+                        "200 OK",
+                        &format!(
+                            "hub_pubkey={self_hex}\nteam_hubs={peer_count}\npeer_invite={invite}\n"
+                        ),
+                    )
+                    .with_header("Cache-Control", "no-store".into())
+                    .with_header("X-Content-Type-Options", "nosniff".into())
+                }
+                Err(e) => HttpResponse::text(
+                    "500 Internal Server Error",
+                    &format!("invite export failed: {e}"),
+                ),
+            }
+        }
+        ("POST", "/desk/pair") => {
+            if !matches!(viewer, Viewer::Desk) {
+                return HttpResponse::text(
+                    "403 Forbidden",
+                    "Sign in at /desk first to pair peer Hubs.",
+                );
+            }
+            let form = parse_form_urlencoded(&req.body);
+            if let Err(resp) = require_csrf(state, &form) {
+                return resp;
+            }
+            let raw_peer = form.get("peer").map(String::as_str).unwrap_or("");
+            match state.pair_peer_or_invite(raw_peer) {
+                Ok(added) => HttpResponse::redirect(&format!("/desk?ok=pair&n={added}")),
+                Err(_) => HttpResponse::redirect("/desk?e=pair"),
+            }
+        }
+        ("GET", path) if is_captive_portal_probe_path(path) => HttpResponse {
+            status: "302 Found",
+            content_type: "text/plain; charset=utf-8",
+            extra_headers: vec![
+                ("Location".into(), "/".into()),
+                ("Cache-Control".into(), "no-store".into()),
+            ],
+            body: b"Lantern Neighborhood Hub -> /\n".to_vec(),
+        },
+        _ => HttpResponse::text("404 Not Found", "not found"),
+    }
+}
+
+/// Standard iOS/macOS, Android/ChromeOS, Windows NCSI, and Firefox/Linux Captive Network Assistant
+/// (CNA) detection paths so phones joining an offline shelter Wi-Fi AP with wildcard DNS
+/// immediately pop open the Lantern check-in sheet instead of silently dropping Wi-Fi.
+fn is_captive_portal_probe_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/hotspot-detect.html"
+            | "/library/test/success.html"
+            | "/generate_204"
+            | "/gen_204"
+            | "/connectivitycheck/generate_204"
+            | "/mobile/status.php"
+            | "/connecttest.txt"
+            | "/ncsi.txt"
+            | "/redirect"
+            | "/canonical.html"
+            | "/success.txt"
+            | "/check_network_status.txt"
+    )
+}
+
+/// Serve a single HTTP/1.1 request/response over any async byte stream (`TcpStream` in production,
+/// or `tokio::io::duplex` in sandboxed integration tests).
+pub async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    peer_ip: IpAddr,
+    state: Arc<Mutex<HubServerState>>,
+) {
+    let req = match read_bounded_request(&mut stream).await {
+        Ok(req) => req,
+        Err(err_resp) => {
+            let _ = write_all_bounded(&mut stream, &err_resp.to_wire_bytes()).await;
+            shutdown_bounded(&mut stream).await;
+            return;
+        }
+    };
+
+    if req.method == "GET" && req.path.starts_with("/blob/") {
+        let seg = &req.path["/blob/".len()..];
+        let auth_result: Result<(BlobServePlan, Arc<Mutex<VerifiedBlobCache>>), HttpResponse> = {
+            let mut guard = match state.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if !guard.check_rate_limit(peer_ip) {
+                Err(HttpResponse::text("429 Too Many Requests", "rate limit exceeded"))
+            } else {
+                authorize_verified_blob(&guard, seg).map(|plan| (plan, Arc::clone(&guard.blob_cache)))
+            }
+        };
+        match auth_result {
+            Ok((plan, cache)) => stream_verified_blob(&mut stream, plan, &cache).await,
+            Err(err_resp) => {
+                let _ = write_all_bounded(&mut stream, &err_resp.to_wire_bytes()).await;
+            }
+        }
+        shutdown_bounded(&mut stream).await;
+        return;
+    }
+
+    let accepts_gzip = req.accepts_gzip;
+    let resp = {
+        let mut guard = match state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        handle_request(&mut guard, peer_ip, req)
+    }
+    .gzip_if_accepted(accepts_gzip);
+    let wire = resp.to_wire_bytes();
+    let _ = write_all_bounded(&mut stream, &wire).await;
+    shutdown_bounded(&mut stream).await;
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    state: Arc<Mutex<HubServerState>>,
+) {
+    handle_http_stream(stream, peer_addr.ip(), state).await;
+}
+
+/// Serve virtual or accepted byte streams through the exact Hub connection spawner, bounded by
+/// [`MAX_CONCURRENT_HTTP_CONNECTIONS`] so captive-portal connection storms cannot exhaust FDs/RAM.
+pub async fn serve_hub_channel<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<(S, IpAddr)>,
+    state: Arc<Mutex<HubServerState>>,
+) {
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HTTP_CONNECTIONS));
+    while let Some((stream, peer_ip)) = rx.recv().await {
+        let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+        };
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _permit = permit;
+            handle_http_stream(stream, peer_ip, st).await;
+        });
+    }
+}
+
+/// Serve the `<4 KB` Zero-JS Shelter Hub HTTP/1.1 listener asynchronously until aborted, bounded by
+/// [`MAX_CONCURRENT_HTTP_CONNECTIONS`].
+pub async fn serve_hub(
+    listener: TcpListener,
+    state: Arc<Mutex<HubServerState>>,
+) -> std::io::Result<()> {
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HTTP_CONNECTIONS));
+    loop {
+        let Ok(permit) = sem.clone().acquire_owned().await else {
+            break Ok(());
+        };
+        let (stream, peer_addr) = listener.accept().await?;
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _permit = permit;
+            handle_connection(stream, peer_addr, st).await;
+        });
+    }
+}
+
+// ============================================================================
+// File-Shelf Helpers & MeshCore Civic Bridge + Shared UDP Sync (`v1`)
+// ============================================================================
+
+/// Embedded Lantern brand emblem served at `GET /logo.jpg`: 72x72 JPEG (~3 KB) downscaled from
+/// the 192 px master `assets/lantern-logo.png`; shown at 36 CSS px so it is crisp at 2x DPR.
+pub const HUB_LOGO_JPG: &[u8] = include_bytes!("../assets/lantern-logo-72.jpg");
+
+/// Zero-JS stylesheet served at `GET /s.css?v=<hash>` (Warm Hearth + Lantern & Glacier colorblind-safe triage).
+pub const HUB_STYLESHEET_CSS: &str = r#":root{--bg:#14110f;--s:#1d1815;--s2:#26201c;--b:rgba(255,235,210,.10);--bh:rgba(255,235,210,.24);--t:#f7f1e8;--m:#b0a394;--a:#f59e0b;--as:#fbbf24;--r:#f97316;--rh:#fb923c;--mt:#38322c;--k:#38bdf8;--ks:#1a4f66;--mono:ui-monospace,SFMono-Regular,Menlo,monospace}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{font:14px/1.45 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;background:var(--bg);color:var(--t);margin:0}
+.w{max-width:900px;margin:0 auto;padding:0 16px}
+main.w{padding-bottom:48px}
+a{color:var(--k);text-decoration:none;font-weight:600}
+a:hover{text-decoration:underline}
+h2{font:700 11px/1 var(--mono);text-transform:uppercase;letter-spacing:.12em;color:var(--m);margin:22px 0 10px}
+h2 span{color:var(--t);background:var(--s2);border:1px solid var(--b);border-radius:9px;padding:2px 7px;margin-left:6px;letter-spacing:0}
+.hb{background:radial-gradient(90% 160% at 0 0,rgba(245,158,11,.14),transparent 60%),linear-gradient(180deg,#1c1612,#1a1512);padding:14px 0 10px}
+.sb{position:-webkit-sticky;position:sticky;top:0;z-index:20;background:#1a1512;border-bottom:1px solid var(--b);box-shadow:0 6px 16px rgba(0,0,0,.35);padding:8px 0;margin-bottom:14px}
+@supports ((-webkit-backdrop-filter:blur(1px)) or (backdrop-filter:blur(1px))){.sb{background:rgba(26,21,18,.82);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}}
+section,h2{scroll-margin-top:84px}
+.hr{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.brand{font:700 23px/1 Georgia,"Iowan Old Style",serif;color:var(--t);display:flex;align-items:center;gap:10px;letter-spacing:-.01em}
+.brand:hover{text-decoration:none}
+.lg{border-radius:10px;box-shadow:0 0 0 1px rgba(245,158,11,.3),0 0 18px rgba(245,158,11,.3)}
+.chn{font:600 12px/1 var(--mono);color:var(--m);border:1px solid var(--b);border-radius:6px;padding:4px 7px}
+.st{display:flex;flex-wrap:wrap;gap:6px;margin-left:auto}
+.ch{font:600 12px/1 system-ui,sans-serif;color:var(--m);border:1px solid var(--b);border-radius:20px;padding:5px 10px;background:rgba(0,0,0,.25)}
+.ch i{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--d);margin-right:6px;vertical-align:1px;box-shadow:0 0 6px var(--d)}
+.ok{--d:var(--k);color:var(--k)}
+.wn{--d:var(--a);color:var(--as)}
+.kp{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.k{display:flex;align-items:center;gap:10px;padding:8px 12px;border-radius:12px;border:1px solid var(--b);background:rgba(0,0,0,.25);color:var(--m);font:700 10.5px/1.2 var(--mono);text-transform:uppercase;letter-spacing:.08em;transition:border-color .15s,transform .15s}
+.k b{font:800 24px/1 var(--mono);color:var(--t);letter-spacing:-.03em}
+.k:hover{text-decoration:none;border-color:var(--bh);transform:translateY(-1px)}
+.k.z b{color:var(--m)}
+.k.r{border-color:rgba(249,115,22,.65);background:linear-gradient(180deg,rgba(249,115,22,.2),rgba(249,115,22,.06));color:var(--rh)}
+.k.r b{color:var(--rh)}
+.k.r b::after,.t.h i::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--r);margin-left:8px;vertical-align:middle;box-shadow:0 0 10px var(--r);animation:p 1.3s infinite}
+.k.o{color:var(--rh)}
+.k.o b{color:var(--rh)}
+.k.m{border-color:rgba(245,158,11,.5);color:var(--as)}
+.k.m b{color:var(--as)}
+.k.mn b{font-size:20px;letter-spacing:-.01em}
+.k.o.mn{border-color:rgba(249,115,22,.45);background:linear-gradient(180deg,rgba(249,115,22,.12),rgba(0,0,0,.2))}
+.sx{display:block;margin-top:2px;text-transform:none;letter-spacing:0;font-weight:600}
+.ch.inf{color:var(--k)}
+.ch.inf:hover{text-decoration:none;border-color:var(--bh)}
+@keyframes p{50%{opacity:.25}}
+.back{display:inline-block;font-size:13px;margin:2px 0 4px}
+.c{background:linear-gradient(180deg,var(--s2),var(--s));border:1px solid var(--b);border-left:4px solid var(--ac,var(--a));border-radius:12px;padding:10px 14px;margin:8px 0;display:grid;grid-template-columns:minmax(120px,26%) 1fr;gap:4px 14px;align-items:center;transition:border-color .15s}
+.c:hover{border-top-color:var(--bh);border-right-color:var(--bh);border-bottom-color:var(--bh)}
+.l{font:700 13px/1.3 var(--mono);color:var(--ac,var(--t))}
+.sub{font-size:11.5px;color:var(--m);margin-top:2px}
+.top{display:grid;grid-template-columns:1fr minmax(240px,290px);gap:12px;margin:12px 0}
+.rcard{background:linear-gradient(180deg,var(--s2),var(--s));border:1px solid var(--b);border-radius:12px;padding:12px}
+a.rcard{display:block;color:inherit;font-weight:inherit;transition:border-color .15s}
+a.rcard:hover{text-decoration:none;border-color:var(--bh)}
+.rx{color:var(--as)}
+.rbig{max-width:520px;margin:10px auto 16px}
+.rt{width:100%;border-collapse:collapse;margin:0 0 16px;font-size:14px}
+.rt th{text-align:left;font:700 10.5px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--m);padding:8px 10px;border-bottom:1px solid var(--b)}
+.rt td{padding:9px 10px;border-bottom:1px solid var(--b)}
+.kr{color:var(--rh)}
+.km{color:var(--m)}
+.kk{color:var(--k)}
+.ok2{color:var(--t)}
+.z{color:var(--m)}
+.rhead{display:flex;justify-content:space-between;font:700 10.5px/1 var(--mono);letter-spacing:.1em;color:var(--m);margin-bottom:6px}
+.rad{width:100%;height:auto;display:block;border-radius:8px;background:var(--bg)}
+.forms{display:flex;flex-direction:column;gap:10px}
+.forms form{flex:1;background:linear-gradient(180deg,var(--s2),var(--s));border:1px solid var(--b);border-radius:12px;padding:12px;margin:0;display:flex;flex-wrap:wrap;gap:8px;align-items:center;align-content:center}
+.ft{width:100%;font:700 11px/1 var(--mono);letter-spacing:.09em;text-transform:uppercase;color:var(--m)}
+input,select,button{background:var(--bg);color:var(--t);border:1px solid var(--b);border-radius:8px;padding:8px 10px;font:inherit;font-size:14px;transition:border-color .15s}
+input{flex:1;min-width:100px}
+input:focus,select:focus{outline:none;border-color:var(--a)}
+button{background:var(--a);color:#1a1207;border:0;font-weight:700;cursor:pointer;padding:8px 14px;transition:filter .15s,transform .1s}
+button:hover{filter:brightness(1.08)}
+button:active{transform:scale(.98)}
+.fl{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px}
+.fc{font:600 13px/1 system-ui,sans-serif;color:var(--t);border:1px solid var(--b);background:var(--s);border-radius:20px;padding:7px 12px}
+.fc b{color:var(--m);margin-left:3px}
+.fc.h b{color:var(--rh)}
+.fc.s b{color:var(--k)}
+.fc.a b{color:var(--as)}
+.fc:hover{text-decoration:none;border-color:var(--bh)}
+.fc.on{background:var(--t);border-color:var(--t);color:var(--bg)}
+.fc.on b{color:var(--bg)}
+.fc.zc{opacity:.5}
+.sr{display:flex;gap:6px;margin:0 0 12px;max-width:440px}
+.g{display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:8px}
+.t{--c:var(--m);min-width:0;min-height:104px;display:flex;flex-direction:column;gap:3px;padding:10px 11px;background:linear-gradient(180deg,var(--s2),var(--s));border:1px solid var(--b);border-top:3px solid var(--c);border-radius:12px}
+.t i{font:700 10px/1.1 var(--mono);letter-spacing:.07em;text-transform:uppercase;color:var(--c);font-style:normal;margin-bottom:3px}
+.t.h i::before{margin:0 6px 0 0;width:7px;height:7px;vertical-align:0}
+.t b{font-size:15px;line-height:1.2;overflow-wrap:anywhere}
+.t p{margin:0;font-size:13px;line-height:1.3;overflow-wrap:anywhere}
+.t small{margin-top:auto;padding-top:4px;color:var(--m);font-size:11px}
+.t.h{--c:var(--r);background:linear-gradient(180deg,rgba(249,115,22,.2),rgba(249,115,22,.05));border-color:rgba(249,115,22,.5)}
+.t.s{--c:var(--k)}
+.t.a{--c:var(--a)}
+.t.q{border-style:dashed;opacity:.8}
+.pg{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px}
+.pt{min-width:0;min-height:132px;display:flex;flex-direction:column;gap:6px;padding:10px 12px;background:linear-gradient(180deg,var(--s2),var(--s));border:1px solid var(--b);border-top:3px solid var(--ac,var(--a));border-radius:12px}
+.pt .l{font-size:11.5px;letter-spacing:.04em}
+.pt .bb{margin:0;font-size:15px;line-height:1.3;overflow-wrap:anywhere}
+.pf{margin-top:auto;display:flex;justify-content:space-between;align-items:flex-end;gap:8px}
+.pf .sub{margin:0;line-height:1.35}
+.cd{display:block;color:var(--m);font-size:12px;margin-top:2px}
+.fh{float:right;font:600 12px/1 system-ui,sans-serif;text-transform:none;letter-spacing:0}
+.rs{color:var(--m);margin:0 0 10px}
+.empty{color:var(--m);border:1px dashed var(--b);border-radius:12px;padding:14px;text-align:center}
+.more{display:inline-block;margin:10px 0 4px;font-size:13px}
+.hint{color:var(--m)}
+.q{color:var(--rh);font-weight:700}
+.br{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.cf{display:none}
+a.mc{font:600 12px/1 system-ui,sans-serif;color:var(--as);border:1px solid rgba(245,158,11,.52);background:rgba(245,158,11,.10);border-radius:20px;padding:5px 10px}
+a.mc:hover{text-decoration:none;background:rgba(245,158,11,.18)}
+.cat{font:700 11px/1 var(--mono);letter-spacing:.1em;color:var(--as);margin:16px 0 4px}
+.cat span{color:var(--m);font-weight:500;letter-spacing:0}
+.pr{display:grid;grid-template-columns:1fr 30px 1fr;align-items:center}
+.pr .c{grid-template-columns:1fr}
+.ar{text-align:center;color:var(--as);font:700 18px var(--mono)}
+.pin{background:linear-gradient(180deg,rgba(245,158,11,.12),rgba(245,158,11,.03));border:1px solid rgba(245,158,11,.42);border-left:4px solid var(--a);border-radius:12px;padding:11px 14px;margin:0 0 12px}
+.ph{font:700 10.5px/1.2 var(--mono);letter-spacing:.1em;color:var(--as);display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.ph span{color:var(--m);font-weight:600;letter-spacing:0}
+.pin p{margin:6px 0 0;font-size:15px;line-height:1.4;overflow-wrap:anywhere}
+details.pin summary{cursor:pointer;list-style:none}
+details.pin summary::-webkit-details-marker{display:none}
+details.pin summary::before{content:"▸ ";color:var(--a)}
+details.pin[open] summary::before{content:"▾ "}
+.pin p.info-b{margin:10px 0 0;font-size:13.5px;line-height:1.55}
+.mt{font:700 10px/1 var(--mono);color:var(--as);border:1px solid var(--a);border-radius:6px;padding:2px 5px;margin-left:6px;vertical-align:1px}
+.cb{background:transparent;color:var(--m);border:1px solid var(--b);padding:4px 10px;font-size:11.5px;border-radius:7px}
+.cb:hover{color:var(--rh);border-color:var(--r);filter:none}
+.ch.dk{--d:var(--a);color:#1a1207;background:var(--a);border-color:var(--a)}
+.ch.dk i{background:#1a1207;box-shadow:none}
+.desk{background:linear-gradient(180deg,var(--s2),var(--s));border:1px solid var(--b);border-radius:12px;padding:14px;max-width:520px}
+.desk p{margin:0 0 10px}
+.desk form{display:flex;gap:8px;flex-wrap:wrap}
+.bad{color:var(--rh);font-weight:600}
+code{font:12.5px var(--mono);background:var(--bg);border:1px solid var(--b);border-radius:5px;padding:1px 5px}
+footer{padding-bottom:28px;font-size:12.5px}
+footer a{color:var(--m)}
+@media(max-width:680px){.top,.pr{grid-template-columns:1fr}.c{grid-template-columns:1fr}.ar{transform:rotate(90deg)}.kp{gap:6px}.k{flex-direction:column;align-items:flex-start;gap:3px;padding:6px 8px;font-size:9px;letter-spacing:.03em;border-radius:10px}.k b{font-size:19px}.k.mn b{font-size:15px}.sx{display:none}.k.r b::after{width:6px;height:6px;margin-left:5px}.sb{padding:6px 0}.st{margin-left:0;width:100%}.brand{font-size:20px}.lg{width:30px;height:30px}.rcard{max-width:340px;width:100%;justify-self:center}.rt{font-size:13px}.rt th,.rt td{padding:7px 4px}.pg{grid-template-columns:1fr 1fr}.fl.sc{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding-bottom:2px;margin-right:-16px;padding-right:16px}.fl.sc::-webkit-scrollbar{display:none}.fl.sc .fc{flex:none}.pt{padding:9px 10px;min-height:120px}.pt .bb{font-size:14px}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+html.light{--bg:#f6f2ec;--s:#fff;--s2:#efe9e0;--b:rgba(28,22,17,.14);--bh:rgba(28,22,17,.3);--t:#1c1611;--m:#665b4f;--a:#9f5f0a;--as:#9f5f0a;--r:#c85a17;--rh:#c43026;--mt:#e6ddd1;--k:#236198;--ks:#d8e9f8}
+html.light .hb,html.light .sb{background:#fff;box-shadow:0 2px 10px rgba(28,22,17,.08)}
+html.light .ch,html.light .k{background:var(--s2)}
+.mpt{cursor:pointer;font:600 11px/1 var(--mono);color:var(--k);border:1px solid var(--b);border-radius:6px;padding:3px 8px}
+.tctrl{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:8px 0}
+.tmap{position:relative;width:100%;aspect-ratio:4/3;overflow:hidden;border:1px solid var(--b);border-radius:12px;background:var(--s);margin:8px 0 14px}
+.tgrid{display:grid;grid-template-columns:repeat(4,1fr);width:100%;height:100%}
+.tgrid img{display:block;width:100%;height:100%;object-fit:cover;filter:invert(1) hue-rotate(180deg) brightness(.86) contrast(.92) sepia(.16)}
+html.light .tgrid img{filter:none}
+.tovr{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.emg,.urg,.asg{font:700 10px/1 var(--mono);border-radius:5px;padding:2px 5px;margin-left:5px;vertical-align:1px}
+.emg{background:#e05246;color:#fff}
+.urg{border:1px solid var(--r);color:var(--rh)}
+.asg{border:1px solid var(--k);color:var(--k)}
+.hs{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 10px}
+.hsl{font:700 10px/1 var(--mono);letter-spacing:.08em;color:var(--m)}
+.ch.rd{--d:#e05246;color:#ff8e85}
+.asgd{margin-top:6px;font-size:11.5px}
+.asgd summary{cursor:pointer;color:var(--k);font:600 11px/1 var(--mono)}
+.asgd form{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px}
+.asgd select,.asgd input{padding:4px 6px;font-size:11.5px;min-width:0}
+.asgd button{padding:4px 8px;font-size:11px}
+.sum h2{margin-top:16px}
+.sum table{width:100%;border-collapse:collapse;font-size:13px;margin:6px 0 14px}
+.sum th,.sum td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--b)}
+.qs{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 12px;margin:0 0 10px;border:1px solid var(--b);border-radius:10px;background:var(--s);font-size:12.5px;color:var(--m)}
+.qs b{color:var(--t)}
+.gcard{background:var(--s);border:1px solid var(--b);border-radius:12px;padding:12px 14px;margin:10px 0}
+.gcard p,.gcard li{margin:5px 0;line-height:1.5}
+.gcard ol,.gcard ul{margin:6px 0 0;padding-left:20px}
+@media print{body{background:#fff!important;color:#000!important}.hb,.sb,footer,.back{display:none!important}a{color:#000!important}}
+"#;
+
+/// The eight canonical disaster categories, in Triage Rose order (clockwise from the top).
+pub const CATEGORIES: [QCode; 8] = [
+    QCode::Med,
+    QCode::H2o,
+    QCode::Pwr,
+    QCode::Shl,
+    QCode::Sar,
+    QCode::Tool,
+    QCode::Haz,
+    QCode::Com,
+];
+
+/// Live (not closed, not quarantined) Needs and Offers in one category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CategoryTally {
+    pub q_code: QCode,
+    pub needs: u32,
+    pub offers: u32,
+}
+
+impl CategoryTally {
+    /// Needs with no offer to cover them.
+    pub fn short(&self) -> u32 {
+        self.needs.saturating_sub(self.offers)
+    }
+    /// Offers beyond the needs in this category.
+    pub fn spare(&self) -> u32 {
+        self.offers.saturating_sub(self.needs)
+    }
+}
+
+/// Per-category counts shared by the Triage Rose and `GET /rose`, so the chart and the table
+/// can never disagree.
+pub fn category_tallies(view: &ProjectedView) -> [CategoryTally; 8] {
+    let mut tallies = CATEGORIES.map(|q_code| CategoryTally {
+        q_code,
+        needs: 0,
+        offers: 0,
+    });
+    for post in view.board_sorted.iter().filter(|p| is_live_post(p)) {
+        if let Some(t) = tallies.iter_mut().find(|t| t.q_code == post.q_code) {
+            match post.post_kind {
+                PostKind::Need => t.needs += 1,
+                PostKind::Offer => t.offers += 1,
+            }
+        }
+    }
+    tallies
+}
+
+/// What a category covers, in plain words (shown on `/rose` and the filtered Board).
+pub fn qcode_description(q: QCode) -> &'static str {
+    match q {
+        QCode::Med => "Medicine, first aid, a nurse or doctor, prescriptions",
+        QCode::H2o => "Drinking water, filters, containers",
+        QCode::Pwr => "Charging, batteries, generators, fuel",
+        QCode::Shl => "A place to sleep, blankets, tents, warmth",
+        QCode::Sar => "Someone missing or trapped",
+        QCode::Tool => "Tools, equipment or hands to help: saws, ladders, a vehicle",
+        QCode::Haz => "Danger to report or fix: gas leak, downed power line, fire, flooding",
+        QCode::Com => "Reaching people: phones, radios, messages",
+        QCode::Custom(_) => "Anything else",
+    }
+}
+
+/// One-word category label that fits around the Triage Rose.
+pub fn qcode_short_name(q: QCode) -> &'static str {
+    match q {
+        QCode::Sar => "Rescue",
+        other => qcode_plain_name(other),
+    }
+}
+
+/// Render `GET /rose`: the Triage Rose at full size, what its colours mean, a per-category
+/// table, and how to tag a post from a stock radio.
+pub fn render_rose_page_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String {
+    let tallies = category_tallies(view);
+    let mut out = String::with_capacity(4096);
+    out.push_str(&page_head("Lantern · Triage Rose"));
+    out.push_str(&render_header(ctx, &HubCounts::of(view)));
+    out.push_str("<main class=w><a class=back href=/>← Overview</a><h2>Triage Rose</h2>");
+    out.push_str("<p class=hint>Each slice is one kind of need. The longer the slice, the more open posts. <b class=kr>Orange</b> is needs nobody has offered yet. <b class=km>Dark</b> is needs that have an offer to match. <b class=kk>Blue</b> is spare offers with no need yet. The number in the middle counts every need still short.</p>");
+    out.push_str("<div class=rbig><img class=rad src=/radar.svg width=340 height=314 alt=\"Triage Rose chart. The table below has the same numbers.\"></div>");
+    out.push_str("<table class=rt id=cats><thead><tr><th>Category</th><th>Needs</th><th>Offers</th><th>Status</th><th>Radio code</th></tr></thead><tbody>");
+    for t in &tallies {
+        let status = match (t.short(), t.spare()) {
+            (0, 0) if t.needs == 0 => "<span class=z>None posted</span>".to_string(),
+            (0, 0) => "<span class=ok2>Covered</span>".to_string(),
+            (short, _) if short > 0 => format!("<span class=kr>{short} short</span>"),
+            (_, spare) => format!("<span class=kk>{spare} spare</span>"),
+        };
+        out.push_str(&format!(
+            "<tr><td>{}<small class=cd>{}</small></td><td>{}</td><td>{}</td><td>{status}</td><td><code>{}</code></td></tr>",
+            html_escape(qcode_plain_name(t.q_code)),
+            html_escape(qcode_description(t.q_code)),
+            t.needs,
+            t.offers,
+            t.q_code.mnemonic(),
+        ));
+    }
+    out.push_str("</tbody></table>");
+    out.push_str("<div class=desk><p><b>Texting from a radio?</b> Start your message with <code>NEED</code> or <code>OFFER</code>, then the radio code, then the details. For example <code>NEED H2O 20L for a family of 5</code> or <code>OFFER PWR phone charging at the gym</code>. To check in, send <code>SAFE</code>, <code>HELP</code> or <code>AWAY</code> with a short note.</p></div>");
+    out.push_str("<p class=more><a href=/matches>See possible matches →</a></p></main>");
+    out
+}
+
+/// Outer radius of the Triage Rose status rim (SVG units); its highlight reaches `+ 2`.
+pub const ROSE_RIM_OUT: f64 = 111.0;
+/// Minimum clear space between the rim highlight and the nearest corner of any label.
+pub const ROSE_LABEL_GAP: f64 = 6.0;
+/// Triage Rose `viewBox` as `(x, y, width, height)`.
+pub const ROSE_VIEWBOX: (f64, f64, f64, f64) = (-170.0, -148.0, 340.0, 314.0);
+/// Vertical extent of a two-line axis label relative to its anchor `y`: the name is centred
+/// at `y - 3` (10.5 px) and the delta at `y + 9` (9 px).
+pub const ROSE_LABEL_Y_SPAN: (f64, f64) = (-9.0, 14.0);
+
+/// Anchor `(x, y, text-anchor)` for axis `i`'s label.
+///
+/// Top and bottom labels are centred on their axis; every other label is anchored on its inner
+/// edge and grows outward. Each is pushed out along its axis just far enough that the label's
+/// point nearest the centre clears the rim by [`ROSE_LABEL_GAP`], whatever the word's length.
+pub fn rose_label_position(i: usize) -> (f64, f64, &'static str) {
+    let rad = (i as f64 * 45.0 - 90.0).to_radians();
+    let (dx, dy) = (rad.cos(), rad.sin());
+    // Top and bottom labels are centred on their axis (their box spans x = 0); the rest are
+    // anchored on their inner edge.
+    let (dx, anchor) = if dx.abs() < 1e-6 {
+        (0.0, "middle")
+    } else if dx > 0.0 {
+        (dx, "start")
+    } else {
+        (dx, "end")
+    };
+    let clear = ROSE_RIM_OUT + 2.0 + ROSE_LABEL_GAP;
+    let (top, bottom) = ROSE_LABEL_Y_SPAN;
+    let mut r = ROSE_RIM_OUT;
+    loop {
+        let (x, y) = (r * dx, r * dy);
+        // Nearest point of the label box to the centre: the anchor edge, and the label's
+        // vertical span clamped towards y = 0.
+        let near_y = 0.0f64.clamp(y + top, y + bottom);
+        if x.hypot(near_y) >= clear {
+            return (x, y, anchor);
+        }
+        r += 0.5;
+    }
+}
+
+/// Render a zero-JS 8-sector 45° Nightingale Rose (Coxcomb) SVG using the colorblind-safe
+/// Lantern & Glacier palette (`#f97316` unmet needs, `#38322c` matched pairs, `#1a4f66`/`#38bdf8`
+/// surplus offers) across the 8 canonical disaster Q-Codes (`MED`, `H2O`, `PWR`, `SHL`, `SAR`,
+/// `TOOL`, `HAZ`, `COM`), scaled linearly 1:1 from `r_core = 18` to `r_max = 96`.
+pub fn render_needs_offers_radar_svg(view: &ProjectedView) -> String {
+    let tallies = category_tallies(view);
+    let needs: [u32; 8] = std::array::from_fn(|i| tallies[i].needs);
+    let offers: [u32; 8] = std::array::from_fn(|i| tallies[i].offers);
+
+    let step = 45.0f64;
+    let gap = 2.6f64;
+    let r_core = 18.0f64;
+    let r_max = 96.0f64;
+    let r_rim_in = 104.0f64;
+    let r_rim_out = ROSE_RIM_OUT;
+
+    let max_val = needs
+        .iter()
+        .chain(offers.iter())
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .max(3) as f64;
+    let scale = |v: u32| -> f64 { r_core + (v as f64 / max_val) * (r_max - r_core) };
+
+    let polar = |r: f64, deg: f64| -> (f64, f64) {
+        let rad = (deg - 90.0).to_radians();
+        (r * rad.cos(), r * rad.sin())
+    };
+    let annular_wedge = |r_in: f64, r_out: f64, a0: f64, a1: f64| -> String {
+        let (x0, y0) = polar(r_in, a0);
+        let (x1, y1) = polar(r_out, a0);
+        let (x2, y2) = polar(r_out, a1);
+        let (x3, y3) = polar(r_in, a1);
+        let large = if (a1 - a0) > 180.0 { 1 } else { 0 };
+        format!(
+            "M {x0:.2} {y0:.2} L {x1:.2} {y1:.2} A {r_out:.2} {r_out:.2} 0 {large} 1 {x2:.2} {y2:.2} L {x3:.2} {y3:.2} A {r_in:.2} {r_in:.2} 0 {large} 0 {x0:.2} {y0:.2} Z"
+        )
+    };
+
+    let mut svg = String::with_capacity(4096);
+    svg.push_str(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"-170 -148 340 314\" role=\"img\" aria-label=\"Nightingale Rose chart showing matched pairs, unmet needs in lantern orange, and surplus offers in glacier blue across 8 community domains\">",
+    );
+    svg.push_str("<style>text{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}</style>");
+    svg.push_str("<rect x=\"-170\" y=\"-148\" width=\"340\" height=\"314\" fill=\"#14110f\"/>");
+
+    // Concentric subtle guide rings
+    for (idx, f) in [0.33f64, 0.66, 1.0].iter().enumerate() {
+        let r = r_core + f * (r_max - r_core);
+        let dash = match idx {
+            1 => "3 3",
+            2 => "1.5 3",
+            _ => "none",
+        };
+        svg.push_str(&format!(
+            "<circle cx=\"0\" cy=\"0\" r=\"{r:.1}\" fill=\"none\" stroke=\"rgba(255,235,210,0.09)\" stroke-width=\"1\" stroke-dasharray=\"{dash}\"/>"
+        ));
+    }
+
+    // Outer status track ring
+    svg.push_str(&format!(
+        "<circle cx=\"0\" cy=\"0\" r=\"{:.1}\" fill=\"none\" stroke=\"rgba(255,235,210,0.06)\" stroke-width=\"{:.1}\"/>",
+        (r_rim_in + r_rim_out) / 2.0,
+        r_rim_out - r_rim_in
+    ));
+
+    let mut total_unmet: u32 = 0;
+    for (i, tally) in tallies.iter().enumerate() {
+        let name = tally.q_code.mnemonic();
+        // SVG is XML: "Search & rescue" must be escaped or the whole chart fails to render.
+        let plain = html_escape(qcode_plain_name(tally.q_code));
+        let label = html_escape(qcode_short_name(tally.q_code));
+        let a_start = (i as f64) * step - step / 2.0 + gap / 2.0;
+        let a_end = ((i + 1) as f64) * step - step / 2.0 - gap / 2.0;
+
+        let n = needs[i];
+        let o = offers[i];
+        let matched = n.min(o);
+        let deficit = n.saturating_sub(o);
+        let surplus = o.saturating_sub(n);
+        total_unmet += deficit;
+
+        let summary = if deficit > 0 {
+            format!("-{deficit} unmet")
+        } else if surplus > 0 {
+            format!("+{surplus} surplus")
+        } else {
+            "balanced".to_string()
+        };
+        svg.push_str(&format!(
+            "<g><title>{plain} · {name}: {n} needs, {o} offers ({summary})</title>"
+        ));
+
+        let r_matched = scale(matched);
+        if matched > 0 {
+            svg.push_str(&format!(
+                "<path d=\"{}\" fill=\"#38322c\"/>",
+                annular_wedge(r_core, r_matched, a_start, a_end)
+            ));
+        }
+        if deficit > 0 {
+            let r_need = scale(n);
+            svg.push_str(&format!(
+                "<path d=\"{}\" fill=\"#f97316\"/>",
+                annular_wedge(r_matched, r_need, a_start, a_end)
+            ));
+            svg.push_str(&format!(
+                "<path d=\"{}\" fill=\"#fb923c\"/>",
+                annular_wedge(r_rim_in, r_rim_out + 2.0, a_start, a_end)
+            ));
+        } else if surplus > 0 {
+            let r_offer = scale(o);
+            svg.push_str(&format!(
+                "<path d=\"{}\" fill=\"#1a4f66\" stroke=\"rgba(56,189,248,0.45)\" stroke-width=\"0.8\"/>",
+                annular_wedge(r_matched, r_offer, a_start, a_end)
+            ));
+            svg.push_str(&format!(
+                "<path d=\"{}\" fill=\"#38bdf8\" opacity=\"0.82\"/>",
+                annular_wedge(r_rim_in + 1.5, r_rim_out - 0.5, a_start, a_end)
+            ));
+        }
+
+        let (lx, ly, anchor) = rose_label_position(i);
+        let label_color = if deficit > 0 {
+            "#fdba74"
+        } else if surplus > 0 {
+            "#7dd3fc"
+        } else {
+            "#9c8f81"
+        };
+        let delta_color = if deficit > 0 { "#ffedd5" } else { "#85796c" };
+        let delta_text = if deficit > 0 {
+            format!("-{deficit}")
+        } else if surplus > 0 {
+            format!("+{surplus}")
+        } else {
+            "OK".to_string()
+        };
+        svg.push_str(&format!(
+            "<text x=\"{lx:.1}\" y=\"{:.1}\" text-anchor=\"{anchor}\" dominant-baseline=\"middle\" fill=\"{label_color}\" font-size=\"10.5\" font-weight=\"800\">{label}</text><text x=\"{lx:.1}\" y=\"{:.1}\" text-anchor=\"{anchor}\" dominant-baseline=\"middle\" fill=\"{delta_color}\" font-size=\"9\" font-weight=\"700\">{delta_text}</text></g>",
+            ly - 3.0,
+            ly + 9.0
+        ));
+    }
+
+    // Center dark hub showing total unmet GAPS count
+    let hub_fill = if total_unmet > 0 {
+        "#fb923c"
+    } else {
+        "#38bdf8"
+    };
+    svg.push_str(&format!(
+        "<circle cx=\"0\" cy=\"0\" r=\"{r_core:.0}\" fill=\"#14110f\" stroke=\"rgba(255,235,210,0.16)\" stroke-width=\"1.2\"/><text x=\"0\" y=\"-2.5\" text-anchor=\"middle\" dominant-baseline=\"middle\" fill=\"{hub_fill}\" font-size=\"11.5\" font-weight=\"800\">{total_unmet}</text><text x=\"0\" y=\"8\" text-anchor=\"middle\" dominant-baseline=\"middle\" fill=\"#9c8f81\" font-size=\"6.8\" font-weight=\"700\">GAPS</text>"
+    ));
+
+    // Compact bottom legend
+    svg.push_str("<rect x=\"-102\" y=\"149\" width=\"8\" height=\"8\" rx=\"2\" fill=\"#f97316\"/><text x=\"-90\" y=\"156\" fill=\"#b0a394\" font-size=\"9\">Unmet</text>");
+    svg.push_str("<rect x=\"-38\" y=\"149\" width=\"8\" height=\"8\" rx=\"2\" fill=\"#38322c\"/><text x=\"-26\" y=\"156\" fill=\"#b0a394\" font-size=\"9\">Matched</text>");
+    svg.push_str("<rect x=\"34\" y=\"149\" width=\"8\" height=\"8\" rx=\"2\" fill=\"#1a4f66\" stroke=\"#38bdf8\" stroke-width=\"0.8\"/><text x=\"46\" y=\"156\" fill=\"#b0a394\" font-size=\"9\">Surplus</text>");
+    svg.push_str("</svg>");
+    svg
+}
+
+/// Whether a post is still on the board for the radar and Close button (not Closed, not Quarantined).
+fn is_live_post(post: &PostView) -> bool {
+    post.trust != TrustBadge::Quarantined && !matches!(post.lifecycle, PostLifecycleView::Closed)
+}
+
+/// Whether a post can take part in a possible match: still `Open` (no responder yet), verified,
+/// and tagged with a real Q-Code (`NONE` never matches).
+fn is_matchable_post(post: &PostView) -> bool {
+    post.trust == TrustBadge::Verified
+        && post.lifecycle == PostLifecycleView::Open
+        && post.q_code != QCode::NONE
+}
+
+/// One Q-Code category holding at least one matchable `Need` **and** one matchable `Offer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchGroup<'a> {
+    pub q_code: QCode,
+    pub needs: Vec<&'a PostView>,
+    pub offers: Vec<&'a PostView>,
+}
+
+/// Group open Needs and Offers that share a Q-Code into possible matches.
+///
+/// Pure projection over the committed view. Groups are ordered by Q-Code byte; posts keep the
+/// view's board order (unanswered NEED first). Drives the header chip, `GET /matches`, the
+/// `⇄ MATCH` card badge, and the radar axis highlight.
+pub fn match_groups(view: &ProjectedView) -> Vec<MatchGroup<'_>> {
+    let mut by_code: BTreeMap<u8, MatchGroup<'_>> = BTreeMap::new();
+    for post in view.board_sorted.iter().filter(|p| is_matchable_post(p)) {
+        let group = by_code
+            .entry(post.q_code.to_byte())
+            .or_insert_with(|| MatchGroup {
+                q_code: post.q_code,
+                needs: Vec::new(),
+                offers: Vec::new(),
+            });
+        match post.post_kind {
+            PostKind::Need => group.needs.push(post),
+            PostKind::Offer => group.offers.push(post),
+        }
+    }
+    by_code
+        .into_values()
+        .filter(|g| !g.needs.is_empty() && !g.offers.is_empty())
+        .collect()
+}
+
+/// Q-Code bytes that currently have a possible match.
+pub fn matched_need_offer_codes(view: &ProjectedView) -> BTreeSet<u8> {
+    match_groups(view)
+        .iter()
+        .map(|g| g.q_code.to_byte())
+        .collect()
+}
+
+/// Plain-language category name for non-technical guests (`H2O` -> `Water`).
+pub fn qcode_plain_name(q: QCode) -> &'static str {
+    match q {
+        QCode::Med => "Medical",
+        QCode::H2o => "Water",
+        QCode::Pwr => "Power",
+        QCode::Shl => "Shelter",
+        QCode::Sar => "Search & rescue",
+        QCode::Tool => "Tools",
+        QCode::Haz => "Hazard",
+        QCode::Com => "Comms",
+        QCode::Custom(_) => "Other",
+    }
+}
+
+/// Render `GET /matches`: possible Need/Offer pairs grouped by category (zero JS).
+pub fn render_matches_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String {
+    let petnames = ctx.petnames;
+    let groups = match_groups(view);
+    let mut out = String::with_capacity(2048);
+    out.push_str(&page_head("Lantern · Matches"));
+    out.push_str(&render_header(ctx, &HubCounts::of(view)));
+    let needs: usize = groups.iter().map(|g| g.needs.len()).sum();
+    out.push_str(&format!(
+        "<main class=w><a class=back href=/>← Overview</a><h2>Possible matches <span>{needs}</span></h2><p class=hint>Someone nearby may already have what's needed. Talk to the hub desk or a coordinator to connect them.</p>"
+    ));
+    if groups.is_empty() {
+        out.push_str("<div class=c style=\"--ac:var(--m)\"><div class=l>none yet</div><div class=sub>Matches appear when an open Need and an open Offer share a category.</div></div>");
+    }
+    let side = |posts: &[&PostView], kind: &str, ac: &str| -> String {
+        posts
+            .iter()
+            .map(|p| {
+                format!(
+                    "<div class=c style=\"--ac:{ac}\"><div class=l>{kind}</div><div>{}<div class=sub>{} · {}</div></div></div>",
+                    html_escape(&p.body),
+                    html_escape(&short_peer(&p.key.author, petnames)),
+                    format_clock(p.clock),
+                )
+            })
+            .collect()
+    };
+    for g in &groups {
+        out.push_str(&format!(
+            "<div class=cat>{} · {} <span>{} · {}</span></div><div class=pr><div>{}</div><div class=ar>⇄</div><div>{}</div></div>",
+            html_escape(&qcode_plain_name(g.q_code).to_uppercase()),
+            g.q_code.mnemonic(),
+            plural(g.needs.len(), "need", "needs"),
+            plural(g.offers.len(), "offer", "offers"),
+            side(&g.needs, "NEED", "var(--r)"),
+            side(&g.offers, "OFFER", "var(--k)"),
+        ));
+    }
+    out.push_str("</main>");
+    out
+}
+
+/// Render one Mutual-Aid Board tile (shared by `GET /` and `GET /board`, inside a `.pg` grid).
+fn render_board_card(
+    post: &PostView,
+    petnames: &BTreeMap<PeerId, String>,
+    matched: &BTreeSet<u8>,
+    rights: &CloseRights<'_>,
+    csrf_nonce: &str,
+) -> String {
+    let kind = match post.post_kind {
+        PostKind::Need => "NEED",
+        PostKind::Offer => "OFFER",
+    };
+    let q = if post.q_code == QCode::NONE {
+        String::new()
+    } else {
+        format!(" · {}", html_escape(qcode_plain_name(post.q_code)))
+    };
+    let badge = if is_matchable_post(post) && matched.contains(&post.q_code.to_byte()) {
+        "<span class=mt>⇄ MATCH</span>"
+    } else {
+        ""
+    };
+    let urg_badge = match post.urgency {
+        Urgency::Emergency => "<span class=emg>EMERGENCY</span>",
+        Urgency::Urgent => "<span class=urg>URGENT</span>",
+        Urgency::Standard => "",
+    };
+    let assign_badge = match post.task_state {
+        TaskState::Assigned if !post.assigned_unit.is_empty() => {
+            format!("<span class=asg>{}</span>", html_escape(&post.assigned_unit))
+        }
+        TaskState::Matched => "<span class=asg>MATCHED</span>".to_string(),
+        TaskState::Hold => "<span class=urg>HOLD</span>".to_string(),
+        TaskState::Done => "<span class=asg>DONE</span>".to_string(),
+        _ => String::new(),
+    };
+    let place_line = if post.place.is_empty() {
+        String::new()
+    } else {
+        format!("<div class=sub>{}</div>", html_escape(&post.place))
+    };
+    let (life, ac) = match &post.lifecycle {
+        PostLifecycleView::Open => (
+            if post.confirmed {
+                "Open · Confirmed".to_string()
+            } else {
+                "Open".to_string()
+            },
+            if post.urgency == Urgency::Emergency {
+                "#e05246"
+            } else if post.post_kind == PostKind::Need {
+                "var(--r)"
+            } else {
+                "var(--k)"
+            },
+        ),
+        PostLifecycleView::Answered(resps) => {
+            let names: Vec<String> = resps
+                .iter()
+                .map(|p| html_escape(&short_peer(p, petnames)))
+                .collect();
+            (format!("Answered by {}", names.join(", ")), "var(--a)")
+        }
+        PostLifecycleView::Closed => ("Closed".to_string(), "var(--m)"),
+    };
+    let body = html_escape(&post.body);
+    let target_k = format!(
+        "{}:{}:{}:{}",
+        hex::encode(&post.key.author.0[..8]),
+        post.key.slot,
+        post.slot_inc,
+        post.slot_seq,
+    );
+    let close_btn = if rights.may_close(post) {
+        format!("<button class=cb form=cl name=k value=\"{target_k}\">Close</button>")
+    } else {
+        String::new()
+    };
+    let assign_drawer = if rights.viewer == Viewer::Desk
+        && !matches!(post.lifecycle, PostLifecycleView::Closed)
+        && post.trust != TrustBadge::Quarantined
+    {
+        let csrf_esc = html_escape(csrf_nonce);
+        let unit_val = html_escape(&post.assigned_unit);
+        format!(
+            "<details class=asgd><summary>Assign / Confirm</summary><form method=post action=/assign><input type=hidden name=csrf value=\"{csrf_esc}\"><input type=hidden name=k value=\"{target_k}\"><input type=hidden name=confirmed value=1><select name=state aria-label=Status><option value=assigned>Assigned</option><option value=matched>Matched</option><option value=hold>Hold</option><option value=done>Done</option><option value=unassigned>Unassigned</option></select><input name=unit placeholder=Unit maxlength=16 value=\"{unit_val}\"><button>Save</button></form></details>"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "<div class=pt style=\"--ac:{ac}\"><div class=l>{kind}{q}{badge}{urg_badge}{assign_badge}</div><p class=bb>{body}</p>{place_line}<div class=pf><div class=sub>{life}<br>{} · {}</div>{close_btn}</div>{assign_drawer}</div>",
+        // Every web and stock-radio post is signed by this Hub on someone's behalf, so the
+        // signature only vouches for the Hub, not the person (`#13`).
+        if post.key.author == rights.hub_id && post.trust == TrustBadge::Verified {
+            "Posted at this Hub"
+        } else {
+            format_trust(post.trust)
+        },
+        age_word(post.clock),
+    )
+}
+
+/// Parsed zero-JS tile-map viewport (`4 × 3` grid of `256×256` tiles = `1024×768`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TileViewport {
+    pub z: u8,
+    pub min_z: u8,
+    pub max_z: u8,
+    /// Top-left tile X index of the 4×3 grid.
+    pub x0: u32,
+    /// Top-left tile Y index of the 4×3 grid.
+    pub y0: u32,
+    /// Optional Hub center `(lat_deg, lon_deg)` from `center.txt`.
+    pub hub_center: Option<(f64, f64)>,
+}
+
+/// Strictly parse `/tile/<z>/<x>/<y>.png` (integer-only, zero path traversal).
+pub fn parse_tile_path(path: &str) -> Option<(u8, u32, u32)> {
+    let rest = path.strip_prefix("/tile/")?.strip_suffix(".png")?;
+    let mut parts = rest.split('/');
+    let z: u8 = parts.next()?.parse().ok()?;
+    let x: u32 = parts.next()?.parse().ok()?;
+    let y: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || z > 18 {
+        return None;
+    }
+    let max_coord = 1u32.checked_shl(u32::from(z))?;
+    if x >= max_coord || y >= max_coord {
+        return None;
+    }
+    Some((z, x, y))
+}
+
+/// Standard Slippy-Map Web Mercator projection (`lat/lon` degrees -> fractional tile `(x, y)`).
+pub fn lat_lon_to_tile_xy(lat_deg: f64, lon_deg: f64, z: u8) -> (f64, f64) {
+    let n = (1u64 << u32::from(z.min(18))) as f64;
+    let lat_rad = lat_deg.clamp(-85.0511, 85.0511).to_radians();
+    let x = (lon_deg + 180.0) / 360.0 * n;
+    let y = (1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI) / 2.0 * n;
+    (x, y)
+}
+
+fn read_tile_center(dir: &Path) -> Option<(f64, f64, u8)> {
+    let raw = fs::read_to_string(dir.join("center.txt")).ok()?;
+    let mut it = raw.split_whitespace();
+    let lat: f64 = it.next()?.parse().ok()?;
+    let lon: f64 = it.next()?.parse().ok()?;
+    let z: u8 = it.next().and_then(|s| s.parse().ok()).unwrap_or(13).min(18);
+    if (-85.0511..=85.0511).contains(&lat) && (-180.0..=180.0).contains(&lon) {
+        Some((lat, lon, z))
+    } else {
+        None
+    }
+}
+
+/// Resolve the `4×3` tile viewport from optional `?z=&x=&y=` query params and `<dir>/center.txt`,
+/// clamping zoom strictly to the numeric zoom directories actually present on disk.
+pub fn resolve_tile_viewport(dir: &Path, query: &str) -> Option<TileViewport> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut min_z = u8::MAX;
+    let mut max_z = 0u8;
+    let mut first_tile: Option<(u8, u32, u32)> = None;
+    if let Ok(z_entries) = fs::read_dir(dir) {
+        for ze in z_entries.flatten() {
+            if ze.path().is_dir()
+                && let Ok(z) = ze.file_name().to_string_lossy().parse::<u8>()
+                && (1..=18).contains(&z)
+            {
+                min_z = min_z.min(z);
+                max_z = max_z.max(z);
+                if first_tile.is_none()
+                    && let Ok(x_entries) = fs::read_dir(ze.path())
+                {
+                    for xe in x_entries.flatten() {
+                        if let Ok(x) = xe.file_name().to_string_lossy().parse::<u32>()
+                            && let Ok(y_entries) = fs::read_dir(xe.path())
+                        {
+                            for ye in y_entries.flatten() {
+                                let name = ye.file_name();
+                                let ns = name.to_string_lossy();
+                                if let Some(ys) = ns.strip_suffix(".png")
+                                    && let Ok(y) = ys.parse::<u32>()
+                                {
+                                    first_tile = Some((z, x.saturating_sub(1), y.saturating_sub(1)));
+                                    break;
+                                }
+                            }
+                        }
+                        if first_tile.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if min_z > max_z {
+        return None;
+    }
+
+    let center = read_tile_center(dir);
+    let (def_z, def_x0, def_y0, hub_center) = if let Some((lat, lon, z)) = center {
+        let cz = z.clamp(min_z, max_z);
+        let (fx, fy) = lat_lon_to_tile_xy(lat, lon, cz);
+        let x0 = (fx.floor() as u32).saturating_sub(2);
+        let y0 = (fy.floor() as u32).saturating_sub(1);
+        (cz, x0, y0, Some((lat, lon)))
+    } else {
+        let (z, x0, y0) = first_tile?;
+        (z, x0, y0, None)
+    };
+
+    let mut z = def_z;
+    let mut x0 = def_x0;
+    let mut y0 = def_y0;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "z" => {
+                    if let Ok(pz) = v.parse::<u8>() {
+                        z = pz.clamp(min_z, max_z);
+                    }
+                }
+                "x" => {
+                    if let Ok(px) = v.parse::<u32>() {
+                        x0 = px;
+                    }
+                }
+                "y" => {
+                    if let Ok(py) = v.parse::<u32>() {
+                        y0 = py;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let max_coord = (1u32 << u32::from(z)).saturating_sub(1);
+    x0 = x0.min(max_coord.saturating_sub(3));
+    y0 = y0.min(max_coord.saturating_sub(2));
+    Some(TileViewport {
+        z,
+        min_z,
+        max_z,
+        x0,
+        y0,
+        hub_center,
+    })
+}
+
+/// Parse `"lat, lon"` or `"lat lon"` into a validated [`GeoPoint`].
+pub fn parse_geo_coords(raw: &str) -> Option<GeoPoint> {
+    let cleaned = raw.replace(',', " ");
+    let mut parts = cleaned.split_whitespace();
+    let lat: f64 = parts.next()?.parse().ok()?;
+    let lon: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !lat.is_finite() || !lon.is_finite() {
+        return None;
+    }
+    GeoPoint::new((lat * 1e5).round() as i32, (lon * 1e5).round() as i32)
+}
+
+/// Render `GET /map`: optional read-only zero-JS offline `4×3` pan/zoom reference map
+/// (when `--map-tiles` is configured) with any GPS-tagged items overlaid cleanly.
+pub fn render_map_page_html(
+    ctx: &PageCtx<'_>,
+    view: &ProjectedView,
+    tile_vp: Option<TileViewport>,
+) -> String {
+    let counts = HubCounts::of(view);
+    let mut out = String::with_capacity(6144);
+    out.push_str(&page_head_themed("Local Area Map · Lantern", ctx.theme));
+    out.push_str(&render_header(ctx, &counts));
+    out.push_str("<main class=\"w sum\"><a class=back href=/>← Overview</a>");
+    if let Some(vp) = tile_vp {
+        let z_in = vp.z.saturating_add(1).min(vp.max_z);
+        let x_in = (vp.x0 + 2).saturating_mul(2).saturating_sub(2);
+        let y_in = (vp.y0 + 1).saturating_mul(2).saturating_sub(1);
+        let z_out = vp.z.saturating_sub(1).max(vp.min_z);
+        let x_out = ((vp.x0 + 2) / 2).saturating_sub(2);
+        let y_out = vp.y0.div_ceil(2).saturating_sub(1);
+        let x_w = vp.x0.saturating_sub(1);
+        let x_e = vp.x0.saturating_add(1);
+        let y_n = vp.y0.saturating_sub(1);
+        let y_s = vp.y0.saturating_add(1);
+
+        let zoom_in_btn = if vp.z < vp.max_z {
+            format!("<a class=mpt href=\"/map?z={z_in}&amp;x={x_in}&amp;y={y_in}\">+ Zoom in</a>")
+        } else {
+            "<span class=mpt style=\"opacity:.45;cursor:default\">+ Zoom in</span>".to_string()
+        };
+        let zoom_out_btn = if vp.z > vp.min_z {
+            format!("<a class=mpt href=\"/map?z={z_out}&amp;x={x_out}&amp;y={y_out}\">− Zoom out</a>")
+        } else {
+            "<span class=mpt style=\"opacity:.45;cursor:default\">− Zoom out</span>".to_string()
+        };
+
+        out.push_str(&format!(
+            "<h2>Local Area Map · {} <span>Offline Tiles · Z{} (Z{}–Z{})</span></h2>\
+<nav class=tctrl aria-label=\"Map controls\">\
+{zoom_in_btn}{zoom_out_btn}\
+<a class=mpt href=\"/map?z={}&amp;x={x_w}&amp;y={}\">← W</a>\
+<a class=mpt href=\"/map?z={}&amp;x={}&amp;y={y_n}\">↑ N</a>\
+<a class=mpt href=\"/map?z={}&amp;x={}&amp;y={y_s}\">↓ S</a>\
+<a class=mpt href=\"/map?z={}&amp;x={x_e}&amp;y={}\">→ E</a>\
+<a class=mpt href=/map>⌖ Center</a>\
+</nav><div class=tmap><div class=tgrid>",
+            html_escape(ctx.channel_name),
+            vp.z,
+            vp.min_z,
+            vp.max_z,
+            vp.z,
+            vp.y0,
+            vp.z,
+            vp.x0,
+            vp.z,
+            vp.x0,
+            vp.z,
+            vp.y0,
+        ));
+        for dy in 0..3u32 {
+            for dx in 0..4u32 {
+                let tx = vp.x0 + dx;
+                let ty = vp.y0 + dy;
+                out.push_str(&format!(
+                    "<img src=\"/tile/{}/{tx}/{ty}.png\" alt=\"\" width=256 height=256>",
+                    vp.z
+                ));
+            }
+        }
+        out.push_str("</div><svg class=tovr xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 768\">");
+        let project = |lat: f64, lon: f64| -> Option<(f64, f64)> {
+            let (fx, fy) = lat_lon_to_tile_xy(lat, lon, vp.z);
+            let px = (fx - vp.x0 as f64) * 256.0;
+            let py = (fy - vp.y0 as f64) * 256.0;
+            if (0.0..=1024.0).contains(&px) && (0.0..=768.0).contains(&py) {
+                Some((px, py))
+            } else {
+                None
+            }
+        };
+        if let Some((hlat, hlon)) = vp.hub_center
+            && let Some((hx, hy)) = project(hlat, hlon)
+        {
+            let hlbl = html_escape(ctx.channel_name);
+            out.push_str(&format!(
+                "<g transform=\"translate({hx:.1},{hy:.1})\"><circle r=\"16\" fill=\"rgba(92,164,234,0.28)\" stroke=\"#5ca4ea\" stroke-width=\"2\"/><circle r=\"6\" fill=\"#5ca4ea\" stroke=\"#fff\" stroke-width=\"2\"/><text x=\"12\" y=\"4\" fill=\"#fff\" stroke=\"#110e0b\" stroke-width=\"3\" paint-order=\"stroke\" font-family=\"monospace\" font-size=\"13\" font-weight=\"700\">{hlbl} (HUB)</text></g>"
+            ));
+        }
+        for p in view
+            .board_sorted
+            .iter()
+            .filter(|p| p.lifecycle != PostLifecycleView::Closed && p.trust != TrustBadge::Quarantined)
+        {
+            if let Some(g) = p.geo
+                && let Some((px, py)) = project(f64::from(g.lat_e5) / 1e5, f64::from(g.lon_e5) / 1e5)
+            {
+                let fill = match (p.post_kind, p.urgency) {
+                    (_, Urgency::Emergency) => "#e05246",
+                    (PostKind::Need, _) => "#e8833a",
+                    (PostKind::Offer, _) => "#5ca4ea",
+                };
+                let lbl = html_escape(if !p.place.is_empty() {
+                    &p.place
+                } else {
+                    p.q_code.mnemonic()
+                });
+                out.push_str(&format!(
+                    "<g transform=\"translate({px:.1},{py:.1})\"><circle r=\"13\" fill=\"rgba(0,0,0,0.35)\" stroke=\"{fill}\" stroke-width=\"2\"/><circle r=\"5.5\" fill=\"{fill}\" stroke=\"#fff\" stroke-width=\"1.5\"/><text x=\"11\" y=\"4\" fill=\"#fff\" stroke=\"#110e0b\" stroke-width=\"3\" paint-order=\"stroke\" font-family=\"monospace\" font-size=\"12\" font-weight=\"700\">{lbl}</text></g>"
+                ));
+            }
+        }
+        for t in &view.teams_sorted {
+            if let Some(g) = t.geo
+                && let Some((px, py)) = project(f64::from(g.lat_e5) / 1e5, f64::from(g.lon_e5) / 1e5)
+            {
+                let fill = if t.status == WelfareStatus::Help { "#e05246" } else { "#5ca4ea" };
+                let cs = html_escape(&t.callsign);
+                out.push_str(&format!(
+                    "<g transform=\"translate({px:.1},{py:.1})\"><rect x=\"-7\" y=\"-7\" width=\"14\" height=\"14\" rx=\"3\" fill=\"{fill}\" stroke=\"#fff\" stroke-width=\"1.8\"/><text x=\"12\" y=\"4\" fill=\"#fff\" stroke=\"#110e0b\" stroke-width=\"3\" paint-order=\"stroke\" font-family=\"monospace\" font-size=\"12\" font-weight=\"700\">{cs} ({})</text></g>",
+                    t.headcount
+                ));
+            }
+        }
+        out.push_str("</svg></div>");
+    } else {
+        out.push_str(&format!(
+            "<h2>Local Area Map · {}</h2><p class=empty>No offline map tiles configured on this Hub. Start Lantern with <code>--map-tiles &lt;dir&gt;</code> (or check <a href=/info>Info &amp; files</a> for static maps).</p>",
+            html_escape(ctx.channel_name)
+        ));
+    }
+
+    if !view.teams_sorted.is_empty() {
+        out.push_str("<h2>Field Teams on Map</h2><table><thead><tr><th>Team</th><th>People</th><th>Sector</th><th>Status</th></tr></thead><tbody>");
+        for t in &view.teams_sorted {
+            let st = match t.status {
+                WelfareStatus::Help => "NEED HELP",
+                WelfareStatus::Safe => "Safe",
+                WelfareStatus::Away => "Away",
+            };
+            out.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{st}</td></tr>",
+                html_escape(&t.callsign),
+                t.headcount,
+                html_escape(&t.sector),
+            ));
+        }
+        out.push_str("</tbody></table>");
+    }
+
+    out.push_str("<h2>Mapped Needs &amp; Offers</h2><table><thead><tr><th>Urgency</th><th>Category</th><th>Place / Details</th><th>Assigned</th></tr></thead><tbody>");
+    for p in view
+        .board_sorted
+        .iter()
+        .filter(|p| p.lifecycle != PostLifecycleView::Closed && p.trust != TrustBadge::Quarantined)
+    {
+        let urg = match (p.post_kind, p.urgency) {
+            (PostKind::Offer, _) => "Offer",
+            (_, Urgency::Emergency) => "Emergency",
+            (_, Urgency::Urgent) => "Urgent",
+            (_, Urgency::Standard) => "Standard",
+        };
+        let place = if p.place.is_empty() {
+            html_escape(&p.body)
+        } else {
+            format!("<b>{}</b> — {}", html_escape(&p.place), html_escape(&p.body))
+        };
+        let unit = if p.assigned_unit.is_empty() {
+            "Unassigned".to_string()
+        } else {
+            html_escape(&p.assigned_unit)
+        };
+        out.push_str(&format!(
+            "<tr><td>{urg}</td><td>{}</td><td>{place}</td><td>{unit}</td></tr>",
+            html_escape(qcode_plain_name(p.q_code)),
+        ));
+    }
+    out.push_str("</tbody></table></main>");
+    out.push_str(&render_footer(ctx));
+    out
+}
+
+/// Render `GET /guide`: plain-language resident quickstart & stock-radio message cheat sheet.
+pub fn render_guide_page_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String {
+    let counts = HubCounts::of(view);
+    let mut out = String::with_capacity(5120);
+    out.push_str(&page_head_themed("Quickstart · Lantern", ctx.theme));
+    out.push_str(&render_header(ctx, &counts));
+    out.push_str("<main class=\"w sum\"><a class=back href=/>← Overview</a>");
+    out.push_str(&format!(
+        "<h2>Quickstart Guide · {} <span>Print (Ctrl/Cmd+P)</span></h2>",
+        html_escape(ctx.channel_name)
+    ));
+    out.push_str(
+        "<div class=gcard><p><b>What is Lantern?</b> This board runs right here on local Wi-Fi — no cell service or internet required. Updates sync with other Lantern hubs over radio or USB so residents, volunteers, and emergency crews share one clear picture.</p></div>",
+    );
+    out.push_str(
+        "<h2>1. Using This Page</h2><div class=gcard><ol>\
+<li><b>Check In:</b> Enter your name, pick <b>Safe</b>, <b>Need Help</b>, or <b>Away</b>, and add a short note. Sending again with the same name from your phone updates your status.</li>\
+<li><b>Post a Need or Offer:</b> Choose <b>Need</b> or <b>Offer</b>, a category, urgency (<b>Emergency</b>, <b>Urgent</b>, or <b>Standard</b>), and a landmark like <code>12th St S</code> or <code>Rec Centre</code>.</li>\
+<li><b>Close When Resolved:</b> You can close posts made from your own phone. Keep posts short so they fit over long-range radio.</li>\
+</ol></div>",
+    );
+    out.push_str(
+        "<h2>2. Radio Message Cheat Sheet (MeshCore / Meshtastic)</h2><div class=gcard>\
+<p>If you are out of Wi-Fi range with a handheld radio on the community channel, start your message with one of these keywords and it will appear on the board automatically:</p>\
+<table><thead><tr><th>To do this</th><th>Send this format</th><th>Example</th></tr></thead><tbody>\
+<tr><td>Check in safe</td><td><code>SAFE [note]</code> or <code>OK</code></td><td><code>SAFE all good at home</code></td></tr>\
+<tr><td>Ask for help</td><td><code>HELP [code] [note]</code> or <code>SOS</code></td><td><code>HELP MED need insulin</code></td></tr>\
+<tr><td>Mark evacuated / away</td><td><code>AWAY [note]</code> or <code>EVAC</code></td><td><code>AWAY heading west on Hwy 1</code></td></tr>\
+<tr><td>Post a need</td><td><code>NEED [code] [details]</code></td><td><code>NEED H2O 20L drinking water</code></td></tr>\
+<tr><td>Post an offer</td><td><code>OFFER [code] [details]</code></td><td><code>OFFER PWR 3kW generator ready</code></td></tr>\
+</tbody></table>\
+<p class=sub>Category codes (optional — also accepted as <code>NEED[MED]: ...</code>): see live counts on the <a href=/rose>Triage Rose</a>.</p>\
+<table><thead><tr><th>Code</th><th>Category</th><th>Examples</th></tr></thead><tbody>",
+    );
+    for q in CATEGORIES {
+        out.push_str(&format!(
+            "<tr><td><code>{}</code></td><td>{}</td><td class=sub>{}</td></tr>",
+            html_escape(q.mnemonic()),
+            html_escape(qcode_plain_name(q)),
+            html_escape(qcode_description(q)),
+        ));
+    }
+    out.push_str(
+        "</tbody></table></div>\
+<h2>3. For Volunteers &amp; Coordinators</h2><div class=gcard><ul>\
+<li><b><a href=/desk>Hub desk</a>:</b> Sign in with the desk PIN to assign teams, confirm reports, log field teams, pin an official notice, or sync via USB (<code>.bfferry</code>).</li>\
+<li><b><a href=/summary>Shift summary</a>:</b> Print (<code>Ctrl/Cmd+P</code>) a clean black-and-white handover sheet for incoming volunteers, Fire, SAR, or Municipal EOC staff.</li>\
+<li><b><a href=/info>Info &amp; files</a>:</b> Download verified offline guides, maps, and apps stored on this Hub.</li>\
+</ul></div></main>",
+    );
+    out.push_str(&render_footer(ctx));
+    out
+}
+
+/// Render `GET /summary`: printable, plain-language Shift Summary formatted for Canadian ICS handover.
+pub fn render_shift_summary_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String {
+    let counts = HubCounts::of(view);
+    let mut out = String::with_capacity(4096);
+    out.push_str(&page_head_themed("Shift Summary · Lantern", ctx.theme));
+    out.push_str(&render_header(ctx, &counts));
+    out.push_str("<main class=\"w sum\"><a class=back href=/>← Overview</a>");
+    out.push_str(&format!(
+        "<h2>Shift Summary · {} <span>Print (Ctrl/Cmd+P)</span></h2>",
+        html_escape(ctx.channel_name)
+    ));
+    out.push_str(&render_bulletin_card(view, ctx.petnames));
+
+    let safe = view
+        .roll_call_sorted
+        .iter()
+        .filter(|r| r.status == WelfareStatus::Safe)
+        .count();
+    let help = counts.need_help;
+    let away = view
+        .roll_call_sorted
+        .iter()
+        .filter(|r| r.status == WelfareStatus::Away)
+        .count();
+    out.push_str(&format!(
+        "<h2>People Checked In <span>{}</span></h2><p class=sub>Safe: {safe} · Need Help: {help} · Away: {away}</p>",
+        view.roll_call_sorted.len()
+    ));
+
+    if !view.teams_sorted.is_empty() {
+        out.push_str("<h2>Field Teams</h2><table><thead><tr><th>Team</th><th>Pax</th><th>Sector</th><th>Status</th></tr></thead><tbody>");
+        for t in &view.teams_sorted {
+            let st = match t.status {
+                WelfareStatus::Help => "NEED HELP",
+                WelfareStatus::Safe => "Safe",
+                WelfareStatus::Away => "Away",
+            };
+            out.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{st}</td></tr>",
+                html_escape(&t.callsign),
+                t.headcount,
+                html_escape(&t.sector),
+            ));
+        }
+        out.push_str("</tbody></table>");
+    }
+
+    out.push_str("<h2>Open Needs &amp; Offers</h2><table><thead><tr><th>Urgency</th><th>Category</th><th>Details &amp; Place</th><th>Status / Unit</th></tr></thead><tbody>");
+    for p in view
+        .board_sorted
+        .iter()
+        .filter(|p| p.lifecycle != PostLifecycleView::Closed)
+    {
+        let urg = match (p.post_kind, p.urgency) {
+            (PostKind::Offer, _) => "Offer",
+            (_, Urgency::Emergency) => "Emergency",
+            (_, Urgency::Urgent) => "Urgent",
+            (_, Urgency::Standard) => "Standard",
+        };
+        let unit = if !p.assigned_unit.is_empty() {
+            html_escape(&p.assigned_unit)
+        } else {
+            "Unassigned".to_string()
+        };
+        let place = if p.place.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", html_escape(&p.place))
+        };
+        out.push_str(&format!(
+            "<tr><td>{urg}</td><td>{}</td><td>{}{place}</td><td>{unit}</td></tr>",
+            html_escape(qcode_plain_name(p.q_code)),
+            html_escape(&p.body),
+        ));
+    }
+    out.push_str("</tbody></table></main>");
+    out.push_str(&render_footer(ctx));
+    out
+}
+
+/// Render the full Mutual-Aid Board (`GET /board?k=&c=&q=`): kind chips, a chip per category,
+/// typo-tolerant search, and the matching posts as tiles (best matches first).
+pub fn render_full_board_html(
+    ctx: &PageCtx<'_>,
+    view: &ProjectedView,
+    filter: BoardFilter,
+) -> String {
+    let (kind, category) = (filter.kind, filter.category);
+    let (petnames, csrf_nonce) = (ctx.petnames, ctx.csrf_nonce);
+    let csrf_esc = html_escape(csrf_nonce);
+    let author = |p: &PostView| short_peer(&p.key.author, petnames);
+    // Counts for a chip: the filter with that chip's kind/category swapped in.
+    let count_with = |k: Option<PostKind>, c: Option<BoardCategory>| {
+        let f = BoardFilter {
+            kind: k,
+            category: c,
+            query: filter.query.clone(),
+        };
+        view.board_sorted
+            .iter()
+            .filter(|p| f.score(p, &author(p)).is_some())
+            .count()
+    };
+
+    let mut out = String::with_capacity(8 * 1024);
+    out.push_str(&page_head("Lantern · Board"));
+    out.push_str(&render_header(ctx, &HubCounts::of(view)));
+    out.push_str("<main class=w><a class=back href=/>← Overview</a>");
+    out.push_str(&render_bulletin_card(view, petnames));
+    out.push_str(&format!(
+        "<h2>Board <span>{}</span></h2>",
+        view.board_sorted.len()
+    ));
+
+    let kind_chip = |want: Option<PostKind>, cls: &str, label: &str| {
+        let on = if kind == want { " on" } else { "" };
+        format!(
+            "<a class=\"fc{cls}{on}\" href=\"{}\">{label} <b>{}</b></a>",
+            filter.href_with(want, category),
+            count_with(want, category)
+        )
+    };
+    out.push_str(&format!(
+        "<nav class=fl>{}{}{}</nav>",
+        kind_chip(None, "", "All"),
+        kind_chip(Some(PostKind::Need), " h", "Needs"),
+        kind_chip(Some(PostKind::Offer), " s", "Offers"),
+    ));
+
+    // Category chips: wrap on wide screens; one sideways-scrolling row on phones, bleeding to
+    // the screen edge so the cut-off chip shows there is more.
+    out.push_str("<nav class=\"fl sc\" aria-label=Categories>");
+    let on = if category.is_none() { " on" } else { "" };
+    out.push_str(&format!(
+        "<a class=\"fc{on}\" href=\"{}\">Any category <b>{}</b></a>",
+        filter.href_with(kind, None),
+        count_with(kind, None)
+    ));
+    for c in BoardCategory::all() {
+        let n = count_with(kind, Some(c));
+        let on = if category == Some(c) { " on" } else { "" };
+        let zero = if n == 0 { " zc" } else { "" };
+        out.push_str(&format!(
+            "<a class=\"fc{on}{zero}\" href=\"{}\">{} <b>{n}</b></a>",
+            filter.href_with(kind, Some(c)),
+            html_escape(c.name()),
+        ));
+    }
+    out.push_str("</nav>");
+
+    // Search keeps the chosen kind and category.
+    let hidden = |name: &str, value: Option<String>| {
+        value
+            .map(|v| format!("<input type=hidden name={name} value=\"{}\">", html_escape(&v)))
+            .unwrap_or_default()
+    };
+    out.push_str(&format!(
+        "<form class=sr method=get action=/board role=search>{}{}<input type=search name=q value=\"{}\" placeholder=\"Search posts (typos OK)\" maxlength={MAX_ROLL_QUERY_LEN} aria-label=\"Search the board\"><button>Find</button></form>",
+        hidden(
+            "k",
+            kind.map(|k| match k {
+                PostKind::Need => "need".to_string(),
+                PostKind::Offer => "offer".to_string(),
+            })
+        ),
+        hidden("c", category.map(|c| c.slug())),
+        html_escape(filter.query.as_deref().unwrap_or("")),
+    ));
+
+    if let Some(c) = category {
+        out.push_str(&format!(
+            "<p class=rs><b>{}</b>: {}</p>",
+            html_escape(c.name()),
+            html_escape(c.description()),
+        ));
+    }
+
+    // Best matches first; ties keep the view's unanswered-NEED-first order (stable sort).
+    let mut scored: Vec<(Score, &PostView)> = view
+        .board_sorted
+        .iter()
+        .filter_map(|p| filter.score(p, &author(p)).map(|s| (s, p)))
+        .collect();
+    scored.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+    let filtered = kind.is_some() || category.is_some() || filter.query.is_some();
+    if filtered {
+        let matching = filter
+            .query
+            .as_ref()
+            .map(|q| format!(" matching “{}”", html_escape(q)))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "<p class=rs>{} of {} posts{matching} · <a href=/board>Clear</a></p>",
+            scored.len(),
+            view.board_sorted.len(),
+        ));
+    }
+    if scored.is_empty() {
+        out.push_str(if view.board_sorted.is_empty() {
+            "<p class=empty>No posts yet.</p>"
+        } else {
+            "<p class=empty>Nothing matches. Try another word, or clear the filters.</p>"
+        });
+    } else {
+        let matched = matched_need_offer_codes(view);
+        out.push_str("<div class=pg>");
+        for (_, post) in scored {
+            out.push_str(&render_board_card(post, petnames, &matched, &ctx.rights, ctx.csrf_nonce));
+        }
+        out.push_str("</div>");
+    }
+    out.push_str(&format!(
+        "<form id=cl class=cf method=post action=/close><input type=hidden name=csrf value=\"{csrf_esc}\"></form></main>"
+    ));
+    out
+}
+
+/// Format a byte count compactly for the `<4 KB` file shelf (`70B`, `118KB`, `14.2MB`).
+pub fn format_human_size(bytes: u32) -> String {
+    if bytes < 1024 {
+        format!("{bytes}B")
+    } else if bytes < 1024 * 1024 {
+        format!("{}KB", bytes / 1024)
+    } else {
+        let tenths = (bytes as u64 * 10) / (1024 * 1024);
+        format!("{}.{}MB", tenths / 10, tenths % 10)
+    }
+}
+
+/// Optional compact role hint for `.apk` Android installers and `.uf2` radio firmware.
+pub fn file_role_label(filename: &str) -> &'static str {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".apk") {
+        " · Android App"
+    } else if lower.ends_with(".uf2") {
+        " · Radio FW"
+    } else {
+        ""
+    }
+}
+
+/// How long an overheard RF `OpHash` suppresses duplicate Trickle repairs (`RFC 6206`).
+pub const TRICKLE_OVERHEARD_TTL: Duration = Duration::from_secs(15);
+/// Cooldown window after an `OpHash` has already been pushed `MAX_REPAIR_ATTEMPTS_BEFORE_COOLDOWN`
+/// times to a UDP peer that keeps reporting differing buckets (e.g. partial roster mid-rollout).
+pub const REPAIR_UNACCEPTED_COOLDOWN: Duration = Duration::from_secs(600);
+/// Number of UDP repair transmissions allowed per `(SocketAddr, OpHash)` before dampening kicks in.
+const MAX_REPAIR_ATTEMPTS_BEFORE_COOLDOWN: u8 = 3;
+/// Broadcast LoRa RF repair budget per `OpHash` across all hidden-terminal RF neighbors combined
+/// (accommodating 2-half `0x22` frame loss across multi-hop chains before a 3-minute cooldown).
+const RF_REPAIR_UNACCEPTED_COOLDOWN: Duration = Duration::from_secs(180);
+const MAX_RF_REPAIR_ATTEMPTS_BEFORE_COOLDOWN: u8 = 10;
+/// Maximum transactions flushed per MeshCore `0x19` step so serial/TX ring buffers never overflow.
+pub const MAX_RF_REPAIR_TXS_PER_STEP: usize = 8;
+/// Inter-frame pacing delay when writing multi-frame bursts to a MeshCore Companion UART (`65ms`).
+const MESHCORE_UART_PACE: Duration = Duration::from_millis(65);
+/// Dynamic UDP peer table cap & expiry (`15 min`).
+const MAX_UDP_PEERS: usize = 64;
+const UDP_PEER_TTL: Duration = Duration::from_secs(15 * 60);
+const DOMAIN_V2_TRICKLE_JITTER: &str = "blackfeather-v2-ops-trickle-jitter";
+
+/// Stock MeshCore radio role on a Lantern Hub (`--meshcore-mode bridge|sync-only`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MeshCoreBridgeMode {
+    /// Ingest plain-text `chN` `HELP`/`SAFE`/`NEED`/`OFFER` messages AND sync `0x19`/`0x84` raw ops.
+    #[default]
+    Bridge,
+    /// Ignore plain-text `chN` chatter (avoiding multi-Hub RF echo) while syncing `0x19`/`0x84` raw ops.
+    SyncOnly,
+}
+
+impl std::str::FromStr for MeshCoreBridgeMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bridge" => Ok(Self::Bridge),
+            "sync-only" | "synconly" | "sync_only" => Ok(Self::SyncOnly),
+            other => Err(format!(
+                "unknown --meshcore-mode '{other}' (expected 'bridge' or 'sync-only')"
+            )),
+        }
+    }
+}
+
+/// Configuration for the standalone `lantern` civic bridge & shared multi-peer UDP sync loop.
+#[derive(Debug, Clone)]
+pub struct MeshCoreCivicConfig {
+    pub meshcore_port: Option<PathBuf>,
+    pub meshcore_mode: MeshCoreBridgeMode,
+    pub channel_idx: u8,
+    pub wifi_ssid: String,
+    pub beacon_interval_secs: u64,
+    pub udp_bind: Option<String>,
+    pub udp_peers: Vec<String>,
+    pub sync_interval_secs: u64,
+    /// Desk PIN unlocking desk mode in the browser; `None` disables desk mode.
+    pub desk_pin: Option<DeskPin>,
+    /// Optional directory of offline `{z}/{x}/{y}.png` raster map tiles (+ optional `center.txt`).
+    pub map_tiles_dir: Option<PathBuf>,
+}
+
+/// Bounded bidirectional UDP peer table tracking both static `--udp-peer` endpoints and
+/// dynamically learned spoke `SocketAddr`s (`BTreeMap`, deterministic & memory-bounded).
+#[derive(Debug, Clone, Default)]
+pub struct UdpPeerTable {
+    /// `None` = static configured peer (never expires); `Some(t)` = dynamically learned at `t`.
+    peers: BTreeMap<SocketAddr, Option<Instant>>,
+}
+
+impl UdpPeerTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_static(&mut self, addr: SocketAddr) {
+        self.peers.insert(addr, None);
+    }
+
+    /// Record a dynamically heard peer `SocketAddr` (returns `true` if newly learned).
+    pub fn touch(&mut self, addr: SocketAddr, now: Instant) -> bool {
+        self.prune(now);
+        if let Some(slot) = self.peers.get_mut(&addr) {
+            if slot.is_some() {
+                *slot = Some(now);
+            }
+            return false;
+        }
+        if self.peers.len() >= MAX_UDP_PEERS
+            && let Some((&oldest_addr, _)) = self
+                .peers
+                .iter()
+                .filter_map(|(a, t)| t.map(|ts| (a, ts)))
+                .min_by_key(|(_, ts)| *ts)
+        {
+            self.peers.remove(&oldest_addr);
+        }
+        if self.peers.len() < MAX_UDP_PEERS {
+            self.peers.insert(addr, Some(now));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn prune(&mut self, now: Instant) {
+        self.peers.retain(|_, ts| match ts {
+            None => true,
+            Some(t) => now.saturating_duration_since(*t) < UDP_PEER_TTL,
+        });
+    }
+
+    pub fn active_addrs(&mut self, now: Instant) -> Vec<SocketAddr> {
+        self.prune(now);
+        self.peers.keys().copied().collect()
+    }
+}
+
+/// Pure read-time deduplication of multi-Hub stock-radio echoes (`B6`):
+/// - Collapses `[Guest via Hub]` rows from **distinct** Hubs sharing identical
+///   `(lowercase_handle, status, q_code, note)` to the canonical highest-`(inc, seq, hub)` row.
+/// - Collapses `Open` Board posts authored by **distinct** `hub_relays` sharing identical
+///   `(post_kind, q_code, body)` (preferring `self_id` when locally browser-owned in `post_owners`).
+pub fn dedup_multi_hub_echoes(
+    raw: &ProjectedView,
+    self_id: PeerId,
+    hub_relays: &BTreeSet<PeerId>,
+    post_owners: &PostOwners,
+) -> ProjectedView {
+    // 1. Deduplicate echoed `[Guest via Hub]` rows across distinct Hubs.
+    type GuestEchoSig = (String, u8, u8, String);
+    let mut best_guest: BTreeMap<GuestEchoSig, (u32, u64, PeerId, SubjectKey)> = BTreeMap::new();
+    for row in &raw.roll_call_sorted {
+        if let SubjectKey::Guest { hub, .. } = row.subject {
+            let sig: GuestEchoSig = (
+                row.handle.trim().to_ascii_lowercase(),
+                row.status.rank(),
+                row.q_code.to_byte(),
+                row.note.clone(),
+            );
+            let cand = (row.inc, row.seq, hub, row.subject);
+            match best_guest.get_mut(&sig) {
+                None => {
+                    best_guest.insert(sig, cand);
+                }
+                Some(cur) => {
+                    // Only collapse across DISTINCT hubs; two different slots on the SAME hub stay distinct!
+                    if cur.2 != hub && (cand.0, cand.1, cand.2) > (cur.0, cur.1, cur.2) {
+                        *cur = cand;
+                    }
+                }
+            }
+        }
+    }
+    let keep_guest_subjects: BTreeSet<SubjectKey> =
+        best_guest.values().map(|(_, _, _, s)| *s).collect();
+    // Keep all Member rows, all rows on the winning hub for that signature, AND any same-hub distinct slots.
+    let mut seen_echo_hub: BTreeMap<GuestEchoSig, PeerId> = BTreeMap::new();
+    for (sig, (_, _, hub, _)) in &best_guest {
+        seen_echo_hub.insert(sig.clone(), *hub);
+    }
+
+    let roll_call_sorted: Vec<CheckInView> = raw
+        .roll_call_sorted
+        .iter()
+        .filter(|row| match row.subject {
+            SubjectKey::Member(_) => true,
+            SubjectKey::Guest { hub, .. } => {
+                if keep_guest_subjects.contains(&row.subject) {
+                    return true;
+                }
+                let sig = (
+                    row.handle.trim().to_ascii_lowercase(),
+                    row.status.rank(),
+                    row.q_code.to_byte(),
+                    row.note.clone(),
+                );
+                seen_echo_hub.get(&sig).copied() == Some(hub)
+            }
+        })
+        .cloned()
+        .collect();
+    let roll_call_view: BTreeMap<SubjectKey, CheckInView> = roll_call_sorted
+        .iter()
+        .map(|r| (r.subject, r.clone()))
+        .collect();
+
+    // 2. Deduplicate echoed `Open` Board posts across distinct `hub_relays`.
+    type PostEchoSig = (u8, u8, String);
+    let mut best_hub_post: BTreeMap<PostEchoSig, (bool, u32, u32, PeerId)> = BTreeMap::new();
+    for p in &raw.board_sorted {
+        if p.lifecycle == PostLifecycleView::Open && hub_relays.contains(&p.key.author) {
+            let local_owned = p.key.author == self_id
+                && post_owners.has_owner(p.key.slot, p.slot_inc, p.slot_seq);
+            let sig: PostEchoSig = (p.post_kind.rank(), p.q_code.to_byte(), p.body.clone());
+            let cand = (local_owned, p.slot_inc, p.slot_seq, p.key.author);
+            match best_hub_post.get_mut(&sig) {
+                None => {
+                    best_hub_post.insert(sig, cand);
+                }
+                Some(cur) => {
+                    if cur.3 != p.key.author && cand > *cur {
+                        *cur = cand;
+                    }
+                }
+            }
+        }
+    }
+
+    let board_sorted: Vec<PostView> = raw
+        .board_sorted
+        .iter()
+        .filter(|p| {
+            if p.lifecycle == PostLifecycleView::Open && hub_relays.contains(&p.key.author) {
+                let sig = (p.post_kind.rank(), p.q_code.to_byte(), p.body.clone());
+                if let Some(&(_, _, _, win_hub)) = best_hub_post.get(&sig) {
+                    return p.key.author == win_hub;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    let board_view: BTreeMap<BoardKey, PostView> =
+        board_sorted.iter().map(|p| (p.key, p.clone())).collect();
+
+    ProjectedView {
+        roll_call_view,
+        roll_call_sorted,
+        board_view,
+        board_sorted,
+        blob_view: raw.blob_view.clone(),
+        blob_sorted: raw.blob_sorted.clone(),
+        bulletin: raw.bulletin.clone(),
+        teams_view: raw.teams_view.clone(),
+        teams_sorted: raw.teams_sorted.clone(),
+    }
+}
+
+/// Export a signed `lantern1:...` peer invite and this Hub's `PeerId` from `vault`.
+pub fn export_peer_invite_from_vault(
+    vault: &LanternVault,
+    channel_query: &str,
+) -> Result<(PeerId, String), OpsRuntimeError> {
+    vault.export_peer_invite(channel_query)
+}
+
+/// Join `vault` to a peer Hub's channel & roster using a verified `lantern1:...` invite (`B1`).
+/// Returns `(self_peer_id, channel_name)`.
+pub fn join_vault_with_peer_invite(
+    vault: &mut LanternVault,
+    invite_token: &str,
+) -> Result<(PeerId, String), OpsRuntimeError> {
+    vault.join_with_peer_invite(invite_token)
+}
+
+/// Authorize a peer Hub `PeerId` (`64`-hex Ed25519 pubkey) as `members + coordinators + hub_relays`
+/// on `channel_query` inside `vault` (`--allow-peer`).
+pub fn allow_peer_in_vault(
+    vault: &mut LanternVault,
+    channel_query: &str,
+    peer_hex: &str,
+) -> Result<PeerId, OpsRuntimeError> {
+    vault.allow_peer(channel_query, peer_hex)
+}
+
+/// Deterministic `RFC 6206` Trickle listen window (`150..1150 ms`) derived from `(self_id, salt)`.
+pub fn trickle_listen_delay(self_id: PeerId, salt_nonce: u32) -> Duration {
+    let d = derive_key(
+        DOMAIN_V2_TRICKLE_JITTER,
+        &[self_id.as_bytes(), &salt_nonce.to_le_bytes()],
+    );
+    let jitter_ms = u16::from_le_bytes([d[0], d[1]]) % 1000;
+    Duration::from_millis(150 + u64::from(jitter_ms))
+}
+
+/// Deterministic `RFC 6206` Trickle heartbeat interval in `[0.75 * base, 1.25 * base]`.
+pub fn trickle_jittered_interval(base_secs: u64, self_id: PeerId, round: u32) -> Duration {
+    let base_ms = base_secs.max(1).saturating_mul(1000);
+    let span_ms = (base_ms / 2).max(1);
+    let min_ms = base_ms.saturating_sub(base_ms / 4);
+    let d = derive_key(
+        DOMAIN_V2_TRICKLE_JITTER,
+        &[b"interval", self_id.as_bytes(), &round.to_le_bytes()],
+    );
+    let off = u64::from(u32::from_le_bytes([d[0], d[1], d[2], d[3]])) % span_ms;
+    Duration::from_millis(min_ms + off)
+}
+
+/// Render a compact 1-line civic beacon suitable for a MeshCore channel (`<= 140B`).
+pub fn format_civic_beacon(state: &HubServerState, wifi_ssid: &str) -> String {
+    let view = state.project_deduped_view();
+    let help = view
+        .roll_call_sorted
+        .iter()
+        .filter(|r| r.help_pinned_top)
+        .count();
+    let needs = view
+        .board_sorted
+        .iter()
+        .filter(|p| p.unanswered_need_top)
+        .count();
+    format!(
+        "OPS-HUB [{}]: HELP({help}) NEED({needs}) | WiFi: {wifi_ssid}",
+        state.runtime.channel_name
+    )
+}
+
+/// Ingest a single inbound [`MeshCoreEvent`] into [`HubServerState`] in default `Bridge` mode
+/// with immediate `<= 172B` (`0x21` / `0x22` 2-half) repair encoding.
+pub fn ingest_meshcore_event(
+    state: &mut HubServerState,
+    ev: &MeshCoreEvent,
+    filter_channel_idx: Option<u8>,
+    now: Instant,
+) -> Result<Vec<Vec<u8>>, OpsRuntimeError> {
+    ingest_meshcore_event_with_mode(
+        state,
+        ev,
+        filter_channel_idx,
+        MeshCoreBridgeMode::Bridge,
+        false,
+        now,
+    )
+}
+
+/// Mode- and Trickle-aware [`MeshCoreEvent`] handler:
+/// - `Bridge` vs `SyncOnly` controls whether plain-text `chN` messages are ingested (`B6`).
+/// - `RawDataPush`: decodes `0x20` `SyncDigestV1`, `0x21` `SignedOpsTxV1`, AND `0x22` `OpsTxHalfV1`
+///   (`B3`), encoding oversized `173..=240B` ops as two `<= 130B` halves (`<= MAX_RAW_PAYLOAD_LEN`).
+/// - When `use_trickle == true`, `SyncDigestV1` schedules repairs into `state.trickle_repairs`
+///   with an `RFC 6206` polite-listen window so overheard neighbor repairs suppress duplicates (`B5`)!
+pub fn ingest_meshcore_event_with_mode(
+    state: &mut HubServerState,
+    ev: &MeshCoreEvent,
+    filter_channel_idx: Option<u8>,
+    mode: MeshCoreBridgeMode,
+    use_trickle: bool,
+    now: Instant,
+) -> Result<Vec<Vec<u8>>, OpsRuntimeError> {
+    let mut outbound_raw = Vec::new();
+    if matches!(
+        ev,
+        MeshCoreEvent::ChannelMsgRecv { .. }
+            | MeshCoreEvent::ContactMsgRecv { .. }
+            | MeshCoreEvent::RawDataPush { .. }
+    ) {
+        state.link.note_heard(now);
+    }
+    match ev {
+        MeshCoreEvent::ChannelMsgRecv {
+            channel_idx, text, ..
+        } => {
+            if mode == MeshCoreBridgeMode::SyncOnly {
+                return Ok(outbound_raw);
+            }
+            if let Some(want) = filter_channel_idx
+                && *channel_idx != want
+            {
+                return Ok(outbound_raw);
+            }
+            let (handle, identity, body) = match text.split_once(": ") {
+                Some((sender, rest))
+                    if !sender.trim().is_empty()
+                        && !sender.contains('\n')
+                        && parse_stock_radio_ops_proxy(rest).is_some() =>
+                {
+                    let name = sender.trim().to_string();
+                    let identity = format!("ch{channel_idx}:{name}");
+                    (name, Some(identity), rest)
+                }
+                _ => (format!("mc-ch{channel_idx}"), None, text.as_str()),
+            };
+            if ingest_stock_radio_ops_text_at(state, &handle, identity.as_deref(), body, now)? {
+                eprintln!("[meshcore] ingested ch{channel_idx} from '{handle}': {body}");
+            }
+        }
+        MeshCoreEvent::ContactMsgRecv {
+            pubkey_prefix,
+            text,
+            ..
+        } => {
+            if mode == MeshCoreBridgeMode::SyncOnly {
+                return Ok(outbound_raw);
+            }
+            let handle = format!("mc-{}", hex::encode(&pubkey_prefix[..3]));
+            let identity = format!("pk:{}", hex::encode(pubkey_prefix));
+            ingest_stock_radio_ops_text_at(state, &handle, Some(&identity), text, now)?;
+        }
+        MeshCoreEvent::RawDataPush { payload, .. } => {
+            if let Ok(frame) = OpsWireFrame::decode(payload) {
+                match frame {
+                    OpsWireFrame::SyncDigest(digest) => {
+                        let mut repairs = compute_repair_ops(&state.runtime.state, &digest);
+                        if !repairs.is_empty() {
+                            let rot = (digest.salt_nonce as usize) % repairs.len();
+                            repairs.rotate_left(rot);
+                        }
+                        state.rf_repair_backoff.retain(|_, (_, t)| {
+                            now.saturating_duration_since(*t) < RF_REPAIR_UNACCEPTED_COOLDOWN
+                        });
+                        if use_trickle {
+                            let delay = trickle_listen_delay(
+                                state.runtime.state.config.self_id,
+                                digest.salt_nonce,
+                            );
+                            let due = now + delay;
+                            state.overheard_rf_ops.retain(|_, t| {
+                                now.saturating_duration_since(*t) < TRICKLE_OVERHEARD_TTL
+                            });
+                            for tx in repairs {
+                                if let Ok(h) = tx.op_hash()
+                                    && !state.overheard_rf_ops.contains_key(&h)
+                                    && state
+                                        .rf_repair_backoff
+                                        .get(&h)
+                                        .is_none_or(|(cnt, _)| {
+                                            *cnt < MAX_RF_REPAIR_ATTEMPTS_BEFORE_COOLDOWN
+                                        })
+                                {
+                                    state
+                                        .trickle_repairs
+                                        .entry(h)
+                                        .and_modify(|(cur_due, _)| {
+                                            if due < *cur_due {
+                                                *cur_due = due;
+                                            }
+                                        })
+                                        .or_insert((due, tx));
+                                }
+                            }
+                        } else {
+                            for tx in repairs {
+                                if outbound_raw.len() >= MAX_RF_REPAIR_TXS_PER_STEP * 2 {
+                                    break;
+                                }
+                                let Ok(h) = tx.op_hash() else {
+                                    continue;
+                                };
+                                if state
+                                    .rf_repair_backoff
+                                    .get(&h)
+                                    .is_some_and(|(cnt, _)| {
+                                        *cnt >= MAX_RF_REPAIR_ATTEMPTS_BEFORE_COOLDOWN
+                                    })
+                                {
+                                    continue;
+                                }
+                                if let Ok(chunks) = encode_tx_for_mtu(&tx, MAX_RAW_PAYLOAD_LEN) {
+                                    if state.rf_repair_backoff.len() >= 256
+                                        && !state.rf_repair_backoff.contains_key(&h)
+                                        && let Some((&oldest_h, _)) = state
+                                            .rf_repair_backoff
+                                            .iter()
+                                            .min_by_key(|(_, (_, t))| *t)
+                                    {
+                                        state.rf_repair_backoff.remove(&oldest_h);
+                                    }
+                                    state
+                                        .rf_repair_backoff
+                                        .entry(h)
+                                        .and_modify(|(cnt, ts)| {
+                                            *cnt = cnt.saturating_add(1);
+                                            *ts = now;
+                                        })
+                                        .or_insert((1, now));
+                                    outbound_raw.extend(chunks);
+                                }
+                            }
+                        }
+                    }
+                    OpsWireFrame::SignedTx(tx) => {
+                        record_overheard_rf_tx(state, &tx, now);
+                        let bridge_copy = tx.clone();
+                        if state.ingest_signed_tx(tx, now)? {
+                            enqueue_eager_udp_only(state, bridge_copy);
+                        }
+                    }
+                    OpsWireFrame::TxHalf(half) => {
+                        let cfg = &state.runtime.state.config;
+                        let blk = &state.runtime.state.blocked_latch;
+                        let res = state.half_reassembler.push_half_authorized(half, |p| {
+                            cfg.is_known_principal(p) && !blk.contains(p)
+                        });
+                        if let Ok(Some(tx)) = res {
+                            record_overheard_rf_tx(state, &tx, now);
+                            let bridge_copy = tx.clone();
+                            if state.ingest_signed_tx(tx, now)? {
+                                enqueue_eager_udp_only(state, bridge_copy);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(outbound_raw)
+}
+
+fn record_overheard_rf_tx(state: &mut HubServerState, tx: &SignedOpsTxV1, now: Instant) {
+    let Ok(h) = tx.op_hash() else {
+        return;
+    };
+    state
+        .overheard_rf_ops
+        .retain(|_, t| now.saturating_duration_since(*t) < TRICKLE_OVERHEARD_TTL);
+    if state.overheard_rf_ops.len() >= 128
+        && !state.overheard_rf_ops.contains_key(&h)
+        && let Some((&oldest_h, _)) = state.overheard_rf_ops.iter().min_by_key(|(_, t)| *t)
+    {
+        state.overheard_rf_ops.remove(&oldest_h);
+    }
+    state.overheard_rf_ops.insert(h, now);
+    state.trickle_repairs.remove(&h);
+}
+
+/// Process one inbound UDP datagram (`0x20`, `0x21`, or `0x22`) from `src`:
+/// - Auto-learns `src` in `peer_table` when `flock_tag` / signature is valid (`B4` bidirectional hub-and-spoke!).
+/// - Replies with missing repairs PLUS a reciprocal `SyncDigestV1` when `src` may hold ops we lack.
+/// - Relays newly committed eager `SignedTx`s to all other peers in `peer_table` (`<10ms` spoke-to-spoke!).
+pub fn ingest_udp_datagram(
+    state: &mut HubServerState,
+    peer_table: &mut UdpPeerTable,
+    src: SocketAddr,
+    payload: &[u8],
+    reply_salt: u32,
+    now: Instant,
+) -> Result<Vec<(SocketAddr, Vec<u8>)>, OpsRuntimeError> {
+    let Ok(frame) = OpsWireFrame::decode(payload) else {
+        return Ok(Vec::new());
+    };
+    let mut outbound = Vec::new();
+    match frame {
+        OpsWireFrame::SyncDigest(digest) => {
+            let local_matching = compute_sync_digest(&state.runtime.state, digest.salt_nonce);
+            if digest.flock_tag != local_matching.flock_tag {
+                return Ok(Vec::new());
+            }
+            let newly_learned = peer_table.touch(src, now);
+            state.udp_repair_cooldown.retain(|_, (_, t)| {
+                now.saturating_duration_since(*t) < REPAIR_UNACCEPTED_COOLDOWN
+            });
+            let repairs = compute_repair_ops(&state.runtime.state, &digest);
+            for tx in repairs {
+                let Ok(h) = tx.op_hash() else {
+                    continue;
+                };
+                if !newly_learned
+                    && state
+                        .udp_repair_cooldown
+                        .get(&(src, h))
+                        .is_some_and(|(cnt, _)| *cnt >= MAX_REPAIR_ATTEMPTS_BEFORE_COOLDOWN)
+                {
+                    continue;
+                }
+                if let Ok(raw) = tx.encode() {
+                    if state.udp_repair_cooldown.len() >= 512
+                        && !state.udp_repair_cooldown.contains_key(&(src, h))
+                        && let Some((oldest_k, _)) = state
+                            .udp_repair_cooldown
+                            .iter()
+                            .min_by_key(|(_, (_, t))| *t)
+                            .map(|(k, v)| (*k, *v))
+                    {
+                        state.udp_repair_cooldown.remove(&oldest_k);
+                    }
+                    state
+                        .udp_repair_cooldown
+                        .entry((src, h))
+                        .and_modify(|(cnt, ts)| {
+                            *cnt = cnt.saturating_add(1);
+                            *ts = now;
+                        })
+                        .or_insert((1, now));
+                    outbound.push((src, raw));
+                }
+            }
+            // Bidirectional discovery: when `src` is a newly learned spoke (e.g. hub-and-spoke
+            // camp Wi-Fi where the central Hub started with zero `--udp-peer` flags), reply ONCE
+            // with our own 32B SyncDigestV1 so `src` immediately pushes ops we lack without ever
+            // creating a SyncDigest ping-pong loop under packet reordering!
+            if newly_learned {
+                let our_digest = compute_sync_digest(&state.runtime.state, reply_salt).encode();
+                outbound.push((src, our_digest.to_vec()));
+            }
+        }
+        OpsWireFrame::SignedTx(tx) => {
+            absorb_and_relay_udp_tx(state, peer_table, src, tx, now, &mut outbound)?;
+        }
+        OpsWireFrame::TxHalf(half) => {
+            let cfg = &state.runtime.state.config;
+            let blk = &state.runtime.state.blocked_latch;
+            let res = state
+                .half_reassembler
+                .push_half_authorized(half, |p| cfg.is_known_principal(p) && !blk.contains(p));
+            if let Ok(Some(tx)) = res {
+                absorb_and_relay_udp_tx(state, peer_table, src, tx, now, &mut outbound)?;
+            }
+        }
+    }
+    Ok(outbound)
+}
+
+fn absorb_and_relay_udp_tx(
+    state: &mut HubServerState,
+    peer_table: &mut UdpPeerTable,
+    src: SocketAddr,
+    tx: SignedOpsTxV1,
+    now: Instant,
+    outbound: &mut Vec<(SocketAddr, Vec<u8>)>,
+) -> Result<(), OpsRuntimeError> {
+    let Ok(op_hash) = tx.op_hash() else {
+        return Ok(());
+    };
+    let raw_relay = tx.encode().ok();
+    let rf_bridge_copy = tx.clone();
+    let newly_committed = state.ingest_signed_tx(tx, now)?;
+    let now_committed = state.runtime.state.committed.op_log.contains_key(&op_hash);
+    if now_committed {
+        peer_table.touch(src, now);
+        if newly_committed {
+            enqueue_eager_rf_only(state, rf_bridge_copy);
+            if let Some(raw) = raw_relay {
+                for peer_addr in peer_table.active_addrs(now) {
+                    if peer_addr != src {
+                        outbound.push((peer_addr, raw.clone()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Transport trait over a USB-CDC MeshCore Companion serial port so the Hub's hot-unplug /
+/// battery-swap reconnect loop can be driven deterministically in DST as well as on real TTYs.
+pub trait MeshSerialIo {
+    fn read_chunk(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
+    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()>;
+    fn is_healthy(&self) -> bool;
+}
+
+impl MeshSerialIo for SerialPort {
+    fn read_chunk(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        SerialPort::read_chunk(self, buf)
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        SerialPort::write_all(self, data)
+    }
+
+    fn is_healthy(&self) -> bool {
+        SerialPort::is_healthy(self)
+    }
+}
+
+/// Outcome of a single [`MeshCoreSerialSession::poll_once`] step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SerialPollOutcome {
+    /// Bytes were read and decoded; call again without sleeping.
+    ReadActive,
+    /// Idle `VTIME` timeout or `WouldBlock` on a healthy TTY; caller may sleep briefly.
+    IdleHealthy,
+    /// Underlying USB radio disconnected or errored (`ENXIO`/`EIO` or `!is_healthy()`); caller
+    /// must drop the port handle immediately, set `RadioLink::Down`, and reopen after backoff.
+    Disconnected,
+}
+
+/// Explicit state machine for a single connected MeshCore USB-CDC serial session.
+///
+/// Constructing a fresh `MeshCoreSerialSession` on each reconnect guarantees:
+/// 1. `MeshCoreStreamDecoder` starts clean (partial bytes from a mid-frame battery brownout never
+///    swallow the first valid packet after battery replacement).
+/// 2. `AppStart` is sent immediately to re-arm MeshCore Companion host notifications.
+/// 3. An immediate catch-up `SyncDigestV1` fires within `250ms` of reconnecting so ops missed
+///    while the radio battery was swapped are pulled right away.
+pub struct MeshCoreSerialSession {
+    decoder: MeshCoreStreamDecoder,
+    buf: [u8; 512],
+    radio: RadioLink,
+    self_id: PeerId,
+    ch_idx: u8,
+    mode: MeshCoreBridgeMode,
+    ssid: String,
+    beacon_secs: u64,
+    sync_secs: u64,
+    salt: u32,
+    next_sync_due: Instant,
+    last_beacon: Instant,
+}
+
+/// Static bridge parameters passed into [`MeshCoreSerialSession::connect_and_init`].
+#[derive(Debug, Clone)]
+pub struct MeshCoreSerialParams {
+    pub self_id: PeerId,
+    pub ch_idx: u8,
+    pub mode: MeshCoreBridgeMode,
+    pub ssid: String,
+    pub beacon_secs: u64,
+    pub sync_secs: u64,
+}
+
+impl MeshCoreSerialSession {
+    pub fn connect_and_init<P: MeshSerialIo>(
+        serial: &mut P,
+        st_mc: &Arc<Mutex<HubServerState>>,
+        params: MeshCoreSerialParams,
+        initial_salt: u32,
+        now: Instant,
+    ) -> Result<Self, std::io::Error> {
+        set_hub_radio_link(st_mc, RadioLink::Starting);
+        if let Ok(init_frame) = (MeshCoreCommand::AppStart {
+            app_name: "lantern".to_string(),
+        })
+        .to_serial_frame()
+        {
+            serial.write_all(&init_frame)?;
+        }
+        Ok(Self {
+            decoder: MeshCoreStreamDecoder::new(),
+            buf: [0u8; 512],
+            radio: RadioLink::Starting,
+            self_id: params.self_id,
+            ch_idx: params.ch_idx,
+            mode: params.mode,
+            ssid: params.ssid,
+            beacon_secs: params.beacon_secs,
+            sync_secs: params.sync_secs.max(15),
+            salt: initial_salt,
+            // Catch up missed mesh ops promptly after a radio battery swap / hot-replug!
+            next_sync_due: now + Duration::from_millis(250),
+            last_beacon: now,
+        })
+    }
+
+    pub fn current_salt(&self) -> u32 {
+        self.salt
+    }
+
+    pub fn poll_once<P: MeshSerialIo>(
+        &mut self,
+        serial: &mut P,
+        st_mc: &Arc<Mutex<HubServerState>>,
+        pace_sleep: impl Fn(Duration),
+        now: Instant,
+    ) -> SerialPollOutcome {
+        let read = serial.read_chunk(&mut self.buf);
+        let outcome = match read {
+            Ok(n) if n > 0 => {
+                if self.radio != RadioLink::Up {
+                    self.radio = RadioLink::Up;
+                    set_hub_radio_link(st_mc, RadioLink::Up);
+                }
+                for ev in self.decoder.push_bytes(&self.buf[..n]).into_iter().flatten() {
+                    if matches!(ev, MeshCoreEvent::MsgWaiting)
+                        && let Ok(f) = MeshCoreCommand::SyncNextMessage.to_serial_frame()
+                        && serial.write_all(&f).is_err()
+                    {
+                        self.radio = RadioLink::Down;
+                        set_hub_radio_link(st_mc, RadioLink::Down);
+                        return SerialPollOutcome::Disconnected;
+                    }
+                    let mut guard = match st_mc.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    let _ = ingest_meshcore_event_with_mode(
+                        &mut guard,
+                        &ev,
+                        Some(self.ch_idx),
+                        self.mode,
+                        true,
+                        now,
+                    );
+                }
+                SerialPollOutcome::ReadActive
+            }
+            Ok(_) => {
+                if !serial.is_healthy() {
+                    self.radio = RadioLink::Down;
+                    set_hub_radio_link(st_mc, RadioLink::Down);
+                    return SerialPollOutcome::Disconnected;
+                }
+                SerialPollOutcome::IdleHealthy
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if !serial.is_healthy() {
+                    self.radio = RadioLink::Down;
+                    set_hub_radio_link(st_mc, RadioLink::Down);
+                    return SerialPollOutcome::Disconnected;
+                }
+                SerialPollOutcome::IdleHealthy
+            }
+            Err(_) => {
+                self.radio = RadioLink::Down;
+                set_hub_radio_link(st_mc, RadioLink::Down);
+                return SerialPollOutcome::Disconnected;
+            }
+        };
+
+        // Eager RF push + due Trickle repairs, paced at 65ms per frame so UART buffers never overflow!
+        let rf_frames = {
+            let mut guard = match st_mc.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let mut frames = guard.drain_eager_rf_frames(MAX_RAW_PAYLOAD_LEN);
+            frames.extend(guard.flush_due_rf_repairs(
+                now,
+                MAX_RAW_PAYLOAD_LEN,
+                MAX_RF_REPAIR_TXS_PER_STEP,
+            ));
+            frames
+        };
+        for (idx, raw) in rf_frames.iter().enumerate() {
+            if idx > 0 {
+                pace_sleep(MESHCORE_UART_PACE);
+            }
+            let cmd = MeshCoreCommand::SendRawData {
+                path: Vec::new(),
+                payload: raw.clone(),
+            };
+            if let Ok(f) = cmd.to_serial_frame()
+                && serial.write_all(&f).is_err()
+            {
+                {
+                    let mut guard = match st_mc.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    guard.requeue_unsent_rf_frames(&rf_frames[idx..]);
+                }
+                self.radio = RadioLink::Down;
+                set_hub_radio_link(st_mc, RadioLink::Down);
+                return SerialPollOutcome::Disconnected;
+            }
+        }
+
+        if now >= self.next_sync_due {
+            self.salt = self.salt.wrapping_add(1);
+            self.next_sync_due =
+                now + trickle_jittered_interval(self.sync_secs, self.self_id, self.salt);
+            let digest_raw = {
+                let guard = match st_mc.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                compute_sync_digest(&guard.runtime.state, self.salt)
+                    .encode()
+                    .to_vec()
+            };
+            let cmd = MeshCoreCommand::SendRawData {
+                path: Vec::new(),
+                payload: digest_raw,
+            };
+            if let Ok(f) = cmd.to_serial_frame()
+                && serial.write_all(&f).is_err()
+            {
+                self.radio = RadioLink::Down;
+                set_hub_radio_link(st_mc, RadioLink::Down);
+                return SerialPollOutcome::Disconnected;
+            }
+        }
+
+        if self.mode == MeshCoreBridgeMode::Bridge
+            && self.beacon_secs > 0
+            && now.saturating_duration_since(self.last_beacon)
+                >= Duration::from_secs(self.beacon_secs)
+        {
+            self.last_beacon = now;
+            let msg = {
+                let guard = match st_mc.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                format_civic_beacon(&guard, &self.ssid)
+            };
+            let cmd = MeshCoreCommand::SendChannelTxtMsg {
+                txt_type: 0,
+                channel_idx: self.ch_idx,
+                timestamp: 0,
+                text: msg,
+            };
+            if let Ok(f) = cmd.to_serial_frame()
+                && serial.write_all(&f).is_err()
+            {
+                self.radio = RadioLink::Down;
+                set_hub_radio_link(st_mc, RadioLink::Down);
+                return SerialPollOutcome::Disconnected;
+            }
+        }
+
+        outcome
+    }
+}
+
+/// Async UDP datagram abstraction so deterministic concurrency tests drive the exact production
+/// `tokio::select!` sync loop over simulated slow/lossy sockets inside the offline sandbox.
+pub trait UdpDatagramIo: Send + 'static {
+    fn recv_from(
+        &mut self,
+        buf: &mut [u8],
+    ) -> impl std::future::Future<Output = std::io::Result<(usize, SocketAddr)>> + Send;
+
+    fn send_to(
+        &mut self,
+        buf: &[u8],
+        target: SocketAddr,
+    ) -> impl std::future::Future<Output = std::io::Result<usize>> + Send;
+}
+
+impl UdpDatagramIo for UdpSocket {
+    async fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        UdpSocket::recv_from(self, buf).await
+    }
+
+    async fn send_to(&mut self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
+        UdpSocket::send_to(self, buf, target).await
+    }
+}
+
+/// Run the Hub's async bidirectional UDP sync `tokio::select!` loop forever (or until cancelled).
+pub async fn run_udp_sync_loop<U: UdpDatagramIo>(
+    mut sock: U,
+    st_udp: Arc<Mutex<HubServerState>>,
+    udp_notify: Arc<Notify>,
+    initial_peers: UdpPeerTable,
+    self_id: PeerId,
+    sync_secs: u64,
+) {
+    let mut peer_table = initial_peers;
+    let mut rx_buf = [0u8; 512];
+    let mut salt: u32 = 100;
+    let mut next_tick =
+        tokio::time::Instant::now() + trickle_jittered_interval(sync_secs, self_id, salt);
+    loop {
+        tokio::select! {
+            res = sock.recv_from(&mut rx_buf) => {
+                if let Ok((n, src)) = res {
+                    salt = salt.wrapping_add(1);
+                    let now = Instant::now();
+                    let outbound = {
+                        let mut guard = match st_udp.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        ingest_udp_datagram(
+                            &mut guard,
+                            &mut peer_table,
+                            src,
+                            &rx_buf[..n],
+                            salt,
+                            now,
+                        )
+                        .unwrap_or_default()
+                    };
+                    for (dst, raw) in outbound {
+                        let _ = sock.send_to(&raw, dst).await;
+                    }
+                }
+            }
+            _ = udp_notify.notified() => {
+                let now = Instant::now();
+                let (txs, targets) = {
+                    let mut guard = match st_udp.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    (guard.drain_eager_udp_txs(), peer_table.active_addrs(now))
+                };
+                for tx in txs {
+                    if let Ok(raw) = tx.encode() {
+                        for dst in &targets {
+                            let _ = sock.send_to(&raw, *dst).await;
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(next_tick) => {
+                salt = salt.wrapping_add(1);
+                next_tick = tokio::time::Instant::now()
+                    + trickle_jittered_interval(sync_secs, self_id, salt);
+                let now = Instant::now();
+                let (digest_bytes, targets) = {
+                    let guard = match st_udp.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    (
+                        compute_sync_digest(&guard.runtime.state, salt).encode(),
+                        peer_table.active_addrs(now),
+                    )
+                };
+                for dst in targets {
+                    let _ = sock.send_to(&digest_bytes, dst).await;
+                }
+            }
+        }
+    }
+}
+
+fn set_hub_radio_link(st: &Arc<Mutex<HubServerState>>, radio: RadioLink) {
+    let mut guard = match st.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard.link.set_radio(radio);
+}
+
+/// Run the `<4 KB` Shelter Hub HTTP server with shared-state UDP (`Wi-Fi`/`HaLow`) and
+/// optional MeshCore Companion USB serial bridge (`lantern` v1).
+#[allow(clippy::too_many_arguments)]
+pub fn run_meshcore_civic_hub<R: RngCore + rand::CryptoRng>(
+    channel: &str,
+    listen: &str,
+    blob_dir: Option<PathBuf>,
+    civic: MeshCoreCivicConfig,
+    vault: LanternVault,
+    vault_path: &Path,
+    session_key: VaultSessionKey,
+    rng: &mut R,
+) -> Result<(), OpsRuntimeError> {
+    let _vault_lock = VaultFileLock::try_acquire(vault_path)?;
+    let observed_epoch = current_utc_day_epoch();
+    let rt = vault.load_ops_runtime(channel, observed_epoch)?;
+    let self_id = rt.state.config.self_id;
+    let petnames = vault.build_petname_map();
+    let mut config = HubConfig::new(listen.to_string(), blob_dir.clone(), rng);
+    config.csrf_nonce = vault.derive_hub_csrf_nonce(channel)?;
+    config.desk_pin = civic.desk_pin.clone();
+    config.map_tiles_dir = civic.map_tiles_dir.clone();
+    let ferry_secret = vault.channel_ferry_secret(channel)?;
+    let persistence: Option<Box<dyn OpsPersistence>> = Some(Box::new(LanternVaultPersistence {
+        vault,
+        vault_path: vault_path.to_path_buf(),
+        session_key,
+    }));
+    let mut hub_state = HubServerState::new(rt, petnames, config, observed_epoch, persistence);
+    hub_state.set_ferry_secret(ferry_secret);
+    hub_state.persist_ownership_next_to(vault_path)?;
+    let udp_notify = Arc::clone(&hub_state.udp_notify);
+    let hub_state = Arc::new(Mutex::new(hub_state));
+
+    let peers_disp = if civic.udp_peers.is_empty() {
+        "auto".to_string()
+    } else {
+        civic.udp_peers.join(",")
+    };
+    println!(
+        "lantern listening on http://{listen} (channel='{channel}', pk={}, blob_dir={}, meshcore={}, mode={:?}, udp={}, udp_peers={peers_disp})",
+        self_id.to_hex(),
+        blob_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none".into()),
+        civic
+            .meshcore_port
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none".into()),
+        civic.meshcore_mode,
+        civic.udp_bind.as_deref().unwrap_or("none"),
+    );
+
+    // Optional MeshCore Companion USB serial bridge with automatic hot-unplug / battery-swap recovery.
+    if let Some(mc_path) = civic.meshcore_port.clone() {
+        let st_mc = Arc::clone(&hub_state);
+        let ch_idx = civic.channel_idx;
+        let mode = civic.meshcore_mode;
+        let ssid = civic.wifi_ssid.clone();
+        let beacon_secs = civic.beacon_interval_secs;
+        let sync_secs = civic.sync_interval_secs.max(15);
+        set_hub_radio_link(&hub_state, RadioLink::Starting);
+        std::thread::spawn(move || {
+            let mut salt: u32 = 1;
+            let mut logged_down = false;
+            loop {
+                let mut serial = match SerialPort::open_115200(&mc_path, 1) {
+                    Ok(s) => {
+                        if logged_down {
+                            eprintln!("lantern: reconnected serial radio {}", mc_path.display());
+                            logged_down = false;
+                        }
+                        s
+                    }
+                    Err(e) => {
+                        if !logged_down {
+                            eprintln!(
+                                "lantern: radio serial {} unavailable ({e}); waiting for reconnect",
+                                mc_path.display()
+                            );
+                            logged_down = true;
+                        }
+                        set_hub_radio_link(&st_mc, RadioLink::Down);
+                        std::thread::sleep(Duration::from_secs(1));
+                        continue;
+                    }
+                };
+                let Ok(mut session) = MeshCoreSerialSession::connect_and_init(
+                    &mut serial,
+                    &st_mc,
+                    MeshCoreSerialParams {
+                        self_id,
+                        ch_idx,
+                        mode,
+                        ssid: ssid.clone(),
+                        beacon_secs,
+                        sync_secs,
+                    },
+                    salt,
+                    Instant::now(),
+                ) else {
+                    set_hub_radio_link(&st_mc, RadioLink::Down);
+                    drop(serial);
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                };
+                loop {
+                    match session.poll_once(
+                        &mut serial,
+                        &st_mc,
+                        std::thread::sleep,
+                        Instant::now(),
+                    ) {
+                        SerialPollOutcome::ReadActive => {}
+                        SerialPollOutcome::IdleHealthy => {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        SerialPollOutcome::Disconnected => {
+                            salt = session.current_salt().wrapping_add(1);
+                            eprintln!(
+                                "lantern: radio serial {} disconnected; releasing port for reconnect",
+                                mc_path.display()
+                            );
+                            logged_down = true;
+                            // Drop `serial` BEFORE sleeping so the OS releases `/dev/ttyACM0`!
+                            drop(serial);
+                            std::thread::sleep(Duration::from_millis(500));
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let tokio_rt = tokio::runtime::Runtime::new()?;
+    tokio_rt.block_on(async move {
+        // Periodic coarse UTC-day refresh so multi-day battery runs advance across midnight AND
+        // dead-RTC Pis heal out of `ClockBadge::Unverified` once NTP/wall-clock is restored.
+        {
+            let st_clock = Arc::clone(&hub_state);
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(60));
+                loop {
+                    interval.tick().await;
+                    let today = current_utc_day_epoch();
+                    let mut guard = match st_clock.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    let _ = guard.observe_wall_epoch(today);
+                }
+            });
+        }
+
+        // Optional shared-state Wi-Fi / Wi-Fi HaLow multi-peer bidirectional UDP sync task.
+        if let Some(udp_bind) = civic.udp_bind.clone() {
+            let st_udp = Arc::clone(&hub_state);
+            let sync_secs = civic.sync_interval_secs.max(5);
+            let mut initial_peers = UdpPeerTable::new();
+            for raw_p in &civic.udp_peers {
+                if let Ok(resolved) = tokio::net::lookup_host(raw_p.as_str()).await {
+                    for sa in resolved {
+                        initial_peers.add_static(sa);
+                    }
+                }
+            }
+            if let Ok(sock) = UdpSocket::bind(&udp_bind).await {
+                tokio::spawn(run_udp_sync_loop(
+                    sock,
+                    st_udp,
+                    udp_notify,
+                    initial_peers,
+                    self_id,
+                    sync_secs,
+                ));
+            }
+        }
+
+        let listener = TcpListener::bind(listen).await?;
+        serve_hub(listener, hub_state).await
+    })?;
+    Ok(())
+}

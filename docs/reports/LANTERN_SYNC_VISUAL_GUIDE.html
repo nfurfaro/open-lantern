@@ -1,0 +1,817 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>How Lantern Hubs Sync — Visual Architecture &amp; Eventual Consistency</title>
+<style>
+  :root {
+    --bg: #14110f;
+    --bg-grad: radial-gradient(960px 500px at 50% -8%, rgba(245,158,11,0.14), transparent 64%),
+               radial-gradient(640px 420px at 92% 18%, rgba(56,189,248,0.08), transparent 62%);
+    --surface: #1d1815;
+    --surface-2: #26201c;
+    --surface-3: #302823;
+    --border: rgba(255,235,210,0.11);
+    --border-hi: rgba(255,235,210,0.24);
+    --text: #f7f1e8;
+    --muted: #b5a797;
+    --amber: #f59e0b;
+    --amber-soft: #fbbf24;
+    --orange: #f97316;
+    --orange-soft: #fdba74;
+    --glacier: #38bdf8;
+    --glacier-soft: #7dd3fc;
+    --emerald: #4ade80;
+    --emerald-soft: #86efac;
+    --rose: #fb7185;
+    --violet: #a78bfa;
+    --radius: 16px;
+    --font-display: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+    --font-body: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    background-image: var(--bg-grad);
+    background-attachment: fixed;
+    color: var(--text);
+    font-family: var(--font-body);
+    font-size: 15px;
+    line-height: 1.6;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 38px 24px 92px; }
+
+  header {
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 26px;
+    margin-bottom: 36px;
+  }
+  .kicker {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.11em;
+    text-transform: uppercase;
+    color: var(--amber-soft);
+    margin-bottom: 10px;
+  }
+  h1 {
+    font-family: var(--font-display);
+    font-size: clamp(29px, 4.2vw, 44px);
+    line-height: 1.1;
+    letter-spacing: -0.02em;
+    margin-bottom: 14px;
+  }
+  .lead {
+    color: var(--muted);
+    font-size: 16.5px;
+    max-width: 820px;
+  }
+  .lead strong { color: var(--text); }
+
+  h2 {
+    font-family: var(--font-display);
+    font-size: 24px;
+    letter-spacing: -0.01em;
+    margin: 46px 0 8px;
+  }
+  .sec-sub {
+    color: var(--muted);
+    font-size: 14.5px;
+    margin-bottom: 18px;
+    max-width: 820px;
+  }
+
+  .diagram-panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 22px;
+    margin-bottom: 22px;
+    box-shadow: 0 14px 36px rgba(0,0,0,0.28);
+  }
+  .diagram-panel svg {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+  .caption {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 13px;
+    display: flex;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-bottom: 22px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 22px; }
+  @media (max-width: 860px) { .grid-2, .grid-3 { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--ac, var(--amber));
+    border-radius: var(--radius);
+    padding: 18px 20px;
+  }
+  .card h3 {
+    font-family: var(--font-display);
+    font-size: 17px;
+    margin-bottom: 6px;
+  }
+  .card p, .card li { font-size: 13.5px; color: var(--muted); }
+  .card ul { padding-left: 18px; margin-top: 8px; }
+  .card li { margin-bottom: 6px; }
+  .card li strong, .card p strong { color: var(--text); }
+
+  .pill {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    padding: 2px 9px;
+    border-radius: 999px;
+    margin-bottom: 8px;
+  }
+  .pill-ok { background: rgba(74,222,128,0.14); color: var(--emerald-soft); border: 1px solid rgba(74,222,128,0.38); }
+  .pill-sky { background: rgba(56,189,248,0.15); color: var(--glacier-soft); border: 1px solid rgba(56,189,248,0.38); }
+  .pill-warn { background: rgba(249,115,22,0.16); color: var(--orange-soft); border: 1px solid rgba(249,115,22,0.42); }
+  .pill-rose { background: rgba(251,113,133,0.15); color: var(--rose); border: 1px solid rgba(251,113,133,0.40); }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    background: var(--surface-2);
+    padding: 2px 6px;
+    border-radius: 5px;
+    color: var(--text);
+  }
+
+  /* Interactive Stepper */
+  .sim-box {
+    background: var(--surface);
+    border: 1px solid var(--border-hi);
+    border-radius: var(--radius);
+    padding: 22px;
+    margin-bottom: 24px;
+  }
+  .sim-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  .step-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .step-btn {
+    background: var(--surface-2);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 6px 13px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .step-btn:hover { border-color: var(--border-hi); color: var(--text); }
+  .step-btn.active {
+    background: rgba(245,158,11,0.20);
+    color: var(--amber-soft);
+    border-color: var(--amber);
+  }
+  .nav-btns { display: flex; gap: 8px; }
+  .nav-btn {
+    background: var(--surface-3);
+    color: var(--text);
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    padding: 6px 14px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .nav-btn:hover { background: rgba(255,235,210,0.12); }
+
+  .sim-stage-title {
+    font-family: var(--font-display);
+    font-size: 19px;
+    margin-bottom: 4px;
+    color: var(--amber-soft);
+  }
+  .sim-stage-desc {
+    color: var(--muted);
+    font-size: 14px;
+    margin-bottom: 16px;
+    min-height: 44px;
+  }
+  .hub-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 14px;
+    margin-top: 14px;
+  }
+  @media (max-width: 860px) { .hub-row { grid-template-columns: 1fr; } }
+  .hub-node {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px;
+    transition: border-color 0.2s ease;
+  }
+  .hub-node.converged { border-color: rgba(74,222,128,0.55); }
+  .hub-hdr {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 700;
+    margin-bottom: 10px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .hub-items { list-style: none; font-size: 12.5px; font-family: var(--font-mono); }
+  .hub-items li {
+    padding: 5px 8px;
+    border-radius: 6px;
+    margin-bottom: 5px;
+    background: rgba(0,0,0,0.24);
+    border-left: 3px solid var(--muted);
+  }
+  .hub-items li.help { border-left-color: var(--rose); color: #fecdd3; }
+  .hub-items li.need { border-left-color: var(--orange); color: var(--orange-soft); }
+  .hub-items li.pin  { border-left-color: var(--glacier); color: var(--glacier-soft); }
+  .hub-items li.empty { border-left-color: transparent; color: var(--muted); font-style: italic; }
+
+  footer {
+    margin-top: 52px;
+    padding-top: 18px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    color: var(--muted);
+    font-size: 12.5px;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div class="kicker">Lantern Architecture · Spine 5 (lantern-ops)</div>
+    <h1>Consensus vs. Lantern Eventual Consistency</h1>
+    <p class="lead">
+      Lantern does <strong>not</strong> run a P2P consensus protocol (no leaders, no voting quorums, no blockchains).
+      Instead, every Hub holds a <strong>bounded mathematical lattice (CRDT)</strong> and reconciles missing
+      self-signed records using a <strong>32-byte XOR sketch</strong> shaped specifically to fit inside
+      <strong>172-byte LoRa radio frames</strong>.
+    </p>
+  </header>
+
+  <!-- SECTION 1: CONSENSUS VS EVENTUAL CONSISTENCY -->
+  <section>
+    <h2>1. Why Consensus Fails in a Blackout — and Why Lantern Uses a Lattice</h2>
+    <p class="sec-sub">
+      By the CAP theorem, when a storm cuts a valley into isolated radio islands, you must choose between
+      <strong>Consensus (CP — halt minority islands until they agree on one order)</strong> or
+      <strong>Eventual Consistency (AP — accept every shelter's writes immediately and make merging order-independent)</strong>.
+    </p>
+
+    <div class="diagram-panel">
+      <svg viewBox="0 0 980 390" role="img" aria-label="Side-by-side comparison of CP Consensus stalling during a network partition versus Lantern AP CRDT accepting writes on both sides and converging when healed">
+        <defs>
+          <marker id="arr-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#b5a797"/>
+          </marker>
+          <marker id="arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+          </marker>
+          <marker id="arr-sky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+          </marker>
+        </defs>
+
+        <!-- Left Half: Consensus (CP) -->
+        <rect x="14" y="14" width="462" height="362" rx="14" fill="#231c18" stroke="rgba(251,113,133,0.35)" stroke-width="1.5"/>
+        <text x="34" y="44" fill="#fb7185" font-family="monospace" font-size="11.5" font-weight="700" letter-spacing="1">✘ P2P CONSENSUS (RAFT / PAXOS / BLOCKCHAIN)</text>
+        <text x="34" y="66" fill="#f7f1e8" font-family="Georgia, serif" font-size="18" font-weight="700">Must agree on ONE global log order first</text>
+
+        <!-- Majority side -->
+        <rect x="34" y="92" width="196" height="122" rx="10" fill="#1b1613" stroke="rgba(255,235,210,0.14)"/>
+        <text x="48" y="114" fill="#86efac" font-family="monospace" font-size="11" font-weight="700">EAST VALLEY (3 / 5 Nodes)</text>
+        <circle cx="66" cy="148" r="16" fill="rgba(74,222,128,0.18)" stroke="#4ade80"/>
+        <text x="66" y="152" text-anchor="middle" fill="#f7f1e8" font-family="monospace" font-size="10">N1★</text>
+        <circle cx="122" cy="148" r="16" fill="rgba(74,222,128,0.18)" stroke="#4ade80"/>
+        <text x="122" y="152" text-anchor="middle" fill="#f7f1e8" font-family="monospace" font-size="10">N2</text>
+        <circle cx="178" cy="148" r="16" fill="rgba(74,222,128,0.18)" stroke="#4ade80"/>
+        <text x="178" y="152" text-anchor="middle" fill="#f7f1e8" font-family="monospace" font-size="10">N3</text>
+        <text x="48" y="194" fill="#b5a797" font-family="sans-serif" font-size="12">Has quorum (3/5) → Leader commits</text>
+
+        <!-- Partition Bolt -->
+        <line x1="245" y1="90" x2="245" y2="218" stroke="#fb7185" stroke-width="2" stroke-dasharray="5,5"/>
+        <text x="245" y="236" text-anchor="middle" fill="#fb7185" font-family="monospace" font-size="10.5" font-weight="700">⚡ RIDGE CUT</text>
+
+        <!-- Minority side (Stalled!) -->
+        <rect x="262" y="92" width="194" height="122" rx="10" fill="rgba(251,113,133,0.08)" stroke="#fb7185"/>
+        <text x="276" y="114" fill="#fb7185" font-family="monospace" font-size="11" font-weight="700">WEST HALL (2 / 5 Nodes)</text>
+        <circle cx="312" cy="148" r="16" fill="rgba(251,113,133,0.18)" stroke="#fb7185"/>
+        <text x="312" y="152" text-anchor="middle" fill="#f7f1e8" font-family="monospace" font-size="10">N4</text>
+        <circle cx="386" cy="148" r="16" fill="rgba(251,113,133,0.18)" stroke="#fb7185"/>
+        <text x="386" y="152" text-anchor="middle" fill="#f7f1e8" font-family="monospace" font-size="10">N5</text>
+        <text x="276" y="194" fill="#fecdd3" font-family="monospace" font-size="11.5" font-weight="700">NO QUORUM → WRITES BLOCKED!</text>
+
+        <!-- Rejected Emergency -->
+        <rect x="34" y="256" width="422" height="98" rx="10" fill="#181311" stroke="rgba(251,113,133,0.35)"/>
+        <text x="50" y="282" fill="#fb7185" font-family="monospace" font-size="12" font-weight="700">Ana at West Hall posts: "NEED MED: Insulin"</text>
+        <text x="50" y="306" fill="#b5a797" font-family="sans-serif" font-size="13">• West Hall has only 2/5 votes — cannot elect a leader or append to log.</text>
+        <text x="50" y="328" fill="#b5a797" font-family="sans-serif" font-size="13">• Multi-round vote messages choke 172B LoRa channels immediately.</text>
+
+        <!-- Right Half: Lantern CRDT (AP) -->
+        <rect x="504" y="14" width="462" height="362" rx="14" fill="#231c18" stroke="rgba(74,222,128,0.40)" stroke-width="1.5"/>
+        <text x="524" y="44" fill="#4ade80" font-family="monospace" font-size="11.5" font-weight="700" letter-spacing="1">✓ LANTERN EVENTUAL CONSISTENCY (CRDT + SKETCH)</text>
+        <text x="524" y="66" fill="#f7f1e8" font-family="Georgia, serif" font-size="18" font-weight="700">Every shelter writes locally; merge is commutative</text>
+
+        <!-- East Hub -->
+        <rect x="524" y="92" width="192" height="122" rx="10" fill="#1b1613" stroke="rgba(74,222,128,0.4)"/>
+        <text x="538" y="114" fill="#86efac" font-family="monospace" font-size="11" font-weight="700">EAST HUB (Isolated)</text>
+        <rect x="538" y="126" width="164" height="26" rx="5" fill="#26201c"/>
+        <text x="546" y="143" fill="#fdba74" font-family="monospace" font-size="10.5">+ Bo: OFFER PWR Gen</text>
+        <rect x="538" y="158" width="164" height="26" rx="5" fill="#26201c"/>
+        <text x="546" y="175" fill="#7dd3fc" font-family="monospace" font-size="10.5">+ Notice: Boil Water</text>
+        <text x="538" y="203" fill="#86efac" font-family="monospace" font-size="10.5">✓ 100% Instant Local Write</text>
+
+        <!-- Partition / Later Sync -->
+        <line x1="735" y1="90" x2="735" y2="178" stroke="#f59e0b" stroke-width="2" stroke-dasharray="5,5"/>
+        <circle cx="735" cy="198" r="15" fill="rgba(56,189,248,0.2)" stroke="#38bdf8"/>
+        <text x="735" y="203" text-anchor="middle" fill="#7dd3fc" font-family="serif" font-size="15" font-weight="700">⊔</text>
+        <text x="735" y="232" text-anchor="middle" fill="#7dd3fc" font-family="monospace" font-size="10" font-weight="700">LATTICE JOIN</text>
+
+        <!-- West Hub -->
+        <rect x="754" y="92" width="192" height="122" rx="10" fill="#1b1613" stroke="rgba(74,222,128,0.4)"/>
+        <text x="768" y="114" fill="#86efac" font-family="monospace" font-size="11" font-weight="700">WEST HUB (1 Single Node!)</text>
+        <rect x="768" y="126" width="164" height="26" rx="5" fill="#26201c"/>
+        <text x="776" y="143" fill="#fecdd3" font-family="monospace" font-size="10.5">+ Ana: HELP Flooded</text>
+        <rect x="768" y="158" width="164" height="26" rx="5" fill="#26201c"/>
+        <text x="776" y="175" fill="#fdba74" font-family="monospace" font-size="10.5">+ Ana: NEED Insulin</text>
+        <text x="768" y="203" fill="#86efac" font-family="monospace" font-size="10.5">✓ 100% Instant Local Write</text>
+
+        <!-- Converged Result -->
+        <rect x="524" y="256" width="422" height="98" rx="10" fill="#181311" stroke="rgba(74,222,128,0.40)"/>
+        <text x="540" y="282" fill="#86efac" font-family="monospace" font-size="12" font-weight="700">When LoRa repeater, Wi-Fi, or USB .bfferry connects:</text>
+        <text x="540" y="306" fill="#f7f1e8" font-family="monospace" font-size="12">State_East ⊔ State_West  ==  State_West ⊔ State_East</text>
+        <text x="540" y="328" fill="#b5a797" font-family="sans-serif" font-size="13">Arrival order, duplicates, and multi-day gaps never cause conflicts.</text>
+      </svg>
+      <div class="caption">
+        <span><strong>Key rule (Property P1):</strong> Any two honest Hubs that eventually receive the same set of valid signed ops produce the exact same Roll Call, Board, and Bulletin byte-for-byte.</span>
+        <span>Zero Leaders · Zero Quorums</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 2: THE 4 LATTICE REGISTERS -->
+  <section>
+    <h2>2. How Merge Works Without Conflicts: The 4 Join-Semilattices (<code>⊔</code>)</h2>
+    <p class="sec-sub">
+      Why don't two Lanterns ever need to "vote" on which edit came first? Because every piece of state is stored in
+      an isolated per-principal slot with a deterministic <strong>upward-only ratchet</strong>: merging two versions
+      simply picks the higher lattice point.
+    </p>
+
+    <div class="diagram-panel">
+      <svg viewBox="0 0 980 310" role="img" aria-label="Four commutative CRDT registers inside Lantern: Roll Call incarnation+seq, Board Open-Answered-Closed lattice, Bulletin Lamport counter, and BlobPin pinner set union">
+        <!-- Box 1: Roll Call -->
+        <rect x="14" y="14" width="226" height="282" rx="12" fill="#231c18" stroke="rgba(255,235,210,0.14)"/>
+        <text x="28" y="40" fill="#fbbf24" font-family="monospace" font-size="11" font-weight="700">1. ROLL CALL REGISTER</text>
+        <text x="28" y="62" fill="#f7f1e8" font-family="Georgia, serif" font-size="15.5" font-weight="700">Per-Person / Guest Slot</text>
+        <rect x="28" y="80" width="198" height="44" rx="7" fill="#181311" stroke="rgba(255,235,210,0.1)"/>
+        <text x="38" y="99" fill="#b5a797" font-family="monospace" font-size="10.5">Old: (inc=1, seq=15)</text>
+        <text x="38" y="116" fill="#86efac" font-family="monospace" font-size="11">SAFE · "at home"</text>
+        <text x="127" y="146" text-anchor="middle" fill="#fbbf24" font-family="monospace" font-size="12">▼ spare phone / update</text>
+        <rect x="28" y="158" width="198" height="48" rx="7" fill="rgba(251,113,133,0.12)" stroke="#fb7185"/>
+        <text x="38" y="177" fill="#fecdd3" font-family="monospace" font-size="10.5" font-weight="700">New: (inc=2, seq=1) WINS</text>
+        <text x="38" y="195" fill="#fecdd3" font-family="monospace" font-size="11" font-weight="700">HELP · clock=1970 OK!</text>
+        <text x="28" y="232" fill="#b5a797" font-family="sans-serif" font-size="12">Ordered by <tspan fill="#f7f1e8" font-family="monospace">(inc, seq)</tspan>,</text>
+        <text x="28" y="250" fill="#b5a797" font-family="sans-serif" font-size="12">never wall clocks (C4, C7).</text>
+        <text x="28" y="272" fill="#86efac" font-family="monospace" font-size="10.5">32 guest slots / Hub (C2)</text>
+
+        <!-- Box 2: Board Post Semilattice -->
+        <rect x="256" y="14" width="246" height="282" rx="12" fill="#231c18" stroke="rgba(255,235,210,0.14)"/>
+        <text x="270" y="40" fill="#fdba74" font-family="monospace" font-size="11" font-weight="700">2. BOARD POST LATTICE</text>
+        <text x="270" y="62" fill="#f7f1e8" font-family="Georgia, serif" font-size="15.5" font-weight="700">Per (Author, Slot 0..31)</text>
+        <rect x="324" y="80" width="110" height="30" rx="6" fill="rgba(249,115,22,0.18)" stroke="#f97316"/>
+        <text x="379" y="99" text-anchor="middle" fill="#fdba74" font-family="monospace" font-size="11" font-weight="700">Open NEED</text>
+        <line x1="379" y1="110" x2="379" y2="132" stroke="#b5a797" stroke-width="1.5" marker-end="url(#arr-muted)"/>
+        <rect x="294" y="136" width="170" height="32" rx="6" fill="rgba(56,189,248,0.15)" stroke="#38bdf8"/>
+        <text x="379" y="156" text-anchor="middle" fill="#7dd3fc" font-family="monospace" font-size="10.5" font-weight="700">Answered({Bo ∪ Carol})</text>
+        <line x1="379" y1="168" x2="379" y2="190" stroke="#b5a797" stroke-width="1.5" marker-end="url(#arr-muted)"/>
+        <rect x="314" y="194" width="130" height="30" rx="6" fill="rgba(74,222,128,0.16)" stroke="#4ade80"/>
+        <text x="379" y="213" text-anchor="middle" fill="#86efac" font-family="monospace" font-size="11" font-weight="700">Closed (Top)</text>
+        <text x="270" y="248" fill="#b5a797" font-family="sans-serif" font-size="12">Even if <tspan fill="#f7f1e8" font-family="monospace">Close</tspan> arrives over</text>
+        <text x="270" y="266" fill="#b5a797" font-family="sans-serif" font-size="12">LoRa <tspan fill="#f7f1e8">before</tspan> <tspan fill="#f7f1e8" font-family="monospace">Open</tspan>, join = Closed!</text>
+
+        <!-- Box 3: Coordinator Bulletin -->
+        <rect x="518" y="14" width="218" height="282" rx="12" fill="#231c18" stroke="rgba(255,235,210,0.14)"/>
+        <text x="532" y="40" fill="#7dd3fc" font-family="monospace" font-size="11" font-weight="700">3. PINNED BULLETIN</text>
+        <text x="532" y="62" fill="#f7f1e8" font-family="Georgia, serif" font-weight="700" font-size="15.5">Causal Lamport Winner</text>
+        <rect x="532" y="82" width="190" height="42" rx="7" fill="#181311" stroke="rgba(255,235,210,0.1)"/>
+        <text x="542" y="100" fill="#b5a797" font-family="monospace" font-size="10">Dana: lamport = 1</text>
+        <text x="542" y="116" fill="#f7f1e8" font-family="monospace" font-size="10.5">"Water at Arena"</text>
+        <rect x="532" y="136" width="190" height="46" rx="7" fill="rgba(56,189,248,0.14)" stroke="#38bdf8"/>
+        <text x="542" y="155" fill="#7dd3fc" font-family="monospace" font-size="10" font-weight="700">Bo: lamport = 2 (WINS)</text>
+        <text x="542" y="172" fill="#f7f1e8" font-family="monospace" font-size="10.5">"BOIL WATER ALL TAPS"</text>
+        <text x="532" y="210" fill="#b5a797" font-family="sans-serif" font-size="12">Highest <tspan fill="#f7f1e8" font-family="monospace">(lamport, PeerId)</tspan></text>
+        <text x="532" y="228" fill="#b5a797" font-family="sans-serif" font-size="12">among unblocked coords.</text>
+        <text x="532" y="252" fill="#b5a797" font-family="sans-serif" font-size="12">Blocking Bo instantly falls</text>
+        <text x="532" y="270" fill="#b5a797" font-family="sans-serif" font-size="12">back to Dana (C8, C9).</text>
+
+        <!-- Box 4: Self-Signed Provenance -->
+        <rect x="752" y="14" width="214" height="282" rx="12" fill="#231c18" stroke="rgba(255,235,210,0.14)"/>
+        <text x="766" y="40" fill="#a78bfa" font-family="monospace" font-size="11" font-weight="700">4. INNER AUTHOR SIG</text>
+        <text x="766" y="62" fill="#f7f1e8" font-family="Georgia, serif" font-weight="700" font-size="15.5">Zero-Trust Relays (C3)</text>
+        <rect x="766" y="82" width="186" height="98" rx="8" fill="#181311" stroke="rgba(167,139,250,0.4)"/>
+        <text x="776" y="102" fill="#a78bfa" font-family="monospace" font-size="10" font-weight="700">SignedOpsTxV1 (&lt;=240B)</text>
+        <text x="776" y="121" fill="#b5a797" font-family="monospace" font-size="10">signer: Ed25519 PK (32B)</text>
+        <text x="776" y="137" fill="#b5a797" font-family="monospace" font-size="10">inc, seq, epoch, atoms</text>
+        <text x="776" y="153" fill="#86efac" font-family="monospace" font-size="10">sig: Ed25519(channel||tx)</text>
+        <text x="776" y="169" fill="#fbbf24" font-family="monospace" font-size="9.5">64B unforgeable proof</text>
+        <text x="766" y="208" fill="#b5a797" font-family="sans-serif" font-size="12">Any Hub, repeater, or USB</text>
+        <text x="766" y="226" fill="#b5a797" font-family="sans-serif" font-size="12">stick can ferry someone</text>
+        <text x="766" y="244" fill="#b5a797" font-family="sans-serif" font-size="12">else's update—none can</text>
+        <text x="766" y="262" fill="#b5a797" font-family="sans-serif" font-size="12">alter a single bit.</text>
+      </svg>
+    </div>
+  </section>
+
+  <!-- SECTION 3: LORA PHYSICS & THE 32-BYTE SKETCH -->
+  <section>
+    <h2>3. Why Off-the-Shelf P2P Stacks Choke on LoRa — and How the <code>32B</code> Sketch Works</h2>
+    <p class="sec-sub">
+      Libraries like <code>Automerge</code>, <code>Yjs</code>, <code>libp2p</code> GossipSub, and <code>iroh-gossip</code> are built for
+      TCP/QUIC megabit pipes. On a stock MeshCore repeater, a raw frame is capped at <strong>172 bytes</strong> (~0.43s airtime).
+      Lantern compresses set reconciliation of the entire shelter database into one <strong>32-byte</strong> heartbeat.
+    </p>
+
+    <div class="diagram-panel">
+      <svg viewBox="0 0 980 355" role="img" aria-label="Byte scale comparison and 3-step 32-byte 8-bucket XOR sketch anti-entropy sync diagram">
+        <!-- Top Byte Bar Comparison -->
+        <text x="20" y="26" fill="#fbbf24" font-family="monospace" font-size="11" font-weight="700" letter-spacing="0.8">WIRE HANDSHAKE SIZE VS. 172-BYTE MESHCORE LORA CEILING</text>
+
+        <text x="20" y="54" fill="#b5a797" font-family="monospace" font-size="11">Automerge / libp2p / SSB</text>
+        <rect x="215" y="40" width="740" height="20" rx="4" fill="rgba(251,113,133,0.25)" stroke="#fb7185"/>
+        <text x="225" y="54" fill="#fecdd3" font-family="monospace" font-size="11" font-weight="700">1,500 – 8,000+ Bytes (10x–45x over LoRa MTU — requires TCP/QUIC stream)</text>
+
+        <text x="20" y="84" fill="#b5a797" font-family="monospace" font-size="11">MeshCore Raw Radio Limit</text>
+        <rect x="215" y="70" width="172" height="20" rx="4" fill="rgba(245,158,11,0.18)" stroke="#f59e0b" stroke-dasharray="4,3"/>
+        <text x="396" y="84" fill="#fbbf24" font-family="monospace" font-size="11" font-weight="700">172 Bytes hard multi-hop cap</text>
+
+        <text x="20" y="114" fill="#86efac" font-family="monospace" font-size="11" font-weight="700">Lantern SyncDigestV1</text>
+        <rect x="215" y="100" width="42" height="20" rx="4" fill="rgba(74,222,128,0.30)" stroke="#4ade80"/>
+        <text x="266" y="114" fill="#86efac" font-family="monospace" font-size="11" font-weight="700">32 Bytes! (1/5th of one LoRa packet)</text>
+
+        <line x1="20" y1="138" x2="960" y2="138" stroke="rgba(255,235,210,0.10)"/>
+
+        <!-- Bottom: How 8-Bucket Salted XOR Sync Works -->
+        <text x="20" y="164" fill="#7dd3fc" font-family="monospace" font-size="11" font-weight="700" letter-spacing="0.8">HOW TWO LANTERNS SYNC USING 8 SALTED XOR BUCKETS (MINIATURE IBLT)</text>
+
+        <!-- Hub B -->
+        <rect x="20" y="182" width="240" height="154" rx="10" fill="#231c18" stroke="rgba(56,189,248,0.4)"/>
+        <text x="36" y="206" fill="#7dd3fc" font-family="monospace" font-size="12" font-weight="700">HUB B (South School)</text>
+        <text x="36" y="226" fill="#b5a797" font-family="sans-serif" font-size="12">Has 40 synced ops in <tspan font-family="monospace" fill="#f7f1e8">op_log</tspan>.</text>
+        <text x="36" y="248" fill="#b5a797" font-family="sans-serif" font-size="12">Hashes each <tspan font-family="monospace" fill="#f7f1e8">OpHash</tspan> with</text>
+        <text x="36" y="266" fill="#b5a797" font-family="sans-serif" font-size="12">fresh <tspan font-family="monospace" fill="#fbbf24">salt_nonce = 42</tspan> into</text>
+        <text x="36" y="284" fill="#b5a797" font-family="sans-serif" font-size="12">8 × 16-bit XOR buckets:</text>
+        <text x="36" y="314" fill="#86efac" font-family="monospace" font-size="10.5">[a1f0][99c2][4410]...[08b1]</text>
+
+        <!-- Arrow 1: 32B Digest -->
+        <line x1="268" y1="226" x2="412" y2="226" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-sky)"/>
+        <rect x="284" y="198" width="112" height="22" rx="5" fill="#181311" stroke="#38bdf8"/>
+        <text x="340" y="213" text-anchor="middle" fill="#7dd3fc" font-family="monospace" font-size="10.5" font-weight="700">1. Send 32B</text>
+
+        <!-- Bucket Comparison Center -->
+        <rect x="420" y="182" width="300" height="154" rx="10" fill="#231c18" stroke="rgba(255,235,210,0.18)"/>
+        <text x="436" y="206" fill="#f7f1e8" font-family="monospace" font-size="11.5" font-weight="700">2. HUB A COMPARES 8 BUCKETS</text>
+        <!-- 8 bucket boxes -->
+        <g font-family="monospace" font-size="10" text-anchor="middle">
+          <rect x="436" y="222" width="30" height="34" rx="4" fill="rgba(74,222,128,0.16)" stroke="#4ade80"/><text x="451" y="243" fill="#86efac">B0✓</text>
+          <rect x="470" y="222" width="30" height="34" rx="4" fill="rgba(74,222,128,0.16)" stroke="#4ade80"/><text x="485" y="243" fill="#86efac">B1✓</text>
+          <rect x="504" y="222" width="30" height="34" rx="4" fill="rgba(249,115,22,0.28)" stroke="#f97316"/><text x="519" y="243" fill="#fdba74" font-weight="700">B2≠</text>
+          <rect x="538" y="222" width="30" height="34" rx="4" fill="rgba(74,222,128,0.16)" stroke="#4ade80"/><text x="553" y="243" fill="#86efac">B3✓</text>
+          <rect x="572" y="222" width="30" height="34" rx="4" fill="rgba(74,222,128,0.16)" stroke="#4ade80"/><text x="587" y="243" fill="#86efac">B4✓</text>
+          <rect x="606" y="222" width="30" height="34" rx="4" fill="rgba(74,222,128,0.16)" stroke="#4ade80"/><text x="621" y="243" fill="#86efac">B5✓</text>
+          <rect x="640" y="222" width="30" height="34" rx="4" fill="rgba(74,222,128,0.16)" stroke="#4ade80"/><text x="655" y="243" fill="#86efac">B6✓</text>
+          <rect x="674" y="222" width="30" height="34" rx="4" fill="rgba(74,222,128,0.16)" stroke="#4ade80"/><text x="689" y="243" fill="#86efac">B7✓</text>
+        </g>
+        <text x="436" y="280" fill="#86efac" font-family="sans-serif" font-size="12">• 7 matching buckets → <tspan font-weight="700">0 bytes sent!</tspan></text>
+        <text x="436" y="300" fill="#fdba74" font-family="sans-serif" font-size="12">• Only <tspan font-family="monospace" font-weight="700">Bucket #2</tspan> differs → send ops in B2.</text>
+        <text x="436" y="320" fill="#b5a797" font-family="sans-serif" font-size="11.5">• Fresh salt next tick resolves any 1-in-65,536 hash tie.</text>
+
+        <!-- Arrow 2: Repair back -->
+        <line x1="412" y1="296" x2="268" y2="296" stroke="#4ade80" stroke-width="2" marker-end="url(#arr-ok)"/>
+        <rect x="278" y="304" width="124" height="22" rx="5" fill="#181311" stroke="#4ade80"/>
+        <text x="340" y="319" text-anchor="middle" fill="#86efac" font-family="monospace" font-size="10.5" font-weight="700">3. Repair B2 only</text>
+
+        <!-- Hardening Card Right -->
+        <rect x="740" y="182" width="220" height="154" rx="10" fill="#231c18" stroke="rgba(249,115,22,0.4)"/>
+        <text x="756" y="206" fill="#fdba74" font-family="monospace" font-size="11.5" font-weight="700">STATELESS 0x22 SPLIT</text>
+        <text x="756" y="228" fill="#b5a797" font-family="sans-serif" font-size="12">A 112B Bulletin + 114B sig</text>
+        <text x="756" y="246" fill="#b5a797" font-family="sans-serif" font-size="12">is <tspan fill="#f7f1e8" font-family="monospace">232B</tspan> (&gt; 172B LoRa cap).</text>
+        <rect x="756" y="258" width="90" height="26" rx="4" fill="#181311" stroke="#f97316"/>
+        <text x="801" y="275" text-anchor="middle" fill="#fdba74" font-family="monospace" font-size="10">Half 0 (122B)</text>
+        <rect x="854" y="258" width="90" height="26" rx="4" fill="#181311" stroke="#f97316"/>
+        <text x="899" y="275" text-anchor="middle" fill="#fdba74" font-family="monospace" font-size="10">Half 1 (122B)</text>
+        <text x="756" y="306" fill="#b5a797" font-family="sans-serif" font-size="11.5">Zero ACKs or state machine:</text>
+        <text x="756" y="322" fill="#b5a797" font-family="sans-serif" font-size="11.5">if half drops, next digest retries.</text>
+      </svg>
+    </div>
+  </section>
+
+  <!-- SECTION 4: INTERACTIVE MULTI-LANTERN SIMULATOR -->
+  <section>
+    <h2>4. Interactive Walkthrough: 3 Lantern Hubs Through Storm, Partition &amp; Heal</h2>
+    <p class="sec-sub">
+      Step through how <strong>Eager Push</strong> (fast path, &lt;1s) and <strong>Trickle Anti-Entropy</strong>
+      (<code>RFC 6206</code> background self-healing) work together across Wi-Fi and LoRa without duplicate broadcast storms.
+    </p>
+
+    <div class="sim-box">
+      <div class="sim-controls">
+        <div class="step-tabs" id="stepTabs"></div>
+        <div class="nav-btns">
+          <button class="nav-btn" id="prevBtn" type="button">◀ Prev</button>
+          <button class="nav-btn" id="nextBtn" type="button">Next ▶</button>
+        </div>
+      </div>
+
+      <div class="sim-stage-title" id="stageTitle"></div>
+      <div class="sim-stage-desc" id="stageDesc"></div>
+
+      <svg id="simSvg" viewBox="0 0 940 165" style="width:100%;height:auto;background:#181311;border-radius:12px;border:1px solid rgba(255,235,210,0.09);padding:8px;"></svg>
+
+      <div class="hub-row" id="hubCards"></div>
+    </div>
+  </section>
+
+  <!-- SECTION 5: DST SCORECARD & WHY WE DON'T OVER-INVENT -->
+  <section>
+    <h2>5. Where Custom Code Earns Its Keep vs. Where We Strip P2P Complexity</h2>
+    <p class="sec-sub">
+      Summary of the 8 breaks found by <code>dst_multi_lantern_sync.rs</code> (<code>DST/fuzzed</code>) and why every fix
+      uses small, textbook mechanisms rather than inventing consensus or leader election.
+    </p>
+
+    <div class="grid-3">
+      <div class="card" style="--ac: var(--emerald)">
+        <span class="pill pill-ok">Earned by LoRa Physics</span>
+        <h3>32B Sketch + Stateless 2-Half Split</h3>
+        <ul>
+          <li><strong>Why custom:</strong> 172B MeshCore frames cannot carry KB-sized CRDT vector clocks.</li>
+          <li><strong>Fix for B3:</strong> Split <code>173–240B</code> ops into 2 stateless halves (<code>0x22</code>, ~35 LoC) so 64B posts and 112B bulletins never poison buckets.</li>
+        </ul>
+      </div>
+
+      <div class="card" style="--ac: var(--glacier)">
+        <span class="pill pill-sky">Standard RFC 6206 Trickle</span>
+        <h3>Eager Push + Polite RF Suppression</h3>
+        <ul>
+          <li><strong>Fixes latency &amp; B5:</strong> Push new local ops immediately (&lt;1s on UDP, &lt;2s on LoRa) instead of waiting 60s.</li>
+          <li><strong>Zero storm:</strong> Jitter digest timers <code>±25%</code> and cancel queued repairs already overheard on air (~25 LoC).</li>
+        </ul>
+      </div>
+
+      <div class="card" style="--ac: var(--orange)">
+        <span class="pill pill-warn">Pushed Back on P2P Bloat</span>
+        <h3>Zero Leader Election on <code>ch0</code></h3>
+        <ul>
+          <li><strong>Fixes B6 without timers:</strong> Instead of Hubs racing RF election timers on <code>ch0</code>, combine <code>--meshcore-mode bridge|sync-only</code> with <strong>pure read-time view dedup</strong>.</li>
+          <li><strong>Fixes B7 &amp; B8:</strong> Plain 15-LoC lattice pre-staging on <code>ClearQuarantine</code> + <code>compact_op_log</code> dedup.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span><strong>Lantern</strong> · Spine 5 (<code>lantern-ops</code>) Visual Sync Reference</span>
+    <span>Evidence: <code>dst_multi_lantern_sync.rs</code> (380+ seeds, <code>DST/fuzzed</code>)</span>
+  </footer>
+
+</div>
+
+<script>
+const STAGES = [
+  {
+    title: "Step 1 of 6 — Storm Hits: Valley Splits Into Two Islands",
+    desc: "North Arena and South School share camp Wi-Fi / HaLow UDP. West Firehall across the ridge is completely cut off (repeater battery dead). Unlike consensus systems, ALL 3 Lanterns stay 100% open for local writes.",
+    wifiLink: "idle",
+    loraLink: "cut",
+    packetText: "",
+    converged: false,
+    hubs: [
+      { name: "NORTH ARENA", tag: "Wi-Fi + LoRa", items: [] },
+      { name: "SOUTH SCHOOL", tag: "Wi-Fi + LoRa", items: [] },
+      { name: "WEST FIREHALL", tag: "Isolated Ridge", items: [] }
+    ]
+  },
+  {
+    title: "Step 2 of 6 — Citizens & Staff Write Offline on All 3 Hubs",
+    desc: "Ana checks in NEED HELP at North Arena; Coordinator Dana pins a Boil-Water Bulletin (200B) at South School; Bo posts NEED MED: Pediatric Insulin (181B) at isolated West Firehall. Every Hub commits locally to its LNVT1 WAL in <5ms.",
+    wifiLink: "idle",
+    loraLink: "cut",
+    packetText: "",
+    converged: false,
+    hubs: [
+      { name: "NORTH ARENA", tag: "1 local op", items: [{ cls: "help", txt: "HELP · Ana (flooded basement)" }] },
+      { name: "SOUTH SCHOOL", tag: "1 local op", items: [{ cls: "pin", txt: "📌 BULLETIN (L=1): Boil water" }] },
+      { name: "WEST FIREHALL", tag: "1 local op", items: [{ cls: "need", txt: "NEED MED: Insulin (181B op)" }] }
+    ]
+  },
+  {
+    title: "Step 3 of 6 — Fast Path: Eager Bidirectional Push Over Camp Wi-Fi (< 1s)",
+    desc: "Instead of waiting 60s for a poll, North Arena and South School eagerly push newly committed SignedOpsTxV1 packets over bidirectional UDP (learning peer SocketAddrs automatically). East side converges in <10ms.",
+    wifiLink: "push",
+    loraLink: "cut",
+    packetText: "Eager UDP Push (<10ms)",
+    converged: false,
+    hubs: [
+      { name: "NORTH ARENA", tag: "East Synced", items: [
+        { cls: "pin", txt: "📌 BULLETIN (L=1): Boil water" },
+        { cls: "help", txt: "HELP · Ana (flooded basement)" }
+      ]},
+      { name: "SOUTH SCHOOL", tag: "East Synced", items: [
+        { cls: "pin", txt: "📌 BULLETIN (L=1): Boil water" },
+        { cls: "help", txt: "HELP · Ana (flooded basement)" }
+      ]},
+      { name: "WEST FIREHALL", tag: "Still Isolated", items: [
+        { cls: "need", txt: "NEED MED: Insulin (181B op)" }
+      ]}
+    ]
+  },
+  {
+    title: "Step 4 of 6 — Ridge Repeater Wakes Up: 32B SyncDigestV1 + Trickle Suppression",
+    desc: "Solar repeater wakes up! West broadcasts its 32-byte SyncDigestV1. Both North and South hear it: North's Trickle timer fires first (310ms) and sends Ana's HELP + the Bulletin; South overhears North on RF and suppresses its duplicate copy!",
+    wifiLink: "ok",
+    loraLink: "digest",
+    packetText: "32B SyncDigest → 1x Repair (South suppresses dup!)",
+    converged: false,
+    hubs: [
+      { name: "NORTH ARENA", tag: "Sent Repair (1x)", items: [
+        { cls: "pin", txt: "📌 BULLETIN (L=1): Boil water" },
+        { cls: "help", txt: "HELP · Ana (flooded basement)" }
+      ]},
+      { name: "SOUTH SCHOOL", tag: "Suppressed Dup ✓", items: [
+        { cls: "pin", txt: "📌 BULLETIN (L=1): Boil water" },
+        { cls: "help", txt: "HELP · Ana (flooded basement)" }
+      ]},
+      { name: "WEST FIREHALL", tag: "Received East Ops", items: [
+        { cls: "pin", txt: "📌 BULLETIN (L=1): Boil water" },
+        { cls: "help", txt: "HELP · Ana (flooded basement)" },
+        { cls: "need", txt: "NEED MED: Insulin (181B op)" }
+      ]}
+    ]
+  },
+  {
+    title: "Step 5 of 6 — Stateless 0x22 2-Half Split Carries West's 181B Post Across 172B LoRa",
+    desc: "North's next 32B digest shows West has 1 missing op in Bucket #4 (Bo's 181B Insulin NEED > 172B MeshCore cap). West splits it into two 97B stateless 0x22 halves; North & South reassemble and verify Bo's Ed25519 signature.",
+    wifiLink: "ok",
+    loraLink: "split",
+    packetText: "0x22 Half 0 (97B) + Half 1 (96B) → Verified!",
+    converged: false,
+    hubs: [
+      { name: "NORTH ARENA", tag: "3 / 3 ops", items: [
+        { cls: "pin", txt: "📌 BULLETIN (L=1): Boil water" },
+        { cls: "help", txt: "HELP · Ana (flooded basement)" },
+        { cls: "need", txt: "NEED MED: Insulin (181B op)" }
+      ]},
+      { name: "SOUTH SCHOOL", tag: "3 / 3 ops", items: [
+        { cls: "pin", txt: "📌 BULLETIN (L=1): Boil water" },
+        { cls: "help", txt: "HELP · Ana (flooded basement)" },
+        { cls: "need", txt: "NEED MED: Insulin (181B op)" }
+      ]},
+      { name: "WEST FIREHALL", tag: "3 / 3 ops", items: [
+        { cls: "pin", txt: "📌 BULLETIN (L=1): Boil water" },
+        { cls: "help", txt: "HELP · Ana (flooded basement)" },
+        { cls: "need", txt: "NEED MED: Insulin (181B op)" }
+      ]}
+    ]
+  },
+  {
+    title: "Step 6 of 6 — Quiet Steady State: 100% Bit-for-Bit Convergence",
+    desc: "All 8 XOR buckets now match across every Hub. Subsequent jittered 32-byte heartbeats confirm equality with 0 repair frames transmitted—until the next human checks in or posts.",
+    wifiLink: "ok",
+    loraLink: "ok",
+    packetText: "All 8 buckets match (32B heartbeat, 0B repairs)",
+    converged: true,
+    hubs: [
+      { name: "NORTH ARENA", tag: "✓ Converged", items: [
+        { cls: "pin", txt: "📌 BULLETIN (L=1): Boil water" },
+        { cls: "help", txt: "HELP · Ana (flooded basement)" },
+        { cls: "need", txt: "NEED MED: Insulin (181B op)" }
+      ]},
+      { name: "SOUTH SCHOOL", tag: "✓ Converged", items: [
+        { cls: "pin", txt: "📌 BULLETIN (L=1): Boil water" },
+        { cls: "help", txt: "HELP · Ana (flooded basement)" },
+        { cls: "need", txt: "NEED MED: Insulin (181B op)" }
+      ]},
+      { name: "WEST FIREHALL", tag: "✓ Converged", items: [
+        { cls: "pin", txt: "📌 BULLETIN (L=1): Boil water" },
+        { cls: "help", txt: "HELP · Ana (flooded basement)" },
+        { cls: "need", txt: "NEED MED: Insulin (181B op)" }
+      ]}
+    ]
+  }
+];
+
+let cur = 0;
+
+function renderSim() {
+  const st = STAGES[cur];
+  document.getElementById("stageTitle").textContent = st.title;
+  document.getElementById("stageDesc").textContent = st.desc;
+
+  // Tabs
+  const tabs = document.getElementById("stepTabs");
+  tabs.innerHTML = "";
+  STAGES.forEach((_, idx) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "step-btn" + (idx === cur ? " active" : "");
+    b.textContent = "Step " + (idx + 1);
+    b.onclick = () => { cur = idx; renderSim(); };
+    tabs.appendChild(b);
+  });
+
+  // Topology SVG
+  const wifiColor = st.wifiLink === "push" ? "#38bdf8" : (st.wifiLink === "ok" ? "#4ade80" : "#6b5e53");
+  const loraColor = st.loraLink === "cut" ? "#fb7185" : (st.loraLink === "ok" ? "#4ade80" : "#f59e0b");
+  const loraDash = st.loraLink === "cut" ? "6,6" : "none";
+  const nodeBorder = st.converged ? "#4ade80" : "rgba(255,235,210,0.25)";
+
+  document.getElementById("simSvg").innerHTML = `
+    <!-- Links -->
+    <line x1="220" y1="78" x2="395" y2="78" stroke="${wifiColor}" stroke-width="3"/>
+    <text x="307" y="64" text-anchor="middle" fill="${wifiColor}" font-family="monospace" font-size="10.5" font-weight="700">
+      ${st.wifiLink === "push" ? "⇄ UDP PUSH" : "Camp Wi-Fi / HaLow"}
+    </text>
+
+    <line x1="545" y1="78" x2="720" y2="78" stroke="${loraColor}" stroke-width="3" stroke-dasharray="${loraDash}"/>
+    <text x="632" y="64" text-anchor="middle" fill="${loraColor}" font-family="monospace" font-size="10.5" font-weight="700">
+      ${st.loraLink === "cut" ? "✕ LoRa Ridge Cut" : "MeshCore 172B LoRa"}
+    </text>
+
+    <!-- Nodes -->
+    <rect x="65" y="46" width="155" height="64" rx="10" fill="#26201c" stroke="${nodeBorder}" stroke-width="2"/>
+    <text x="142" y="74" text-anchor="middle" fill="#f7f1e8" font-family="monospace" font-size="12" font-weight="700">NORTH ARENA</text>
+    <text x="142" y="94" text-anchor="middle" fill="#b5a797" font-family="monospace" font-size="10">Hub 1</text>
+
+    <rect x="395" y="46" width="150" height="64" rx="10" fill="#26201c" stroke="${nodeBorder}" stroke-width="2"/>
+    <text x="470" y="74" text-anchor="middle" fill="#f7f1e8" font-family="monospace" font-size="12" font-weight="700">SOUTH SCHOOL</text>
+    <text x="470" y="94" text-anchor="middle" fill="#b5a797" font-family="monospace" font-size="10">Hub 2</text>
+
+    <rect x="720" y="46" width="155" height="64" rx="10" fill="#26201c" stroke="${nodeBorder}" stroke-width="2"/>
+    <text x="797" y="74" text-anchor="middle" fill="#f7f1e8" font-family="monospace" font-size="12" font-weight="700">WEST FIREHALL</text>
+    <text x="797" y="94" text-anchor="middle" fill="#b5a797" font-family="monospace" font-size="10">Hub 3</text>
+
+    ${st.packetText ? `
+      <rect x="230" y="124" width="480" height="26" rx="13" fill="rgba(245,158,11,0.16)" stroke="rgba(245,158,11,0.45)"/>
+      <text x="470" y="141" text-anchor="middle" fill="#fbbf24" font-family="monospace" font-size="11" font-weight="700">${st.packetText}</text>
+    ` : ""}
+  `;
+
+  // Hub Cards
+  const row = document.getElementById("hubCards");
+  row.innerHTML = st.hubs.map(h => `
+    <div class="hub-node ${st.converged ? "converged" : ""}">
+      <div class="hub-hdr">
+        <span>${h.name}</span>
+        <span style="color:${st.converged ? "#86efac" : "#fbbf24"}">${h.tag}</span>
+      </div>
+      <ul class="hub-items">
+        ${h.items.length === 0
+          ? `<li class="empty">(empty board — ready for offline writes)</li>`
+          : h.items.map(it => `<li class="${it.cls}">${it.txt}</li>`).join("")}
+      </ul>
+    </div>
+  `).join("");
+}
+
+document.getElementById("prevBtn").onclick = () => { cur = (cur + STAGES.length - 1) % STAGES.length; renderSim(); };
+document.getElementById("nextBtn").onclick = () => { cur = (cur + 1) % STAGES.length; renderSim(); };
+renderSim();
+</script>
+</body>
+</html>

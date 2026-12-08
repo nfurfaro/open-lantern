@@ -1,0 +1,12 @@
+This Lantern hub does not bundle self-authored medical, clinical, or first-aid instructions.
+
+Municipal emergency guides, warming-centre notices, water advisories, and public health sheets are curated and signed by your local municipality, region, or community coordinator and appear under "Local Guides" when pinned to this hub.
+
+Coordinators should source official preparedness and health reference documents from recognized Canadian authorities:
+- Public Safety Canada ("Get Prepared")
+- Health Canada & the Public Health Agency of Canada (PHAC)
+- Your provincial or territorial emergency management office
+- Your local municipality or regional health authority
+- The Canadian Red Cross
+
+For life-threatening emergencies, contact 911 whenever phone service is available, or report directly to your municipal reception centre or emergency response personnel.

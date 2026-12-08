@@ -1,0 +1,8 @@
+/target/
+*.enc
+*.pass
+*.desk
+*.guests
+*.posts
+*.tmp
+.DS_Store

@@ -1,0 +1,20 @@
+[package]
+name = "lantern-ops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure deterministic core, 32B salted sync digests, self-signed ops wire codecs, encrypted .bfferry bundles, and WAL snapshot MAC for Blackfeather v2 blackout operations (Spine 5)"
+
+[dependencies]
+lantern-crypto = { path = "../lantern-crypto" }
+blake3.workspace = true
+flate2.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+rand_chacha.workspace = true

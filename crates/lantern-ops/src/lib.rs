@@ -1,0 +1,55 @@
+//! Pure deterministic core, 32B salted anti-entropy sync digests, self-signed ops wire codecs,
+//! encrypted white-noise `.bfferry` bundles, and WAL snapshot MAC for Blackfeather v2
+//! Neighborhood Blackout Operations (`lantern-ops`, Spine 5).
+//!
+//! Strictly pure and deterministic:
+//! - `#![forbid(unsafe_code)]`
+//! - Zero `HashMap`/`HashSet` (`BTreeMap`/`BTreeSet` only)
+//! - Zero wall-clock (`SystemTime`/`Instant`) and zero ambient RNG (`OsRng`/`thread_rng`)
+//! - Zero upward or sideways crate dependencies
+
+#![forbid(unsafe_code)]
+
+pub mod codebook;
+pub mod engine;
+pub mod snapshot;
+pub mod sync;
+pub mod types;
+pub mod wire;
+
+pub use codebook::QCode;
+pub use engine::{
+    CommittedOpsStore, OpsConfig, OpsState, StagedOpsDelta, pair_gt_u32, pair_gt_u64, pair_lt_u32,
+    pair_lt_u64, project_clock, project_view, select_author_post_slot, select_hub_guest_slot,
+    select_hub_guest_slot_live, slot_reuse_priority, step,
+};
+pub use snapshot::{
+    MAX_SNAPSHOT_PAYLOAD_LEN, SNAPSHOT_HEADER_LEN, SNAPSHOT_MAC_LEN, SNAPSHOT_MAGIC,
+    SnapshotError, open_snapshot, seal_committed_snapshot, seal_pending_snapshot,
+};
+pub use sync::{bucket_contribution, bucket_index, compact_op_log, compute_repair_ops, compute_sync_digest};
+pub use types::{
+    BlobHash, BlobPinEntry, BlobPinRecord, BlobPinView, BoardKey, BulletinRecord, BulletinView,
+    CheckInRecord, CheckInView, ClearQuarantineAction, ClockBadge, DEFAULT_MAX_BLOBS_PER_MEMBER,
+    DEFAULT_MAX_EPOCH_STEP_DAYS, DEFAULT_MAX_GUESTS_PER_HUB, DEFAULT_MAX_POST_SLOTS,
+    DEFAULT_MAX_TEAMS_PER_HUB, DOMAIN_V2_OPS_FERRY_KEY, DOMAIN_V2_OPS_FLOCK,
+    DOMAIN_V2_OPS_STATE_MAC, DOMAIN_V2_OPS_SYNC_BUCKET, DOMAIN_V2_OPS_TX_ID,
+    DOMAIN_V2_OPS_TX_SIG, FlockTag, GeoPoint, MAX_ASSIGNED_UNIT_LEN, MAX_BLOB_FILENAME_LEN,
+    MAX_BULLETIN_LEN, MAX_GUEST_HANDLE_LEN, MAX_GUEST_NOTE_LEN, MAX_MEMBER_NOTE_LEN,
+    MAX_POST_BODY_LEN, MAX_POST_PLACE_LEN, MAX_TEAM_CALLSIGN_LEN, MAX_TEAM_SECTOR_LEN,
+    MAX_TX_ATOMS, OpHash, OpsAlarmReason, OpsAtom, OpsEffect, OpsEvent, PeerId,
+    PostAssignmentRecord, PostKind, PostLifecycleView, PostSlotRecord, PostView, ProjectedView,
+    SubjectKey, TaskState, TeamCheckInRecord, TeamKey, TeamView, TrustBadge, Urgency,
+    ValidationError, WelfareStatus, team_overdue_minutes,
+};
+pub use wire::{
+    ATOM_TAG_ASSIGN_POST, ATOM_TAG_CLEAR_QUARANTINE, ATOM_TAG_CLOSE_POST, ATOM_TAG_GUEST_CHECKIN,
+    ATOM_TAG_MARK_ANSWERED, ATOM_TAG_MEMBER_CHECKIN, ATOM_TAG_OPEN_POST, ATOM_TAG_OPEN_POST_V2,
+    ATOM_TAG_PIN_BLOB, ATOM_TAG_SET_BULLETIN, ATOM_TAG_TEAM_CHECKIN, DEFAULT_MAX_HALF_SLOTS,
+    FERRY_SALT_LEN, FERRY_TAG_LEN, MAX_FERRY_DECOMPRESSED_LEN, MAX_FERRY_TX_COUNT,
+    MAX_WIRE_POST_SLOT, MAX_WIRE_TEAM_SLOT, OPS_TAG_RAW_HALF_V1, OPS_TAG_SIGNED_TX_V1,
+    OPS_TAG_SYNC_DIGEST_V1, OpsAtomWire, OpsHalfReassembler, OpsTxHalfV1, OpsWireFrame,
+    RAW_HALF_HEADER_LEN, SIGNED_TX_HEADER_LEN, SIGNED_TX_MAX_ATOMS_BYTES, SIGNED_TX_MAX_LEN,
+    SIGNED_TX_SIG_LEN, SYNC_DIGEST_V1_LEN, SignedOpsTxV1, SyncDigestV1, WireError,
+    encode_tx_for_mtu, open_ferry_bundle, seal_ferry_bundle, seal_ferry_bundle_with_salt,
+};

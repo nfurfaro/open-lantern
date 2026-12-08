@@ -1,0 +1,2013 @@
+//! Integration tests for the Zero-JS Shelter Hub (`crates/lantern/src/ops_hub.rs`,
+//! `OPS-WP5`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use lantern::hub_access::{GuestRows, PostOwners};
+use lantern::ops_hub::{
+    FIRST_LOAD_BUDGET_BYTES, HubConfig, HubServerState, HubStatusView, MAX_REQUEST_BYTES,
+    RadioLink, StockRadioOpsSubmission, handle_http_stream, ingest_meshcore_event,
+    ingest_stock_radio_ops_text, ingest_stock_radio_ops_text_as, match_groups,
+    matched_need_offer_codes, parse_stock_radio_ops_text, render_matches_html,
+};
+use lantern::ops_runtime::OpsRuntime;
+use lantern_crypto::MaskKeypair;
+use lantern_ops::{
+    BlobHash, BoardKey, ClockBadge, OpsAtom, OpsConfig, OpsEvent, OpsState, PeerId, PostKind,
+    PostLifecycleView, PostView, ProjectedView, QCode, SubjectKey, TrustBadge, WelfareStatus,
+};
+use rand::SeedableRng;
+use rand_chacha::ChaCha20Rng;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+struct TestHubFixture {
+    state: Arc<Mutex<HubServerState>>,
+    csrf: String,
+    pinner_kp: MaskKeypair,
+    pinner_id: PeerId,
+    blob_dir: PathBuf,
+}
+
+impl Drop for TestHubFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.blob_dir);
+    }
+}
+
+async fn spawn_test_hub(name: &str, rate_limit_burst: f64) -> TestHubFixture {
+    let mut rng = ChaCha20Rng::seed_from_u64(0x5EED_0505_0001);
+    let hub_kp = MaskKeypair::generate(&mut rng);
+    let pinner_kp = MaskKeypair::generate(&mut rng);
+    let hub_id = PeerId::from(hub_kp.public_key());
+    let pinner_id = PeerId::from(pinner_kp.public_key());
+
+    let channel_id = [0x42u8; 16];
+
+    let mut members = BTreeSet::new();
+    members.insert(hub_id);
+    members.insert(pinner_id);
+    let mut coordinators = BTreeSet::new();
+    coordinators.insert(hub_id);
+    let mut hub_relays = BTreeSet::new();
+    hub_relays.insert(hub_id);
+
+    let ops_cfg = OpsConfig::production(hub_id, channel_id, members, coordinators, hub_relays);
+    let ops_state = OpsState::new(ops_cfg, 20_500);
+    let rt = OpsRuntime::from_parts(
+        hex::encode(channel_id),
+        "oak-ridge".to_string(),
+        hub_kp,
+        ops_state,
+    );
+
+    let mut petnames = BTreeMap::new();
+    petnames.insert(hub_id, "shelter-hub".to_string());
+    petnames.insert(pinner_id, "dana".to_string());
+
+    let blob_dir = std::env::temp_dir().join(format!(
+        "bf-ops-hub-test-{name}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&blob_dir);
+    fs::create_dir_all(&blob_dir).expect("create blob_dir");
+
+    let mut cfg = HubConfig::new("127.0.0.1:0".to_string(), Some(blob_dir.clone()), &mut rng);
+    cfg.rate_limit_burst = rate_limit_burst;
+    cfg.rate_limit_refill_per_sec = 0.0; // deterministic burst testing
+    let csrf = cfg.csrf_nonce.clone();
+
+    let state = Arc::new(Mutex::new(HubServerState::new(
+        rt,
+        petnames,
+        cfg,
+        20_500,
+        None,
+    )));
+
+    TestHubFixture {
+        state,
+        csrf,
+        pinner_kp,
+        pinner_id,
+        blob_dir,
+    }
+}
+
+async fn send_raw_http(
+    state: &Arc<Mutex<HubServerState>>,
+    raw_req: &[u8],
+) -> (u16, String, Vec<u8>) {
+    let (mut client, server) = tokio::io::duplex(16_384);
+    let st = Arc::clone(state);
+    let peer_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let srv = tokio::spawn(async move {
+        handle_http_stream(server, peer_ip, st).await;
+    });
+    let _ = client.write_all(raw_req).await;
+    let _ = client.shutdown().await;
+    let mut resp = Vec::new();
+    client.read_to_end(&mut resp).await.expect("read");
+    let _ = srv.await;
+    let split = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("valid HTTP response");
+    let hdr_str = String::from_utf8_lossy(&resp[..split]).into_owned();
+    let body = resp[split + 4..].to_vec();
+    let status_line = hdr_str.lines().next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    (status, hdr_str, body)
+}
+
+/// Wire bytes a gzip-capable browser downloads on a cold first visit to `GET /`
+/// (page + every subresource it references).
+async fn first_load_wire_bytes(state: &Arc<Mutex<HubServerState>>) -> usize {
+    let get = |path: String| {
+        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip, deflate, br\r\n\r\n")
+    };
+    let (st, _, page) = send_raw_http(state, get("/".into()).as_bytes()).await;
+    assert_eq!(st, 200);
+    let mut total = page.len();
+    // Decompress just enough to find the subresource URLs the page links.
+    let html = {
+        use std::io::Read;
+        let mut out = String::new();
+        flate2::read::GzDecoder::new(page.as_slice())
+            .read_to_string(&mut out)
+            .expect("GET / must be gzip-encoded for gzip-capable clients");
+        out
+    };
+    let css_at = html.find("href=\"/s.css?v=").expect("versioned stylesheet link") + 6;
+    let css_href = &html[css_at..css_at + html[css_at..].find('"').unwrap()];
+    for path in [css_href, "/logo.jpg", "/radar.svg"] {
+        assert!(html.contains(path), "page must reference {path}");
+        let (st, _, body) = send_raw_http(state, get(path.into()).as_bytes()).await;
+        assert_eq!(st, 200, "GET {path}");
+        total += body.len();
+    }
+    total
+}
+
+#[tokio::test]
+async fn hub_index_fits_first_load_budget_zero_js_and_html_escapes_untrusted_input() {
+    let fix = spawn_test_hub("index-xss", 50.0).await;
+
+    // Submit a guest check-in containing malicious XSS payload in handle & note.
+    let form = format!(
+        "csrf={}&handle=%3Cscript%3Ealert(1)%3C%2Fscript%3E&status=help&note=%3Cimg+src%3Dx+onerror%3Dalert(2)%3E",
+        fix.csrf
+    );
+    let req = format!(
+        "POST /checkin HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+        form.len(),
+        form
+    );
+    let (status, _, _) = send_raw_http(&fix.state, req.as_bytes()).await;
+    assert_eq!(status, 303);
+
+    // Also post a Mutual-Aid Need with HTML special characters.
+    let post_form = format!(
+        "csrf={}&kind=need&code=med&text=Insulin+%26+%3Cb%3Eice%3C%2Fb%3E+at+42+Oak",
+        fix.csrf
+    );
+    let post_req = format!(
+        "POST /post HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+        post_form.len(),
+        post_form
+    );
+    let (post_status, _, _) = send_raw_http(&fix.state, post_req.as_bytes()).await;
+    assert_eq!(post_status, 303);
+
+    // Fetch GET / and verify the first-load budget, zero <script, and HTML escaping.
+    let first_load = first_load_wire_bytes(&fix.state).await;
+    assert!(first_load <= FIRST_LOAD_BUDGET_BYTES, "first load is {first_load} B");
+    let (get_status, _, body) =
+        send_raw_http(&fix.state, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(get_status, 200);
+    let html = String::from_utf8(body).expect("valid utf-8 HTML");
+    assert!(
+        !html.to_ascii_lowercase().contains("<script"),
+        "GET / must contain zero <script tags: {html}"
+    );
+    assert!(
+        !html.contains("<img src=x"),
+        "untrusted HTML tag must be escaped: {html}"
+    );
+    assert!(
+        html.contains("&lt;script&gt;") && html.contains("&lt;img"),
+        "expected escaped untrusted input in HTML: {html}"
+    );
+    assert!(
+        html.contains("href=\"/roll?s=help\"><b>1</b>need help"),
+        "header should show HELP count: {html}"
+    );
+    assert!(
+        html.contains("href=\"/board?k=need\"><b>1</b>open need<"),
+        "header should show unanswered NEED count: {html}"
+    );
+    assert!(html.contains("<small>Today · at a Hub</small>"), "guest origin missing: {html}");
+}
+
+async fn post_board(fix: &TestHubFixture, kind: &str, code: &str, text: &str) {
+    let form = format!("csrf={}&kind={kind}&code={code}&text={text}", fix.csrf);
+    let req = format!(
+        "POST /post HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+        form.len(),
+        form
+    );
+    let (status, _, _) = send_raw_http(&fix.state, req.as_bytes()).await;
+    assert_eq!(status, 303, "post {kind}/{code} failed");
+}
+
+#[tokio::test]
+async fn hub_badges_matched_need_offer_pairs_and_highlights_radar_axes() {
+    let fix = spawn_test_hub("match", 50.0).await;
+    post_board(&fix, "need", "h2o", "Need+20L+water").await;
+    post_board(&fix, "offer", "h2o", "Filter+at+gym").await;
+    post_board(&fix, "need", "med", "Insulin").await;
+    post_board(&fix, "offer", "none", "Spare+blankets").await;
+    post_board(&fix, "need", "none", "Ride+to+clinic").await;
+
+    let (status, _, body) =
+        send_raw_http(&fix.state, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(status, 200);
+    let html = String::from_utf8(body).unwrap();
+    assert!(!html.to_ascii_lowercase().contains("<script"));
+    // Only the H2O Need/Offer pair matches; MED has no Offer and NONE never matches.
+    assert_eq!(html.matches("class=mt>").count(), 2, "{html}");
+    assert!(
+        html.contains("href=/matches><b>1</b>possible match<"),
+        "header match tile missing: {html}"
+    );
+    // Forms render before (left of) the radar card.
+    let forms_at = html.find("class=forms").unwrap();
+    let radar_at = html.find("class=rcard").unwrap();
+    assert!(forms_at < radar_at, "forms must precede radar card");
+
+    let (_, _, board) = send_raw_http(
+        &fix.state,
+        b"GET /board HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert_eq!(
+        String::from_utf8(board)
+            .unwrap()
+            .matches("class=mt>")
+            .count(),
+        2
+    );
+
+    let (status, _, matches) = send_raw_http(
+        &fix.state,
+        b"GET /matches HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let matches = String::from_utf8(matches).unwrap();
+    assert!(!matches.to_ascii_lowercase().contains("<script"));
+    assert!(matches.contains("Possible matches <span>1</span>"), "{matches}");
+    assert!(
+        matches.contains("WATER · H2O") && matches.contains("1 need · 1 offer"),
+        "{matches}"
+    );
+    assert!(
+        matches.contains("Need 20L water") && matches.contains("Filter at gym"),
+        "{matches}"
+    );
+    assert!(
+        !matches.contains("Insulin") && !matches.contains("Spare blankets"),
+        "{matches}"
+    );
+
+    let (_, _, svg) = send_raw_http(
+        &fix.state,
+        b"GET /radar.svg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    let svg_len = svg.len();
+    let svg = String::from_utf8(svg).unwrap();
+    // H2O has 1 need + 1 offer (matched, balanced -> #38322c + OK); MED has 1 need + 0 offers (-1 unmet -> #f97316 + #fb923c).
+    assert!(
+        svg.contains("fill=\"#14110f\"")
+            && svg.contains("fill=\"#38322c\"")
+            && svg.contains("fill=\"#f97316\"")
+            && svg.contains("fill=\"#fb923c\"")
+            && svg.contains("H2O: 1 needs, 1 offers (balanced)")
+            && svg.contains("MED: 1 needs, 0 offers (-1 unmet)")
+            && svg.contains(">GAPS</text>"),
+        "{svg}"
+    );
+
+    let (_, _, css) = send_raw_http(
+        &fix.state,
+        b"GET /s.css HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    let first_load = first_load_wire_bytes(&fix.state).await;
+    eprintln!(
+        "PORTAL_SIZES first_load_gz={first_load} css_raw={} radar_svg_raw={svg_len}",
+        css.len()
+    );
+}
+
+#[tokio::test]
+async fn hub_enforces_csrf_nonce_on_posts() {
+    let fix = spawn_test_hub("csrf", 50.0).await;
+
+    // Missing CSRF -> 403 Forbidden.
+    let bad_body = "handle=Ana&status=help&note=no+csrf";
+    let bad_req = format!(
+        "POST /checkin HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+        bad_body.len(),
+        bad_body
+    );
+    let (st1, _, _) = send_raw_http(&fix.state, bad_req.as_bytes()).await;
+    assert_eq!(st1, 403);
+
+    // Wrong CSRF -> 403 Forbidden.
+    let wrong_body = "csrf=deadbeef&handle=Ana&status=help&note=wrong";
+    let wrong_req = format!(
+        "POST /checkin HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+        wrong_body.len(),
+        wrong_body
+    );
+    let (st2, _, _) = send_raw_http(&fix.state, wrong_req.as_bytes()).await;
+    assert_eq!(st2, 403);
+
+    // Roll call must still be empty.
+    {
+        let g = fix.state.lock().unwrap();
+        assert!(g.runtime.project_view().roll_call_sorted.is_empty());
+    }
+
+    // Valid CSRF -> 303 See Other and updates Roll Call.
+    let ok_body = format!("csrf={}&handle=Ana&status=help&note=42+Oak+St", fix.csrf);
+    let ok_req = format!(
+        "POST /checkin HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+        ok_body.len(),
+        ok_body
+    );
+    let (st3, _, _) = send_raw_http(&fix.state, ok_req.as_bytes()).await;
+    assert_eq!(st3, 303);
+
+    let g = fix.state.lock().unwrap();
+    let view = g.runtime.project_view();
+    assert_eq!(view.roll_call_sorted.len(), 1);
+    assert_eq!(view.roll_call_sorted[0].handle, "Ana");
+    assert_eq!(view.roll_call_sorted[0].status, WelfareStatus::Help);
+    assert_eq!(view.roll_call_sorted[0].trust, TrustBadge::GuestViaHub);
+}
+
+#[tokio::test]
+async fn hub_enforces_request_size_cap_and_per_ip_rate_limit() {
+    let fix = spawn_test_hub("limits", 2.0).await;
+
+    // Oversize request (> 8,192 bytes) -> 413 Payload Too Large (even before rate-limit check).
+    let huge_body = "a".repeat(MAX_REQUEST_BYTES + 256);
+    let huge_req = format!(
+        "POST /checkin HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        huge_body.len(),
+        huge_body
+    );
+    let (st_big, _, _) = send_raw_http(&fix.state, huge_req.as_bytes()).await;
+    assert_eq!(st_big, 413);
+
+    // Burst of 2 normal GET / requests succeed, 3rd returns 429 Too Many Requests.
+    let get = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let (s1, _, _) = send_raw_http(&fix.state, get).await;
+    let (s2, _, _) = send_raw_http(&fix.state, get).await;
+    let (s3, _, _) = send_raw_http(&fix.state, get).await;
+    assert_eq!(s1, 200);
+    assert_eq!(s2, 200);
+    assert_eq!(s3, 429);
+}
+
+#[tokio::test]
+async fn hub_blob_shelf_verifies_blake3_rejects_traversal_and_blocks_quarantined_c6() {
+    let fix = spawn_test_hub("blobs", 50.0).await;
+
+    let payload = b"OFFLINE-MAP-TILE-DATA-V1";
+    let blob_hash = BlobHash::hash_bytes(payload);
+    let hex_hash = blob_hash.to_hex();
+    let file_path = fix.blob_dir.join("region-map.pmtiles");
+    fs::write(&file_path, payload).expect("write map file");
+
+    // Dana (sole pinner) signs a PinBlob transaction and delivers it to the Hub.
+    {
+        let mut g = fix.state.lock().unwrap();
+        let ch_id = g.runtime.state.config.channel_id;
+        let pin_atom = OpsAtom::PinBlob {
+            blob_hash,
+            size: payload.len() as u32,
+            kind: 1,
+            filename: "region-map.pmtiles".to_string(),
+        };
+        let wire_atoms = vec![lantern_ops::OpsAtomWire::from(&pin_atom)];
+        let tx = lantern_ops::SignedOpsTxV1::sign(
+            &fix.pinner_kp,
+            &ch_id,
+            1,
+            1,
+            20_500,
+            wire_atoms,
+        )
+        .expect("sign pin");
+        let _ = g
+            .runtime
+            .drive_event_with_persist(
+                OpsEvent::ReceiveOpsBatch {
+                    carrier: fix.pinner_id,
+                    carrier_sig_valid: true,
+                    ops: vec![tx],
+                },
+                |_| Ok(()),
+            )
+            .expect("ingest pin");
+    }
+
+    // 1. Valid verified blob serves 200 OK with exact bytes.
+    let req_ok = format!("GET /blob/{hex_hash} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (st_ok, _, body_ok) = send_raw_http(&fix.state, req_ok.as_bytes()).await;
+    assert_eq!(st_ok, 200);
+    assert_eq!(body_ok, payload);
+
+    // 2. Path traversal is rejected with 403 Forbidden.
+    let req_trav = b"GET /blob/../../etc/passwd HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let (st_trav, _, _) = send_raw_http(&fix.state, req_trav).await;
+    assert_eq!(st_trav, 403);
+
+    // 3. Unpinned valid 64-hex hash returns 404 Not Found.
+    let unpinned_hex = BlobHash::hash_bytes(b"not-pinned").to_hex();
+    let req_404 = format!("GET /blob/{unpinned_hex} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (st_404, _, _) = send_raw_http(&fix.state, req_404.as_bytes()).await;
+    assert_eq!(st_404, 404);
+
+    // 4. Tampering the file on disk triggers BLAKE3 mismatch -> 403 Forbidden!
+    fs::write(&file_path, b"TAMPERED-MAP-DATA").expect("tamper file");
+    let (st_tamper, _, _) = send_raw_http(&fix.state, req_ok.as_bytes()).await;
+    assert_eq!(st_tamper, 403);
+
+    // Restore valid bytes, verify 200 OK again.
+    fs::write(&file_path, payload).expect("restore file");
+    let (st_ok2, _, _) = send_raw_http(&fix.state, req_ok.as_bytes()).await;
+    assert_eq!(st_ok2, 200);
+
+    // 5. BlockPeer on the sole pinner (Dana) immediately quarantines the pin (C6) -> 403 Forbidden!
+    {
+        let mut g = fix.state.lock().unwrap();
+        let _ = g
+            .runtime
+            .drive_event_with_persist(OpsEvent::BlockPeer { peer: fix.pinner_id }, |_| Ok(()))
+            .expect("block pinner");
+        let view = g.runtime.project_view();
+        assert_eq!(view.blob_view[&blob_hash].trust, TrustBadge::Quarantined);
+    }
+    let (st_blocked, _, _) = send_raw_http(&fix.state, req_ok.as_bytes()).await;
+    assert_eq!(st_blocked, 403);
+}
+
+#[tokio::test]
+async fn stock_radio_ops_text_parser_and_hub_guest_ingestion() {
+    assert_eq!(
+        parse_stock_radio_ops_text("HELP 42 Oak St"),
+        Some(StockRadioOpsSubmission::GuestCheckIn {
+            status: WelfareStatus::Help,
+            q_code: QCode::NONE,
+            note: "42 Oak St".to_string(),
+        })
+    );
+    assert_eq!(
+        parse_stock_radio_ops_text("SAFE all good"),
+        Some(StockRadioOpsSubmission::GuestCheckIn {
+            status: WelfareStatus::Safe,
+            q_code: QCode::NONE,
+            note: "all good".to_string(),
+        })
+    );
+    assert_eq!(
+        parse_stock_radio_ops_text("AWAY MED at county hospital"),
+        Some(StockRadioOpsSubmission::GuestCheckIn {
+            status: WelfareStatus::Away,
+            q_code: QCode::Med,
+            note: "at county hospital".to_string(),
+        })
+    );
+    assert_eq!(
+        parse_stock_radio_ops_text("NEED insulin"),
+        Some(StockRadioOpsSubmission::AidPost {
+            kind: PostKind::Need,
+            q_code: QCode::NONE,
+            note: "insulin".to_string(),
+        })
+    );
+    assert_eq!(
+        parse_stock_radio_ops_text("NEED MED insulin at 42 Oak"),
+        Some(StockRadioOpsSubmission::AidPost {
+            kind: PostKind::Need,
+            q_code: QCode::Med,
+            note: "insulin at 42 Oak".to_string(),
+        })
+    );
+    assert_eq!(
+        parse_stock_radio_ops_text("OFFER PWR generator"),
+        Some(StockRadioOpsSubmission::AidPost {
+            kind: PostKind::Offer,
+            q_code: QCode::Pwr,
+            note: "generator".to_string(),
+        })
+    );
+    assert_eq!(parse_stock_radio_ops_text("just chatting on channel 0"), None);
+    // A bare aid keyword carries nothing to post: treated as chatter.
+    assert_eq!(parse_stock_radio_ops_text("NEED"), None);
+    assert_eq!(parse_stock_radio_ops_text("offer!"), None);
+    // Unknown bracketed Q-Code is not ops text.
+    assert_eq!(parse_stock_radio_ops_text("NEED[XYZ]: insulin"), None);
+
+    // Ingest stock radio frames: check-ins -> Roll Call, NEED/OFFER -> Board.
+    let fix = spawn_test_hub("stock-radio", 50.0).await;
+    {
+        let mut g = fix.state.lock().unwrap();
+        let board_before = g.runtime.project_view().board_sorted.len();
+        assert!(ingest_stock_radio_ops_text(&mut g, "mesh-ana", "HELP 42 Oak St").unwrap());
+        assert!(ingest_stock_radio_ops_text(&mut g, "mesh-bo", "SAFE all good").unwrap());
+        assert!(ingest_stock_radio_ops_text(&mut g, "mesh-eve", "AWAY at sister's").unwrap());
+        assert!(ingest_stock_radio_ops_text(&mut g, "mesh-cal", "NEED insulin").unwrap());
+        assert!(!ingest_stock_radio_ops_text(&mut g, "mesh-dan", "hello world").unwrap());
+
+        let view = g.runtime.project_view();
+        assert_eq!(view.roll_call_sorted.len(), 3, "NEED must not become a check-in");
+        assert!(
+            view.roll_call_sorted
+                .iter()
+                .all(|r| matches!(r.subject, SubjectKey::Guest { .. })
+                    && r.trust == TrustBadge::GuestViaHub)
+        );
+        // HELP is pinned ahead of SAFE / AWAY.
+        assert_eq!(view.roll_call_sorted[0].status, WelfareStatus::Help);
+        assert!(
+            view.roll_call_sorted[1..]
+                .iter()
+                .all(|r| r.status != WelfareStatus::Help)
+        );
+        assert_eq!(view.board_sorted.len(), board_before + 1);
+        let post = view
+            .board_sorted
+            .iter()
+            .find(|p| p.body == "mesh-cal: insulin")
+            .expect("NEED lands on the Board");
+        assert_eq!(post.post_kind, PostKind::Need);
+        assert_eq!(post.q_code, QCode::NONE);
+        assert!(matches!(post.lifecycle, PostLifecycleView::Open));
+    }
+}
+
+/// Live-hub regressions: radio `NEED` / `OFFER` text in every accepted shape becomes a Board
+/// post (kind, Q-Code, `"<sender>: <note>"` body) and never a Roll Call check-in; a restated
+/// keyword is not duplicated into the body.
+#[tokio::test]
+async fn stock_radio_need_offer_become_board_posts_not_checkins() {
+    for (raw, kind, q, note) in [
+        ("NEED MED NEED insulin cooler", PostKind::Need, QCode::Med, "insulin cooler"),
+        ("NEED[MED]: insulin", PostKind::Need, QCode::Med, "insulin"),
+        ("need[med] insulin", PostKind::Need, QCode::Med, "insulin"),
+        ("NEED MED: insulin", PostKind::Need, QCode::Med, "insulin"),
+        ("NEED: MED insulin", PostKind::Need, QCode::Med, "insulin"),
+        ("NEED: need: insulin", PostKind::Need, QCode::NONE, "insulin"),
+        ("NEED MED", PostKind::Need, QCode::Med, ""),
+        ("OFFER[PWR]: Solar USB charging", PostKind::Offer, QCode::Pwr, "Solar USB charging"),
+        ("Offer water Offer 20L jugs", PostKind::Offer, QCode::H2o, "20L jugs"),
+        ("OFFER 42 Oak has a saw", PostKind::Offer, QCode::NONE, "42 Oak has a saw"),
+    ] {
+        assert_eq!(
+            parse_stock_radio_ops_text(raw),
+            Some(StockRadioOpsSubmission::AidPost {
+                kind,
+                q_code: q,
+                note: note.to_string(),
+            }),
+            "input {raw:?}"
+        );
+    }
+    // Restated-keyword stripping on check-ins is symmetric and leaves other words alone.
+    assert_eq!(
+        parse_stock_radio_ops_text("HELP HELP trapped in basement"),
+        Some(StockRadioOpsSubmission::GuestCheckIn {
+            status: WelfareStatus::Help,
+            q_code: QCode::NONE,
+            note: "trapped in basement".to_string(),
+        })
+    );
+
+    let fix = spawn_test_hub("stock-radio-board", 50.0).await;
+    let mut g = fix.state.lock().unwrap();
+    let roll_before = g.runtime.project_view().roll_call_sorted.len();
+    let board_before = g.runtime.project_view().board_sorted.len();
+
+    assert!(ingest_stock_radio_ops_text(&mut g, "golden", "NEED MED NEED insulin cooler at 42 Oak St").unwrap());
+    assert!(ingest_stock_radio_ops_text(&mut g, "nf02", "OFFER[PWR]: Solar USB charging and CPAP battery").unwrap());
+    assert!(ingest_stock_radio_ops_text(&mut g, "nf02", "NEED blankets").unwrap());
+    assert!(ingest_stock_radio_ops_text(&mut g, "  ", "OFFER MED").unwrap());
+
+    let view = g.runtime.project_view();
+    assert_eq!(view.roll_call_sorted.len(), roll_before, "aid text must not hit Roll Call");
+    assert_eq!(view.board_sorted.len(), board_before + 4);
+    let find = |body: &str| {
+        view.board_sorted
+            .iter()
+            .find(|p| p.body == body)
+            .unwrap_or_else(|| panic!("missing board post {body:?}: {:?}", view.board_sorted))
+    };
+    let need = find("golden: insulin cooler at 42 Oak St");
+    assert_eq!((need.post_kind, need.q_code), (PostKind::Need, QCode::Med));
+    let offer = find("nf02: Solar USB charging and CPAP battery");
+    assert_eq!((offer.post_kind, offer.q_code), (PostKind::Offer, QCode::Pwr));
+    let plain = find("nf02: blankets");
+    assert_eq!((plain.post_kind, plain.q_code), (PostKind::Need, QCode::NONE));
+    // Empty sender falls back to `radio-guest`; Q-Code-only offer keeps just the handle.
+    let bare = find("radio-guest");
+    assert_eq!((bare.post_kind, bare.q_code), (PostKind::Offer, QCode::Med));
+    // The radio NEED[MED] and OFFER[MED] pair up in matches.
+    assert!(matched_need_offer_codes(&view).contains(&QCode::Med.to_byte()));
+}
+
+#[tokio::test]
+async fn stock_radio_long_board_body_truncates_on_char_boundary() {
+    use lantern_ops::MAX_POST_BODY_LEN;
+    let fix = spawn_test_hub("stock-radio-trunc", 50.0).await;
+    let mut g = fix.state.lock().unwrap();
+    // `"golden: "` (8B) + 27 ASCII bytes = 35B, then 3-byte `€` chars straddle the 64B cap.
+    let note = format!("{}{}", "a".repeat(27), "€".repeat(20));
+    assert!(ingest_stock_radio_ops_text(&mut g, "golden", &format!("NEED MED {note}")).unwrap());
+    let view = g.runtime.project_view();
+    let post = view
+        .board_sorted
+        .iter()
+        .find(|p| p.body.starts_with("golden: aaa"))
+        .expect("long NEED lands on the Board");
+    assert!(post.body.len() <= MAX_POST_BODY_LEN);
+    // 64 - 35 = 29 bytes left -> 9 whole `€` (27B); the 10th would split a char.
+    assert_eq!(post.body, format!("golden: {}{}", "a".repeat(27), "€".repeat(9)));
+    assert_eq!(post.q_code, QCode::Med);
+}
+
+#[tokio::test]
+async fn meshcore_channel_sender_prefixed_need_offer_land_on_board() {
+    use lantern_meshcore::meshcore::MeshCoreEvent;
+    let fix = spawn_test_hub("mc-board", 50.0).await;
+    let mut g = fix.state.lock().unwrap();
+    let ch = |ts: u32, text: &str| MeshCoreEvent::ChannelMsgRecv {
+        channel_idx: 0,
+        path_len: 1,
+        txt_type: 0,
+        timestamp: ts,
+        text: text.to_string(),
+    };
+    let now = std::time::Instant::now();
+    let roll_before = g.runtime.project_view().roll_call_sorted.len();
+    for (ts, text) in [
+        (1, "golden: NEED[MED]: NEED insulin cooler"),
+        (2, "MeshCore-kestrel: OFFER PWR Solar USB charging"),
+        // Unprefixed text still parses whole (`"NEED MED"` is not peeled as a sender).
+        (3, "NEED H2O: bottled water"),
+        // Sender name starting with a keyword must not be misread as the keyword.
+        (4, "Help Desk: SAFE all good here"),
+        (5, "golden: just chatting"),
+    ] {
+        ingest_meshcore_event(&mut g, &ch(ts, text), Some(0), now).unwrap();
+    }
+    let view = g.runtime.project_view();
+    let bodies: Vec<(&str, PostKind, QCode)> = view
+        .board_sorted
+        .iter()
+        .map(|p| (p.body.as_str(), p.post_kind, p.q_code))
+        .collect();
+    assert!(bodies.contains(&("golden: insulin cooler", PostKind::Need, QCode::Med)), "{bodies:?}");
+    assert!(
+        bodies.contains(&("MeshCore-kestrel: Solar USB charging", PostKind::Offer, QCode::Pwr)),
+        "{bodies:?}"
+    );
+    assert!(bodies.contains(&("mc-ch0: bottled water", PostKind::Need, QCode::H2o)), "{bodies:?}");
+    assert_eq!(bodies.len(), 3, "{bodies:?}");
+
+    // Only the SAFE check-in reaches Roll Call, under the full sender name.
+    assert_eq!(view.roll_call_sorted.len(), roll_before + 1);
+    let row = view.roll_call_sorted.last().unwrap();
+    assert_eq!(row.status, WelfareStatus::Safe);
+    assert!(matches!(&row.subject, SubjectKey::Guest { .. }));
+}
+
+#[tokio::test]
+async fn meshcore_civic_event_sync_beacon_and_apk_uf2_file_shelf_labels() {
+    use lantern::ops_hub::{
+        file_role_label, format_civic_beacon, format_human_size, ingest_meshcore_event,
+    };
+    use lantern_meshcore::meshcore::MeshCoreEvent;
+    use lantern_ops::compute_sync_digest;
+
+    assert_eq!(format_human_size(70), "70B");
+    assert_eq!(format_human_size(120 * 1024), "120KB");
+    assert_eq!(format_human_size(14_900_000), "14.2MB");
+    assert_eq!(file_role_label("Blackfeather-Android.apk"), " · Android App");
+    assert_eq!(file_role_label("wio-l1-pro.uf2"), " · Radio FW");
+    assert_eq!(file_role_label("regional-map.pmtiles"), "");
+
+    let fix = spawn_test_hub("mc-civic", 50.0).await;
+    {
+        let mut g = fix.state.lock().unwrap();
+        let ch_ev = MeshCoreEvent::ChannelMsgRecv {
+            channel_idx: 0,
+            path_len: 1,
+            txt_type: 0,
+            timestamp: 100,
+            text: "HELP 12 Maple Ave power out".to_string(),
+        };
+        let repairs = ingest_meshcore_event(&mut g, &ch_ev, Some(0), std::time::Instant::now()).unwrap();
+        assert!(repairs.is_empty());
+
+        // Different channel_idx is ignored when filtered.
+        let other_ch = MeshCoreEvent::ChannelMsgRecv {
+            channel_idx: 2,
+            path_len: 1,
+            txt_type: 0,
+            timestamp: 101,
+            text: "SAFE wrong channel".to_string(),
+        };
+        let _ = ingest_meshcore_event(&mut g, &other_ch, Some(0), std::time::Instant::now()).unwrap();
+        assert_eq!(g.runtime.project_view().roll_call_sorted.len(), 1);
+
+        // Beacon summarizes HELP count & Wi-Fi SSID cleanly.
+        let beacon = format_civic_beacon(&g, "SHELTER-CHECKIN");
+        assert!(beacon.contains("HELP(1)"));
+        assert!(beacon.contains("SHELTER-CHECKIN"));
+
+        // An empty peer sending a 32B SyncDigestV1 via RawDataPush gets repair SignedOpsTxV1 bytes.
+        let mut empty_peer = g.runtime.state.clone();
+        empty_peer.committed.op_log.clear();
+        let digest_bytes = compute_sync_digest(&empty_peer, 42).encode().to_vec();
+        let raw_ev = MeshCoreEvent::RawDataPush {
+            last_snr_quarter_db: 24,
+            last_rssi_dbm: -70,
+            payload: digest_bytes,
+        };
+        let repair_frames = ingest_meshcore_event(&mut g, &raw_ev, Some(0), std::time::Instant::now()).unwrap();
+        assert_eq!(repair_frames.len(), 1);
+        assert!(repair_frames[0].len() <= lantern_meshcore::meshcore::MAX_RAW_PAYLOAD_LEN);
+
+        // Verify live 8-axis Needs vs Offers Polar Radar SVG renders cleanly with zero JS.
+        let svg = lantern::ops_hub::render_needs_offers_radar_svg(&g.runtime.project_view());
+        assert!(svg.starts_with("<svg "));
+        assert!(svg.contains("MED") && svg.contains("H2O") && svg.contains("PWR") && svg.contains("COM"));
+        assert!(!svg.to_ascii_lowercase().contains("<script"));
+    }
+}
+
+fn post_view(
+    author: &str,
+    slot: u8,
+    kind: PostKind,
+    q: QCode,
+    life: PostLifecycleView,
+    trust: TrustBadge,
+) -> PostView {
+    PostView {
+        key: BoardKey {
+            author: PeerId::from_label(author),
+            slot,
+        },
+        slot_inc: 1,
+        slot_seq: 1,
+        post_kind: kind,
+        q_code: q,
+        body: format!("{author}-{slot}"),
+        lifecycle: life,
+        trust,
+        clock: ClockBadge::AgeDays(0),
+        unanswered_need_top: false,
+        urgency: Default::default(),
+        confirmed: false,
+        place: String::new(),
+        geo: None,
+        task_state: Default::default(),
+        assigned_unit: String::new(),
+    }
+}
+
+#[test]
+fn match_groups_only_pair_open_verified_tagged_posts() {
+    use PostKind::{Need, Offer};
+    use PostLifecycleView::{Closed, Open};
+    let answered = PostLifecycleView::Answered(BTreeSet::from([PeerId::from_label("bo")]));
+    let v = TrustBadge::Verified;
+    let board_sorted = vec![
+        // PWR: 2 open needs share 1 open offer -> one group, 2 needs.
+        post_view("ana", 0, Need, QCode::Pwr, Open, v),
+        post_view("eli", 0, Need, QCode::Pwr, Open, v),
+        post_view("carol", 0, Offer, QCode::Pwr, Open, v),
+        // H2O: need already answered -> no match.
+        post_view("ana", 1, Need, QCode::H2o, answered.clone(), v),
+        post_view("bo", 1, Offer, QCode::H2o, Open, v),
+        // MED: offer closed -> no match.
+        post_view("dana", 0, Need, QCode::Med, Open, v),
+        post_view("bo", 2, Offer, QCode::Med, Closed, v),
+        // SHL: offer author blocked (quarantined) -> no match.
+        post_view("dana", 1, Need, QCode::Shl, Open, v),
+        post_view("mal", 0, Offer, QCode::Shl, Open, TrustBadge::Quarantined),
+        // NONE never matches.
+        post_view("eli", 1, Need, QCode::NONE, Open, v),
+        post_view("carol", 1, Offer, QCode::NONE, Open, v),
+    ];
+    let view = ProjectedView {
+        roll_call_view: BTreeMap::new(),
+        roll_call_sorted: Vec::new(),
+        board_view: BTreeMap::new(),
+        board_sorted,
+        blob_view: BTreeMap::new(),
+        blob_sorted: Vec::new(),
+        bulletin: None,
+        teams_view: BTreeMap::new(),
+        teams_sorted: Vec::new(),
+    };
+    let groups = match_groups(&view);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].q_code, QCode::Pwr);
+    assert_eq!(groups[0].needs.len(), 2);
+    assert_eq!(groups[0].offers.len(), 1);
+    assert_eq!(
+        matched_need_offer_codes(&view),
+        BTreeSet::from([QCode::Pwr.to_byte()])
+    );
+    let status = HubStatusView {
+        radio: RadioLink::NotConfigured,
+        last_heard_secs: None,
+        people_today: 0,
+    };
+    let (names, owners) = (BTreeMap::new(), lantern::hub_access::PostOwners::default());
+    let ctx = lantern::ops_hub::PageCtx {
+        channel_name: "x",
+        petnames: &names,
+        csrf_nonce: "n",
+        status,
+        rights: lantern::hub_access::CloseRights {
+            viewer: lantern::hub_access::Viewer::Desk,
+            hub_id: PeerId::from_label("hub"),
+            hub_is_coordinator: true,
+            owners: &owners,
+        },
+        desk_enabled: false,
+        theme: lantern::hub_access::HubTheme::Dark,
+        telemetry: None,
+        outbox_queued: 0,
+        now_epoch_secs: 0,
+        has_map_tiles: false,
+    };
+    let page = render_matches_html(&ctx, &view);
+    assert!(
+        page.contains("Possible matches <span>2</span>") && page.contains("2 needs · 1 offer"),
+        "{page}"
+    );
+}
+
+/// Publish a `C8` bulletin as the fixture hub (which is a roster coordinator).
+fn hub_publish_bulletin(fix: &TestHubFixture, body: &str) {
+    let mut g = fix.state.lock().unwrap();
+    let tx = g
+        .runtime
+        .state
+        .build_local_bulletin_tx(&g.runtime.local_kp, 20_500, body.to_string())
+        .expect("build bulletin tx");
+    g.runtime
+        .drive_event_with_persist(OpsEvent::LocalPublishTx { tx }, |_| Ok(()))
+        .expect("publish bulletin");
+}
+
+#[tokio::test]
+async fn hub_pins_coordinator_bulletin_within_budget_even_when_board_is_full() {
+    let fix = spawn_test_hub("bulletin", 80.0).await;
+    for i in 0..24 {
+        post_board(&fix, "need", "h2o", &format!("Need+water+for+family+number+{i}")).await;
+    }
+    // Worst case: 112 B of `"` escapes to 672 B of `&quot;`.
+    let worst = "\"".repeat(lantern_ops::MAX_BULLETIN_LEN);
+    hub_publish_bulletin(&fix, &worst);
+
+    let (status, _, body) =
+        send_raw_http(&fix.state, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(status, 200);
+    let html = String::from_utf8(body).unwrap();
+    let first_load = first_load_wire_bytes(&fix.state).await;
+    assert!(first_load <= FIRST_LOAD_BUDGET_BYTES, "first load is {first_load} B with worst-case bulletin");
+    assert!(html.contains("class=pin"), "bulletin card missing: {html}");
+    assert!(html.contains("FROM COORDINATOR · shelter-hub"), "{html}");
+    assert_eq!(html.matches("&quot;").count(), lantern_ops::MAX_BULLETIN_LEN);
+    assert!(html.contains("Posted today · Verified"), "{html}");
+    // The bulletin renders above the forms; the board overflow still links to /board.
+    assert!(html.find("class=pin").unwrap() < html.find("class=forms").unwrap());
+    assert!(html.contains("href=/board"), "{html}");
+    // Capping never drops the shared Close form that every Close button targets.
+    assert!(html.contains("<form id=cl "), "{html}");
+
+    // Replace with a real notice, then clear it.
+    hub_publish_bulletin(&fix, "Water pickup at Lions Arena 2-6 pm <bring containers>");
+    let (_, _, body) =
+        send_raw_http(&fix.state, b"GET /board HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let board = String::from_utf8(body).unwrap();
+    assert!(
+        board.contains("Water pickup at Lions Arena 2-6 pm &lt;bring containers&gt;"),
+        "{board}"
+    );
+    hub_publish_bulletin(&fix, "");
+    let (_, _, body) =
+        send_raw_http(&fix.state, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert!(!String::from_utf8(body).unwrap().contains("class=pin"));
+}
+
+#[test]
+fn link_tracker_ages_last_heard_and_prunes_authors_after_24h() {
+    use lantern::ops_hub::{AUTHOR_WINDOW, HubLinkTracker, RadioLink};
+    use std::time::{Duration, Instant};
+    let t0 = Instant::now();
+    let mut tr = HubLinkTracker::new(RadioLink::Starting);
+    let v = tr.view(t0);
+    assert_eq!((v.radio, v.last_heard_secs, v.people_today), (RadioLink::Starting, None, 0));
+
+    tr.set_radio(RadioLink::Up);
+    tr.note_heard(t0);
+    tr.note_author(t0, PeerId::from_label("ana"));
+    tr.note_author(t0 + Duration::from_secs(60), PeerId::from_label("bo"));
+    tr.note_author(t0 + Duration::from_secs(90), PeerId::from_label("ana")); // same person
+    let v = tr.view(t0 + Duration::from_secs(150));
+    assert_eq!((v.radio, v.last_heard_secs, v.people_today), (RadioLink::Up, Some(150), 2));
+
+    // 24 h after ana's last update she drops out; bo (earlier) already has.
+    let v = tr.view(t0 + Duration::from_secs(90) + AUTHOR_WINDOW);
+    assert_eq!(v.people_today, 0);
+    let mut tr2 = tr.clone();
+    tr2.note_author(t0 + AUTHOR_WINDOW + Duration::from_secs(61), PeerId::from_label("carol"));
+    assert_eq!(tr2.view(t0 + AUTHOR_WINDOW + Duration::from_secs(61)).people_today, 2);
+}
+
+#[test]
+fn status_chips_use_plain_language_for_every_radio_state() {
+    use lantern::ops_hub::{HubStatusView, RadioLink, render_status_chips};
+    let chips = |radio, last_heard_secs, people_today| {
+        render_status_chips(&HubStatusView {
+            radio,
+            last_heard_secs,
+            people_today,
+        })
+    };
+    assert_eq!(chips(RadioLink::NotConfigured, None, 0), "<span class=ch>Wi-Fi only</span>");
+    let up = chips(RadioLink::Up, Some(125), 3);
+    assert!(up.contains("Radio connected") && up.contains("Heard from mesh 2 min ago"));
+    assert!(up.contains("Updates from 3 people today"), "{up}");
+    assert!(chips(RadioLink::Up, Some(5), 1).contains("just now"));
+    assert!(chips(RadioLink::Up, Some(5), 1).contains("Updates from 1 person today"));
+    let starting = chips(RadioLink::Starting, None, 0);
+    assert!(starting.contains("Radio starting") && starting.contains("No mesh messages yet"));
+    let down = chips(RadioLink::Down, Some(7_200), 0);
+    assert!(down.contains("Radio offline") && down.contains("Your posts are saved here"));
+    assert!(down.contains("Heard from mesh 2 h ago"), "{down}");
+}
+
+#[tokio::test]
+async fn hub_counts_only_verified_network_authors_and_shows_chips() {
+    use lantern_meshcore::meshcore::MeshCoreEvent;
+    use std::time::Instant;
+    let fix = spawn_test_hub("chips", 50.0).await;
+    let (_, _, body) =
+        send_raw_http(&fix.state, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert!(String::from_utf8(body).unwrap().contains("<span class=ch>Wi-Fi only</span>"));
+
+    {
+        let mut g = fix.state.lock().unwrap();
+        let ch = g.runtime.state.config.channel_id;
+        let member_tx = |kp: &MaskKeypair| {
+            lantern_ops::SignedOpsTxV1::sign(
+                kp,
+                &ch,
+                1,
+                1,
+                20_500,
+                vec![lantern_ops::OpsAtomWire::MemberCheckIn {
+                    status: WelfareStatus::Safe,
+                    q_code: QCode::NONE,
+                    note: String::new(),
+                }],
+            )
+            .unwrap()
+            .encode()
+            .unwrap()
+        };
+        let now = Instant::now();
+        // Verified member update over the mesh -> heard + 1 person.
+        let ok = MeshCoreEvent::RawDataPush {
+            last_snr_quarter_db: 20,
+            last_rssi_dbm: -80,
+            payload: member_tx(&fix.pinner_kp),
+        };
+        ingest_meshcore_event(&mut g, &ok, Some(0), now).unwrap();
+        // Stranger's validly signed update is rejected by the engine -> not counted.
+        let stranger = MaskKeypair::generate(&mut ChaCha20Rng::seed_from_u64(7));
+        let bad = MeshCoreEvent::RawDataPush {
+            last_snr_quarter_db: 20,
+            last_rssi_dbm: -80,
+            payload: member_tx(&stranger),
+        };
+        ingest_meshcore_event(&mut g, &bad, Some(0), now).unwrap();
+        g.link.set_radio(lantern::ops_hub::RadioLink::Up);
+        let v = g.link.view(now);
+        assert_eq!((v.last_heard_secs, v.people_today), (Some(0), 1));
+    }
+    let (_, _, body) =
+        send_raw_http(&fix.state, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.contains("Radio connected"), "{html}");
+    assert!(html.contains("Heard from mesh just now"), "{html}");
+    assert!(html.contains("Updates from 1 person today"), "{html}");
+}
+
+#[tokio::test]
+async fn lantern_warm_hearth_css_nightingale_rose_and_budgeted_populated_index() {
+    let fix = spawn_test_hub("lantern-theme", 80.0).await;
+
+    // 1. Warm Hearth CSS + Lantern & Glacier palette + Cache-Control: no-cache + hover border preservation.
+    let (css_st, css_hdrs, css_body) =
+        send_raw_http(&fix.state, b"GET /s.css HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(css_st, 200);
+    assert!(
+        css_hdrs.contains("Cache-Control: no-cache"),
+        "expected no-cache on /s.css: {css_hdrs}"
+    );
+    let css = String::from_utf8(css_body).unwrap();
+    for needle in [
+        "#14110f",
+        "#1d1815",
+        "#26201c",
+        "rgba(255,235,210,.10)",
+        "#f7f1e8",
+        "#b0a394",
+        "#f59e0b",
+        "#f97316",
+        "#fb923c",
+        "#38322c",
+        "#38bdf8",
+        "#1a4f66",
+        "Georgia,\"Iowan Old Style\",serif",
+        "border-top-color:",
+        "border-right-color:",
+        "border-bottom-color:",
+    ] {
+        assert!(css.contains(needle), "missing {needle} in /s.css: {css}");
+    }
+
+    // 2. Zero-gap Nightingale Rose -> center hub shows 0 GAPS in glacier blue (#38bdf8).
+    let (svg0_st, _, svg0_body) =
+        send_raw_http(&fix.state, b"GET /radar.svg HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(svg0_st, 200);
+    let svg0 = String::from_utf8(svg0_body).unwrap();
+    assert!(!svg0.to_ascii_lowercase().contains("<script"));
+    assert!(
+        svg0.contains("fill=\"#38bdf8\" font-size=\"11.5\" font-weight=\"800\">0</text>"),
+        "zero-gap hub must render 0 in #38bdf8: {svg0}"
+    );
+
+    // 3. Populate board with deficit (MED: 3 needs, 1 offer -> -2), surplus (PWR: 1 need, 3 offers -> +2),
+    //    balanced (H2O: 1 need, 1 offer -> OK), plus a check-in and bulletin.
+    post_board(&fix, "need", "med", "Insulin+cooler").await;
+    post_board(&fix, "need", "med", "Pediatric+inhaler").await;
+    post_board(&fix, "need", "med", "First+aid+gauze").await;
+    post_board(&fix, "offer", "med", "Spare+epipen+at+hall").await;
+    post_board(&fix, "need", "pwr", "CPAP+battery").await;
+    post_board(&fix, "offer", "pwr", "Solar+USB+bank").await;
+    post_board(&fix, "offer", "pwr", "Inverter+12V").await;
+    post_board(&fix, "offer", "pwr", "Generator+share").await;
+    post_board(&fix, "need", "h2o", "20L+potable+water").await;
+    post_board(&fix, "offer", "h2o", "Boil+station+open").await;
+    hub_publish_bulletin(&fix, "Warming centre open at Civic Hall until 22:00");
+
+    let (svg_st, _, svg_body) =
+        send_raw_http(&fix.state, b"GET /radar.svg HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(svg_st, 200);
+    let svg = String::from_utf8(svg_body).unwrap();
+    let (_, _, svg_repeat) =
+        send_raw_http(&fix.state, b"GET /radar.svg HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(svg.as_bytes(), svg_repeat.as_slice(), "SVG must be deterministic");
+    assert!(!svg.to_ascii_lowercase().contains("<script"));
+    for needle in [
+        "fill=\"#14110f\"",
+        "fill=\"#38322c\"",
+        "fill=\"#f97316\"",
+        "fill=\"#fb923c\"",
+        "fill=\"#1a4f66\" stroke=\"rgba(56,189,248,0.45)\"",
+        "fill=\"#38bdf8\"",
+        "fill=\"#fdba74\"",
+        "fill=\"#7dd3fc\"",
+        "fill=\"#9c8f81\"",
+        ">-2</text>",
+        ">+2</text>",
+        ">OK</text>",
+        "fill=\"#fb923c\" font-size=\"11.5\" font-weight=\"800\">2</text>",
+        ">GAPS</text>",
+    ] {
+        assert!(svg.contains(needle), "missing {needle} in /radar.svg: {svg}");
+    }
+
+    // 4. Populated first load stays inside the wire budget, zero-JS, CSP default-src 'none', Lantern branded.
+    let (idx_st, idx_hdrs, idx_body) =
+        send_raw_http(&fix.state, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(idx_st, 200);
+    assert!(
+        idx_hdrs.contains("Content-Security-Policy: default-src 'none'"),
+        "missing zero-JS CSP: {idx_hdrs}"
+    );
+    let first_load = first_load_wire_bytes(&fix.state).await;
+    assert!(first_load <= FIRST_LOAD_BUDGET_BYTES, "populated first load is {first_load} B");
+    let html = String::from_utf8(idx_body).unwrap();
+    assert!(!html.to_ascii_lowercase().contains("<script"));
+    assert!(html.contains("<title>Lantern</title>"), "{html}");
+    assert!(html.contains("class=brand"), "{html}");
+    assert!(html.contains("TRIAGE ROSE"), "{html}");
+    assert!(html.contains("href=/info"), "{html}");
+    assert!(!html.to_ascii_lowercase().contains("county"), "{html}");
+}
+
+#[tokio::test]
+async fn info_pack_streaming_tamper_and_c6_quarantine_end_to_end() {
+    use lantern::pack::{PACK_MANIFEST_KIND, build_pack_manifest_from_dir};
+
+    // 1. Empty --blob-dir: GET /info still renders baked core guides (zero JS, no QR, Canada provenance).
+    let fix_empty = spawn_test_hub("info-empty", 50.0).await;
+    {
+        fix_empty.state.lock().unwrap().config.blob_dir = None;
+    }
+    let (st, hdrs, body) =
+        send_raw_http(&fix_empty.state, b"GET /info HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(st, 200);
+    assert!(hdrs.contains("Content-Security-Policy: default-src 'none'"));
+    let empty_html = String::from_utf8(body).unwrap();
+    assert!(!empty_html.to_ascii_lowercase().contains("<script"));
+    assert!(empty_html.contains("Offline Basics (Built-In)"));
+    assert!(empty_html.contains("LANTERN-HALL"));
+    assert!(empty_html.contains("Public Safety Canada"));
+    assert!(empty_html.contains("Canadian Red Cross"));
+
+    // 2. Build a pack directory with an app (.apk) and radio firmware (.uf2), pin the manifest (1 PinBlob).
+    let fix = spawn_test_hub("info-pack", 50.0).await;
+    let apk_bytes = [0x50u8, 0x4b, 0x03, 0x04, 0xaa, 0xbb, 0xcc, 0xdd].repeat(4096); // 32 KiB (>1 chunk)
+    let uf2_bytes = b"UF2\nmeshcore-wio-l1-pro-firmware-test-image".to_vec();
+    fs::write(fix.blob_dir.join("lantern-android.apk"), &apk_bytes).unwrap();
+    fs::write(fix.blob_dir.join("wio-l1-pro.uf2"), &uf2_bytes).unwrap();
+
+    let built = build_pack_manifest_from_dir(&fix.blob_dir, "Pine Ridge Winter Pack").unwrap();
+    assert_eq!(built.manifest.items.len(), 2);
+    let apk_item = built
+        .manifest
+        .items
+        .iter()
+        .find(|i| i.filename == "lantern-android.apk")
+        .unwrap();
+
+    // Dana (sole pinner) pins the single manifest PinBlob (1 sync record covers the whole pack).
+    {
+        let mut g = fix.state.lock().unwrap();
+        let ch_id = g.runtime.state.config.channel_id;
+        let pin_atom = OpsAtom::PinBlob {
+            blob_hash: built.manifest_hash,
+            size: built.manifest_bytes_len as u32,
+            kind: PACK_MANIFEST_KIND,
+            filename: built.manifest_filename.clone(),
+        };
+        let wire_atoms = vec![lantern_ops::OpsAtomWire::from(&pin_atom)];
+        let tx = lantern_ops::SignedOpsTxV1::sign(
+            &fix.pinner_kp,
+            &ch_id,
+            1,
+            1,
+            20_500,
+            wire_atoms,
+        )
+        .unwrap();
+        g.runtime
+            .drive_event_with_persist(
+                OpsEvent::ReceiveOpsBatch {
+                    carrier: fix.pinner_id,
+                    carrier_sig_valid: true,
+                    ops: vec![tx],
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+    }
+
+    // 3. GET /info renders the grouped pack sections and download links.
+    let (st_info, _, info_body) =
+        send_raw_http(&fix.state, b"GET /info HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(st_info, 200);
+    let info_html = String::from_utf8(info_body).unwrap();
+    assert!(info_html.contains("Pine Ridge Winter Pack"), "{info_html}");
+    assert!(info_html.contains("Apps"), "{info_html}");
+    assert!(info_html.contains("Radio Firmware"), "{info_html}");
+    assert!(info_html.contains(&apk_item.blake3.to_hex()), "{info_html}");
+
+    // 4. GET /blob/<child_hash> streams exact 32 KiB bytes (both cache miss and cache hit).
+    let req_apk = format!(
+        "GET /blob/{} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        apk_item.blake3.to_hex()
+    );
+    let (st1, hdr1, body1) = send_raw_http(&fix.state, req_apk.as_bytes()).await;
+    assert_eq!(st1, 200);
+    assert!(hdr1.contains("X-Content-Type-Options: nosniff"));
+    assert_eq!(body1, apk_bytes);
+
+    let (st2, _, body2) = send_raw_http(&fix.state, req_apk.as_bytes()).await;
+    assert_eq!(st2, 200);
+    assert_eq!(body2, apk_bytes);
+
+    // 5. Tamper with child file on disk -> 403 Forbidden (cache invalidated by len/mtime, BLAKE3 fails).
+    let mut tampered = apk_bytes.clone();
+    tampered.push(0xff);
+    fs::write(fix.blob_dir.join("lantern-android.apk"), &tampered).unwrap();
+    let (st_tamper, _, body_tamper) = send_raw_http(&fix.state, req_apk.as_bytes()).await;
+    assert_eq!(st_tamper, 403);
+    assert!(String::from_utf8_lossy(&body_tamper).contains("BLAKE3 digest mismatch"));
+
+    // Restore valid bytes on disk before testing C6 pinner revocation.
+    fs::write(fix.blob_dir.join("lantern-android.apk"), &apk_bytes).unwrap();
+    let (st_restored, _, _) = send_raw_http(&fix.state, req_apk.as_bytes()).await;
+    assert_eq!(st_restored, 200);
+
+    // 6. C6 Quarantine: block Dana (the manifest pinner) -> child blob returns 403 & vanishes from /info.
+    {
+        let mut g = fix.state.lock().unwrap();
+        g.runtime
+            .drive_event_with_persist(OpsEvent::BlockPeer { peer: fix.pinner_id }, |_| Ok(()))
+            .unwrap();
+    }
+    let (st_q, _, body_q) = send_raw_http(&fix.state, req_apk.as_bytes()).await;
+    assert_eq!(st_q, 403);
+    assert!(String::from_utf8_lossy(&body_q).contains("quarantined"));
+
+    let (st_info_q, _, info_q_body) =
+        send_raw_http(&fix.state, b"GET /info HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(st_info_q, 200);
+    let info_q_html = String::from_utf8(info_q_body).unwrap();
+    assert!(!info_q_html.contains("Pine Ridge Winter Pack"), "{info_q_html}");
+    assert!(!info_q_html.contains(&apk_item.blake3.to_hex()), "{info_q_html}");
+    // Baked core remains available even when a coordinator's pack is quarantined.
+    assert!(info_q_html.contains("Offline Basics (Built-In)"));
+}
+
+#[tokio::test]
+async fn hub_negotiates_gzip_caches_versioned_css_and_rejects_bad_filters() {
+    let fix = spawn_test_hub("wire", 80.0).await;
+    post_board(&fix, "need", "h2o", "Need+water").await;
+    post_board(&fix, "offer", "pwr", "Solar+bank").await;
+
+    // gzip only when offered (and not refused with q=0); identity otherwise.
+    for (accept, want_gzip) in [
+        ("Accept-Encoding: gzip, deflate\r\n", true),
+        ("Accept-Encoding: br;q=1.0, GZIP;q=0.5\r\n", true),
+        ("Accept-Encoding: gzip;q=0\r\n", false),
+        ("Accept-Encoding: identity\r\n", false),
+        ("", false),
+    ] {
+        let req = format!("GET / HTTP/1.1\r\nHost: localhost\r\n{accept}\r\n");
+        let (st, hdrs, body) = send_raw_http(&fix.state, req.as_bytes()).await;
+        assert_eq!(st, 200);
+        assert_eq!(hdrs.contains("Content-Encoding: gzip"), want_gzip, "{accept:?}: {hdrs}");
+        assert_eq!(body.starts_with(&[0x1f, 0x8b]), want_gzip, "{accept:?}");
+        assert!(hdrs.contains("Vary: Accept-Encoding") == want_gzip, "{hdrs}");
+    }
+
+    // The page links a content-hashed stylesheet that may be cached forever.
+    let (_, _, html) = send_raw_http(&fix.state, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let html = String::from_utf8(html).unwrap();
+    let at = html.find("href=\"/s.css?v=").unwrap() + 6;
+    let href = &html[at..at + html[at..].find('"').unwrap()];
+    let (st, hdrs, _) = send_raw_http(
+        &fix.state,
+        format!("GET {href} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(hdrs.contains("Cache-Control: public, max-age=31536000, immutable"), "{hdrs}");
+    let (_, stale, _) =
+        send_raw_http(&fix.state, b"GET /s.css?v=0000000000 HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert!(stale.contains("Cache-Control: no-cache"), "{stale}");
+
+    // The small logo is served as JPEG.
+    let (st, hdrs, logo) = send_raw_http(&fix.state, b"GET /logo.jpg HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(st, 200);
+    assert!(hdrs.contains("Content-Type: image/jpeg"));
+    assert!(logo.len() < 4_096, "logo is {} B", logo.len());
+
+    // Filtered pages, and strict 400s for unknown filter values.
+    let (st, _, needs) = send_raw_http(&fix.state, b"GET /board?k=need HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(st, 200);
+    let needs = String::from_utf8(needs).unwrap();
+    assert!(needs.contains("Need water") && !needs.contains("Solar bank"), "{needs}");
+    assert!(needs.contains("class=\"fc h on\" href=\"/board?k=need\""), "{needs}");
+    for bad in ["/board?k=all", "/roll?s=dead"] {
+        let (st, _, _) = send_raw_http(
+            &fix.state,
+            format!("GET {bad} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 400, "{bad}");
+    }
+    let (st, _, roll) = send_raw_http(&fix.state, b"GET /roll?q=nobody HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(st, 200);
+    assert!(String::from_utf8(roll).unwrap().contains("No check-ins yet."));
+}
+
+/// `name=value` of a `Set-Cookie` header for `name`, if present.
+fn set_cookie_value(hdrs: &str, name: &str) -> Option<String> {
+    hdrs.lines()
+        .filter_map(|l| l.strip_prefix("Set-Cookie: "))
+        .find(|v| v.starts_with(&format!("{name}=")))
+        .map(|v| v.split(';').next().unwrap().to_string())
+}
+
+async fn get_as(fix: &TestHubFixture, path: &str, cookie: Option<&str>) -> (u16, String, String) {
+    let cookie_hdr = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{cookie_hdr}\r\n");
+    let (st, hdrs, body) = send_raw_http(&fix.state, req.as_bytes()).await;
+    (st, hdrs, String::from_utf8(body).unwrap())
+}
+
+async fn post_as(fix: &TestHubFixture, path: &str, form: &str, cookie: Option<&str>) -> (u16, String) {
+    let cookie_hdr = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\n{cookie_hdr}Content-Length: {}\r\n\r\n{form}",
+        form.len()
+    );
+    let (st, hdrs, _) = send_raw_http(&fix.state, req.as_bytes()).await;
+    (st, hdrs)
+}
+
+/// The `k` value of the first Close button on a page, if any.
+fn first_close_key(html: &str) -> Option<String> {
+    let at = html.find("form=cl name=k value=\"")? + "form=cl name=k value=\"".len();
+    Some(html[at..at + html[at..].find('"')?].to_string())
+}
+
+fn lifecycle_of(fix: &TestHubFixture, body: &str) -> PostLifecycleView {
+    let g = fix.state.lock().unwrap();
+    g.runtime
+        .project_view()
+        .board_sorted
+        .iter()
+        .find(|p| p.body == body)
+        .unwrap_or_else(|| panic!("post {body} missing"))
+        .lifecycle
+        .clone()
+}
+
+#[tokio::test]
+async fn guests_close_only_their_own_posts_and_desk_closes_mesh_posts() {
+    let fix = spawn_test_hub("access", 500.0).await;
+    let pin = lantern::hub_access::DeskPin::parse("ABCD-EFGH").unwrap();
+    fix.state.lock().unwrap().desk = lantern::hub_access::DeskAccess::new(Some(pin));
+    let csrf = fix.csrf.clone();
+
+    // A guest's first post mints their browser cookie.
+    let (st, hdrs) = post_as(&fix, "/post", &format!("csrf={csrf}&kind=need&code=h2o&text=Water+for+Ana"), None).await;
+    assert_eq!(st, 303);
+    let ana = set_cookie_value(&hdrs, "bf_id").expect("browser cookie minted");
+    assert!(hdrs.contains("HttpOnly; SameSite=Lax"), "{hdrs}");
+    // Posting again from the same browser does not mint a new identity.
+    let (_, hdrs2) = post_as(&fix, "/post", &format!("csrf={csrf}&kind=offer&code=pwr&text=Ana+has+a+charger"), Some(&ana)).await;
+    assert!(set_cookie_value(&hdrs2, "bf_id").is_none(), "{hdrs2}");
+
+    // A member's post arrives over the mesh (not authored by this Hub).
+    {
+        let mut g = fix.state.lock().unwrap();
+        let ch_id = g.runtime.state.config.channel_id;
+        let (slot, slot_inc, slot_seq) = g.runtime.state.select_post_slot(fix.pinner_id);
+        let atom = OpsAtom::OpenPost {
+            slot,
+            slot_inc,
+            slot_seq,
+            post_kind: PostKind::Need,
+            q_code: QCode::Med,
+            body: "Mesh insulin".into(),
+        };
+        let tx = lantern_ops::SignedOpsTxV1::sign(
+            &fix.pinner_kp,
+            &ch_id,
+            1,
+            1,
+            20_500,
+            vec![lantern_ops::OpsAtomWire::from(&atom)],
+        )
+        .unwrap();
+        g.runtime
+            .drive_event_with_persist(
+                OpsEvent::ReceiveOpsBatch {
+                    carrier: fix.pinner_id,
+                    carrier_sig_valid: true,
+                    ops: vec![tx],
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+    }
+
+    // Anonymous visitors see no Close buttons; Ana sees Close on her two posts only.
+    let (_, _, anon) = get_as(&fix, "/board", None).await;
+    assert!(!anon.contains("class=cb"), "{anon}");
+    assert!(anon.contains("Posted at this Hub"), "{anon}");
+    let (_, _, mine) = get_as(&fix, "/board?k=need", Some(&ana)).await;
+    assert_eq!(mine.matches("class=cb").count(), 1, "only Water for Ana: {mine}");
+    assert!(mine.contains("Mesh insulin"));
+    let ana_key = first_close_key(&mine).unwrap();
+
+    // Find the mesh post's close key from a desk view later; first prove guests can't use it.
+    let mesh_key = {
+        let g = fix.state.lock().unwrap();
+        let p = g.runtime.project_view().board_sorted.into_iter().find(|p| p.body == "Mesh insulin").unwrap();
+        format!("{}:{}:{}:{}", hex::encode(&p.key.author.0[..8]), p.key.slot, p.slot_inc, p.slot_seq)
+    };
+    let stranger = "bf_id=00112233445566778899aabbccddeeff";
+    for (cookie, key) in [(None, &ana_key), (Some(stranger), &ana_key), (Some(ana.as_str()), &mesh_key)] {
+        let (st, _) = post_as(&fix, "/close", &format!("csrf={csrf}&k={key}"), cookie).await;
+        assert_eq!(st, 403, "{cookie:?} closing {key}");
+    }
+    assert_eq!(lifecycle_of(&fix, "Water for Ana"), PostLifecycleView::Open);
+    assert_eq!(lifecycle_of(&fix, "Mesh insulin"), PostLifecycleView::Open);
+
+    // Ana closes her own post.
+    let (st, _) = post_as(&fix, "/close", &format!("csrf={csrf}&k={ana_key}"), Some(&ana)).await;
+    assert_eq!(st, 303);
+    assert_eq!(lifecycle_of(&fix, "Water for Ana"), PostLifecycleView::Closed);
+
+    // Desk: wrong PIN, then right PIN.
+    let (st, hdrs) = post_as(&fix, "/desk/login", &format!("csrf={csrf}&pin=ZZZZ-ZZZZ"), None).await;
+    assert_eq!(st, 303);
+    assert!(hdrs.contains("Location: /desk?e=pin"), "{hdrs}");
+    let (_, _, page) = get_as(&fix, "/desk?e=pin", None).await;
+    assert!(page.contains("That PIN didn't work"), "{page}");
+    let (st, hdrs) = post_as(&fix, "/desk/login", &format!("csrf={csrf}&pin=abcd+efgh"), None).await;
+    assert_eq!(st, 303);
+    let desk = set_cookie_value(&hdrs, "bf_desk").expect("desk session cookie");
+    assert!(hdrs.contains("HttpOnly; SameSite=Strict"), "{hdrs}");
+
+    let (_, _, desk_board) = get_as(&fix, "/board", Some(&desk)).await;
+    assert!(desk_board.contains("Desk mode"), "{desk_board}");
+    assert!(desk_board.contains(&format!("value=\"{mesh_key}\">Close")), "{desk_board}");
+    let (st, _) = post_as(&fix, "/close", &format!("csrf={csrf}&k={mesh_key}"), Some(&desk)).await;
+    assert_eq!(st, 303);
+    assert_eq!(lifecycle_of(&fix, "Mesh insulin"), PostLifecycleView::Closed);
+
+    // Signing out revokes the session server-side, not just in the browser.
+    let (st, hdrs) = post_as(&fix, "/desk/logout", &format!("csrf={csrf}"), Some(&desk)).await;
+    assert_eq!(st, 303);
+    assert!(hdrs.contains("Set-Cookie: bf_desk=; Path=/; Max-Age=0"), "{hdrs}");
+    let (_, _, after) = get_as(&fix, "/", Some(&desk)).await;
+    assert!(!after.contains("Desk mode is on"), "{after}");
+    assert!(after.contains("href=/desk>Hub desk</a>"), "{after}");
+
+    // Five wrong PINs lock this device out, even for the right PIN.
+    for _ in 0..5 {
+        post_as(&fix, "/desk/login", &format!("csrf={csrf}&pin=ZZZZZZZZ"), None).await;
+    }
+    let (_, hdrs) = post_as(&fix, "/desk/login", &format!("csrf={csrf}&pin=ABCDEFGH"), None).await;
+    assert!(hdrs.contains("Location: /desk?e=locked"), "{hdrs}");
+    assert!(set_cookie_value(&hdrs, "bf_desk").is_none());
+
+    // CSRF still applies to desk forms; bad notices are rejected.
+    let (st, _) = post_as(&fix, "/desk/login", "pin=ABCDEFGH", None).await;
+    assert_eq!(st, 403);
+    let (st, _, _) = get_as(&fix, "/desk?e=nope", None).await;
+    assert_eq!(st, 400);
+}
+
+#[tokio::test]
+async fn desk_page_states_what_desk_mode_can_close() {
+    let fix = spawn_test_hub("desk-scope", 500.0).await;
+    let pin = lantern::hub_access::DeskPin::parse("ABCD-EFGH").unwrap();
+    fix.state.lock().unwrap().desk = lantern::hub_access::DeskAccess::new(Some(pin));
+    let (_, hdrs) = post_as(&fix, "/desk/login", &format!("csrf={}&pin=ABCDEFGH", fix.csrf), None).await;
+    let desk = set_cookie_value(&hdrs, "bf_desk").expect("desk session");
+
+    let set_coordinator = |on: bool| {
+        let mut g = fix.state.lock().unwrap();
+        let cfg = &g.runtime.state.config;
+        let (me, members, hub_relays) = (cfg.self_id, cfg.members.clone(), cfg.hub_relays.clone());
+        let mut coordinators = cfg.coordinators.clone();
+        if on { coordinators.insert(me); } else { coordinators.remove(&me); }
+        g.runtime
+            .drive_event_with_persist(OpsEvent::ConfigureRoster { members, coordinators, hub_relays }, |_| Ok(()))
+            .unwrap();
+    };
+    set_coordinator(true);
+    let (_, _, page) = get_as(&fix, "/desk", Some(&desk)).await;
+    assert!(page.contains("You can close any post on the Board."), "{page}");
+    set_coordinator(false);
+    let (_, _, page) = get_as(&fix, "/desk", Some(&desk)).await;
+    assert!(page.contains("You can close any post made at this Hub") && page.contains("isn't a coordinator"), "{page}");
+}
+
+#[tokio::test]
+async fn desk_page_explains_when_desk_mode_is_off() {
+    let fix = spawn_test_hub("desk-off", 50.0).await;
+    let (st, _, page) = get_as(&fix, "/desk", None).await;
+    assert_eq!(st, 200);
+    assert!(page.contains("Desk mode isn't set up on this Hub"), "{page}");
+    let (_, _, home) = get_as(&fix, "/", None).await;
+    assert!(!home.contains("href=/desk"), "no desk link without a PIN: {home}");
+    let (st, hdrs) = post_as(&fix, "/desk/login", &format!("csrf={}&pin=ABCDEFGH", fix.csrf), None).await;
+    assert_eq!(st, 303);
+    assert!(set_cookie_value(&hdrs, "bf_desk").is_none());
+}
+
+/// `(handle, status)` of every Roll Call row, sorted for stable comparison.
+fn roll_rows(fix: &TestHubFixture) -> Vec<(String, WelfareStatus)> {
+    let g = fix.state.lock().unwrap();
+    let mut rows: Vec<_> = g
+        .runtime
+        .project_view()
+        .roll_call_sorted
+        .iter()
+        .map(|r| (r.handle.clone(), r.status))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
+async fn checkin_as(fix: &TestHubFixture, cookie: Option<&str>, handle: &str, status: &str) -> Option<String> {
+    let form = format!("csrf={}&handle={handle}&status={status}&note=", fix.csrf);
+    let (st, hdrs) = post_as(fix, "/checkin", &form, cookie).await;
+    assert_eq!(st, 303, "check-in {handle}");
+    set_cookie_value(&hdrs, "bf_id")
+}
+
+#[tokio::test]
+async fn same_browser_same_name_updates_one_row_but_strangers_cannot_overwrite() {
+    let fix = spawn_test_hub("one-row", 500.0).await;
+
+    // Ana checks in for help, then (same phone, name typed differently) says she is safe.
+    let ana = checkin_as(&fix, None, "Ana+Diaz", "help").await.expect("cookie minted");
+    assert_eq!(checkin_as(&fix, Some(&ana), "+ana++DIAZ+", "safe").await, None, "no new cookie");
+    assert_eq!(roll_rows(&fix), vec![(" ana  DIAZ ".trim().to_string(), WelfareStatus::Safe)]);
+
+    // Someone else typing "Ana Diaz" on their own phone gets a separate row: they can never
+    // silently replace Ana's status.
+    checkin_as(&fix, Some("bf_id=00112233445566778899aabbccddeeff"), "Ana+Diaz", "away").await;
+    // A visitor with no cookie at all also gets a separate row.
+    checkin_as(&fix, None, "Ana+Diaz", "help").await;
+    // Ana checks in her grandfather from her phone: different name, separate row.
+    checkin_as(&fix, Some(&ana), "Grandpa+Joe", "help").await;
+    let rows = roll_rows(&fix);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows.iter().filter(|r| r.1 == WelfareStatus::Help).count(), 2, "{rows:?}");
+
+    // Ana's next update still lands on her own row.
+    checkin_as(&fix, Some(&ana), "ana+diaz", "help").await;
+    let rows = roll_rows(&fix);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert!(rows.contains(&("ana diaz".to_string(), WelfareStatus::Help)), "{rows:?}");
+}
+
+/// Simulate a Hub restart: the vault (committed rows) survives, process memory does not.
+/// With `reload`, the restarted Hub reads its saved guest-row file like `lantern` does.
+fn restart_hub(fix: &TestHubFixture, vault: &std::path::Path, reload: bool) {
+    let mut g = fix.state.lock().unwrap();
+    g.guest_rows = GuestRows::default();
+    g.post_owners = PostOwners::default();
+    if reload {
+        g.persist_ownership_next_to(vault).expect("reload ownership tables");
+    }
+}
+
+#[tokio::test]
+async fn guest_rows_survive_a_restart_through_the_saved_file() {
+    let fix = spawn_test_hub("rows-restart", 500.0).await;
+    let vault = fix.blob_dir.join("hub.enc");
+    let path = fix.blob_dir.join("hub.enc.guests");
+    fix.state.lock().unwrap().persist_ownership_next_to(&vault).expect("no files yet is fine");
+
+    let ana = checkin_as(&fix, None, "Ana", "help").await.expect("cookie minted");
+    {
+        let mut g = fix.state.lock().unwrap();
+        ingest_stock_radio_ops_text_as(&mut g, "golden", Some("pk:b2b2b2b2"), "HELP at door").unwrap();
+    }
+    let saved = fs::read_to_string(&path).expect("saved after check-in");
+    assert!(!saved.contains("ana") && !saved.contains(ana.trim_start_matches("bf_id=")), "no plaintext name or cookie: {saved}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    restart_hub(&fix, &vault, true);
+    checkin_as(&fix, Some(&ana), "Ana", "safe").await;
+    {
+        let mut g = fix.state.lock().unwrap();
+        ingest_stock_radio_ops_text_as(&mut g, "golden", Some("pk:b2b2b2b2"), "SAFE ok").unwrap();
+    }
+    assert_eq!(
+        roll_rows(&fix),
+        vec![("Ana".to_string(), WelfareStatus::Safe), ("golden".to_string(), WelfareStatus::Safe)],
+        "both updated their own rows after the restart"
+    );
+
+    // Control: a restart that forgets the table gives Ana a second row (the bug this fixes).
+    restart_hub(&fix, &vault, false);
+    checkin_as(&fix, Some(&ana), "Ana", "help").await;
+    assert_eq!(roll_rows(&fix).len(), 3, "{:?}", roll_rows(&fix));
+}
+
+#[tokio::test]
+async fn unreadable_guest_row_file_stops_the_hub_instead_of_guessing() {
+    let fix = spawn_test_hub("rows-corrupt", 500.0).await;
+    let vault = fix.blob_dir.join("hub.enc");
+    for (ext, bad) in [
+        ("guests", "lantern-guest-rows v1\n0 1 2 b nothex 616e61\n"),
+        ("posts", "lantern-post-owners v1\n0 1 2 nothex\n"),
+    ] {
+        let path = fix.blob_dir.join(format!("hub.enc.{ext}"));
+        fs::write(&path, bad).unwrap();
+        let err = fix.state.lock().unwrap().persist_ownership_next_to(&vault).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(&format!("hub.enc.{ext}")) && msg.contains("line 2") && msg.contains("delete it to start fresh"), "{msg}");
+        fs::remove_file(&path).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn guests_can_still_close_their_own_posts_after_a_restart() {
+    let fix = spawn_test_hub("posts-restart", 500.0).await;
+    let vault = fix.blob_dir.join("hub.enc");
+    fix.state.lock().unwrap().persist_ownership_next_to(&vault).unwrap();
+    let csrf = fix.csrf.clone();
+    let (_, hdrs) = post_as(&fix, "/post", &format!("csrf={csrf}&kind=need&code=h2o&text=Water+for+Ana"), None).await;
+    let ana = set_cookie_value(&hdrs, "bf_id").expect("cookie minted");
+    let saved = fs::read_to_string(fix.blob_dir.join("hub.enc.posts")).expect("saved after post");
+    assert!(!saved.contains(ana.trim_start_matches("bf_id=")), "never the raw cookie: {saved}");
+
+    // Control: a restart that forgets ownership hides Ana's Close button.
+    restart_hub(&fix, &vault, false);
+    let (_, _, board) = get_as(&fix, "/board", Some(&ana)).await;
+    assert_eq!(first_close_key(&board), None);
+
+    restart_hub(&fix, &vault, true);
+    let (_, _, board) = get_as(&fix, "/board", Some(&ana)).await;
+    let key = first_close_key(&board).expect("Close is back after reload");
+    let (_, _, stranger) = get_as(&fix, "/board", Some("bf_id=00112233445566778899aabbccddeeff")).await;
+    assert_eq!(first_close_key(&stranger), None, "a stranger still gets no Close");
+    let (st, _) = post_as(&fix, "/close", &format!("csrf={csrf}&k={key}"), Some(&ana)).await;
+    assert_eq!(st, 303);
+    assert_eq!(lifecycle_of(&fix, "Water for Ana"), PostLifecycleView::Closed);
+}
+
+/// Handle currently held in this Hub's guest slot `slot`.
+fn guest_slot_handle(fix: &TestHubFixture, slot: u8) -> Option<String> {
+    let g = fix.state.lock().unwrap();
+    let hub = g.runtime.state.config.self_id;
+    g.runtime
+        .state
+        .committed
+        .roll_call
+        .get(&SubjectKey::Guest { hub, slot })
+        .map(|r| r.handle.clone())
+}
+
+#[tokio::test]
+async fn evicted_row_is_never_reclaimed_from_its_new_occupant() {
+    let fix = spawn_test_hub("evict", 2_000.0).await;
+    let cap = fix.state.lock().unwrap().runtime.state.config.max_guests_per_hub;
+    let ana = checkin_as(&fix, None, "Ana", "safe").await.unwrap();
+    let ana_slot = (0..cap).find(|s| guest_slot_handle(&fix, *s).as_deref() == Some("Ana")).unwrap();
+    // Fill every guest slot from other phones; the last one evicts the oldest non-HELP row: Ana's.
+    for i in 0..cap {
+        checkin_as(&fix, None, &format!("Guest{i}"), "safe").await;
+    }
+    let occupant = guest_slot_handle(&fix, ana_slot).unwrap();
+    assert_eq!(occupant, format!("Guest{}", cap - 1), "Ana's row went to the last guest");
+
+    // Ana returns. Her old slot now belongs to someone else, so it must not be overwritten as
+    // hers; the engine's eviction policy picks the oldest remaining non-HELP row instead.
+    checkin_as(&fix, Some(&ana), "Ana", "help").await;
+    assert_eq!(guest_slot_handle(&fix, ana_slot), Some(occupant), "occupant kept their row");
+    let rows = roll_rows(&fix);
+    assert!(rows.contains(&("Ana".to_string(), WelfareStatus::Help)), "{rows:?}");
+    assert!(!rows.iter().any(|r| r.0 == "Guest0"), "oldest non-HELP row evicted: {rows:?}");
+    assert_eq!(rows.len(), cap as usize);
+
+    // From now on Ana's updates land on her new row.
+    checkin_as(&fix, Some(&ana), "Ana", "safe").await;
+    let rows = roll_rows(&fix);
+    assert_eq!(rows.iter().filter(|r| r.0 == "Ana").count(), 1, "{rows:?}");
+    assert_eq!(rows.len(), cap as usize);
+}
+
+#[tokio::test]
+async fn radio_senders_update_their_own_row_and_unattributed_text_never_replaces() {
+    use lantern_meshcore::meshcore::MeshCoreEvent;
+    let fix = spawn_test_hub("radio-rows", 500.0).await;
+    let now = std::time::Instant::now();
+    let ch = |text: &str| MeshCoreEvent::ChannelMsgRecv {
+        channel_idx: 0,
+        path_len: 1,
+        txt_type: 0,
+        timestamp: 1,
+        text: text.to_string(),
+    };
+    let dm = |prefix: [u8; 6], text: &str| MeshCoreEvent::ContactMsgRecv {
+        pubkey_prefix: prefix,
+        path_len: 1,
+        txt_type: 0,
+        timestamp: 1,
+        text: text.to_string(),
+    };
+    {
+        let mut g = fix.state.lock().unwrap();
+        for ev in [
+            ch("golden: HELP stuck on roof"),
+            ch("golden: SAFE made it to the hall"),
+            ch("kestrel: HELP need insulin"),
+            ch("HELP unattributed one"),
+            ch("HELP unattributed two"),
+            dm([1, 2, 3, 4, 5, 6], "HELP trapped"),
+            dm([1, 2, 3, 4, 5, 6], "SAFE out now"),
+            dm([1, 2, 3, 9, 9, 9], "AWAY at shelter B"),
+        ] {
+            ingest_meshcore_event(&mut g, &ev, Some(0), now).unwrap();
+        }
+    }
+    let rows = roll_rows(&fix);
+    let count = |h: &str| rows.iter().filter(|r| r.0 == h).count();
+    assert_eq!(count("golden"), 1, "{rows:?}");
+    assert!(rows.contains(&("golden".to_string(), WelfareStatus::Safe)), "{rows:?}");
+    assert_eq!(count("kestrel"), 1);
+    assert_eq!(count("mc-ch0"), 2, "unattributed text never merges: {rows:?}");
+    // Same 3-byte display prefix, different full key: two people, two rows.
+    assert_eq!(count("mc-010203"), 2, "{rows:?}");
+    assert!(rows.contains(&("mc-010203".to_string(), WelfareStatus::Safe)), "{rows:?}");
+    assert!(rows.contains(&("mc-010203".to_string(), WelfareStatus::Away)), "{rows:?}");
+    assert_eq!(rows.len(), 6, "{rows:?}");
+}
+
+#[tokio::test]
+async fn hub_ingest_signed_tx_and_outbound_tx_sink_deduplicate_replays() {
+    use lantern::lantern_vault::{
+        LanternVault, LanternVaultPersistence, derive_lantern_session_key_for_test,
+        load_lantern_vault_with_session_key_for_test, save_lantern_vault_with_session_key,
+    };
+    use lantern_ops::{OpsAtomWire, SignedOpsTxV1};
+
+    let mut rng = ChaCha20Rng::seed_from_u64(0x514C_0001);
+    let peer_kp = MaskKeypair::generate(&mut rng);
+    let peer_id = PeerId::from(peer_kp.public_key());
+
+    let vault_path = std::env::temp_dir().join(format!(
+        "bf-ops-hub-sink-persist-{}.enc",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&vault_path);
+
+    let mut vault = LanternVault::initialize("sink-hub", &mut rng);
+    vault.ensure_channel("emergency", &mut rng).unwrap();
+    vault.allow_peer("emergency", &peer_id.to_hex()).unwrap();
+    let sk = derive_lantern_session_key_for_test("sink-pass", &mut rng).unwrap();
+    save_lantern_vault_with_session_key(&vault_path, &sk, &vault, &mut rng).unwrap();
+
+    let rt = vault.load_ops_runtime("emergency", 20_500).unwrap();
+    let cid = rt.state.config.channel_id;
+    let petnames = vault.build_petname_map();
+    let cfg = HubConfig::new("127.0.0.1:0".to_string(), None, &mut rng);
+    let persistence = Box::new(LanternVaultPersistence {
+        vault,
+        vault_path: vault_path.clone(),
+        session_key: sk,
+    });
+    let mut hub = HubServerState::new(rt, petnames, cfg, 20_500, Some(persistence));
+
+    let sink_hashes = Arc::new(Mutex::new(Vec::new()));
+    let sink_ref = Arc::clone(&sink_hashes);
+    hub.outbound_tx_sink = Some(Box::new(move |tx| {
+        if let Ok(h) = tx.op_hash() {
+            sink_ref.lock().unwrap().push(h);
+        }
+    }));
+
+    // 1. Local commit invokes outbound_tx_sink once and persists to LNVT1 vault.
+    assert!(ingest_stock_radio_ops_text(&mut hub, "ana", "HELP need water").unwrap());
+    assert_eq!(sink_hashes.lock().unwrap().len(), 1);
+
+    // 2. Newly committed network tx invokes outbound_tx_sink once and returns Ok(true).
+    let net_tx = SignedOpsTxV1::sign(
+        &peer_kp,
+        &cid,
+        1,
+        1,
+        20_500,
+        vec![OpsAtomWire::MemberCheckIn {
+            status: WelfareStatus::Safe,
+            q_code: QCode::NONE,
+            note: "bridge ok".to_string(),
+        }],
+    )
+    .unwrap();
+    let now = std::time::Instant::now();
+    assert!(hub.ingest_signed_tx(net_tx.clone(), now).unwrap());
+    assert_eq!(sink_hashes.lock().unwrap().len(), 2);
+
+    // 3. Replaying the same tx returns Ok(false) and does NOT fire outbound_tx_sink again.
+    assert!(!hub.ingest_signed_tx(net_tx, now).unwrap());
+    assert_eq!(sink_hashes.lock().unwrap().len(), 2);
+
+    // 4. Reloading LNVT1 vault from disk recovers both persisted ops!
+    let (reloaded, _) =
+        load_lantern_vault_with_session_key_for_test(&vault_path, "sink-pass").unwrap();
+    let reloaded_rt = reloaded.load_ops_runtime("emergency", 20_500).unwrap();
+    assert_eq!(reloaded_rt.project_view().roll_call_sorted.len(), 2);
+
+    let _ = fs::remove_file(&vault_path);
+}
+
+#[tokio::test]
+async fn wp3_http_post_v2_assign_team_theme_map_and_summary() {
+    use lantern::hub_access::{DeskAccess, DeskPin};
+    use lantern_ops::{TaskState, Urgency};
+
+    let fix = spawn_test_hub("wp3-forms", 50.0).await;
+    let pin = DeskPin::parse("2345-6789").unwrap();
+    {
+        let mut st = fix.state.lock().unwrap();
+        st.desk = DeskAccess::new(Some(pin.clone()));
+    }
+
+    // 1. POST /post with urgency=emergency and place -> commits OpenPostV2.
+    let post_form = format!(
+        "csrf={}&kind=need&code=sar&urgency=emergency&place=Hwy+97+Br+3&text=Vehicle+trapped",
+        fix.csrf
+    );
+    let post_req = format!(
+        "POST /post HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+        post_form.len(),
+        post_form
+    );
+    let (status, _, _) = send_raw_http(&fix.state, post_req.as_bytes()).await;
+    assert_eq!(status, 303);
+
+    let target_k = {
+        let st = fix.state.lock().unwrap();
+        let v = st.runtime.project_view();
+        assert_eq!(v.board_sorted.len(), 1);
+        let p = &v.board_sorted[0];
+        assert_eq!(p.urgency, Urgency::Emergency);
+        assert_eq!(p.place, "Hwy 97 Br 3");
+        format!(
+            "{}:{}:{}:{}",
+            hex::encode(&p.key.author.0[..8]),
+            p.key.slot,
+            p.slot_inc,
+            p.slot_seq
+        )
+    };
+
+    // 2. POST /assign without Desk cookie -> 403 Forbidden.
+    let assign_form = format!(
+        "csrf={}&k={target_k}&state=assigned&unit=Engine+1&confirmed=1",
+        fix.csrf
+    );
+    let assign_no_auth = format!(
+        "POST /assign HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+        assign_form.len(),
+        assign_form
+    );
+    let (status, _, _) = send_raw_http(&fix.state, assign_no_auth.as_bytes()).await;
+    assert_eq!(status, 403);
+
+    // 3. Login to Desk with coordinator name -> grab bf_desk cookie -> POST /assign succeeds.
+    let login_form = format!("csrf={}&name=M.+Tremblay&pin={}", fix.csrf, pin.display());
+    let login_req = format!(
+        "POST /desk/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+        login_form.len(),
+        login_form
+    );
+    let (status, headers, _) = send_raw_http(&fix.state, login_req.as_bytes()).await;
+    assert_eq!(status, 303);
+    let desk_cookie = headers
+        .lines()
+        .find_map(|l| {
+            let val = l.strip_prefix("Set-Cookie: ")?;
+            val.starts_with("bf_desk=").then(|| val.split(';').next().unwrap().to_string())
+        })
+        .expect("bf_desk cookie");
+
+    let assign_auth = format!(
+        "POST /assign HTTP/1.1\r\nHost: localhost\r\nCookie: {desk_cookie}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+        assign_form.len(),
+        assign_form
+    );
+    let (status, _, _) = send_raw_http(&fix.state, assign_auth.as_bytes()).await;
+    assert_eq!(status, 303);
+    {
+        let st = fix.state.lock().unwrap();
+        let v = st.runtime.project_view();
+        assert_eq!(v.board_sorted[0].task_state, TaskState::Assigned);
+        assert_eq!(v.board_sorted[0].assigned_unit, "Engine 1");
+        assert!(v.board_sorted[0].confirmed);
+    }
+
+    // 4. POST /team -> commits TeamCheckIn and records shell telemetry.
+    let team_form = format!(
+        "csrf={}&callsign=SAR+Team+2&sector=North+Creek&headcount=4&status=help&interval=30",
+        fix.csrf
+    );
+    let team_req = format!(
+        "POST /team HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+        team_form.len(),
+        team_form
+    );
+    let (status, _, _) = send_raw_http(&fix.state, team_req.as_bytes()).await;
+    assert_eq!(status, 303);
+
+    // 5. GET /theme?m=light -> bf_theme=light cookie; GET /, /map.svg, /summary render cleanly.
+    let (status, headers, _) =
+        send_raw_http(&fix.state, b"GET /theme?m=light HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(status, 303);
+    assert!(headers.contains("bf_theme=light"), "{headers}");
+
+    let (status, _, home_body) = send_raw_http(
+        &fix.state,
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nCookie: bf_theme=light\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let home = String::from_utf8(home_body).unwrap();
+    assert!(home.contains("class=light") && home.contains("SAR Team 2 (4)") && home.contains("Engine 1"));
+
+    let (status, _, sum_body) =
+        send_raw_http(&fix.state, b"GET /summary HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(status, 200);
+    let sum = String::from_utf8(sum_body).unwrap();
+    assert!(sum.contains("Shift Summary") && sum.contains("Engine 1") && sum.contains("SAR Team 2"));
+}
+
+#[tokio::test]
+async fn zero_js_offline_tile_map_serves_tiles_rejects_traversal_and_projects_pins() {
+    use lantern::ops_hub::{lat_lon_to_tile_xy, parse_tile_path};
+
+    assert_eq!(parse_tile_path("/tile/13/1427/2804.png"), Some((13, 1427, 2804)));
+    assert_eq!(parse_tile_path("/tile/13/../etc/passwd.png"), None);
+    assert_eq!(parse_tile_path("/tile/19/0/0.png"), None);
+    assert_eq!(parse_tile_path("/tile/2/4/0.png"), None);
+
+    let (fx, fy) = lat_lon_to_tile_xy(49.4928, -117.2948, 13);
+    let tx = fx.floor() as u32;
+    let ty = fy.floor() as u32;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "lantern-tile-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let tile_dir = tmp_dir.join("13").join(tx.to_string());
+    fs::create_dir_all(&tile_dir).unwrap();
+    fs::write(tmp_dir.join("center.txt"), "49.4928 -117.2948 13\n").unwrap();
+    let fake_png = b"\x89PNG\r\n\x1a\nfake-tile";
+    fs::write(tile_dir.join(format!("{ty}.png")), fake_png).unwrap();
+
+    let fix = spawn_test_hub("tile-map", 50.0).await;
+    {
+        let mut st = fix.state.lock().unwrap();
+        st.config.map_tiles_dir = Some(tmp_dir.clone());
+    }
+
+    let req_tile = format!("GET /tile/13/{tx}/{ty}.png HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (status, _, body) = send_raw_http(&fix.state, req_tile.as_bytes()).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, fake_png);
+
+    let (status, _, _) =
+        send_raw_http(&fix.state, b"GET /tile/13/../center.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await;
+    assert_eq!(status, 400);
+
+    let (status, _, map_html_bytes) =
+        send_raw_http(&fix.state, b"GET /map HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(status, 200);
+    let map_html = String::from_utf8(map_html_bytes).unwrap();
+    assert!(map_html.contains("Offline Tiles · Z13"));
+    assert!(map_html.contains("+ Zoom in") && map_html.contains("← W"));
+    assert!(map_html.contains(&format!("/tile/13/{tx}/{ty}.png")));
+    assert!(!map_html.to_ascii_lowercase().contains("<script"));
+
+    use lantern::ops_hub::parse_geo_coords;
+    assert!(parse_geo_coords("51.29869, -116.96399").is_some());
+    assert!(parse_geo_coords("99.0, 0.0").is_none());
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
