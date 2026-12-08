@@ -154,7 +154,7 @@
   <!-- 1. RASPBERRY PI COMPARISON -->
   <section>
     <h2>1. Which Raspberry Pi Models Work?</h2>
-    <p class="sec-sub">All models below run 64-bit Raspberry Pi OS Lite with built-in Wi-Fi AP + captive portal (<code>LANTERN-HALL</code> → auto-popup or <code>http://lantern.local</code>).</p>
+    <p class="sec-sub">All models below run 64-bit Raspberry Pi OS Lite with built-in Wi-Fi AP + captive portal (<code>Lantern</code> → auto-popup or <code>http://lantern.local</code>).</p>
 
     <div class="table-wrap">
       <table>
@@ -173,7 +173,7 @@
             <td>2–4 GB<br><span class="muted">2 GB is plenty</span></td>
             <td><strong>USB-C <code>5V / 3A</code></strong><br>~3–3.5 W with radio attached.<br><span class="muted">Runs straight off any USB-C power bank (no mains needed).</span></td>
             <td>Dual-band Wi-Fi,<br><strong>4× USB-A</strong> (radio + front UF2 flash port),<br>Gigabit Ethernet (HaLow).</td>
-            <td><strong>Best all-around.</strong> ~18–21h on a 20,000 mAh bank. Built-in Wi-Fi serves about 8 phones at once, or 19–20 with the "minimal" firmware. Plenty of ports for MeshCore/Blackfeather USB radio + HaLow bridge + spare flash port.</td>
+            <td><strong>Best all-around.</strong> ~18–21h on a 20,000 mAh bank. Built-in Wi-Fi serves about 8 phones at once, or 19–20 with the "minimal" firmware. Plenty of ports for MeshCore USB radio + HaLow bridge + spare flash port.</td>
           </tr>
           <tr>
             <td><span class="pill pill-ok">Ultra-Low Power</span><br><strong>Pi Zero 2 W</strong></td>
@@ -248,7 +248,7 @@
             <td>$0</td>
             <td>1–2 W · 12–24h</td>
             <td><strong>No</strong> (no captive DNS without root; OS kills background servers; flaky OTG + charge)</td>
-            <td><strong>Keep Android as a citizen/volunteer client</strong> (joins <code>LANTERN-HALL</code>, downloads <code>.apk</code>/<code>.uf2</code>, flashes radios via USB-OTG).</td>
+            <td><strong>Keep Android as a citizen/volunteer client</strong> (joins <code>Lantern</code>, downloads <code>.apk</code>/<code>.uf2</code>, flashes radios via USB-OTG).</td>
           </tr>
         </tbody>
       </table>
@@ -385,7 +385,7 @@
     <div class="card" style="--ac:var(--orange)">
       <h3>Recommended Companion Radios (915 MHz LoRa)</h3>
       <ul>
-        <li><strong>Seeed Wio Tracker L1 Pro</strong> (nRF52840 + SX1262, USB-C / BLE) — runs stock MeshCore Companion USB/BLE or Blackfeather Stealth firmware.</li>
+        <li><strong>Seeed Wio Tracker L1 Pro</strong> (nRF52840 + SX1262, USB-C / BLE) — runs stock MeshCore Companion USB/BLE firmware.</li>
         <li><strong>LilyGO T-Echo</strong> (nRF52840 + SX1262, USB-C / BLE) — works great as a USB Companion radio attached to the Lantern Hub (verified live on <code>/dev/ttyACM0</code>) or as a solar repeater.</li>
         <li><strong>Optional Multi-Hall Bridge:</strong> Heltec HT-H7608 Wi-Fi HaLow (~$50, 1–3 km UDP sync over Ethernet) with automatic LoRa fallback when out of HaLow range.</li>
       </ul>

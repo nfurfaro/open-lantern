@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lantern::hub_access::DeskPin;
+use lantern::kdf::Argon2Params;
 use lantern::lantern_vault::{
     LanternVault, LanternVaultPersistence, derive_lantern_session_key,
     load_lantern_vault_with_session_key, save_lantern_vault_with_session_key,
@@ -47,7 +48,6 @@ use lantern::ops_hub::{
 };
 use lantern::ops_runtime::{OpsPersistence, OpsRuntime, OpsRuntimeError};
 use lantern::vault_container::VaultFileLock;
-use lantern::kdf::Argon2Params;
 use lantern_crypto::MaskKeypair;
 use lantern_meshcore::meshcore::{MAX_RAW_PAYLOAD_LEN, MeshCoreEvent};
 use lantern_ops::{
@@ -274,8 +274,13 @@ async fn dst_r4_s1_udp_notify_lost_wakeup_race() {
     // --- Race Window B: HTTP HELP check-in commits WHILE UDP loop is suspended inside `send_to().await`! ---
     pause_next_send.store(true, Ordering::SeqCst);
     let members = BTreeSet::from([self_id]);
-    let empty_cfg =
-        OpsConfig::production(self_id, [0x44u8; 16], members.clone(), members.clone(), members);
+    let empty_cfg = OpsConfig::production(
+        self_id,
+        [0x44u8; 16],
+        members.clone(),
+        members.clone(),
+        members,
+    );
     let empty_digest = compute_sync_digest(&OpsState::new(empty_cfg, DAY0), 777).encode();
     in_tx.send((empty_digest.to_vec(), peer_addr)).unwrap();
 
@@ -449,7 +454,11 @@ async fn dst_r4_s2_four_actor_slow_sd_fsync_contention() {
     peer_state = next_ps;
 
     let serial_chunks = encode_tx_for_mtu(&bulletin_tx, MAX_RAW_PAYLOAD_LEN).unwrap();
-    assert_eq!(serial_chunks.len(), 2, "230B bulletin must split into 2 0x22 halves");
+    assert_eq!(
+        serial_chunks.len(),
+        2,
+        "230B bulletin must split into 2 0x22 halves"
+    );
 
     let udp_peer_tx = peer_state
         .build_local_guest_tx(
@@ -556,9 +565,12 @@ async fn dst_r4_s2_four_actor_slow_sd_fsync_contention() {
                 &format!("csrf={c}&handle=Writer{w}&status=help&note=slow-sd-{w}"),
             );
             let t0 = Instant::now();
-            let (code, _, _) =
-                raw_http_exchange(&h, IpAddr::V4(Ipv4Addr::new(192, 168, 4, 20 + w as u8)), &req)
-                    .await;
+            let (code, _, _) = raw_http_exchange(
+                &h,
+                IpAddr::V4(Ipv4Addr::new(192, 168, 4, 20 + w as u8)),
+                &req,
+            )
+            .await;
             assert_eq!(code, 303);
             t0.elapsed()
         }));
@@ -574,9 +586,12 @@ async fn dst_r4_s2_four_actor_slow_sd_fsync_contention() {
             let path = if r % 4 == 0 { "/info" } else { "/" };
             let req = format!("GET {path} HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n").into_bytes();
             let t0 = Instant::now();
-            let (code, _, body) =
-                raw_http_exchange(&h, IpAddr::V4(Ipv4Addr::new(192, 168, 4, 50 + r as u8)), &req)
-                    .await;
+            let (code, _, body) = raw_http_exchange(
+                &h,
+                IpAddr::V4(Ipv4Addr::new(192, 168, 4, 50 + r as u8)),
+                &req,
+            )
+            .await;
             let dt = t0.elapsed();
             assert_eq!(code, 200);
             assert!(!body.is_empty());
@@ -806,7 +821,9 @@ async fn dst_r4_s4_cold_blob_thundering_herd_and_midstream_truncation() {
     fs::create_dir_all(&blob_dir).unwrap();
 
     let apk_path = blob_dir.join("offline-map.pmtiles");
-    let apk_bytes: Vec<u8> = (0..(384 * 1024)).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+    let apk_bytes: Vec<u8> = (0..(384 * 1024))
+        .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+        .collect();
     let apk_hash = BlobHash::hash_bytes(&apk_bytes);
     fs::write(&apk_path, &apk_bytes).unwrap();
 
@@ -843,9 +860,12 @@ async fn dst_r4_s4_cold_blob_thundering_herd_and_midstream_truncation() {
         let req = Arc::clone(&req_bytes);
         dl_tasks.push(tokio::spawn(async move {
             b.wait().await;
-            let (code, _hdr, body) =
-                raw_http_exchange(&h, IpAddr::V4(Ipv4Addr::new(192, 168, 9, (i + 1) as u8)), &req)
-                    .await;
+            let (code, _hdr, body) = raw_http_exchange(
+                &h,
+                IpAddr::V4(Ipv4Addr::new(192, 168, 9, (i + 1) as u8)),
+                &req,
+            )
+            .await;
             assert_eq!(code, 200);
             assert_eq!(BlobHash::hash_bytes(&body), apk_hash);
         }));
@@ -863,12 +883,7 @@ async fn dst_r4_s4_cold_blob_thundering_herd_and_midstream_truncation() {
     let (mut slow_client, server) = tokio::io::duplex(4096);
     let st_slow = Arc::clone(&hub);
     let slow_srv = tokio::spawn(async move {
-        handle_http_stream(
-            server,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 9, 200)),
-            st_slow,
-        )
-        .await;
+        handle_http_stream(server, IpAddr::V4(Ipv4Addr::new(192, 168, 9, 200)), st_slow).await;
     });
     slow_client.write_all(&req_bytes).await.unwrap();
     slow_client.shutdown().await.unwrap();
@@ -963,7 +978,10 @@ async fn dst_r4_s5_panicked_double_tap_and_dual_tab_race() {
         .into_iter()
         .filter(|r| r.handle.contains("DualTabBob"))
         .count();
-    assert_eq!(bob_rows, 1, "same-cookie dual tabs must update 1 guest slot");
+    assert_eq!(
+        bob_rows, 1,
+        "same-cookie dual tabs must update 1 guest slot"
+    );
 
     // --- Part B: Cookie-less panicked triple-tap on `POST /checkin` AND `POST /post` ---
     let tap_barrier = Arc::new(Barrier::new(3));
@@ -1051,12 +1069,8 @@ async fn dst_r4_s5_panicked_double_tap_and_dual_tab_race() {
         p.slot_seq
     );
     let close_req = build_post_req("/close", Some(kept_post_cookie), &close_body);
-    let (close_code, _, _) = raw_http_exchange(
-        &hub,
-        IpAddr::V4(Ipv4Addr::new(192, 168, 4, 42)),
-        &close_req,
-    )
-    .await;
+    let (close_code, _, _) =
+        raw_http_exchange(&hub, IpAddr::V4(Ipv4Addr::new(192, 168, 4, 42)), &close_req).await;
     assert_eq!(
         close_code, 303,
         "browser keeping the final triple-tap Set-Cookie must retain Close ownership of the coalesced post"

@@ -317,11 +317,7 @@ pub const fn project_clock(epoch_day: u32, epoch_floor: u32) -> ClockBadge {
 
 /// C2: Pick a guest slot in `0..max_guests_per_hub` for `hub`, choosing unused first, then
 /// lowest-`(inc, seq)` non-`Help` (`Safe`/`Away` or dismissed) before EVER overwriting an active `Help` slot.
-pub fn select_hub_guest_slot(
-    store: &CommittedOpsStore,
-    hub: PeerId,
-    max_guests_per_hub: u8,
-) -> u8 {
+pub fn select_hub_guest_slot(store: &CommittedOpsStore, hub: PeerId, max_guests_per_hub: u8) -> u8 {
     let empty_blocked = BTreeSet::new();
     select_hub_guest_slot_live(store, &empty_blocked, hub, max_guests_per_hub)
 }
@@ -1325,8 +1321,7 @@ fn apply_validated_tx(
     }
     store.op_log.insert(op_hash, tx.clone());
 
-    if tx.signer == config.self_id
-        && pair_gt_u64(tx.inc, tx.seq, store.local_inc, store.local_seq)
+    if tx.signer == config.self_id && pair_gt_u64(tx.inc, tx.seq, store.local_inc, store.local_seq)
     {
         store.local_inc = tx.inc.saturating_add(1);
         store.local_seq = 0;
@@ -1814,8 +1809,9 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
 
                 let mut signers_used = BTreeSet::new();
                 signers_used.insert(peer);
-                let mut commit_effects =
-                    vec![OpsEffect::EmitOpsAlarm(OpsAlarmReason::IncarnationAutoBumped)];
+                let mut commit_effects = vec![OpsEffect::EmitOpsAlarm(
+                    OpsAlarmReason::IncarnationAutoBumped,
+                )];
                 if !missing_ops.is_empty() {
                     commit_effects.push(OpsEffect::SendRepairBatch {
                         to_peer: peer,

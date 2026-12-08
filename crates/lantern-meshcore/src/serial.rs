@@ -118,9 +118,8 @@ impl SerialPort {
     /// Write all bytes to the USB-C serial radio.
     pub fn write_all(&mut self, mut data: &[u8]) -> io::Result<()> {
         while !data.is_empty() {
-            let n = unsafe {
-                libc::write(self.fd, data.as_ptr().cast::<libc::c_void>(), data.len())
-            };
+            let n =
+                unsafe { libc::write(self.fd, data.as_ptr().cast::<libc::c_void>(), data.len()) };
             if n < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -131,13 +130,7 @@ impl SerialPort {
 
     /// Read available bytes (up to `buf.len()`) respecting the configured VTIME timeout.
     pub fn read_chunk(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = unsafe {
-            libc::read(
-                self.fd,
-                buf.as_mut_ptr().cast::<libc::c_void>(),
-                buf.len(),
-            )
-        };
+        let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
         if n < 0 {
             Err(io::Error::last_os_error())
         } else {

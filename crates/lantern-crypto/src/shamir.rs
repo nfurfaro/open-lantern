@@ -139,7 +139,9 @@ pub fn split<R: RngCore + CryptoRng>(
         return Err(CryptoError::InvalidShamirParams("threshold must be >= 2"));
     }
     if total < threshold {
-        return Err(CryptoError::InvalidShamirParams("total must be >= threshold"));
+        return Err(CryptoError::InvalidShamirParams(
+            "total must be >= threshold",
+        ));
     }
 
     let mut shares: Vec<ShamirShare> = (1..=total)

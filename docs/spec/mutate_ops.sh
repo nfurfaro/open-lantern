@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Blackfeather v2 — Spine 5 (`blackfeather-ops`) Spec Mutation Suite (`docs/spec/mutate_ops.sh`)
+# Open Lantern — Spine 5 (`lantern-ops`) Spec Mutation Suite (`docs/spec/mutate_ops.sh`)
 # Strict /spine Phase 5 rules:
 # 1. Every mutant MUST pass `quint typecheck` (parse/type/runtime crashes NEVER count as killed).
 # 2. A mutant counts as KILLED only on a real `[violation]` of `inv` (or lost `wit_*` witness).
@@ -7,7 +7,7 @@
 set -euo pipefail
 
 SPEC="docs/spec/ops_spine.qnt"
-TMP_DIR="$(mktemp -d /tmp/bf_quint_ops_mut.XXXXXX)"
+TMP_DIR="$(mktemp -d /tmp/lantern_quint_ops_mut.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 killed=0
@@ -66,7 +66,7 @@ open('$mut_file', 'w').write(s.replace(old, new, 1))
   fi
 }
 
-echo "=== Blackfeather v2 Spine 5 (blackfeather-ops) Mutation Suite (21 Mutants) ==="
+echo "=== Open Lantern Spine 5 (lantern-ops) Mutation Suite (21 Mutants) ==="
 
 run_mutant "OM01_broadcast_before_wal_commit" \
   "P4: Emit BroadcastOpsFrame immediately on LocalPublishTx before DiskCommitOk" \

@@ -159,11 +159,11 @@ impl OpsRuntime {
     where
         F: FnMut(&OpsState) -> Result<(), OpsRuntimeError>,
     {
-        let tx = self.state.build_local_tx(&self.local_kp, epoch_day, atoms)?;
-        let out_txs = self.drive_event_with_persist(
-            OpsEvent::LocalPublishTx { tx: tx.clone() },
-            persist_fn,
-        )?;
+        let tx = self
+            .state
+            .build_local_tx(&self.local_kp, epoch_day, atoms)?;
+        let out_txs =
+            self.drive_event_with_persist(OpsEvent::LocalPublishTx { tx: tx.clone() }, persist_fn)?;
         Ok((tx, out_txs))
     }
 
@@ -179,13 +179,11 @@ impl OpsRuntime {
     where
         F: FnMut(&OpsState) -> Result<(), OpsRuntimeError>,
     {
-        let tx = self
-            .state
-            .build_local_guest_tx(&self.local_kp, epoch_day, status, handle, note)?;
-        let out_txs = self.drive_event_with_persist(
-            OpsEvent::LocalPublishTx { tx: tx.clone() },
-            persist_fn,
-        )?;
+        let tx =
+            self.state
+                .build_local_guest_tx(&self.local_kp, epoch_day, status, handle, note)?;
+        let out_txs =
+            self.drive_event_with_persist(OpsEvent::LocalPublishTx { tx: tx.clone() }, persist_fn)?;
         Ok((tx, out_txs))
     }
 
@@ -295,10 +293,8 @@ impl HubTelemetry {
     ) {
         if self.hub_links.len() >= MAX_TRACKED_HUB_LINKS
             && !self.hub_links.contains_key(&peer)
-            && let Some((&stalest, _)) = self
-                .hub_links
-                .iter()
-                .min_by_key(|(_, s)| s.last_heard_secs)
+            && let Some((&stalest, _)) =
+                self.hub_links.iter().min_by_key(|(_, s)| s.last_heard_secs)
         {
             self.hub_links.remove(&stalest);
         }

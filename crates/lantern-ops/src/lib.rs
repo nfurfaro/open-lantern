@@ -24,23 +24,25 @@ pub use engine::{
     select_hub_guest_slot_live, slot_reuse_priority, step,
 };
 pub use snapshot::{
-    MAX_SNAPSHOT_PAYLOAD_LEN, SNAPSHOT_HEADER_LEN, SNAPSHOT_MAC_LEN, SNAPSHOT_MAGIC,
-    SnapshotError, open_snapshot, seal_committed_snapshot, seal_pending_snapshot,
+    MAX_SNAPSHOT_PAYLOAD_LEN, SNAPSHOT_HEADER_LEN, SNAPSHOT_MAC_LEN, SNAPSHOT_MAGIC, SnapshotError,
+    open_snapshot, seal_committed_snapshot, seal_pending_snapshot,
 };
-pub use sync::{bucket_contribution, bucket_index, compact_op_log, compute_repair_ops, compute_sync_digest};
+pub use sync::{
+    bucket_contribution, bucket_index, compact_op_log, compute_repair_ops, compute_sync_digest,
+};
 pub use types::{
     BlobHash, BlobPinEntry, BlobPinRecord, BlobPinView, BoardKey, BulletinRecord, BulletinView,
     CheckInRecord, CheckInView, ClearQuarantineAction, ClockBadge, DEFAULT_MAX_BLOBS_PER_MEMBER,
     DEFAULT_MAX_EPOCH_STEP_DAYS, DEFAULT_MAX_GUESTS_PER_HUB, DEFAULT_MAX_POST_SLOTS,
     DEFAULT_MAX_TEAMS_PER_HUB, DOMAIN_V2_OPS_FERRY_KEY, DOMAIN_V2_OPS_FLOCK,
-    DOMAIN_V2_OPS_STATE_MAC, DOMAIN_V2_OPS_SYNC_BUCKET, DOMAIN_V2_OPS_TX_ID,
-    DOMAIN_V2_OPS_TX_SIG, FlockTag, GeoPoint, MAX_ASSIGNED_UNIT_LEN, MAX_BLOB_FILENAME_LEN,
-    MAX_BULLETIN_LEN, MAX_GUEST_HANDLE_LEN, MAX_GUEST_NOTE_LEN, MAX_MEMBER_NOTE_LEN,
-    MAX_POST_BODY_LEN, MAX_POST_PLACE_LEN, MAX_TEAM_CALLSIGN_LEN, MAX_TEAM_SECTOR_LEN,
-    MAX_TX_ATOMS, OpHash, OpsAlarmReason, OpsAtom, OpsEffect, OpsEvent, PeerId,
-    PostAssignmentRecord, PostKind, PostLifecycleView, PostSlotRecord, PostView, ProjectedView,
-    SubjectKey, TaskState, TeamCheckInRecord, TeamKey, TeamView, TrustBadge, Urgency,
-    ValidationError, WelfareStatus, team_overdue_minutes,
+    DOMAIN_V2_OPS_STATE_MAC, DOMAIN_V2_OPS_SYNC_BUCKET, DOMAIN_V2_OPS_TX_ID, DOMAIN_V2_OPS_TX_SIG,
+    FlockTag, GeoPoint, MAX_ASSIGNED_UNIT_LEN, MAX_BLOB_FILENAME_LEN, MAX_BULLETIN_LEN,
+    MAX_GUEST_HANDLE_LEN, MAX_GUEST_NOTE_LEN, MAX_MEMBER_NOTE_LEN, MAX_POST_BODY_LEN,
+    MAX_POST_PLACE_LEN, MAX_TEAM_CALLSIGN_LEN, MAX_TEAM_SECTOR_LEN, MAX_TX_ATOMS, OpHash,
+    OpsAlarmReason, OpsAtom, OpsEffect, OpsEvent, PeerId, PostAssignmentRecord, PostKind,
+    PostLifecycleView, PostSlotRecord, PostView, ProjectedView, SubjectKey, TaskState,
+    TeamCheckInRecord, TeamKey, TeamView, TrustBadge, Urgency, ValidationError, WelfareStatus,
+    team_overdue_minutes,
 };
 pub use wire::{
     ATOM_TAG_ASSIGN_POST, ATOM_TAG_CLEAR_QUARANTINE, ATOM_TAG_CLOSE_POST, ATOM_TAG_GUEST_CHECKIN,

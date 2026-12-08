@@ -256,8 +256,9 @@ pub fn seal_and_write_vault_bytes<R: RngCore + CryptoRng>(
     header[34..46].copy_from_slice(&nonce_seed);
 
     let mut ciphertext = plaintext.to_vec();
-    let siv_tag = seal_siv_v2_in_place(&session_key.aead_key, &nonce_seed, &header, &mut ciphertext)
-        .map_err(|_| VaultContainerError::DecryptFailed)?;
+    let siv_tag =
+        seal_siv_v2_in_place(&session_key.aead_key, &nonce_seed, &header, &mut ciphertext)
+            .map_err(|_| VaultContainerError::DecryptFailed)?;
 
     let mut blob = Vec::with_capacity(VAULT_CONTAINER_HEADER_LEN + ciphertext.len() + AEAD_TAG_LEN);
     blob.extend_from_slice(&header);
@@ -280,7 +281,9 @@ pub fn open_vault_raw(
 ) -> Result<(Vec<u8>, VaultSessionKey), VaultContainerError> {
     let bytes = fs::read(path)?;
     if bytes.len() < VAULT_CONTAINER_HEADER_LEN + AEAD_TAG_LEN {
-        return Err(VaultContainerError::Format("invalid vault container length"));
+        return Err(VaultContainerError::Format(
+            "invalid vault container length",
+        ));
     }
     if &bytes[0..5] != expected_magic {
         return Err(VaultContainerError::Format(

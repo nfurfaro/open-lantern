@@ -38,10 +38,9 @@ pub const MAX_PACK_SECTION_CHARS: usize = 48;
 /// Maximum Unicode scalar value length for safe single filenames.
 pub const MAX_PACK_FILENAME_CHARS: usize = 128;
 
-/// Baked plain-language Canadian civic guide on connecting to `LANTERN-HALL` / `http://10.0.0.1`,
+/// Baked plain-language Canadian civic guide on connecting to `Lantern` / `http://10.0.0.1`,
 /// verifying/installing `.apk` files, and flashing `.uf2` LoRa radios.
-pub const BAKED_CONNECT_AND_SETUP: &str =
-    include_str!("../assets/info/connect-and-setup.txt");
+pub const BAKED_CONNECT_AND_SETUP: &str = include_str!("../assets/info/connect-and-setup.txt");
 
 /// Baked notice explaining that municipal emergency and medical guides come from local
 /// coordinators sourcing official Public Safety Canada / Health Canada / Canadian Red Cross
@@ -183,7 +182,9 @@ pub enum PackManifestError {
     #[error("invalid pack manifest JSON: {0}")]
     InvalidJson(String),
 
-    #[error("unsupported pack manifest schema_version {0} (expected {PACK_MANIFEST_SCHEMA_VERSION})")]
+    #[error(
+        "unsupported pack manifest schema_version {0} (expected {PACK_MANIFEST_SCHEMA_VERSION})"
+    )]
     UnsupportedSchemaVersion(u32),
 
     #[error("invalid pack title: {0}")]
@@ -295,8 +296,8 @@ fn parse_lowercase_blake3(value: &str) -> Option<BlobHash> {
 ///
 /// Parses untrusted input once at the shell boundary into validated domain types.
 pub fn parse_pack_manifest_v1(bytes: &[u8]) -> Result<PackManifestV1, PackManifestError> {
-    let raw: RawPackManifestV1 = serde_json::from_slice(bytes)
-        .map_err(|e| PackManifestError::InvalidJson(e.to_string()))?;
+    let raw: RawPackManifestV1 =
+        serde_json::from_slice(bytes).map_err(|e| PackManifestError::InvalidJson(e.to_string()))?;
 
     if raw.schema_version != PACK_MANIFEST_SCHEMA_VERSION {
         return Err(PackManifestError::UnsupportedSchemaVersion(
@@ -413,8 +414,7 @@ impl PackManifestV1 {
     /// Serialize this manifest into deterministic canonical JSON bytes.
     pub fn to_canonical_json(&self) -> Result<Vec<u8>, PackManifestError> {
         self.validate()?;
-        serde_json::to_vec(self)
-            .map_err(|e| PackManifestError::SerializeFailed(e.to_string()))
+        serde_json::to_vec(self).map_err(|e| PackManifestError::SerializeFailed(e.to_string()))
     }
 }
 
@@ -477,7 +477,10 @@ fn hash_regular_file(path: &Path) -> Result<(BlobHash, u64), PackManifestError> 
         total_bytes = total_bytes.saturating_add(n as u64);
     }
 
-    Ok((BlobHash::from_bytes(*hasher.finalize().as_bytes()), total_bytes))
+    Ok((
+        BlobHash::from_bytes(*hasher.finalize().as_bytes()),
+        total_bytes,
+    ))
 }
 
 /// Scan regular files in `dir`, build a deterministic `PackManifestV1`, write canonical
@@ -565,7 +568,11 @@ pub fn build_pack_manifest_from_dir(
         });
     }
 
-    items.sort_by(|a, b| a.section.cmp(&b.section).then_with(|| a.filename.cmp(&b.filename)));
+    items.sort_by(|a, b| {
+        a.section
+            .cmp(&b.section)
+            .then_with(|| a.filename.cmp(&b.filename))
+    });
 
     let manifest = PackManifestV1 {
         schema_version: PACK_MANIFEST_SCHEMA_VERSION,
@@ -642,7 +649,9 @@ mod tests {
     fn valid_manifest_canonical_roundtrip() {
         let manifest = sample_manifest();
         let bytes1 = manifest.to_canonical_json().expect("serialize");
-        let bytes2 = manifest.to_canonical_json().expect("deterministic serialize");
+        let bytes2 = manifest
+            .to_canonical_json()
+            .expect("deterministic serialize");
         assert_eq!(bytes1, bytes2);
 
         let parsed = parse_pack_manifest_v1(&bytes1).expect("parse roundtrip");
@@ -689,8 +698,8 @@ mod tests {
                 }]
             });
             let bytes = serde_json::to_vec(&payload).expect("json");
-            let err = parse_pack_manifest_v1(&bytes)
-                .expect_err(&format!("must reject filename {bad:?}"));
+            let err =
+                parse_pack_manifest_v1(&bytes).expect_err(&format!("must reject filename {bad:?}"));
             assert!(
                 matches!(err, PackManifestError::InvalidItemFilename { index: 0, .. }),
                 "unexpected error for {bad:?}: {err:?}"
@@ -720,8 +729,8 @@ mod tests {
                 }]
             });
             let bytes = serde_json::to_vec(&payload).expect("json");
-            let err = parse_pack_manifest_v1(&bytes)
-                .expect_err(&format!("must reject hash {bad:?}"));
+            let err =
+                parse_pack_manifest_v1(&bytes).expect_err(&format!("must reject hash {bad:?}"));
             assert!(
                 matches!(err, PackManifestError::InvalidItemHash { index: 0, .. }),
                 "unexpected error for {bad:?}: {err:?}"
@@ -796,7 +805,11 @@ mod tests {
     fn build_pack_manifest_from_dir_scans_sorts_and_writes_canonical_json() {
         let dir = make_temp_dir("build");
 
-        fs::write(dir.join("warming-centres.pdf"), b"pine ridge warming centres").unwrap();
+        fs::write(
+            dir.join("warming-centres.pdf"),
+            b"pine ridge warming centres",
+        )
+        .unwrap();
         fs::write(dir.join("lantern-android.apk"), b"apk-binary-bytes").unwrap();
         fs::write(dir.join("wio-l1-pro.uf2"), b"uf2-firmware-bytes").unwrap();
         fs::write(dir.join("pine_ridge.pmtiles"), b"map-tile-bytes").unwrap();
@@ -819,16 +832,43 @@ mod tests {
             .manifest
             .items
             .iter()
-            .map(|i| (i.section.as_str(), i.filename.as_str(), i.kind, i.title.as_str()))
+            .map(|i| {
+                (
+                    i.section.as_str(),
+                    i.filename.as_str(),
+                    i.kind,
+                    i.title.as_str(),
+                )
+            })
             .collect();
         assert_eq!(
             summary,
             vec![
-                ("Apps", "lantern-android.apk", PackItemKind::Apk, "Lantern Android"),
-                ("Local Guides", "warming-centres.pdf", PackItemKind::Guide, "Warming Centres"),
-                ("Offline Maps", "pine_ridge.pmtiles", PackItemKind::Map, "Pine Ridge"),
+                (
+                    "Apps",
+                    "lantern-android.apk",
+                    PackItemKind::Apk,
+                    "Lantern Android"
+                ),
+                (
+                    "Local Guides",
+                    "warming-centres.pdf",
+                    PackItemKind::Guide,
+                    "Warming Centres"
+                ),
+                (
+                    "Offline Maps",
+                    "pine_ridge.pmtiles",
+                    PackItemKind::Map,
+                    "Pine Ridge"
+                ),
                 ("Other", "checksums.bin", PackItemKind::Other, "Checksums"),
-                ("Radio Firmware", "wio-l1-pro.uf2", PackItemKind::Uf2, "Wio L1 Pro"),
+                (
+                    "Radio Firmware",
+                    "wio-l1-pro.uf2",
+                    PackItemKind::Uf2,
+                    "Wio L1 Pro"
+                ),
             ]
         );
 
@@ -844,7 +884,10 @@ mod tests {
 
     #[test]
     fn is_pack_manifest_pin_matches_kind_and_filename() {
-        assert!(is_pack_manifest_pin(PACK_MANIFEST_KIND, PACK_MANIFEST_FILENAME));
+        assert!(is_pack_manifest_pin(
+            PACK_MANIFEST_KIND,
+            PACK_MANIFEST_FILENAME
+        ));
         assert!(!is_pack_manifest_pin(0x01, PACK_MANIFEST_FILENAME));
         assert!(!is_pack_manifest_pin(PACK_MANIFEST_KIND, "other.json"));
     }
@@ -855,10 +898,18 @@ mod tests {
         for sheet in BAKED_INFO_SHEETS {
             assert!(!sheet.body.trim().is_empty());
             let lower = sheet.body.to_ascii_lowercase();
-            assert!(!lower.contains("qr code"), "no QR codes in print: {}", sheet.slug);
-            assert!(!lower.contains("county"), "use Canadian municipality/region/province: {}", sheet.slug);
+            assert!(
+                !lower.contains("qr code"),
+                "no QR codes in print: {}",
+                sheet.slug
+            );
+            assert!(
+                !lower.contains("county"),
+                "use Canadian municipality/region/province: {}",
+                sheet.slug
+            );
         }
-        assert!(BAKED_CONNECT_AND_SETUP.contains("LANTERN-HALL"));
+        assert!(BAKED_CONNECT_AND_SETUP.contains("  Lantern\n"));
         assert!(BAKED_CONNECT_AND_SETUP.contains("http://10.0.0.1"));
         assert!(BAKED_OFFICIAL_SHEETS_NOTICE.contains("Public Safety Canada"));
         assert!(BAKED_OFFICIAL_SHEETS_NOTICE.contains("Health Canada"));

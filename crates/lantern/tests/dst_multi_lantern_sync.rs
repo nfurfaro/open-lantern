@@ -46,12 +46,12 @@ use lantern::ops_hub::{
 };
 use lantern::ops_runtime::OpsRuntime;
 use lantern_crypto::{MaskKeypair, derive_key};
+use lantern_meshcore::meshcore::{MAX_RAW_PAYLOAD_LEN, MeshCoreEvent};
 use lantern_ops::{
     BlobHash, ClearQuarantineAction, MAX_BLOB_FILENAME_LEN, MAX_BULLETIN_LEN, MAX_POST_BODY_LEN,
     OpsAtom, OpsConfig, OpsEvent, OpsState, OpsWireFrame, PeerId, PostKind, QCode, TrustBadge,
     WelfareStatus, compute_sync_digest, project_view, step,
 };
-use lantern_meshcore::meshcore::{MAX_RAW_PAYLOAD_LEN, MeshCoreEvent};
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
@@ -101,12 +101,10 @@ struct MultiLanternCluster {
 impl MultiLanternCluster {
     fn new_shared_roster(seed: u64, hub_count: usize, hub_and_spoke_udp: bool) -> Self {
         let mut rng = ChaCha20Rng::seed_from_u64(seed);
-        let channel_id: [u8; 16] = derive_key(
-            "blackfeather-v2-lantern-dst-chan",
-            &[&seed.to_le_bytes()],
-        )[..16]
-            .try_into()
-            .unwrap();
+        let channel_id: [u8; 16] =
+            derive_key("blackfeather-v2-lantern-dst-chan", &[&seed.to_le_bytes()])[..16]
+                .try_into()
+                .unwrap();
 
         let mut kps = Vec::with_capacity(hub_count);
         let mut hub_ids = Vec::with_capacity(hub_count);
@@ -136,13 +134,8 @@ impl MultiLanternCluster {
             let coordinators: BTreeSet<PeerId> = hub_ids.iter().copied().collect();
             let hub_relays: BTreeSet<PeerId> = hub_ids.iter().copied().collect();
 
-            let mut ops_cfg = OpsConfig::production(
-                self_id,
-                channel_id,
-                members,
-                coordinators,
-                hub_relays,
-            );
+            let mut ops_cfg =
+                OpsConfig::production(self_id, channel_id, members, coordinators, hub_relays);
             ops_cfg.max_guests_per_hub = 6;
             ops_cfg.max_post_slots = 6;
 
@@ -267,7 +260,9 @@ impl MultiLanternCluster {
             "csrf={}&handle={handle}&status={status}&note={note}",
             self.csrfs[hub_idx]
         );
-        let (code, hdr, _) = self.http_req(hub_idx, "POST", "/checkin", cookie, &form).await;
+        let (code, hdr, _) = self
+            .http_req(hub_idx, "POST", "/checkin", cookie, &form)
+            .await;
         assert_eq!(code, 303);
         extract_set_cookie(&hdr, "bf_id")
     }
@@ -428,7 +423,9 @@ impl MultiLanternCluster {
                     let salt = salt_base.wrapping_add((src as u32).wrapping_mul(0x9E37_79B9));
                     let digest = {
                         let g = self.hubs[src].lock().unwrap();
-                        compute_sync_digest(&g.runtime.state, salt).encode().to_vec()
+                        compute_sync_digest(&g.runtime.state, salt)
+                            .encode()
+                            .to_vec()
                     };
                     for dst_sa in self.udp_tables[src].active_addrs(now) {
                         let dst = Self::idx_of_addr(dst_sa);
@@ -480,7 +477,9 @@ impl MultiLanternCluster {
                     let salt = salt_base.wrapping_add((src as u32).wrapping_mul(0x9E37_79B9));
                     let raw = {
                         let g = self.hubs[src].lock().unwrap();
-                        compute_sync_digest(&g.runtime.state, salt).encode().to_vec()
+                        compute_sync_digest(&g.runtime.state, salt)
+                            .encode()
+                            .to_vec()
                     };
                     for dst in 0..n {
                         if topology.can_reach(src, dst) {
@@ -595,13 +594,48 @@ fn extract_set_cookie(headers: &str, name: &str) -> Option<String> {
 #[tokio::test]
 async fn dst_hardened_multi_lantern_convergence_eager_push_and_full_size_ops() {
     for &(label, medium, heal_topo, loss) in &[
-        ("UDP FullMesh 0% loss", LinkMedium::Udp, Topology::FullMesh, 0.0),
-        ("UDP FullMesh 25% loss", LinkMedium::Udp, Topology::FullMesh, 0.25),
-        ("UDP Hub&Spoke 20% loss", LinkMedium::Udp, Topology::UdpHubAndSpoke, 0.20),
-        ("MeshCore<=172B Full 0%", LinkMedium::MeshCoreRaw172, Topology::FullMesh, 0.0),
-        ("MeshCore<=172B Full 30%", LinkMedium::MeshCoreRaw172, Topology::FullMesh, 0.30),
-        ("MeshCore<=172B Full 50%", LinkMedium::MeshCoreRaw172, Topology::FullMesh, 0.50),
-        ("MeshCore<=172B 4-Hop 30%", LinkMedium::MeshCoreRaw172, Topology::ValleyChain, 0.30),
+        (
+            "UDP FullMesh 0% loss",
+            LinkMedium::Udp,
+            Topology::FullMesh,
+            0.0,
+        ),
+        (
+            "UDP FullMesh 25% loss",
+            LinkMedium::Udp,
+            Topology::FullMesh,
+            0.25,
+        ),
+        (
+            "UDP Hub&Spoke 20% loss",
+            LinkMedium::Udp,
+            Topology::UdpHubAndSpoke,
+            0.20,
+        ),
+        (
+            "MeshCore<=172B Full 0%",
+            LinkMedium::MeshCoreRaw172,
+            Topology::FullMesh,
+            0.0,
+        ),
+        (
+            "MeshCore<=172B Full 30%",
+            LinkMedium::MeshCoreRaw172,
+            Topology::FullMesh,
+            0.30,
+        ),
+        (
+            "MeshCore<=172B Full 50%",
+            LinkMedium::MeshCoreRaw172,
+            Topology::FullMesh,
+            0.50,
+        ),
+        (
+            "MeshCore<=172B 4-Hop 30%",
+            LinkMedium::MeshCoreRaw172,
+            Topology::ValleyChain,
+            0.30,
+        ),
     ] {
         let seeds = 40u64;
         let mut ticks_needed = Vec::with_capacity(seeds as usize);
@@ -755,11 +789,17 @@ fn dst_b1_hardened_peer_invite_joins_independent_vaults_and_rejects_tamper() {
 
     // Ferry bundle exported with Hub A's derived ferry secret opens cleanly on Hub B too!
     let cid = rt_a.state.config.channel_id;
-    let sec_a = vault_a.derive_ferry_secret(&rt_a.flock_id_hex, &cid).unwrap();
-    let sec_b = vault_b.derive_ferry_secret(&rt_b.flock_id_hex, &cid).unwrap();
+    let sec_a = vault_a
+        .derive_ferry_secret(&rt_a.flock_id_hex, &cid)
+        .unwrap();
+    let sec_b = vault_b
+        .derive_ferry_secret(&rt_b.flock_id_hex, &cid)
+        .unwrap();
     assert_eq!(sec_a, sec_b);
     let bundle = rt_a.export_ferry_bundle(&sec_a, &mut rng).unwrap();
-    let imported = rt_b.import_ferry_bundle(&bundle, &sec_b, |_| Ok(())).unwrap();
+    let imported = rt_b
+        .import_ferry_bundle(&bundle, &sec_b, |_| Ok(()))
+        .unwrap();
     assert_eq!(imported, 1);
 }
 
@@ -825,21 +865,22 @@ async fn dst_b4_hardened_udp_hub_and_spoke_eager_and_bidirectional_convergence()
     let mut cluster = MultiLanternCluster::new_shared_roster(0xB404, 3, true);
 
     // One initial SyncDigest tick lets Hub 0 learn Spoke 1 & Spoke 2's SocketAddrs.
-    let _ = cluster.run_sync_tick(
-        LinkMedium::Udp,
-        Topology::UdpHubAndSpoke,
-        0.0,
-        1,
-        &mut rng,
-    );
+    let _ = cluster.run_sync_tick(LinkMedium::Udp, Topology::UdpHubAndSpoke, 0.0, 1, &mut rng);
 
     // Now Spoke 1 checks in HELP and Spoke 2 posts NEED: Eager Push relays Spoke 1 <-> Hub 0 <-> Spoke 2
     // in <10ms with ZERO periodic SyncDigest ticks needed!
-    cluster.guest_checkin(1, "SpokeOneSOS", "help", "fire", None).await;
-    cluster.open_post(2, "need", "h2o", "water+needed", None).await;
+    cluster
+        .guest_checkin(1, "SpokeOneSOS", "help", "fire", None)
+        .await;
+    cluster
+        .open_post(2, "need", "h2o", "water+needed", None)
+        .await;
     cluster.pump_eager_push(LinkMedium::Udp, Topology::UdpHubAndSpoke, 0.0, &mut rng);
 
-    assert!(cluster.all_converged(), "3-Hub UDP hub-and-spoke converged via eager push!");
+    assert!(
+        cluster.all_converged(),
+        "3-Hub UDP hub-and-spoke converged via eager push!"
+    );
     let v0 = cluster.hubs[0].lock().unwrap().runtime.project_view();
     assert_eq!(v0.roll_call_sorted.len(), 1);
     assert_eq!(v0.board_sorted.len(), 1);
@@ -887,7 +928,13 @@ async fn dst_b5_b6_hardened_trickle_suppression_and_echo_dedup() {
     }
     // SyncOnly Hub 4 did not ingest plain-text ch0 directly.
     assert_eq!(
-        cluster.hubs[4].lock().unwrap().runtime.project_view().roll_call_sorted.len(),
+        cluster.hubs[4]
+            .lock()
+            .unwrap()
+            .runtime
+            .project_view()
+            .roll_call_sorted
+            .len(),
         0
     );
 
@@ -910,14 +957,20 @@ async fn dst_b5_b6_hardened_trickle_suppression_and_echo_dedup() {
         let counts = HubCounts::of(&dedup);
         assert_eq!(counts.need_help, 1, "4x echoed HELP collapsed to 1!");
         assert_eq!(counts.open_needs, 1, "4x echoed NEED collapsed to 1!");
-        let beacon = format_civic_beacon(&g0, "LANTERN-HALL");
+        let beacon = format_civic_beacon(&g0, "Lantern");
         assert!(beacon.contains("HELP(1) NEED(1)"), "beacon={beacon}");
     }
 
     // B5 Hardened: Now measure Trickle RF suppression when a 6th empty hub broadcasts ONE SyncDigestV1
     // to all 4 synced hubs: the earliest Trickle hub transmits its 8 ops, and the other 3 hubs
     // overhear them and transmit ZERO duplicates (`8` frames total instead of `32`!).
-    let chan_id = cluster.hubs[0].lock().unwrap().runtime.state.config.channel_id;
+    let chan_id = cluster.hubs[0]
+        .lock()
+        .unwrap()
+        .runtime
+        .state
+        .config
+        .channel_id;
     let empty_digest = OpsWireFrame::SyncDigest(lantern_ops::SyncDigestV1 {
         flock_tag: lantern_ops::FlockTag::derive(&chan_id),
         salt_nonce: 4242,

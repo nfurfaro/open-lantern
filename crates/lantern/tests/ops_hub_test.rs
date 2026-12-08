@@ -68,10 +68,8 @@ async fn spawn_test_hub(name: &str, rate_limit_burst: f64) -> TestHubFixture {
     petnames.insert(hub_id, "shelter-hub".to_string());
     petnames.insert(pinner_id, "dana".to_string());
 
-    let blob_dir = std::env::temp_dir().join(format!(
-        "bf-ops-hub-test-{name}-{}",
-        std::process::id()
-    ));
+    let blob_dir =
+        std::env::temp_dir().join(format!("bf-ops-hub-test-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&blob_dir);
     fs::create_dir_all(&blob_dir).expect("create blob_dir");
 
@@ -81,11 +79,7 @@ async fn spawn_test_hub(name: &str, rate_limit_burst: f64) -> TestHubFixture {
     let csrf = cfg.csrf_nonce.clone();
 
     let state = Arc::new(Mutex::new(HubServerState::new(
-        rt,
-        petnames,
-        cfg,
-        20_500,
-        None,
+        rt, petnames, cfg, 20_500, None,
     )));
 
     TestHubFixture {
@@ -131,7 +125,9 @@ async fn send_raw_http(
 /// (page + every subresource it references).
 async fn first_load_wire_bytes(state: &Arc<Mutex<HubServerState>>) -> usize {
     let get = |path: String| {
-        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip, deflate, br\r\n\r\n")
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip, deflate, br\r\n\r\n"
+        )
     };
     let (st, _, page) = send_raw_http(state, get("/".into()).as_bytes()).await;
     assert_eq!(st, 200);
@@ -145,7 +141,10 @@ async fn first_load_wire_bytes(state: &Arc<Mutex<HubServerState>>) -> usize {
             .expect("GET / must be gzip-encoded for gzip-capable clients");
         out
     };
-    let css_at = html.find("href=\"/s.css?v=").expect("versioned stylesheet link") + 6;
+    let css_at = html
+        .find("href=\"/s.css?v=")
+        .expect("versioned stylesheet link")
+        + 6;
     let css_href = &html[css_at..css_at + html[css_at..].find('"').unwrap()];
     for path in [css_href, "/logo.jpg", "/radar.svg"] {
         assert!(html.contains(path), "page must reference {path}");
@@ -188,7 +187,10 @@ async fn hub_index_fits_first_load_budget_zero_js_and_html_escapes_untrusted_inp
 
     // Fetch GET / and verify the first-load budget, zero <script, and HTML escaping.
     let first_load = first_load_wire_bytes(&fix.state).await;
-    assert!(first_load <= FIRST_LOAD_BUDGET_BYTES, "first load is {first_load} B");
+    assert!(
+        first_load <= FIRST_LOAD_BUDGET_BYTES,
+        "first load is {first_load} B"
+    );
     let (get_status, _, body) =
         send_raw_http(&fix.state, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
     assert_eq!(get_status, 200);
@@ -206,14 +208,17 @@ async fn hub_index_fits_first_load_budget_zero_js_and_html_escapes_untrusted_inp
         "expected escaped untrusted input in HTML: {html}"
     );
     assert!(
-        html.contains("href=\"/roll?s=help\"><b>1</b>need help"),
-        "header should show HELP count: {html}"
+        html.contains("href=\"/roll?s=help\"><span>Need Help</span><b>01</b>"),
+        "switchboard should show HELP count: {html}"
     );
     assert!(
-        html.contains("href=\"/board?k=need\"><b>1</b>open need<"),
-        "header should show unanswered NEED count: {html}"
+        html.contains("href=\"/board?k=need\"><span>Open Needs</span><b>01</b>"),
+        "switchboard should show unanswered NEED count: {html}"
     );
-    assert!(html.contains("<small>Today · at a Hub</small>"), "guest origin missing: {html}");
+    assert!(
+        html.contains("class=\"rc h\"><b>HELP</b>"),
+        "roll call chip missing: {html}"
+    );
 }
 
 async fn post_board(fix: &TestHubFixture, kind: &str, code: &str, text: &str) {
@@ -241,16 +246,19 @@ async fn hub_badges_matched_need_offer_pairs_and_highlights_radar_axes() {
     assert_eq!(status, 200);
     let html = String::from_utf8(body).unwrap();
     assert!(!html.to_ascii_lowercase().contains("<script"));
-    // Only the H2O Need/Offer pair matches; MED has no Offer and NONE never matches.
-    assert_eq!(html.matches("class=mt>").count(), 2, "{html}");
+    // Only the H2O Need matches in the overview matrix; MED has no Offer and NONE never matches.
+    assert_eq!(html.matches("⇄ MATCH").count(), 1, "{html}");
     assert!(
-        html.contains("href=/matches><b>1</b>possible match<"),
-        "header match tile missing: {html}"
+        html.contains("href=\"/board?k=offer\"><span>Ready Offers</span><b>02</b>"),
+        "switchboard ready offers tile missing: {html}"
     );
-    // Forms render before (left of) the radar card.
-    let forms_at = html.find("class=forms").unwrap();
+    // Action forms precede the Triage Rose on the hero deck.
+    let acts_at = html.find("class=acts").unwrap();
     let radar_at = html.find("class=rcard").unwrap();
-    assert!(forms_at < radar_at, "forms must precede radar card");
+    assert!(
+        acts_at < radar_at,
+        "Action forms precede Triage Rose"
+    );
 
     let (_, _, board) = send_raw_http(
         &fix.state,
@@ -273,7 +281,10 @@ async fn hub_badges_matched_need_offer_pairs_and_highlights_radar_axes() {
     assert_eq!(status, 200);
     let matches = String::from_utf8(matches).unwrap();
     assert!(!matches.to_ascii_lowercase().contains("<script"));
-    assert!(matches.contains("Possible matches <span>1</span>"), "{matches}");
+    assert!(
+        matches.contains("Possible matches <span>1</span>"),
+        "{matches}"
+    );
     assert!(
         matches.contains("WATER · H2O") && matches.contains("1 need · 1 offer"),
         "{matches}"
@@ -294,7 +305,7 @@ async fn hub_badges_matched_need_offer_pairs_and_highlights_radar_axes() {
     .await;
     let svg_len = svg.len();
     let svg = String::from_utf8(svg).unwrap();
-    // H2O has 1 need + 1 offer (matched, balanced -> #38322c + OK); MED has 1 need + 0 offers (-1 unmet -> #f97316 + #fb923c).
+    // H2O has 1 need + 1 offer (matched, balanced -> #38322c); MED has 1 need + 0 offers (-1 unmet -> #f97316 + #fb923c).
     assert!(
         svg.contains("fill=\"#14110f\"")
             && svg.contains("fill=\"#38322c\"")
@@ -302,7 +313,9 @@ async fn hub_badges_matched_need_offer_pairs_and_highlights_radar_axes() {
             && svg.contains("fill=\"#fb923c\"")
             && svg.contains("H2O: 1 needs, 1 offers (balanced)")
             && svg.contains("MED: 1 needs, 0 offers (-1 unmet)")
-            && svg.contains(">GAPS</text>"),
+            && svg.contains(">Medical</text>")
+            && svg.contains(">-1</text>")
+            && svg.contains(">DEFICITS</text>"),
         "{svg}"
     );
 
@@ -411,15 +424,8 @@ async fn hub_blob_shelf_verifies_blake3_rejects_traversal_and_blocks_quarantined
             filename: "region-map.pmtiles".to_string(),
         };
         let wire_atoms = vec![lantern_ops::OpsAtomWire::from(&pin_atom)];
-        let tx = lantern_ops::SignedOpsTxV1::sign(
-            &fix.pinner_kp,
-            &ch_id,
-            1,
-            1,
-            20_500,
-            wire_atoms,
-        )
-        .expect("sign pin");
+        let tx = lantern_ops::SignedOpsTxV1::sign(&fix.pinner_kp, &ch_id, 1, 1, 20_500, wire_atoms)
+            .expect("sign pin");
         let _ = g
             .runtime
             .drive_event_with_persist(
@@ -465,7 +471,12 @@ async fn hub_blob_shelf_verifies_blake3_rejects_traversal_and_blocks_quarantined
         let mut g = fix.state.lock().unwrap();
         let _ = g
             .runtime
-            .drive_event_with_persist(OpsEvent::BlockPeer { peer: fix.pinner_id }, |_| Ok(()))
+            .drive_event_with_persist(
+                OpsEvent::BlockPeer {
+                    peer: fix.pinner_id,
+                },
+                |_| Ok(()),
+            )
             .expect("block pinner");
         let view = g.runtime.project_view();
         assert_eq!(view.blob_view[&blob_hash].trust, TrustBadge::Quarantined);
@@ -524,7 +535,10 @@ async fn stock_radio_ops_text_parser_and_hub_guest_ingestion() {
             note: "generator".to_string(),
         })
     );
-    assert_eq!(parse_stock_radio_ops_text("just chatting on channel 0"), None);
+    assert_eq!(
+        parse_stock_radio_ops_text("just chatting on channel 0"),
+        None
+    );
     // A bare aid keyword carries nothing to post: treated as chatter.
     assert_eq!(parse_stock_radio_ops_text("NEED"), None);
     assert_eq!(parse_stock_radio_ops_text("offer!"), None);
@@ -543,7 +557,11 @@ async fn stock_radio_ops_text_parser_and_hub_guest_ingestion() {
         assert!(!ingest_stock_radio_ops_text(&mut g, "mesh-dan", "hello world").unwrap());
 
         let view = g.runtime.project_view();
-        assert_eq!(view.roll_call_sorted.len(), 3, "NEED must not become a check-in");
+        assert_eq!(
+            view.roll_call_sorted.len(),
+            3,
+            "NEED must not become a check-in"
+        );
         assert!(
             view.roll_call_sorted
                 .iter()
@@ -575,16 +593,41 @@ async fn stock_radio_ops_text_parser_and_hub_guest_ingestion() {
 #[tokio::test]
 async fn stock_radio_need_offer_become_board_posts_not_checkins() {
     for (raw, kind, q, note) in [
-        ("NEED MED NEED insulin cooler", PostKind::Need, QCode::Med, "insulin cooler"),
+        (
+            "NEED MED NEED insulin cooler",
+            PostKind::Need,
+            QCode::Med,
+            "insulin cooler",
+        ),
         ("NEED[MED]: insulin", PostKind::Need, QCode::Med, "insulin"),
         ("need[med] insulin", PostKind::Need, QCode::Med, "insulin"),
         ("NEED MED: insulin", PostKind::Need, QCode::Med, "insulin"),
         ("NEED: MED insulin", PostKind::Need, QCode::Med, "insulin"),
-        ("NEED: need: insulin", PostKind::Need, QCode::NONE, "insulin"),
+        (
+            "NEED: need: insulin",
+            PostKind::Need,
+            QCode::NONE,
+            "insulin",
+        ),
         ("NEED MED", PostKind::Need, QCode::Med, ""),
-        ("OFFER[PWR]: Solar USB charging", PostKind::Offer, QCode::Pwr, "Solar USB charging"),
-        ("Offer water Offer 20L jugs", PostKind::Offer, QCode::H2o, "20L jugs"),
-        ("OFFER 42 Oak has a saw", PostKind::Offer, QCode::NONE, "42 Oak has a saw"),
+        (
+            "OFFER[PWR]: Solar USB charging",
+            PostKind::Offer,
+            QCode::Pwr,
+            "Solar USB charging",
+        ),
+        (
+            "Offer water Offer 20L jugs",
+            PostKind::Offer,
+            QCode::H2o,
+            "20L jugs",
+        ),
+        (
+            "OFFER 42 Oak has a saw",
+            PostKind::Offer,
+            QCode::NONE,
+            "42 Oak has a saw",
+        ),
     ] {
         assert_eq!(
             parse_stock_radio_ops_text(raw),
@@ -611,13 +654,31 @@ async fn stock_radio_need_offer_become_board_posts_not_checkins() {
     let roll_before = g.runtime.project_view().roll_call_sorted.len();
     let board_before = g.runtime.project_view().board_sorted.len();
 
-    assert!(ingest_stock_radio_ops_text(&mut g, "golden", "NEED MED NEED insulin cooler at 42 Oak St").unwrap());
-    assert!(ingest_stock_radio_ops_text(&mut g, "nf02", "OFFER[PWR]: Solar USB charging and CPAP battery").unwrap());
+    assert!(
+        ingest_stock_radio_ops_text(
+            &mut g,
+            "golden",
+            "NEED MED NEED insulin cooler at 42 Oak St"
+        )
+        .unwrap()
+    );
+    assert!(
+        ingest_stock_radio_ops_text(
+            &mut g,
+            "nf02",
+            "OFFER[PWR]: Solar USB charging and CPAP battery"
+        )
+        .unwrap()
+    );
     assert!(ingest_stock_radio_ops_text(&mut g, "nf02", "NEED blankets").unwrap());
     assert!(ingest_stock_radio_ops_text(&mut g, "  ", "OFFER MED").unwrap());
 
     let view = g.runtime.project_view();
-    assert_eq!(view.roll_call_sorted.len(), roll_before, "aid text must not hit Roll Call");
+    assert_eq!(
+        view.roll_call_sorted.len(),
+        roll_before,
+        "aid text must not hit Roll Call"
+    );
     assert_eq!(view.board_sorted.len(), board_before + 4);
     let find = |body: &str| {
         view.board_sorted
@@ -628,9 +689,15 @@ async fn stock_radio_need_offer_become_board_posts_not_checkins() {
     let need = find("golden: insulin cooler at 42 Oak St");
     assert_eq!((need.post_kind, need.q_code), (PostKind::Need, QCode::Med));
     let offer = find("nf02: Solar USB charging and CPAP battery");
-    assert_eq!((offer.post_kind, offer.q_code), (PostKind::Offer, QCode::Pwr));
+    assert_eq!(
+        (offer.post_kind, offer.q_code),
+        (PostKind::Offer, QCode::Pwr)
+    );
     let plain = find("nf02: blankets");
-    assert_eq!((plain.post_kind, plain.q_code), (PostKind::Need, QCode::NONE));
+    assert_eq!(
+        (plain.post_kind, plain.q_code),
+        (PostKind::Need, QCode::NONE)
+    );
     // Empty sender falls back to `radio-guest`; Q-Code-only offer keeps just the handle.
     let bare = find("radio-guest");
     assert_eq!((bare.post_kind, bare.q_code), (PostKind::Offer, QCode::Med));
@@ -654,7 +721,10 @@ async fn stock_radio_long_board_body_truncates_on_char_boundary() {
         .expect("long NEED lands on the Board");
     assert!(post.body.len() <= MAX_POST_BODY_LEN);
     // 64 - 35 = 29 bytes left -> 9 whole `€` (27B); the 10th would split a char.
-    assert_eq!(post.body, format!("golden: {}{}", "a".repeat(27), "€".repeat(9)));
+    assert_eq!(
+        post.body,
+        format!("golden: {}{}", "a".repeat(27), "€".repeat(9))
+    );
     assert_eq!(post.q_code, QCode::Med);
 }
 
@@ -689,12 +759,22 @@ async fn meshcore_channel_sender_prefixed_need_offer_land_on_board() {
         .iter()
         .map(|p| (p.body.as_str(), p.post_kind, p.q_code))
         .collect();
-    assert!(bodies.contains(&("golden: insulin cooler", PostKind::Need, QCode::Med)), "{bodies:?}");
     assert!(
-        bodies.contains(&("MeshCore-kestrel: Solar USB charging", PostKind::Offer, QCode::Pwr)),
+        bodies.contains(&("golden: insulin cooler", PostKind::Need, QCode::Med)),
         "{bodies:?}"
     );
-    assert!(bodies.contains(&("mc-ch0: bottled water", PostKind::Need, QCode::H2o)), "{bodies:?}");
+    assert!(
+        bodies.contains(&(
+            "MeshCore-kestrel: Solar USB charging",
+            PostKind::Offer,
+            QCode::Pwr
+        )),
+        "{bodies:?}"
+    );
+    assert!(
+        bodies.contains(&("mc-ch0: bottled water", PostKind::Need, QCode::H2o)),
+        "{bodies:?}"
+    );
     assert_eq!(bodies.len(), 3, "{bodies:?}");
 
     // Only the SAFE check-in reaches Roll Call, under the full sender name.
@@ -715,7 +795,10 @@ async fn meshcore_civic_event_sync_beacon_and_apk_uf2_file_shelf_labels() {
     assert_eq!(format_human_size(70), "70B");
     assert_eq!(format_human_size(120 * 1024), "120KB");
     assert_eq!(format_human_size(14_900_000), "14.2MB");
-    assert_eq!(file_role_label("Blackfeather-Android.apk"), " · Android App");
+    assert_eq!(
+        file_role_label("Blackfeather-Android.apk"),
+        " · Android App"
+    );
     assert_eq!(file_role_label("wio-l1-pro.uf2"), " · Radio FW");
     assert_eq!(file_role_label("regional-map.pmtiles"), "");
 
@@ -729,7 +812,8 @@ async fn meshcore_civic_event_sync_beacon_and_apk_uf2_file_shelf_labels() {
             timestamp: 100,
             text: "HELP 12 Maple Ave power out".to_string(),
         };
-        let repairs = ingest_meshcore_event(&mut g, &ch_ev, Some(0), std::time::Instant::now()).unwrap();
+        let repairs =
+            ingest_meshcore_event(&mut g, &ch_ev, Some(0), std::time::Instant::now()).unwrap();
         assert!(repairs.is_empty());
 
         // Different channel_idx is ignored when filtered.
@@ -740,7 +824,8 @@ async fn meshcore_civic_event_sync_beacon_and_apk_uf2_file_shelf_labels() {
             timestamp: 101,
             text: "SAFE wrong channel".to_string(),
         };
-        let _ = ingest_meshcore_event(&mut g, &other_ch, Some(0), std::time::Instant::now()).unwrap();
+        let _ =
+            ingest_meshcore_event(&mut g, &other_ch, Some(0), std::time::Instant::now()).unwrap();
         assert_eq!(g.runtime.project_view().roll_call_sorted.len(), 1);
 
         // Beacon summarizes HELP count & Wi-Fi SSID cleanly.
@@ -757,14 +842,20 @@ async fn meshcore_civic_event_sync_beacon_and_apk_uf2_file_shelf_labels() {
             last_rssi_dbm: -70,
             payload: digest_bytes,
         };
-        let repair_frames = ingest_meshcore_event(&mut g, &raw_ev, Some(0), std::time::Instant::now()).unwrap();
+        let repair_frames =
+            ingest_meshcore_event(&mut g, &raw_ev, Some(0), std::time::Instant::now()).unwrap();
         assert_eq!(repair_frames.len(), 1);
         assert!(repair_frames[0].len() <= lantern_meshcore::meshcore::MAX_RAW_PAYLOAD_LEN);
 
         // Verify live 8-axis Needs vs Offers Polar Radar SVG renders cleanly with zero JS.
         let svg = lantern::ops_hub::render_needs_offers_radar_svg(&g.runtime.project_view());
         assert!(svg.starts_with("<svg "));
-        assert!(svg.contains("MED") && svg.contains("H2O") && svg.contains("PWR") && svg.contains("COM"));
+        assert!(
+            svg.contains("MED")
+                && svg.contains("H2O")
+                && svg.contains("PWR")
+                && svg.contains("COM")
+        );
         assert!(!svg.to_ascii_lowercase().contains("<script"));
     }
 }
@@ -892,7 +983,13 @@ fn hub_publish_bulletin(fix: &TestHubFixture, body: &str) {
 async fn hub_pins_coordinator_bulletin_within_budget_even_when_board_is_full() {
     let fix = spawn_test_hub("bulletin", 80.0).await;
     for i in 0..24 {
-        post_board(&fix, "need", "h2o", &format!("Need+water+for+family+number+{i}")).await;
+        post_board(
+            &fix,
+            "need",
+            "h2o",
+            &format!("Need+water+for+family+number+{i}"),
+        )
+        .await;
     }
     // Worst case: 112 B of `"` escapes to 672 B of `&quot;`.
     let worst = "\"".repeat(lantern_ops::MAX_BULLETIN_LEN);
@@ -903,21 +1000,33 @@ async fn hub_pins_coordinator_bulletin_within_budget_even_when_board_is_full() {
     assert_eq!(status, 200);
     let html = String::from_utf8(body).unwrap();
     let first_load = first_load_wire_bytes(&fix.state).await;
-    assert!(first_load <= FIRST_LOAD_BUDGET_BYTES, "first load is {first_load} B with worst-case bulletin");
+    assert!(
+        first_load <= FIRST_LOAD_BUDGET_BYTES,
+        "first load is {first_load} B with worst-case bulletin"
+    );
     assert!(html.contains("class=pin"), "bulletin card missing: {html}");
     assert!(html.contains("FROM COORDINATOR · shelter-hub"), "{html}");
-    assert_eq!(html.matches("&quot;").count(), lantern_ops::MAX_BULLETIN_LEN);
+    assert_eq!(
+        html.matches("&quot;").count(),
+        lantern_ops::MAX_BULLETIN_LEN
+    );
     assert!(html.contains("Posted today · Verified"), "{html}");
-    // The bulletin renders above the forms; the board overflow still links to /board.
-    assert!(html.find("class=pin").unwrap() < html.find("class=forms").unwrap());
+    // The bulletin renders above the action forms; the board overflow still links to /board.
+    assert!(html.find("class=pin").unwrap() < html.find("class=acts").unwrap());
     assert!(html.contains("href=/board"), "{html}");
     // Capping never drops the shared Close form that every Close button targets.
     assert!(html.contains("<form id=cl "), "{html}");
 
     // Replace with a real notice, then clear it.
-    hub_publish_bulletin(&fix, "Water pickup at Lions Arena 2-6 pm <bring containers>");
-    let (_, _, body) =
-        send_raw_http(&fix.state, b"GET /board HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    hub_publish_bulletin(
+        &fix,
+        "Water pickup at Lions Arena 2-6 pm <bring containers>",
+    );
+    let (_, _, body) = send_raw_http(
+        &fix.state,
+        b"GET /board HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
     let board = String::from_utf8(body).unwrap();
     assert!(
         board.contains("Water pickup at Lions Arena 2-6 pm &lt;bring containers&gt;"),
@@ -936,7 +1045,10 @@ fn link_tracker_ages_last_heard_and_prunes_authors_after_24h() {
     let t0 = Instant::now();
     let mut tr = HubLinkTracker::new(RadioLink::Starting);
     let v = tr.view(t0);
-    assert_eq!((v.radio, v.last_heard_secs, v.people_today), (RadioLink::Starting, None, 0));
+    assert_eq!(
+        (v.radio, v.last_heard_secs, v.people_today),
+        (RadioLink::Starting, None, 0)
+    );
 
     tr.set_radio(RadioLink::Up);
     tr.note_heard(t0);
@@ -944,14 +1056,24 @@ fn link_tracker_ages_last_heard_and_prunes_authors_after_24h() {
     tr.note_author(t0 + Duration::from_secs(60), PeerId::from_label("bo"));
     tr.note_author(t0 + Duration::from_secs(90), PeerId::from_label("ana")); // same person
     let v = tr.view(t0 + Duration::from_secs(150));
-    assert_eq!((v.radio, v.last_heard_secs, v.people_today), (RadioLink::Up, Some(150), 2));
+    assert_eq!(
+        (v.radio, v.last_heard_secs, v.people_today),
+        (RadioLink::Up, Some(150), 2)
+    );
 
     // 24 h after ana's last update she drops out; bo (earlier) already has.
     let v = tr.view(t0 + Duration::from_secs(90) + AUTHOR_WINDOW);
     assert_eq!(v.people_today, 0);
     let mut tr2 = tr.clone();
-    tr2.note_author(t0 + AUTHOR_WINDOW + Duration::from_secs(61), PeerId::from_label("carol"));
-    assert_eq!(tr2.view(t0 + AUTHOR_WINDOW + Duration::from_secs(61)).people_today, 2);
+    tr2.note_author(
+        t0 + AUTHOR_WINDOW + Duration::from_secs(61),
+        PeerId::from_label("carol"),
+    );
+    assert_eq!(
+        tr2.view(t0 + AUTHOR_WINDOW + Duration::from_secs(61))
+            .people_today,
+        2
+    );
 }
 
 #[test]
@@ -964,7 +1086,10 @@ fn status_chips_use_plain_language_for_every_radio_state() {
             people_today,
         })
     };
-    assert_eq!(chips(RadioLink::NotConfigured, None, 0), "<span class=ch>Wi-Fi only</span>");
+    assert_eq!(
+        chips(RadioLink::NotConfigured, None, 0),
+        "<span class=ch>Wi-Fi only</span>"
+    );
     let up = chips(RadioLink::Up, Some(125), 3);
     assert!(up.contains("Radio connected") && up.contains("Heard from mesh 2 min ago"));
     assert!(up.contains("Updates from 3 people today"), "{up}");
@@ -984,7 +1109,11 @@ async fn hub_counts_only_verified_network_authors_and_shows_chips() {
     let fix = spawn_test_hub("chips", 50.0).await;
     let (_, _, body) =
         send_raw_http(&fix.state, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
-    assert!(String::from_utf8(body).unwrap().contains("<span class=ch>Wi-Fi only</span>"));
+    assert!(
+        String::from_utf8(body)
+            .unwrap()
+            .contains("<span class=ch>Wi-Fi only</span>")
+    );
 
     {
         let mut g = fix.state.lock().unwrap();
@@ -1039,8 +1168,11 @@ async fn lantern_warm_hearth_css_nightingale_rose_and_budgeted_populated_index()
     let fix = spawn_test_hub("lantern-theme", 80.0).await;
 
     // 1. Warm Hearth CSS + Lantern & Glacier palette + Cache-Control: no-cache + hover border preservation.
-    let (css_st, css_hdrs, css_body) =
-        send_raw_http(&fix.state, b"GET /s.css HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let (css_st, css_hdrs, css_body) = send_raw_http(
+        &fix.state,
+        b"GET /s.css HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
     assert_eq!(css_st, 200);
     assert!(
         css_hdrs.contains("Cache-Control: no-cache"),
@@ -1050,17 +1182,15 @@ async fn lantern_warm_hearth_css_nightingale_rose_and_budgeted_populated_index()
     for needle in [
         "#14110f",
         "#1d1815",
-        "#26201c",
-        "rgba(255,235,210,.10)",
+        "#161210",
+        "rgba(255,235,210,.11)",
         "#f7f1e8",
         "#b0a394",
-        "#f59e0b",
         "#f97316",
-        "#fb923c",
-        "#38322c",
+        "#ef4444",
         "#38bdf8",
-        "#1a4f66",
         "Georgia,\"Iowan Old Style\",serif",
+        "html.light{--bg:#ede8e0",
         "border-top-color:",
         "border-right-color:",
         "border-bottom-color:",
@@ -1068,15 +1198,18 @@ async fn lantern_warm_hearth_css_nightingale_rose_and_budgeted_populated_index()
         assert!(css.contains(needle), "missing {needle} in /s.css: {css}");
     }
 
-    // 2. Zero-gap Nightingale Rose -> center hub shows 0 GAPS in glacier blue (#38bdf8).
-    let (svg0_st, _, svg0_body) =
-        send_raw_http(&fix.state, b"GET /radar.svg HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    // 2. Zero-gap Nightingale Rose -> center hub shows 00 DEFICITS in glacier blue (#38bdf8).
+    let (svg0_st, _, svg0_body) = send_raw_http(
+        &fix.state,
+        b"GET /radar.svg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
     assert_eq!(svg0_st, 200);
     let svg0 = String::from_utf8(svg0_body).unwrap();
     assert!(!svg0.to_ascii_lowercase().contains("<script"));
     assert!(
-        svg0.contains("fill=\"#38bdf8\" font-size=\"11.5\" font-weight=\"800\">0</text>"),
-        "zero-gap hub must render 0 in #38bdf8: {svg0}"
+        svg0.contains("fill=\"#38bdf8\" font-size=\"17\" font-weight=\"800\">00</text>"),
+        "zero-gap hub must render 00 in #38bdf8: {svg0}"
     );
 
     // 3. Populate board with deficit (MED: 3 needs, 1 offer -> -2), surplus (PWR: 1 need, 3 offers -> +2),
@@ -1093,31 +1226,49 @@ async fn lantern_warm_hearth_css_nightingale_rose_and_budgeted_populated_index()
     post_board(&fix, "offer", "h2o", "Boil+station+open").await;
     hub_publish_bulletin(&fix, "Warming centre open at Civic Hall until 22:00");
 
-    let (svg_st, _, svg_body) =
-        send_raw_http(&fix.state, b"GET /radar.svg HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let (svg_st, _, svg_body) = send_raw_http(
+        &fix.state,
+        b"GET /radar.svg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
     assert_eq!(svg_st, 200);
     let svg = String::from_utf8(svg_body).unwrap();
-    let (_, _, svg_repeat) =
-        send_raw_http(&fix.state, b"GET /radar.svg HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
-    assert_eq!(svg.as_bytes(), svg_repeat.as_slice(), "SVG must be deterministic");
+    let (_, _, svg_repeat) = send_raw_http(
+        &fix.state,
+        b"GET /radar.svg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert_eq!(
+        svg.as_bytes(),
+        svg_repeat.as_slice(),
+        "SVG must be deterministic"
+    );
     assert!(!svg.to_ascii_lowercase().contains("<script"));
     for needle in [
         "fill=\"#14110f\"",
         "fill=\"#38322c\"",
         "fill=\"#f97316\"",
         "fill=\"#fb923c\"",
-        "fill=\"#1a4f66\" stroke=\"rgba(56,189,248,0.45)\"",
+        "fill=\"#1a5c78\" stroke=\"#38bdf8\"",
         "fill=\"#38bdf8\"",
         "fill=\"#fdba74\"",
         "fill=\"#7dd3fc\"",
         "fill=\"#9c8f81\"",
+        ">Medical</text>",
         ">-2</text>",
+        ">Power</text>",
         ">+2</text>",
-        ">OK</text>",
-        "fill=\"#fb923c\" font-size=\"11.5\" font-weight=\"800\">2</text>",
-        ">GAPS</text>",
+        ">Water</text>",
+        "fill=\"#f97316\" font-size=\"17\" font-weight=\"800\">02</text>",
+        ">DEFICITS</text>",
+        ">CRIT</text>",
+        ">GAP</text>",
+        ">SURPLUS</text>",
     ] {
-        assert!(svg.contains(needle), "missing {needle} in /radar.svg: {svg}");
+        assert!(
+            svg.contains(needle),
+            "missing {needle} in /radar.svg: {svg}"
+        );
     }
 
     // 4. Populated first load stays inside the wire budget, zero-JS, CSP default-src 'none', Lantern branded.
@@ -1129,12 +1280,15 @@ async fn lantern_warm_hearth_css_nightingale_rose_and_budgeted_populated_index()
         "missing zero-JS CSP: {idx_hdrs}"
     );
     let first_load = first_load_wire_bytes(&fix.state).await;
-    assert!(first_load <= FIRST_LOAD_BUDGET_BYTES, "populated first load is {first_load} B");
+    assert!(
+        first_load <= FIRST_LOAD_BUDGET_BYTES,
+        "populated first load is {first_load} B"
+    );
     let html = String::from_utf8(idx_body).unwrap();
     assert!(!html.to_ascii_lowercase().contains("<script"));
     assert!(html.contains("<title>Lantern</title>"), "{html}");
     assert!(html.contains("class=brand"), "{html}");
-    assert!(html.contains("TRIAGE ROSE"), "{html}");
+    assert!(html.contains("Triage Rose"), "{html}");
     assert!(html.contains("href=/info"), "{html}");
     assert!(!html.to_ascii_lowercase().contains("county"), "{html}");
 }
@@ -1148,14 +1302,17 @@ async fn info_pack_streaming_tamper_and_c6_quarantine_end_to_end() {
     {
         fix_empty.state.lock().unwrap().config.blob_dir = None;
     }
-    let (st, hdrs, body) =
-        send_raw_http(&fix_empty.state, b"GET /info HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let (st, hdrs, body) = send_raw_http(
+        &fix_empty.state,
+        b"GET /info HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
     assert_eq!(st, 200);
     assert!(hdrs.contains("Content-Security-Policy: default-src 'none'"));
     let empty_html = String::from_utf8(body).unwrap();
     assert!(!empty_html.to_ascii_lowercase().contains("<script"));
     assert!(empty_html.contains("Offline Basics (Built-In)"));
-    assert!(empty_html.contains("LANTERN-HALL"));
+    assert!(empty_html.contains("Lantern"));
     assert!(empty_html.contains("Public Safety Canada"));
     assert!(empty_html.contains("Canadian Red Cross"));
 
@@ -1186,15 +1343,8 @@ async fn info_pack_streaming_tamper_and_c6_quarantine_end_to_end() {
             filename: built.manifest_filename.clone(),
         };
         let wire_atoms = vec![lantern_ops::OpsAtomWire::from(&pin_atom)];
-        let tx = lantern_ops::SignedOpsTxV1::sign(
-            &fix.pinner_kp,
-            &ch_id,
-            1,
-            1,
-            20_500,
-            wire_atoms,
-        )
-        .unwrap();
+        let tx = lantern_ops::SignedOpsTxV1::sign(&fix.pinner_kp, &ch_id, 1, 1, 20_500, wire_atoms)
+            .unwrap();
         g.runtime
             .drive_event_with_persist(
                 OpsEvent::ReceiveOpsBatch {
@@ -1248,7 +1398,12 @@ async fn info_pack_streaming_tamper_and_c6_quarantine_end_to_end() {
     {
         let mut g = fix.state.lock().unwrap();
         g.runtime
-            .drive_event_with_persist(OpsEvent::BlockPeer { peer: fix.pinner_id }, |_| Ok(()))
+            .drive_event_with_persist(
+                OpsEvent::BlockPeer {
+                    peer: fix.pinner_id,
+                },
+                |_| Ok(()),
+            )
             .unwrap();
     }
     let (st_q, _, body_q) = send_raw_http(&fix.state, req_apk.as_bytes()).await;
@@ -1259,8 +1414,14 @@ async fn info_pack_streaming_tamper_and_c6_quarantine_end_to_end() {
         send_raw_http(&fix.state, b"GET /info HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
     assert_eq!(st_info_q, 200);
     let info_q_html = String::from_utf8(info_q_body).unwrap();
-    assert!(!info_q_html.contains("Pine Ridge Winter Pack"), "{info_q_html}");
-    assert!(!info_q_html.contains(&apk_item.blake3.to_hex()), "{info_q_html}");
+    assert!(
+        !info_q_html.contains("Pine Ridge Winter Pack"),
+        "{info_q_html}"
+    );
+    assert!(
+        !info_q_html.contains(&apk_item.blake3.to_hex()),
+        "{info_q_html}"
+    );
     // Baked core remains available even when a coordinator's pack is quarantined.
     assert!(info_q_html.contains("Offline Basics (Built-In)"));
 }
@@ -1282,13 +1443,21 @@ async fn hub_negotiates_gzip_caches_versioned_css_and_rejects_bad_filters() {
         let req = format!("GET / HTTP/1.1\r\nHost: localhost\r\n{accept}\r\n");
         let (st, hdrs, body) = send_raw_http(&fix.state, req.as_bytes()).await;
         assert_eq!(st, 200);
-        assert_eq!(hdrs.contains("Content-Encoding: gzip"), want_gzip, "{accept:?}: {hdrs}");
+        assert_eq!(
+            hdrs.contains("Content-Encoding: gzip"),
+            want_gzip,
+            "{accept:?}: {hdrs}"
+        );
         assert_eq!(body.starts_with(&[0x1f, 0x8b]), want_gzip, "{accept:?}");
-        assert!(hdrs.contains("Vary: Accept-Encoding") == want_gzip, "{hdrs}");
+        assert!(
+            hdrs.contains("Vary: Accept-Encoding") == want_gzip,
+            "{hdrs}"
+        );
     }
 
     // The page links a content-hashed stylesheet that may be cached forever.
-    let (_, _, html) = send_raw_http(&fix.state, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let (_, _, html) =
+        send_raw_http(&fix.state, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
     let html = String::from_utf8(html).unwrap();
     let at = html.find("href=\"/s.css?v=").unwrap() + 6;
     let href = &html[at..at + html[at..].find('"').unwrap()];
@@ -1298,23 +1467,43 @@ async fn hub_negotiates_gzip_caches_versioned_css_and_rejects_bad_filters() {
     )
     .await;
     assert_eq!(st, 200);
-    assert!(hdrs.contains("Cache-Control: public, max-age=31536000, immutable"), "{hdrs}");
-    let (_, stale, _) =
-        send_raw_http(&fix.state, b"GET /s.css?v=0000000000 HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert!(
+        hdrs.contains("Cache-Control: public, max-age=31536000, immutable"),
+        "{hdrs}"
+    );
+    let (_, stale, _) = send_raw_http(
+        &fix.state,
+        b"GET /s.css?v=0000000000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
     assert!(stale.contains("Cache-Control: no-cache"), "{stale}");
 
     // The small logo is served as JPEG.
-    let (st, hdrs, logo) = send_raw_http(&fix.state, b"GET /logo.jpg HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let (st, hdrs, logo) = send_raw_http(
+        &fix.state,
+        b"GET /logo.jpg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
     assert_eq!(st, 200);
     assert!(hdrs.contains("Content-Type: image/jpeg"));
     assert!(logo.len() < 4_096, "logo is {} B", logo.len());
 
     // Filtered pages, and strict 400s for unknown filter values.
-    let (st, _, needs) = send_raw_http(&fix.state, b"GET /board?k=need HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let (st, _, needs) = send_raw_http(
+        &fix.state,
+        b"GET /board?k=need HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
     assert_eq!(st, 200);
     let needs = String::from_utf8(needs).unwrap();
-    assert!(needs.contains("Need water") && !needs.contains("Solar bank"), "{needs}");
-    assert!(needs.contains("class=\"fc h on\" href=\"/board?k=need\""), "{needs}");
+    assert!(
+        needs.contains("Need water") && !needs.contains("Solar bank"),
+        "{needs}"
+    );
+    assert!(
+        needs.contains("class=\"fc h on\" href=\"/board?k=need\""),
+        "{needs}"
+    );
     for bad in ["/board?k=all", "/roll?s=dead"] {
         let (st, _, _) = send_raw_http(
             &fix.state,
@@ -1323,9 +1512,17 @@ async fn hub_negotiates_gzip_caches_versioned_css_and_rejects_bad_filters() {
         .await;
         assert_eq!(st, 400, "{bad}");
     }
-    let (st, _, roll) = send_raw_http(&fix.state, b"GET /roll?q=nobody HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let (st, _, roll) = send_raw_http(
+        &fix.state,
+        b"GET /roll?q=nobody HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
     assert_eq!(st, 200);
-    assert!(String::from_utf8(roll).unwrap().contains("No check-ins yet."));
+    assert!(
+        String::from_utf8(roll)
+            .unwrap()
+            .contains("No check-ins yet.")
+    );
 }
 
 /// `name=value` of a `Set-Cookie` header for `name`, if present.
@@ -1337,14 +1534,23 @@ fn set_cookie_value(hdrs: &str, name: &str) -> Option<String> {
 }
 
 async fn get_as(fix: &TestHubFixture, path: &str, cookie: Option<&str>) -> (u16, String, String) {
-    let cookie_hdr = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+    let cookie_hdr = cookie
+        .map(|c| format!("Cookie: {c}\r\n"))
+        .unwrap_or_default();
     let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{cookie_hdr}\r\n");
     let (st, hdrs, body) = send_raw_http(&fix.state, req.as_bytes()).await;
     (st, hdrs, String::from_utf8(body).unwrap())
 }
 
-async fn post_as(fix: &TestHubFixture, path: &str, form: &str, cookie: Option<&str>) -> (u16, String) {
-    let cookie_hdr = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+async fn post_as(
+    fix: &TestHubFixture,
+    path: &str,
+    form: &str,
+    cookie: Option<&str>,
+) -> (u16, String) {
+    let cookie_hdr = cookie
+        .map(|c| format!("Cookie: {c}\r\n"))
+        .unwrap_or_default();
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\n{cookie_hdr}Content-Length: {}\r\n\r\n{form}",
         form.len()
@@ -1379,12 +1585,24 @@ async fn guests_close_only_their_own_posts_and_desk_closes_mesh_posts() {
     let csrf = fix.csrf.clone();
 
     // A guest's first post mints their browser cookie.
-    let (st, hdrs) = post_as(&fix, "/post", &format!("csrf={csrf}&kind=need&code=h2o&text=Water+for+Ana"), None).await;
+    let (st, hdrs) = post_as(
+        &fix,
+        "/post",
+        &format!("csrf={csrf}&kind=need&code=h2o&text=Water+for+Ana"),
+        None,
+    )
+    .await;
     assert_eq!(st, 303);
     let ana = set_cookie_value(&hdrs, "bf_id").expect("browser cookie minted");
     assert!(hdrs.contains("HttpOnly; SameSite=Lax"), "{hdrs}");
     // Posting again from the same browser does not mint a new identity.
-    let (_, hdrs2) = post_as(&fix, "/post", &format!("csrf={csrf}&kind=offer&code=pwr&text=Ana+has+a+charger"), Some(&ana)).await;
+    let (_, hdrs2) = post_as(
+        &fix,
+        "/post",
+        &format!("csrf={csrf}&kind=offer&code=pwr&text=Ana+has+a+charger"),
+        Some(&ana),
+    )
+    .await;
     assert!(set_cookie_value(&hdrs2, "bf_id").is_none(), "{hdrs2}");
 
     // A member's post arrives over the mesh (not authored by this Hub).
@@ -1426,18 +1644,38 @@ async fn guests_close_only_their_own_posts_and_desk_closes_mesh_posts() {
     assert!(!anon.contains("class=cb"), "{anon}");
     assert!(anon.contains("Posted at this Hub"), "{anon}");
     let (_, _, mine) = get_as(&fix, "/board?k=need", Some(&ana)).await;
-    assert_eq!(mine.matches("class=cb").count(), 1, "only Water for Ana: {mine}");
+    assert_eq!(
+        mine.matches("class=cb").count(),
+        1,
+        "only Water for Ana: {mine}"
+    );
     assert!(mine.contains("Mesh insulin"));
     let ana_key = first_close_key(&mine).unwrap();
 
     // Find the mesh post's close key from a desk view later; first prove guests can't use it.
     let mesh_key = {
         let g = fix.state.lock().unwrap();
-        let p = g.runtime.project_view().board_sorted.into_iter().find(|p| p.body == "Mesh insulin").unwrap();
-        format!("{}:{}:{}:{}", hex::encode(&p.key.author.0[..8]), p.key.slot, p.slot_inc, p.slot_seq)
+        let p = g
+            .runtime
+            .project_view()
+            .board_sorted
+            .into_iter()
+            .find(|p| p.body == "Mesh insulin")
+            .unwrap();
+        format!(
+            "{}:{}:{}:{}",
+            hex::encode(&p.key.author.0[..8]),
+            p.key.slot,
+            p.slot_inc,
+            p.slot_seq
+        )
     };
     let stranger = "bf_id=00112233445566778899aabbccddeeff";
-    for (cookie, key) in [(None, &ana_key), (Some(stranger), &ana_key), (Some(ana.as_str()), &mesh_key)] {
+    for (cookie, key) in [
+        (None, &ana_key),
+        (Some(stranger), &ana_key),
+        (Some(ana.as_str()), &mesh_key),
+    ] {
         let (st, _) = post_as(&fix, "/close", &format!("csrf={csrf}&k={key}"), cookie).await;
         assert_eq!(st, 403, "{cookie:?} closing {key}");
     }
@@ -1445,41 +1683,92 @@ async fn guests_close_only_their_own_posts_and_desk_closes_mesh_posts() {
     assert_eq!(lifecycle_of(&fix, "Mesh insulin"), PostLifecycleView::Open);
 
     // Ana closes her own post.
-    let (st, _) = post_as(&fix, "/close", &format!("csrf={csrf}&k={ana_key}"), Some(&ana)).await;
+    let (st, _) = post_as(
+        &fix,
+        "/close",
+        &format!("csrf={csrf}&k={ana_key}"),
+        Some(&ana),
+    )
+    .await;
     assert_eq!(st, 303);
-    assert_eq!(lifecycle_of(&fix, "Water for Ana"), PostLifecycleView::Closed);
+    assert_eq!(
+        lifecycle_of(&fix, "Water for Ana"),
+        PostLifecycleView::Closed
+    );
 
     // Desk: wrong PIN, then right PIN.
-    let (st, hdrs) = post_as(&fix, "/desk/login", &format!("csrf={csrf}&pin=ZZZZ-ZZZZ"), None).await;
+    let (st, hdrs) = post_as(
+        &fix,
+        "/desk/login",
+        &format!("csrf={csrf}&pin=ZZZZ-ZZZZ"),
+        None,
+    )
+    .await;
     assert_eq!(st, 303);
     assert!(hdrs.contains("Location: /desk?e=pin"), "{hdrs}");
     let (_, _, page) = get_as(&fix, "/desk?e=pin", None).await;
     assert!(page.contains("That PIN didn't work"), "{page}");
-    let (st, hdrs) = post_as(&fix, "/desk/login", &format!("csrf={csrf}&pin=abcd+efgh"), None).await;
+    let (st, hdrs) = post_as(
+        &fix,
+        "/desk/login",
+        &format!("csrf={csrf}&pin=abcd+efgh"),
+        None,
+    )
+    .await;
     assert_eq!(st, 303);
     let desk = set_cookie_value(&hdrs, "bf_desk").expect("desk session cookie");
     assert!(hdrs.contains("HttpOnly; SameSite=Strict"), "{hdrs}");
 
     let (_, _, desk_board) = get_as(&fix, "/board", Some(&desk)).await;
-    assert!(desk_board.contains("Desk mode"), "{desk_board}");
-    assert!(desk_board.contains(&format!("value=\"{mesh_key}\">Close")), "{desk_board}");
-    let (st, _) = post_as(&fix, "/close", &format!("csrf={csrf}&k={mesh_key}"), Some(&desk)).await;
+    assert!(
+        desk_board.contains("class=\"ch dk\" href=/desk><i></i>Desk</a>"),
+        "{desk_board}"
+    );
+    assert!(
+        desk_board.contains(&format!("value=\"{mesh_key}\">Close")),
+        "{desk_board}"
+    );
+    let (st, _) = post_as(
+        &fix,
+        "/close",
+        &format!("csrf={csrf}&k={mesh_key}"),
+        Some(&desk),
+    )
+    .await;
     assert_eq!(st, 303);
-    assert_eq!(lifecycle_of(&fix, "Mesh insulin"), PostLifecycleView::Closed);
+    assert_eq!(
+        lifecycle_of(&fix, "Mesh insulin"),
+        PostLifecycleView::Closed
+    );
 
     // Signing out revokes the session server-side, not just in the browser.
     let (st, hdrs) = post_as(&fix, "/desk/logout", &format!("csrf={csrf}"), Some(&desk)).await;
     assert_eq!(st, 303);
-    assert!(hdrs.contains("Set-Cookie: bf_desk=; Path=/; Max-Age=0"), "{hdrs}");
+    assert!(
+        hdrs.contains("Set-Cookie: bf_desk=; Path=/; Max-Age=0"),
+        "{hdrs}"
+    );
     let (_, _, after) = get_as(&fix, "/", Some(&desk)).await;
     assert!(!after.contains("Desk mode is on"), "{after}");
-    assert!(after.contains("href=/desk>Hub desk</a>"), "{after}");
+    assert!(after.contains("href=/desk>Desk PIN</a>"), "{after}");
 
     // Five wrong PINs lock this device out, even for the right PIN.
     for _ in 0..5 {
-        post_as(&fix, "/desk/login", &format!("csrf={csrf}&pin=ZZZZZZZZ"), None).await;
+        post_as(
+            &fix,
+            "/desk/login",
+            &format!("csrf={csrf}&pin=ZZZZZZZZ"),
+            None,
+        )
+        .await;
     }
-    let (_, hdrs) = post_as(&fix, "/desk/login", &format!("csrf={csrf}&pin=ABCDEFGH"), None).await;
+    let (_, hdrs) = post_as(
+        &fix,
+        "/desk/login",
+        &format!("csrf={csrf}&pin=ABCDEFGH"),
+        None,
+    )
+    .await;
     assert!(hdrs.contains("Location: /desk?e=locked"), "{hdrs}");
     assert!(set_cookie_value(&hdrs, "bf_desk").is_none());
 
@@ -1495,7 +1784,13 @@ async fn desk_page_states_what_desk_mode_can_close() {
     let fix = spawn_test_hub("desk-scope", 500.0).await;
     let pin = lantern::hub_access::DeskPin::parse("ABCD-EFGH").unwrap();
     fix.state.lock().unwrap().desk = lantern::hub_access::DeskAccess::new(Some(pin));
-    let (_, hdrs) = post_as(&fix, "/desk/login", &format!("csrf={}&pin=ABCDEFGH", fix.csrf), None).await;
+    let (_, hdrs) = post_as(
+        &fix,
+        "/desk/login",
+        &format!("csrf={}&pin=ABCDEFGH", fix.csrf),
+        None,
+    )
+    .await;
     let desk = set_cookie_value(&hdrs, "bf_desk").expect("desk session");
 
     let set_coordinator = |on: bool| {
@@ -1503,17 +1798,35 @@ async fn desk_page_states_what_desk_mode_can_close() {
         let cfg = &g.runtime.state.config;
         let (me, members, hub_relays) = (cfg.self_id, cfg.members.clone(), cfg.hub_relays.clone());
         let mut coordinators = cfg.coordinators.clone();
-        if on { coordinators.insert(me); } else { coordinators.remove(&me); }
+        if on {
+            coordinators.insert(me);
+        } else {
+            coordinators.remove(&me);
+        }
         g.runtime
-            .drive_event_with_persist(OpsEvent::ConfigureRoster { members, coordinators, hub_relays }, |_| Ok(()))
+            .drive_event_with_persist(
+                OpsEvent::ConfigureRoster {
+                    members,
+                    coordinators,
+                    hub_relays,
+                },
+                |_| Ok(()),
+            )
             .unwrap();
     };
     set_coordinator(true);
     let (_, _, page) = get_as(&fix, "/desk", Some(&desk)).await;
-    assert!(page.contains("You can close any post on the Board."), "{page}");
+    assert!(
+        page.contains("You can close any post on the Board."),
+        "{page}"
+    );
     set_coordinator(false);
     let (_, _, page) = get_as(&fix, "/desk", Some(&desk)).await;
-    assert!(page.contains("You can close any post made at this Hub") && page.contains("isn't a coordinator"), "{page}");
+    assert!(
+        page.contains("You can close any post made at this Hub")
+            && page.contains("isn't a coordinator"),
+        "{page}"
+    );
 }
 
 #[tokio::test]
@@ -1521,10 +1834,22 @@ async fn desk_page_explains_when_desk_mode_is_off() {
     let fix = spawn_test_hub("desk-off", 50.0).await;
     let (st, _, page) = get_as(&fix, "/desk", None).await;
     assert_eq!(st, 200);
-    assert!(page.contains("Desk mode isn't set up on this Hub"), "{page}");
+    assert!(
+        page.contains("Desk mode isn't set up on this Hub"),
+        "{page}"
+    );
     let (_, _, home) = get_as(&fix, "/", None).await;
-    assert!(!home.contains("href=/desk"), "no desk link without a PIN: {home}");
-    let (st, hdrs) = post_as(&fix, "/desk/login", &format!("csrf={}&pin=ABCDEFGH", fix.csrf), None).await;
+    assert!(
+        !home.contains("href=/desk"),
+        "no desk link without a PIN: {home}"
+    );
+    let (st, hdrs) = post_as(
+        &fix,
+        "/desk/login",
+        &format!("csrf={}&pin=ABCDEFGH", fix.csrf),
+        None,
+    )
+    .await;
     assert_eq!(st, 303);
     assert!(set_cookie_value(&hdrs, "bf_desk").is_none());
 }
@@ -1543,7 +1868,12 @@ fn roll_rows(fix: &TestHubFixture) -> Vec<(String, WelfareStatus)> {
     rows
 }
 
-async fn checkin_as(fix: &TestHubFixture, cookie: Option<&str>, handle: &str, status: &str) -> Option<String> {
+async fn checkin_as(
+    fix: &TestHubFixture,
+    cookie: Option<&str>,
+    handle: &str,
+    status: &str,
+) -> Option<String> {
     let form = format!("csrf={}&handle={handle}&status={status}&note=", fix.csrf);
     let (st, hdrs) = post_as(fix, "/checkin", &form, cookie).await;
     assert_eq!(st, 303, "check-in {handle}");
@@ -1555,26 +1885,48 @@ async fn same_browser_same_name_updates_one_row_but_strangers_cannot_overwrite()
     let fix = spawn_test_hub("one-row", 500.0).await;
 
     // Ana checks in for help, then (same phone, name typed differently) says she is safe.
-    let ana = checkin_as(&fix, None, "Ana+Diaz", "help").await.expect("cookie minted");
-    assert_eq!(checkin_as(&fix, Some(&ana), "+ana++DIAZ+", "safe").await, None, "no new cookie");
-    assert_eq!(roll_rows(&fix), vec![(" ana  DIAZ ".trim().to_string(), WelfareStatus::Safe)]);
+    let ana = checkin_as(&fix, None, "Ana+Diaz", "help")
+        .await
+        .expect("cookie minted");
+    assert_eq!(
+        checkin_as(&fix, Some(&ana), "+ana++DIAZ+", "safe").await,
+        None,
+        "no new cookie"
+    );
+    assert_eq!(
+        roll_rows(&fix),
+        vec![(" ana  DIAZ ".trim().to_string(), WelfareStatus::Safe)]
+    );
 
     // Someone else typing "Ana Diaz" on their own phone gets a separate row: they can never
     // silently replace Ana's status.
-    checkin_as(&fix, Some("bf_id=00112233445566778899aabbccddeeff"), "Ana+Diaz", "away").await;
+    checkin_as(
+        &fix,
+        Some("bf_id=00112233445566778899aabbccddeeff"),
+        "Ana+Diaz",
+        "away",
+    )
+    .await;
     // A visitor with no cookie at all also gets a separate row.
     checkin_as(&fix, None, "Ana+Diaz", "help").await;
     // Ana checks in her grandfather from her phone: different name, separate row.
     checkin_as(&fix, Some(&ana), "Grandpa+Joe", "help").await;
     let rows = roll_rows(&fix);
     assert_eq!(rows.len(), 4, "{rows:?}");
-    assert_eq!(rows.iter().filter(|r| r.1 == WelfareStatus::Help).count(), 2, "{rows:?}");
+    assert_eq!(
+        rows.iter().filter(|r| r.1 == WelfareStatus::Help).count(),
+        2,
+        "{rows:?}"
+    );
 
     // Ana's next update still lands on her own row.
     checkin_as(&fix, Some(&ana), "ana+diaz", "help").await;
     let rows = roll_rows(&fix);
     assert_eq!(rows.len(), 4, "{rows:?}");
-    assert!(rows.contains(&("ana diaz".to_string(), WelfareStatus::Help)), "{rows:?}");
+    assert!(
+        rows.contains(&("ana diaz".to_string(), WelfareStatus::Help)),
+        "{rows:?}"
+    );
 }
 
 /// Simulate a Hub restart: the vault (committed rows) survives, process memory does not.
@@ -1584,7 +1936,8 @@ fn restart_hub(fix: &TestHubFixture, vault: &std::path::Path, reload: bool) {
     g.guest_rows = GuestRows::default();
     g.post_owners = PostOwners::default();
     if reload {
-        g.persist_ownership_next_to(vault).expect("reload ownership tables");
+        g.persist_ownership_next_to(vault)
+            .expect("reload ownership tables");
     }
 }
 
@@ -1593,19 +1946,32 @@ async fn guest_rows_survive_a_restart_through_the_saved_file() {
     let fix = spawn_test_hub("rows-restart", 500.0).await;
     let vault = fix.blob_dir.join("hub.enc");
     let path = fix.blob_dir.join("hub.enc.guests");
-    fix.state.lock().unwrap().persist_ownership_next_to(&vault).expect("no files yet is fine");
+    fix.state
+        .lock()
+        .unwrap()
+        .persist_ownership_next_to(&vault)
+        .expect("no files yet is fine");
 
-    let ana = checkin_as(&fix, None, "Ana", "help").await.expect("cookie minted");
+    let ana = checkin_as(&fix, None, "Ana", "help")
+        .await
+        .expect("cookie minted");
     {
         let mut g = fix.state.lock().unwrap();
-        ingest_stock_radio_ops_text_as(&mut g, "golden", Some("pk:b2b2b2b2"), "HELP at door").unwrap();
+        ingest_stock_radio_ops_text_as(&mut g, "golden", Some("pk:b2b2b2b2"), "HELP at door")
+            .unwrap();
     }
     let saved = fs::read_to_string(&path).expect("saved after check-in");
-    assert!(!saved.contains("ana") && !saved.contains(ana.trim_start_matches("bf_id=")), "no plaintext name or cookie: {saved}");
+    assert!(
+        !saved.contains("ana") && !saved.contains(ana.trim_start_matches("bf_id=")),
+        "no plaintext name or cookie: {saved}"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     restart_hub(&fix, &vault, true);
@@ -1616,7 +1982,10 @@ async fn guest_rows_survive_a_restart_through_the_saved_file() {
     }
     assert_eq!(
         roll_rows(&fix),
-        vec![("Ana".to_string(), WelfareStatus::Safe), ("golden".to_string(), WelfareStatus::Safe)],
+        vec![
+            ("Ana".to_string(), WelfareStatus::Safe),
+            ("golden".to_string(), WelfareStatus::Safe)
+        ],
         "both updated their own rows after the restart"
     );
 
@@ -1636,9 +2005,19 @@ async fn unreadable_guest_row_file_stops_the_hub_instead_of_guessing() {
     ] {
         let path = fix.blob_dir.join(format!("hub.enc.{ext}"));
         fs::write(&path, bad).unwrap();
-        let err = fix.state.lock().unwrap().persist_ownership_next_to(&vault).unwrap_err();
+        let err = fix
+            .state
+            .lock()
+            .unwrap()
+            .persist_ownership_next_to(&vault)
+            .unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains(&format!("hub.enc.{ext}")) && msg.contains("line 2") && msg.contains("delete it to start fresh"), "{msg}");
+        assert!(
+            msg.contains(&format!("hub.enc.{ext}"))
+                && msg.contains("line 2")
+                && msg.contains("delete it to start fresh"),
+            "{msg}"
+        );
         fs::remove_file(&path).unwrap();
     }
 }
@@ -1647,12 +2026,25 @@ async fn unreadable_guest_row_file_stops_the_hub_instead_of_guessing() {
 async fn guests_can_still_close_their_own_posts_after_a_restart() {
     let fix = spawn_test_hub("posts-restart", 500.0).await;
     let vault = fix.blob_dir.join("hub.enc");
-    fix.state.lock().unwrap().persist_ownership_next_to(&vault).unwrap();
+    fix.state
+        .lock()
+        .unwrap()
+        .persist_ownership_next_to(&vault)
+        .unwrap();
     let csrf = fix.csrf.clone();
-    let (_, hdrs) = post_as(&fix, "/post", &format!("csrf={csrf}&kind=need&code=h2o&text=Water+for+Ana"), None).await;
+    let (_, hdrs) = post_as(
+        &fix,
+        "/post",
+        &format!("csrf={csrf}&kind=need&code=h2o&text=Water+for+Ana"),
+        None,
+    )
+    .await;
     let ana = set_cookie_value(&hdrs, "bf_id").expect("cookie minted");
     let saved = fs::read_to_string(fix.blob_dir.join("hub.enc.posts")).expect("saved after post");
-    assert!(!saved.contains(ana.trim_start_matches("bf_id=")), "never the raw cookie: {saved}");
+    assert!(
+        !saved.contains(ana.trim_start_matches("bf_id=")),
+        "never the raw cookie: {saved}"
+    );
 
     // Control: a restart that forgets ownership hides Ana's Close button.
     restart_hub(&fix, &vault, false);
@@ -1662,11 +2054,23 @@ async fn guests_can_still_close_their_own_posts_after_a_restart() {
     restart_hub(&fix, &vault, true);
     let (_, _, board) = get_as(&fix, "/board", Some(&ana)).await;
     let key = first_close_key(&board).expect("Close is back after reload");
-    let (_, _, stranger) = get_as(&fix, "/board", Some("bf_id=00112233445566778899aabbccddeeff")).await;
-    assert_eq!(first_close_key(&stranger), None, "a stranger still gets no Close");
+    let (_, _, stranger) = get_as(
+        &fix,
+        "/board",
+        Some("bf_id=00112233445566778899aabbccddeeff"),
+    )
+    .await;
+    assert_eq!(
+        first_close_key(&stranger),
+        None,
+        "a stranger still gets no Close"
+    );
     let (st, _) = post_as(&fix, "/close", &format!("csrf={csrf}&k={key}"), Some(&ana)).await;
     assert_eq!(st, 303);
-    assert_eq!(lifecycle_of(&fix, "Water for Ana"), PostLifecycleView::Closed);
+    assert_eq!(
+        lifecycle_of(&fix, "Water for Ana"),
+        PostLifecycleView::Closed
+    );
 }
 
 /// Handle currently held in this Hub's guest slot `slot`.
@@ -1684,23 +2088,46 @@ fn guest_slot_handle(fix: &TestHubFixture, slot: u8) -> Option<String> {
 #[tokio::test]
 async fn evicted_row_is_never_reclaimed_from_its_new_occupant() {
     let fix = spawn_test_hub("evict", 2_000.0).await;
-    let cap = fix.state.lock().unwrap().runtime.state.config.max_guests_per_hub;
+    let cap = fix
+        .state
+        .lock()
+        .unwrap()
+        .runtime
+        .state
+        .config
+        .max_guests_per_hub;
     let ana = checkin_as(&fix, None, "Ana", "safe").await.unwrap();
-    let ana_slot = (0..cap).find(|s| guest_slot_handle(&fix, *s).as_deref() == Some("Ana")).unwrap();
+    let ana_slot = (0..cap)
+        .find(|s| guest_slot_handle(&fix, *s).as_deref() == Some("Ana"))
+        .unwrap();
     // Fill every guest slot from other phones; the last one evicts the oldest non-HELP row: Ana's.
     for i in 0..cap {
         checkin_as(&fix, None, &format!("Guest{i}"), "safe").await;
     }
     let occupant = guest_slot_handle(&fix, ana_slot).unwrap();
-    assert_eq!(occupant, format!("Guest{}", cap - 1), "Ana's row went to the last guest");
+    assert_eq!(
+        occupant,
+        format!("Guest{}", cap - 1),
+        "Ana's row went to the last guest"
+    );
 
     // Ana returns. Her old slot now belongs to someone else, so it must not be overwritten as
     // hers; the engine's eviction policy picks the oldest remaining non-HELP row instead.
     checkin_as(&fix, Some(&ana), "Ana", "help").await;
-    assert_eq!(guest_slot_handle(&fix, ana_slot), Some(occupant), "occupant kept their row");
+    assert_eq!(
+        guest_slot_handle(&fix, ana_slot),
+        Some(occupant),
+        "occupant kept their row"
+    );
     let rows = roll_rows(&fix);
-    assert!(rows.contains(&("Ana".to_string(), WelfareStatus::Help)), "{rows:?}");
-    assert!(!rows.iter().any(|r| r.0 == "Guest0"), "oldest non-HELP row evicted: {rows:?}");
+    assert!(
+        rows.contains(&("Ana".to_string(), WelfareStatus::Help)),
+        "{rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|r| r.0 == "Guest0"),
+        "oldest non-HELP row evicted: {rows:?}"
+    );
     assert_eq!(rows.len(), cap as usize);
 
     // From now on Ana's updates land on her new row.
@@ -1747,13 +2174,26 @@ async fn radio_senders_update_their_own_row_and_unattributed_text_never_replaces
     let rows = roll_rows(&fix);
     let count = |h: &str| rows.iter().filter(|r| r.0 == h).count();
     assert_eq!(count("golden"), 1, "{rows:?}");
-    assert!(rows.contains(&("golden".to_string(), WelfareStatus::Safe)), "{rows:?}");
+    assert!(
+        rows.contains(&("golden".to_string(), WelfareStatus::Safe)),
+        "{rows:?}"
+    );
     assert_eq!(count("kestrel"), 1);
-    assert_eq!(count("mc-ch0"), 2, "unattributed text never merges: {rows:?}");
+    assert_eq!(
+        count("mc-ch0"),
+        2,
+        "unattributed text never merges: {rows:?}"
+    );
     // Same 3-byte display prefix, different full key: two people, two rows.
     assert_eq!(count("mc-010203"), 2, "{rows:?}");
-    assert!(rows.contains(&("mc-010203".to_string(), WelfareStatus::Safe)), "{rows:?}");
-    assert!(rows.contains(&("mc-010203".to_string(), WelfareStatus::Away)), "{rows:?}");
+    assert!(
+        rows.contains(&("mc-010203".to_string(), WelfareStatus::Safe)),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&("mc-010203".to_string(), WelfareStatus::Away)),
+        "{rows:?}"
+    );
     assert_eq!(rows.len(), 6, "{rows:?}");
 }
 
@@ -1902,7 +2342,8 @@ async fn wp3_http_post_v2_assign_team_theme_map_and_summary() {
         .lines()
         .find_map(|l| {
             let val = l.strip_prefix("Set-Cookie: ")?;
-            val.starts_with("bf_desk=").then(|| val.split(';').next().unwrap().to_string())
+            val.starts_with("bf_desk=")
+                .then(|| val.split(';').next().unwrap().to_string())
         })
         .expect("bf_desk cookie");
 
@@ -1935,8 +2376,11 @@ async fn wp3_http_post_v2_assign_team_theme_map_and_summary() {
     assert_eq!(status, 303);
 
     // 5. GET /theme?m=light -> bf_theme=light cookie; GET /, /map.svg, /summary render cleanly.
-    let (status, headers, _) =
-        send_raw_http(&fix.state, b"GET /theme?m=light HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let (status, headers, _) = send_raw_http(
+        &fix.state,
+        b"GET /theme?m=light HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
     assert_eq!(status, 303);
     assert!(headers.contains("bf_theme=light"), "{headers}");
 
@@ -1947,20 +2391,32 @@ async fn wp3_http_post_v2_assign_team_theme_map_and_summary() {
     .await;
     assert_eq!(status, 200);
     let home = String::from_utf8(home_body).unwrap();
-    assert!(home.contains("class=light") && home.contains("SAR Team 2 (4)") && home.contains("Engine 1"));
+    assert!(
+        home.contains("class=light")
+            && home.contains("SAR Team 2 · 4 PAX")
+            && home.contains("Engine 1")
+    );
 
-    let (status, _, sum_body) =
-        send_raw_http(&fix.state, b"GET /summary HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let (status, _, sum_body) = send_raw_http(
+        &fix.state,
+        b"GET /summary HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
     assert_eq!(status, 200);
     let sum = String::from_utf8(sum_body).unwrap();
-    assert!(sum.contains("Shift Summary") && sum.contains("Engine 1") && sum.contains("SAR Team 2"));
+    assert!(
+        sum.contains("Shift Summary") && sum.contains("Engine 1") && sum.contains("SAR Team 2")
+    );
 }
 
 #[tokio::test]
 async fn zero_js_offline_tile_map_serves_tiles_rejects_traversal_and_projects_pins() {
     use lantern::ops_hub::{lat_lon_to_tile_xy, parse_tile_path};
 
-    assert_eq!(parse_tile_path("/tile/13/1427/2804.png"), Some((13, 1427, 2804)));
+    assert_eq!(
+        parse_tile_path("/tile/13/1427/2804.png"),
+        Some((13, 1427, 2804))
+    );
     assert_eq!(parse_tile_path("/tile/13/../etc/passwd.png"), None);
     assert_eq!(parse_tile_path("/tile/19/0/0.png"), None);
     assert_eq!(parse_tile_path("/tile/2/4/0.png"), None);
@@ -1969,10 +2425,7 @@ async fn zero_js_offline_tile_map_serves_tiles_rejects_traversal_and_projects_pi
     let tx = fx.floor() as u32;
     let ty = fy.floor() as u32;
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "lantern-tile-test-{}",
-        std::process::id()
-    ));
+    let tmp_dir = std::env::temp_dir().join(format!("lantern-tile-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
     let tile_dir = tmp_dir.join("13").join(tx.to_string());
     fs::create_dir_all(&tile_dir).unwrap();
@@ -1991,9 +2444,11 @@ async fn zero_js_offline_tile_map_serves_tiles_rejects_traversal_and_projects_pi
     assert_eq!(status, 200);
     assert_eq!(body, fake_png);
 
-    let (status, _, _) =
-        send_raw_http(&fix.state, b"GET /tile/13/../center.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await;
+    let (status, _, _) = send_raw_http(
+        &fix.state,
+        b"GET /tile/13/../center.txt HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
     assert_eq!(status, 400);
 
     let (status, _, map_html_bytes) =

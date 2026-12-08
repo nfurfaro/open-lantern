@@ -39,12 +39,7 @@ pub fn open_in_place(
 ) -> Result<(), CryptoError> {
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
     cipher
-        .decrypt_in_place_detached(
-            Nonce::from_slice(nonce),
-            aad,
-            buffer,
-            Tag::from_slice(tag),
-        )
+        .decrypt_in_place_detached(Nonce::from_slice(nonce), aad, buffer, Tag::from_slice(tag))
         .map_err(|_| CryptoError::AeadFailure)
 }
 

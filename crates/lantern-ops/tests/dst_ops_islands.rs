@@ -52,14 +52,8 @@ impl PartitionMode {
         }
         match self {
             Self::Connected => true,
-            Self::SplitRidge => matches!(
-                (a, b),
-                (0 | 1 | 4, 0 | 1 | 4) | (2 | 3, 2 | 3)
-            ),
-            Self::TriIsland => matches!(
-                (a, b),
-                (1 | 2, 1 | 2) | (3 | 4, 3 | 4)
-            ),
+            Self::SplitRidge => matches!((a, b), (0 | 1 | 4, 0 | 1 | 4) | (2 | 3, 2 | 3)),
+            Self::TriIsland => matches!((a, b), (1 | 2, 1 | 2) | (3 | 4, 3 | 4)),
         }
     }
 }
@@ -113,7 +107,9 @@ impl DstCluster {
         ));
         let mallory = PeerId::from(mallory_kp.public_key());
 
-        let members: BTreeSet<PeerId> = [peers[0], peers[1], peers[2], peers[3]].into_iter().collect();
+        let members: BTreeSet<PeerId> = [peers[0], peers[1], peers[2], peers[3]]
+            .into_iter()
+            .collect();
         // Two coordinators (`bo`, `dana`) so concurrent C8 bulletins race across islands; `carol`
         // stays a plain member for the unauthorized-close forgery. Post-heal revocation of `dana`
         // exercises the blocked-coordinator bulletin fallback.
@@ -145,7 +141,10 @@ impl DstCluster {
             inboxes: vec![Vec::new(); NODE_COUNT],
             partition: PartitionMode::SplitRidge,
             known_posts: Vec::new(),
-            blob_hashes: [BlobHash::from_label("map_v1"), BlobHash::from_label("fw_v2")],
+            blob_hashes: [
+                BlobHash::from_label("map_v1"),
+                BlobHash::from_label("fw_v2"),
+            ],
             wal_failures: 0,
             ferry_merges: 0,
             sync_repairs: 0,
@@ -167,10 +166,16 @@ impl DstCluster {
         let (post, effs) = step(&pre, ev.clone());
 
         // P4: No TX/broadcast may emit on any non-DiskCommitOk staging step!
-        if !matches!(ev, OpsEvent::DiskCommitOk | OpsEvent::ReceiveSyncDigest { .. }) {
+        if !matches!(
+            ev,
+            OpsEvent::DiskCommitOk | OpsEvent::ReceiveSyncDigest { .. }
+        ) {
             for e in &effs {
                 assert!(
-                    !matches!(e, OpsEffect::BroadcastOpsFrame(_) | OpsEffect::SendRepairBatch { .. }),
+                    !matches!(
+                        e,
+                        OpsEffect::BroadcastOpsFrame(_) | OpsEffect::SendRepairBatch { .. }
+                    ),
                     "P4 violation: emitted radio effect {e:?} on non-commit event {ev:?}"
                 );
             }
@@ -296,14 +301,10 @@ impl DstCluster {
             let chosen_slot = st.select_guest_slot(hub_id);
             let cap = st.config.max_guests_per_hub;
             // Verify C2: if chosen slot currently holds an active Help guest, ALL slots must hold Help!
-            if let Some(cur) = st
-                .committed
-                .roll_call
-                .get(&SubjectKey::Guest {
-                    hub: hub_id,
-                    slot: chosen_slot,
-                })
-                && cur.has_checkin()
+            if let Some(cur) = st.committed.roll_call.get(&SubjectKey::Guest {
+                hub: hub_id,
+                slot: chosen_slot,
+            }) && cur.has_checkin()
                 && cur.status == WelfareStatus::Help
                 && !cur.is_dismissed_live(&st.blocked_latch)
             {
@@ -643,8 +644,7 @@ impl DstCluster {
         rng.fill(&mut salt);
         let bundle = seal_ferry_bundle_with_salt(&ops, &DST_FERRY_SECRET, salt)
             .expect("ferry bundle must seal");
-        let opened = open_ferry_bundle(&bundle, &DST_FERRY_SECRET)
-            .expect("ferry bundle must open");
+        let opened = open_ferry_bundle(&bundle, &DST_FERRY_SECRET).expect("ferry bundle must open");
         assert_eq!(opened.len(), ops.len());
         self.ferry_merges += 1;
 
@@ -690,7 +690,11 @@ impl DstCluster {
     /// - When `mid_partition_revocations == true`: asserts **100% exact convergence** on all
     ///   unblocked-principal Roll Call rows, unblocked-author Board posts, and active `Verified`
     ///   Blob Pins (blocked peers intentionally stop replicating once latched per `P6`/`P7`).
-    fn heal_and_assert_convergence(&mut self, mid_partition_revocations: bool, rng: &mut ChaCha20Rng) {
+    fn heal_and_assert_convergence(
+        &mut self,
+        mid_partition_revocations: bool,
+        rng: &mut ChaCha20Rng,
+    ) {
         self.partition = PartitionMode::Connected;
 
         // 1. Drain any pending staged commits.
@@ -1115,20 +1119,50 @@ fn dst_500_seeds_hostile_multi_island_convergence() {
     }
 
     // Assert every hostile fault class actually exercised across the 500 seeds.
-    assert!(total_wal_failures > 500, "expected WAL failures across 500 seeds");
-    assert!(total_ferry_merges > 1000, "expected .bfferry merges across 500 seeds");
-    assert!(total_sync_repairs > 1000, "expected SyncDigestV1 repairs across 500 seeds");
-    assert!(total_forgeries > 1000, "expected forgery injections across 500 seeds");
-    assert!(total_recoveries > 500, "expected RecoverIncarnation across 500 seeds");
+    assert!(
+        total_wal_failures > 500,
+        "expected WAL failures across 500 seeds"
+    );
+    assert!(
+        total_ferry_merges > 1000,
+        "expected .bfferry merges across 500 seeds"
+    );
+    assert!(
+        total_sync_repairs > 1000,
+        "expected SyncDigestV1 repairs across 500 seeds"
+    );
+    assert!(
+        total_forgeries > 1000,
+        "expected forgery injections across 500 seeds"
+    );
+    assert!(
+        total_recoveries > 500,
+        "expected RecoverIncarnation across 500 seeds"
+    );
     assert!(total_spikes > 500, "expected clock spikes across 500 seeds");
-    assert!(total_revocations > 500, "expected BlockPeer revocations across 500 seeds");
-    assert!(total_ooo_board > 100, "expected OOO board events across 500 seeds");
+    assert!(
+        total_revocations > 500,
+        "expected BlockPeer revocations across 500 seeds"
+    );
+    assert!(
+        total_ooo_board > 100,
+        "expected OOO board events across 500 seeds"
+    );
     eprintln!(
         "C8 bulletin coverage: pinned={total_bulletins_pinned} clears_won={total_bulletin_clears} fallbacks={total_bulletin_fallbacks}"
     );
-    assert!(total_bulletins_pinned > 100, "expected pinned C8 bulletins across 500 seeds");
-    assert!(total_bulletin_clears > 20, "expected winning C8 clears across 500 seeds");
-    assert!(total_bulletin_fallbacks > 10, "expected C8 blocked-coordinator fallbacks across 500 seeds");
+    assert!(
+        total_bulletins_pinned > 100,
+        "expected pinned C8 bulletins across 500 seeds"
+    );
+    assert!(
+        total_bulletin_clears > 20,
+        "expected winning C8 clears across 500 seeds"
+    );
+    assert!(
+        total_bulletin_fallbacks > 10,
+        "expected C8 blocked-coordinator fallbacks across 500 seeds"
+    );
 }
 
 #[test]
@@ -1190,16 +1224,26 @@ fn deterministic_wire_ferry_snapshot_and_event_fuzz_smoke() {
                     OpsEvent::BlockPeer { peer: p }
                 }
                 4 => OpsEvent::AdvanceEpoch {
-                    observed_epoch: st.committed.epoch_floor.saturating_add(srng.gen_range(0..=80)),
+                    observed_epoch: st
+                        .committed
+                        .epoch_floor
+                        .saturating_add(srng.gen_range(0..=80)),
                 },
                 5 => OpsEvent::ConfirmEpochJump {
-                    confirmed_epoch: st.committed.epoch_floor.saturating_add(srng.gen_range(0..=80)),
+                    confirmed_epoch: st
+                        .committed
+                        .epoch_floor
+                        .saturating_add(srng.gen_range(0..=80)),
                 },
                 6 => {
                     let tx = st
                         .build_local_tx(
                             &kp_ana,
-                            if srng.gen_bool(0.3) { 0 } else { st.committed.epoch_floor },
+                            if srng.gen_bool(0.3) {
+                                0
+                            } else {
+                                st.committed.epoch_floor
+                            },
                             &[OpsAtom::MemberCheckIn {
                                 status: WelfareStatus::Help,
                                 q_code: QCode::Custom(srng.r#gen()),

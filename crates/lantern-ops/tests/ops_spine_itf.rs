@@ -300,10 +300,7 @@ impl CanonicalAtom {
                 slot_inc: *slot_inc,
                 slot_seq: *slot_seq,
             },
-            Self::PinBlob {
-                blob_id,
-                blob_hash,
-            } => OpsAtomWire::PinBlob {
+            Self::PinBlob { blob_id, blob_hash } => OpsAtomWire::PinBlob {
                 blob_hash: *blob_hash,
                 size: 1,
                 kind: 0,
@@ -708,8 +705,11 @@ impl CanonicalNode {
             .blob_pins
             .iter()
             .map(|(&bh, pinners)| {
-                let active_pinners: BTreeSet<PeerId> =
-                    pinners.iter().copied().filter(|p| !blk.contains(p)).collect();
+                let active_pinners: BTreeSet<PeerId> = pinners
+                    .iter()
+                    .copied()
+                    .filter(|p| !blk.contains(p))
+                    .collect();
                 let trust = if active_pinners.is_empty() {
                     TrustBadge::Quarantined
                 } else {
@@ -1104,9 +1104,12 @@ fn replay_single_node_step(
 
     // 2. Staged -> None (DiskCommitOk or DiskCommitFail).
     if prev_q.staged.is_some() && next_q.staged.is_none() {
-        let is_fail = expected_effs
-            .iter()
-            .any(|e| matches!(e, CanonicalEffect::EmitOpsAlarm(OpsAlarmReason::DiskCommitFailed)));
+        let is_fail = expected_effs.iter().any(|e| {
+            matches!(
+                e,
+                CanonicalEffect::EmitOpsAlarm(OpsAlarmReason::DiskCommitFailed)
+            )
+        });
         let ev = if is_fail {
             OpsEvent::DiskCommitFail
         } else {

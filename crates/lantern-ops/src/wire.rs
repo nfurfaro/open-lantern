@@ -9,13 +9,13 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
+use flate2::Compression;
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
 use lantern_crypto::{
     MaskKeypair, derive_key, open_siv_v2_in_place, seal_siv_v2_in_place, sign_domain_v2,
     verify_domain_v2,
 };
-use flate2::Compression;
-use flate2::read::DeflateDecoder;
-use flate2::write::DeflateEncoder;
 use rand_core::{CryptoRng, RngCore};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
@@ -36,7 +36,10 @@ use crate::types::{
 /// `OpenPost` packs the slot into the low 7 bits of its `kind_slot` byte (`0..=127`);
 /// `MarkAnswered` / `ClosePost` carry it as a full byte.
 pub const MAX_WIRE_POST_SLOT: u8 = DEFAULT_MAX_POST_SLOTS - 1;
-const _: () = assert!(MAX_WIRE_POST_SLOT <= 0x7F, "post slot must fit the 7-bit OpenPost field");
+const _: () = assert!(
+    MAX_WIRE_POST_SLOT <= 0x7F,
+    "post slot must fit the 7-bit OpenPost field"
+);
 
 /// Wire `ver_kind` tag for `SyncDigestV1` (exact `32B`).
 pub const OPS_TAG_SYNC_DIGEST_V1: u8 = 0x20;
@@ -96,7 +99,9 @@ const _: () = assert!(
     "a max-length OpenPostV2 atom (with geo) must fit one SignedOpsTxV1"
 );
 const _: () = assert!(
-    SIGNED_TX_HEADER_LEN + (1 + 8 + 1 + 4 + 4 + 4 + 1 + 1 + MAX_ASSIGNED_UNIT_LEN) + SIGNED_TX_SIG_LEN
+    SIGNED_TX_HEADER_LEN
+        + (1 + 8 + 1 + 4 + 4 + 4 + 1 + 1 + MAX_ASSIGNED_UNIT_LEN)
+        + SIGNED_TX_SIG_LEN
         <= 172,
     "a max-length AssignPost single-atom tx must fit one 172B MeshCore raw frame"
 );
@@ -1021,8 +1026,8 @@ impl OpsAtomWire {
                 if flags & !0x0F != 0 {
                     return Err(WireError::InvalidFlags(flags));
                 }
-                let urgency = Urgency::from_bits(flags & 0x03)
-                    .ok_or(WireError::InvalidFlags(flags))?;
+                let urgency =
+                    Urgency::from_bits(flags & 0x03).ok_or(WireError::InvalidFlags(flags))?;
                 let confirmed = (flags & 0x04) != 0;
                 let has_geo = (flags & 0x08) != 0;
                 let geo = if has_geo {
@@ -1249,8 +1254,13 @@ impl SignedOpsTxV1 {
             .signer
             .to_mask_public_key()
             .map_err(|_| WireError::InvalidPublicKey)?;
-        let unsigned_body =
-            Self::encode_unsigned_body(self.signer, self.inc, self.seq, self.epoch_day, &self.atoms)?;
+        let unsigned_body = Self::encode_unsigned_body(
+            self.signer,
+            self.inc,
+            self.seq,
+            self.epoch_day,
+            &self.atoms,
+        )?;
         let sig_msg = Self::build_sig_message(channel_id, &unsigned_body);
         verify_domain_v2(&pk, DOMAIN_V2_OPS_TX_SIG, &sig_msg, &self.author_sig)
             .map_err(|_| WireError::InvalidSignature)
@@ -1258,8 +1268,13 @@ impl SignedOpsTxV1 {
 
     /// Encode into canonical wire bytes (`114 + M <= 240` bytes).
     pub fn encode(&self) -> Result<Vec<u8>, WireError> {
-        let mut out =
-            Self::encode_unsigned_body(self.signer, self.inc, self.seq, self.epoch_day, &self.atoms)?;
+        let mut out = Self::encode_unsigned_body(
+            self.signer,
+            self.inc,
+            self.seq,
+            self.epoch_day,
+            &self.atoms,
+        )?;
         out.extend_from_slice(&self.author_sig);
         Ok(out)
     }
@@ -1536,7 +1551,9 @@ impl OpsHalfReassembler {
         is_authorized_signer: impl Fn(&PeerId) -> bool,
     ) -> Result<Option<SignedOpsTxV1>, WireError> {
         let h0_signer = if half.half_idx == 0 {
-            let signer = half.peek_half0_signer().ok_or(WireError::HalfHeaderInvalid)?;
+            let signer = half
+                .peek_half0_signer()
+                .ok_or(WireError::HalfHeaderInvalid)?;
             if !is_authorized_signer(&signer) {
                 return Err(WireError::HalfHeaderInvalid);
             }
@@ -1707,9 +1724,8 @@ pub fn seal_ferry_bundle_with_salt(
     let mut plain = Vec::with_capacity(2 + canonical.len() * 140);
     plain.extend_from_slice(&count.to_le_bytes());
     for raw in canonical.values() {
-        let len_u8 = u8::try_from(raw.len()).map_err(|_| WireError::TxTooLarge {
-            actual: raw.len(),
-        })?;
+        let len_u8 =
+            u8::try_from(raw.len()).map_err(|_| WireError::TxTooLarge { actual: raw.len() })?;
         plain.push(len_u8);
         plain.extend_from_slice(raw);
     }
@@ -1799,9 +1815,11 @@ pub fn open_ferry_bundle(
         }
         let tx_len = plain[cursor] as usize;
         cursor += 1;
-        let end = cursor.checked_add(tx_len).ok_or(WireError::FerryTruncated {
-            actual: plain.len(),
-        })?;
+        let end = cursor
+            .checked_add(tx_len)
+            .ok_or(WireError::FerryTruncated {
+                actual: plain.len(),
+            })?;
         if end > plain.len() {
             return Err(WireError::FerryTruncated {
                 actual: plain.len(),

@@ -171,7 +171,12 @@ pub enum SameSite {
 }
 
 /// `Set-Cookie` value for a Hub secret (`HttpOnly`; plain HTTP, so no `Secure`).
-pub fn set_cookie(name: &str, secret: &CookieSecret, max_age_secs: u64, same_site: SameSite) -> String {
+pub fn set_cookie(
+    name: &str,
+    secret: &CookieSecret,
+    max_age_secs: u64,
+    same_site: SameSite,
+) -> String {
     let ss = match same_site {
         SameSite::Lax => "Lax",
         SameSite::Strict => "Strict",
@@ -201,7 +206,9 @@ pub enum DeskPinError {
 impl fmt::Display for DeskPinError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::WrongLength(n) => write!(f, "desk PIN must have {DESK_PIN_LEN} symbols, found {n}"),
+            Self::WrongLength(n) => {
+                write!(f, "desk PIN must have {DESK_PIN_LEN} symbols, found {n}")
+            }
             Self::BadSymbol(c) => write!(
                 f,
                 "desk PIN symbol '{c}' is not in the alphabet {}",
@@ -243,7 +250,10 @@ impl DeskPin {
     /// Parse a PIN file's contents (separators and case are forgiven, symbols are not).
     pub fn parse(raw: &str) -> Result<Self, DeskPinError> {
         let pin = normalize_pin(raw);
-        if let Some(bad) = pin.chars().find(|c| !c.is_ascii() || !PIN_ALPHABET.contains(&(*c as u8))) {
+        if let Some(bad) = pin
+            .chars()
+            .find(|c| !c.is_ascii() || !PIN_ALPHABET.contains(&(*c as u8)))
+        {
             return Err(DeskPinError::BadSymbol(bad));
         }
         if pin.len() != DESK_PIN_LEN {
@@ -411,7 +421,10 @@ impl DeskAccess {
         {
             self.failures.remove(&stalest);
         }
-        let f = self.failures.entry(ip).or_insert(Failures { count: 0, last: now });
+        let f = self.failures.entry(ip).or_insert(Failures {
+            count: 0,
+            last: now,
+        });
         f.count += 1;
         f.last = now;
         if f.count >= DESK_MAX_FAILURES {
@@ -550,7 +563,9 @@ impl GuestRows {
     ) -> Option<u8> {
         self.by_slot
             .iter()
-            .find(|(slot, (inc, seq, o))| o == origin && current_version(**slot) == Some((*inc, *seq)))
+            .find(|(slot, (inc, seq, o))| {
+                o == origin && current_version(**slot) == Some((*inc, *seq))
+            })
             .map(|(slot, _)| *slot)
     }
 }
@@ -575,9 +590,13 @@ pub enum OwnerFileError {
 impl fmt::Display for OwnerFileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BadHeader { expected } => write!(f, "wrong file type (expected first line '{expected}')"),
+            Self::BadHeader { expected } => {
+                write!(f, "wrong file type (expected first line '{expected}')")
+            }
             Self::BadLine { line, why } => write!(f, "line {line}: {why}"),
-            Self::DuplicateSlot { line, slot } => write!(f, "line {line}: slot {slot} listed twice"),
+            Self::DuplicateSlot { line, slot } => {
+                write!(f, "line {line}: slot {slot} listed twice")
+            }
         }
     }
 }
@@ -605,8 +624,10 @@ fn body_lines<'a>(
 fn slot_version(f: &[&str], line: usize) -> Result<(u8, u32, u64), OwnerFileError> {
     let bad = |why| OwnerFileError::BadLine { line, why };
     let num = |s: &str, why| s.parse::<u64>().map_err(|_| bad(why));
-    let slot = u8::try_from(num(f[0], "slot is not a number")?).map_err(|_| bad("slot out of range"))?;
-    let inc = u32::try_from(num(f[1], "inc is not a number")?).map_err(|_| bad("inc out of range"))?;
+    let slot =
+        u8::try_from(num(f[0], "slot is not a number")?).map_err(|_| bad("slot out of range"))?;
+    let inc =
+        u32::try_from(num(f[1], "inc is not a number")?).map_err(|_| bad("inc out of range"))?;
     Ok((slot, inc, num(f[2], "seq is not a number")?))
 }
 
@@ -615,7 +636,10 @@ fn parse_fingerprint(h: &str, line: usize) -> Result<Fingerprint, OwnerFileError
         .ok()
         .and_then(|b| <[u8; 32]>::try_from(b).ok())
         .map(Fingerprint)
-        .ok_or(OwnerFileError::BadLine { line, why: "fingerprint is not 64 hex characters" })
+        .ok_or(OwnerFileError::BadLine {
+            line,
+            why: "fingerprint is not 64 hex characters",
+        })
 }
 
 fn parse_key_hex(h: &str, line: usize) -> Result<String, OwnerFileError> {
@@ -663,7 +687,9 @@ impl GuestRows {
                     browser: parse_fingerprint(f[4], line)?,
                     name: parse_key_hex(f[5], line)?,
                 },
-                ("r", 5) => GuestOrigin::Radio { sender: parse_key_hex(f[4], line)? },
+                ("r", 5) => GuestOrigin::Radio {
+                    sender: parse_key_hex(f[4], line)?,
+                },
                 ("b" | "r", _) => return Err(bad("wrong number of fields")),
                 _ => return Err(bad("origin is neither 'b' nor 'r'")),
             };

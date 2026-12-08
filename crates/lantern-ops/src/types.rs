@@ -133,7 +133,10 @@ impl PeerId {
 
     /// Deterministically derive a 32-byte `PeerId` from a human label (for tests and ITF replay).
     pub fn from_label(label: &str) -> Self {
-        Self(derive_key("blackfeather-v2-ops-test-peer", &[label.as_bytes()]))
+        Self(derive_key(
+            "blackfeather-v2-ops-test-peer",
+            &[label.as_bytes()],
+        ))
     }
 
     /// Embed a 16-byte `MaskId` into a `PeerId` (zero-padded upper 16 bytes) when only a `MaskId` is held.
@@ -316,7 +319,10 @@ impl BlobHash {
 
     /// Deterministically derive a 32-byte `BlobHash` from a label (for tests and ITF replay).
     pub fn from_label(label: &str) -> Self {
-        Self(derive_key("blackfeather-v2-ops-test-blob", &[label.as_bytes()]))
+        Self(derive_key(
+            "blackfeather-v2-ops-test-blob",
+            &[label.as_bytes()],
+        ))
     }
 
     /// Parse a 64-hex-char string into a [`BlobHash`].
@@ -602,7 +608,9 @@ pub struct CheckInView {
 /// - `Emergency` (`2`) — life safety / immediate help (`P1`)
 /// - `Urgent` (`1`) — time-sensitive today (`P2`)
 /// - `Standard` (`0`) — routine / non-urgent (`P3`)
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Urgency {
     #[default]
@@ -643,7 +651,9 @@ impl Urgency {
 }
 
 /// Explicit coordinator task lifecycle state for Needs & Offers (`0x0A AssignPost`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskState {
     #[default]
@@ -690,10 +700,7 @@ pub struct GeoPoint {
 impl GeoPoint {
     /// Validate and construct a fixed-point coordinate.
     pub const fn new(lat_e5: i32, lon_e5: i32) -> Option<Self> {
-        if lat_e5 < -9_000_000
-            || lat_e5 > 9_000_000
-            || lon_e5 < -18_000_000
-            || lon_e5 > 18_000_000
+        if lat_e5 < -9_000_000 || lat_e5 > 9_000_000 || lon_e5 < -18_000_000 || lon_e5 > 18_000_000
         {
             None
         } else {

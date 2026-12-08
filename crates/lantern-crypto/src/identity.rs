@@ -165,10 +165,7 @@ impl MaskPublicKey {
 
     /// Verify that this public key satisfies a previously committed KERI pre-rotation hash.
     pub fn matches_pre_rotation(&self, commitment: &PreRotationHash) -> bool {
-        self.pre_rotation_commitment()
-            .0
-            .ct_eq(&commitment.0)
-            .into()
+        self.pre_rotation_commitment().0.ct_eq(&commitment.0).into()
     }
 
     /// Convert this Ed25519 public key into its corresponding Montgomery X25519 u-coordinate.

@@ -1,5 +1,5 @@
 // -*- mode: Bluespec; -*-
-// Blackfeather v2 — Spine 5 Formal Specification (`blackfeather-ops`)
+// Open Lantern — Spine 5 Formal Specification (`lantern-ops`)
 // Covers: Commutative CRDT Roll Call & Mutual-Aid Board (`P1`), self-authenticating
 // author/hub signatures across forward-secret ferry/repair relays (`P2`, `C3`, `P7`),
 // clockless `(incarnation, tx_seq)` ordering with spare-device recovery (`P3`, `C4`),

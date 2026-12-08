@@ -8,6 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
+use lantern::current_utc_day_epoch;
 use lantern::hub_access::DeskPin;
 use lantern::kdf::Argon2Params;
 use lantern::lantern_vault::{
@@ -19,7 +20,6 @@ use lantern::ops_hub::{
     join_vault_with_peer_invite, run_meshcore_civic_hub,
 };
 use lantern::vault_container::{VaultFileLock, VaultSessionKey, write_atomic_0600};
-use lantern::current_utc_day_epoch;
 use rand::RngCore;
 use rand::rngs::OsRng;
 
@@ -79,7 +79,7 @@ struct Cli {
     channel_idx: u8,
 
     /// Local Wi-Fi SSID announced in optional civic beacons.
-    #[arg(long, default_value = "LANTERN-HALL")]
+    #[arg(long, default_value = "Lantern")]
     wifi_ssid: String,
 
     /// Civic beacon interval in seconds (0 = disabled).
@@ -225,7 +225,10 @@ fn resolve_passphrase(cli: &Cli, rng: &mut OsRng) -> Result<String, Box<dyn std:
 
 /// Load the desk PIN, creating it on `--init`. A missing file without `--init` disables desk
 /// mode; an unreadable or malformed file is a hard error (never silently run without it).
-fn resolve_desk_pin(cli: &Cli, rng: &mut OsRng) -> Result<Option<DeskPin>, Box<dyn std::error::Error>> {
+fn resolve_desk_pin(
+    cli: &Cli,
+    rng: &mut OsRng,
+) -> Result<Option<DeskPin>, Box<dyn std::error::Error>> {
     let path = cli.desk_pin_file.clone().unwrap_or_else(|| {
         let mut p = cli.vault.clone();
         p.set_extension("desk");
@@ -267,10 +270,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pass = resolve_passphrase(&cli, &mut rng)?;
     let desk_pin = resolve_desk_pin(&cli, &mut rng)?;
 
-    let will_mutate_offline = cli.init
-        || cli.join.is_some()
-        || !cli.allow_peers.is_empty()
-        || cli.import_ferry.is_some();
+    let will_mutate_offline =
+        cli.init || cli.join.is_some() || !cli.allow_peers.is_empty() || cli.import_ferry.is_some();
     let mut offline_lock = if will_mutate_offline {
         Some(VaultFileLock::try_acquire(&cli.vault)?)
     } else {

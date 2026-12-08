@@ -144,7 +144,9 @@ impl MeshCoreCommand {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MeshCoreEvent {
     Ok,
-    Err { code: u8 },
+    Err {
+        code: u8,
+    },
     SelfInfo {
         adv_type: u8,
         tx_power_dbm: u8,
@@ -191,7 +193,10 @@ pub enum MeshCoreEvent {
         raw_rf_packet: Vec<u8>,
     },
     /// Unrecognized or auxiliary response frame preserved verbatim.
-    Unknown { opcode: u8, raw: Vec<u8> },
+    Unknown {
+        opcode: u8,
+        raw: Vec<u8>,
+    },
 }
 
 impl MeshCoreEvent {
@@ -534,7 +539,17 @@ mod tests {
         .unwrap();
         assert_eq!(
             ch_msg,
-            vec![CMD_SEND_CHANNEL_TXT_MSG, 0, 2, 0x44, 0x33, 0x22, 0x11, b'h', b'i']
+            vec![
+                CMD_SEND_CHANNEL_TXT_MSG,
+                0,
+                2,
+                0x44,
+                0x33,
+                0x22,
+                0x11,
+                b'h',
+                b'i'
+            ]
         );
 
         assert_eq!(

@@ -263,7 +263,8 @@ pub fn verify_domain_v2(
     message: &[u8],
     sig_bytes: &[u8; 64],
 ) -> Result<(), CryptoError> {
-    let vk = VerifyingKey::from_bytes(signer_pk.as_bytes()).map_err(|_| CryptoError::InvalidPublicKey)?;
+    let vk = VerifyingKey::from_bytes(signer_pk.as_bytes())
+        .map_err(|_| CryptoError::InvalidPublicKey)?;
     let digest = derive_key(domain, &[signer_pk.as_bytes(), message]);
     let sig = Signature::from_bytes(sig_bytes);
     vk.verify_strict(&digest, &sig)
@@ -272,7 +273,10 @@ pub fn verify_domain_v2(
 
 /// Derive a 32-byte persona recovery secret from a Cold Root seed and persona domain (`§1.3`).
 pub fn derive_persona_recovery_v2(cold_root_seed: &[u8; 32], persona_domain: &[u8]) -> [u8; 32] {
-    derive_key(DOMAIN_V2_PERSONA_RECOVERY, &[cold_root_seed, persona_domain])
+    derive_key(
+        DOMAIN_V2_PERSONA_RECOVERY,
+        &[cold_root_seed, persona_domain],
+    )
 }
 
 /// Derive a 32-byte Hot Mask generation seed from a persona recovery secret and `generation` (`§1.3`).
@@ -492,7 +496,9 @@ impl GuardianShardV2 {
             ));
         }
         if total < threshold {
-            return Err(CryptoError::InvalidShamirParams("total must be >= threshold"));
+            return Err(CryptoError::InvalidShamirParams(
+                "total must be >= threshold",
+            ));
         }
         let secret_commitment = derive_shard_secret_commit_v2(secret);
         let raw_shares = split(secret, threshold, total, rng)?;
@@ -764,9 +770,12 @@ mod tests {
             .collect();
 
         // KAT-POS-04: 3-of-5 recovery succeeds and verifies secret_commitment.
-        let rec =
-            GuardianShardV2::combine_shards(&[decoded[0].clone(), decoded[2].clone(), decoded[4].clone()])
-                .unwrap();
+        let rec = GuardianShardV2::combine_shards(&[
+            decoded[0].clone(),
+            decoded[2].clone(),
+            decoded[4].clone(),
+        ])
+        .unwrap();
         assert_eq!(rec, secret);
 
         // KAT-NEG-07: Malicious guardian modifies `gf256_share` and recomputes valid 2B `shard_tag`!

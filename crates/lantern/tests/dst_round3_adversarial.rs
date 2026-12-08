@@ -160,8 +160,8 @@ fn dst_r3_s1_dismissed_guest_slot_reuse_on_live_hub() {
             hub: hub_id,
             slot,
         });
-        let tx = SignedOpsTxV1::sign(&coord_kp, &cid, 1, u64::from(slot) + 1, DAY0, vec![atom])
-            .unwrap();
+        let tx =
+            SignedOpsTxV1::sign(&coord_kp, &cid, 1, u64::from(slot) + 1, DAY0, vec![atom]).unwrap();
         rt.drive_event_with_persist(
             OpsEvent::ReceiveOpsBatch {
                 carrier: coord_id,
@@ -307,8 +307,15 @@ async fn dst_r3_s2_triangle_star_invite_storm_dampening_and_desk_team_pairing() 
                 }
                 let replies = {
                     let mut g = hubs[dst].lock().unwrap();
-                    ingest_udp_datagram(&mut g, &mut tables[dst], addrs[src], &pkt, 5000 + tick, now)
-                        .unwrap()
+                    ingest_udp_datagram(
+                        &mut g,
+                        &mut tables[dst],
+                        addrs[src],
+                        &pkt,
+                        5000 + tick,
+                        now,
+                    )
+                    .unwrap()
                 };
                 for (target_sa, raw) in replies {
                     let target_idx = addrs.iter().position(|&a| a == target_sa).unwrap();
@@ -398,7 +405,11 @@ async fn dst_r3_s2_triangle_star_invite_storm_dampening_and_desk_team_pairing() 
     let post_converge_repairs = run_sync_ticks(12, 3);
     for (name, h) in [("North", &hubs[0]), ("South", &hubs[1]), ("East", &hubs[2])] {
         assert_eq!(
-            h.lock().unwrap().project_deduped_view().roll_call_sorted.len(),
+            h.lock()
+                .unwrap()
+                .project_deduped_view()
+                .roll_call_sorted
+                .len(),
             4,
             "{name} must converge to all 4/4 HELP check-ins after Whole-Team Invite"
         );
@@ -478,7 +489,10 @@ async fn dst_r3_s3_multipart_ferry_fuzzer_short_boundary_and_zipbomb_dos() {
     let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
     enc.write_all(&zeros_10mb).unwrap();
     let mut compressed_bomb = enc.finish().unwrap();
-    assert!(compressed_bomb.len() < 32 * 1024, "10MB zeros compress <32KB");
+    assert!(
+        compressed_bomb.len() < 32 * 1024,
+        "10MB zeros compress <32KB"
+    );
     let salt = [0x77u8; 16];
     let bkey = derive_key(DOMAIN_V2_OPS_FERRY_KEY, &[&ferry_secret, &salt]);
     let mut nonce12 = [0u8; 12];
@@ -499,7 +513,10 @@ async fn dst_r3_s3_multipart_ferry_fuzzer_short_boundary_and_zipbomb_dos() {
     ]
     .concat();
     let (c_bomb, _, _) = raw_http_exchange(&hub, ip, &req_bomb).await;
-    assert_eq!(c_bomb, 400, "AEAD-valid 10MB DEFLATE zip-bomb must fail 400");
+    assert_eq!(
+        c_bomb, 400,
+        "AEAD-valid 10MB DEFLATE zip-bomb must fail 400"
+    );
 
     // 4. Short multipart boundary (`boundary=a`) where `--a` literally appears inside binary
     //    ciphertext bytes (without a preceding `\r\n`!):
@@ -525,20 +542,34 @@ async fn dst_r3_s3_multipart_ferry_fuzzer_short_boundary_and_zipbomb_dos() {
             .unwrap();
     }
     let (tx, _) = peer_rt
-        .publish_guest_checkin(DAY0, WelfareStatus::Help, "ShortBnd".into(), "test".into(), |_| Ok(()))
+        .publish_guest_checkin(
+            DAY0,
+            WelfareStatus::Help,
+            "ShortBnd".into(),
+            "test".into(),
+            |_| Ok(()),
+        )
         .unwrap();
     // Grind salt until sealed `.bfferry` bytes literally contain `b"--a"` in the middle!
     let mut tricky_bundle = Vec::new();
     for s_idx in 0..50_000u32 {
         let mut test_salt = [0u8; 16];
         test_salt[..4].copy_from_slice(&s_idx.to_le_bytes());
-        let b = lantern_ops::seal_ferry_bundle_with_salt(std::slice::from_ref(&tx), &ferry_secret, test_salt).unwrap();
+        let b = lantern_ops::seal_ferry_bundle_with_salt(
+            std::slice::from_ref(&tx),
+            &ferry_secret,
+            test_salt,
+        )
+        .unwrap();
         if b.windows(3).any(|w| w == b"--a") && !b.windows(5).any(|w| w == b"\r\n--a") {
             tricky_bundle = b;
             break;
         }
     }
-    assert!(!tricky_bundle.is_empty(), "found bundle containing embedded '--a'");
+    assert!(
+        !tricky_bundle.is_empty(),
+        "found bundle containing embedded '--a'"
+    );
     let mut mp = Vec::new();
     mp.extend_from_slice(
         format!(
@@ -641,7 +672,11 @@ fn dst_r3_s4_0x22_half_reassembler_flood_eviction_attack() {
         .drive_event_with_persist(OpsEvent::LocalPublishTx { tx: btx.clone() }, |_| Ok(()))
         .unwrap();
     let halves = encode_tx_for_mtu(&btx, MAX_RAW_PAYLOAD_LEN).unwrap();
-    assert_eq!(halves.len(), 2, "evacuation bulletin splits into 2 x 0x22 halves");
+    assert_eq!(
+        halves.len(),
+        2,
+        "evacuation bulletin splits into 2 x 0x22 halves"
+    );
 
     let t0 = Instant::now();
     // 1. Legitimate `half_0` arrives at ListenerHub:
@@ -1112,9 +1147,7 @@ async fn dst_r3_s7_seven_day_rolling_blackout_soak_600_ops_and_wire_budget() {
         .collect();
     vaults[0].ensure_channel("county", &mut rng).unwrap();
     let (_, inv0) = export_peer_invite_from_vault(&vaults[0], "county").unwrap();
-    let mut pks = vec![
-        PeerId::from(vaults[0].active_mask().unwrap().public_key()),
-    ];
+    let mut pks = vec![PeerId::from(vaults[0].active_mask().unwrap().public_key())];
     for v in vaults.iter_mut().skip(1) {
         let (pk, _) = join_vault_with_peer_invite(v, &inv0).unwrap();
         pks.push(pk);
@@ -1157,8 +1190,11 @@ async fn dst_r3_s7_seven_day_rolling_blackout_soak_600_ops_and_wire_budget() {
             g.observe_wall_epoch(day).unwrap();
             match step_idx % 5 {
                 0 | 1 => {
-                    let st = [WelfareStatus::Help, WelfareStatus::Safe, WelfareStatus::Away]
-                        [step_idx % 3];
+                    let st = [
+                        WelfareStatus::Help,
+                        WelfareStatus::Safe,
+                        WelfareStatus::Away,
+                    ][step_idx % 3];
                     let handle = lantern::ops_hub::truncate_utf8(
                         &format!("Res{}-{snippet}", step_idx % 45),
                         MAX_GUEST_HANDLE_LEN,
@@ -1189,7 +1225,9 @@ async fn dst_r3_s7_seven_day_rolling_blackout_soak_600_ops_and_wire_budget() {
                         q_code: q,
                         body,
                     };
-                    g.runtime.publish_local_atoms(day, &[atom], |_| Ok(())).unwrap();
+                    g.runtime
+                        .publish_local_atoms(day, &[atom], |_| Ok(()))
+                        .unwrap();
                 }
                 3 => {
                     // Close an existing open post if any:
@@ -1227,7 +1265,9 @@ async fn dst_r3_s7_seven_day_rolling_blackout_soak_600_ops_and_wire_budget() {
                             kind: 0,
                             filename: format!("guide-{}.pdf", step_idx % 20),
                         };
-                        g.runtime.publish_local_atoms(day, &[atom], |_| Ok(())).unwrap();
+                        g.runtime
+                            .publish_local_atoms(day, &[atom], |_| Ok(()))
+                            .unwrap();
                     }
                 }
             }
@@ -1254,7 +1294,11 @@ async fn dst_r3_s7_seven_day_rolling_blackout_soak_600_ops_and_wire_budget() {
     // Final full convergence via `.bfferry` ring:
     for _ in 0..2 {
         for i in 0..4 {
-            let b = hubs[i].lock().unwrap().export_ferry_bytes(&mut rng).unwrap();
+            let b = hubs[i]
+                .lock()
+                .unwrap()
+                .export_ferry_bytes(&mut rng)
+                .unwrap();
             let j = (i + 1) % 4;
             hubs[j].lock().unwrap().import_ferry_bytes(&b, t0).unwrap();
         }
@@ -1284,9 +1328,8 @@ async fn dst_r3_s7_seven_day_rolling_blackout_soak_600_ops_and_wire_budget() {
     let ip = IpAddr::V4(Ipv4Addr::new(10, 70, 0, 1));
     let mut first_flight_bytes = 0usize;
     for path in ["/", "/s.css", "/logo.jpg", "/radar.svg"] {
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: lantern.local\r\nAccept-Encoding: gzip\r\n\r\n"
-        );
+        let req =
+            format!("GET {path} HTTP/1.1\r\nHost: lantern.local\r\nAccept-Encoding: gzip\r\n\r\n");
         let (code, _hdr, body) = raw_http_exchange(&hubs[0], ip, req.as_bytes()).await;
         assert_eq!(code, 200);
         first_flight_bytes += body.len();

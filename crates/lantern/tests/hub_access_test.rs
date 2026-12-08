@@ -28,18 +28,30 @@ fn desk_pin_generates_parses_and_rejects_ambiguous_symbols() {
         let shown = pin.display();
         assert_eq!(shown.len(), 9, "{shown}");
         assert_eq!(DeskPin::parse(&shown), Ok(pin.clone()));
-        assert_eq!(DeskPin::parse(&shown.to_lowercase().replace('-', " ")), Ok(pin));
+        assert_eq!(
+            DeskPin::parse(&shown.to_lowercase().replace('-', " ")),
+            Ok(pin)
+        );
         seen.extend(shown.chars().filter(|c| *c != '-'));
     }
     // Every symbol of the 31-symbol alphabet shows up; none of the look-alikes do.
     assert_eq!(seen.len(), 31, "{seen:?}");
     for bad in ['0', 'O', '1', 'I', 'L'] {
         assert!(!seen.contains(&bad));
-        assert_eq!(DeskPin::parse(&format!("ABCD-EFG{bad}")), Err(DeskPinError::BadSymbol(bad)));
+        assert_eq!(
+            DeskPin::parse(&format!("ABCD-EFG{bad}")),
+            Err(DeskPinError::BadSymbol(bad))
+        );
     }
-    assert_eq!(DeskPin::parse("ABCD-EFG"), Err(DeskPinError::WrongLength(7)));
+    assert_eq!(
+        DeskPin::parse("ABCD-EFG"),
+        Err(DeskPinError::WrongLength(7))
+    );
     assert_eq!(DeskPin::parse(""), Err(DeskPinError::WrongLength(0)));
-    assert_eq!(format!("{:?}", DeskPin::parse("ABCD-EFGH").unwrap()), "DeskPin(..)");
+    assert_eq!(
+        format!("{:?}", DeskPin::parse("ABCD-EFGH").unwrap()),
+        "DeskPin(..)"
+    );
 }
 
 #[test]
@@ -48,11 +60,20 @@ fn cookies_parse_only_well_formed_hub_secrets() {
     let a = CookieSecret::generate(&mut rng);
     let d = CookieSecret::generate(&mut rng);
     let mut c = HubCookies::default();
-    c.absorb_header(&format!(" theme=dark; bf_id={}; junk; bf_desk={} ", a.to_hex(), d.to_hex()));
+    c.absorb_header(&format!(
+        " theme=dark; bf_id={}; junk; bf_desk={} ",
+        a.to_hex(),
+        d.to_hex()
+    ));
     assert_eq!(c.browser, Some(a));
     assert_eq!(c.desk, Some(d));
 
-    for bad in ["bf_id=abc", "bf_id=", "bf_id=zz000000000000000000000000000000", &format!("bf_id={}0", a.to_hex())] {
+    for bad in [
+        "bf_id=abc",
+        "bf_id=",
+        "bf_id=zz000000000000000000000000000000",
+        &format!("bf_id={}0", a.to_hex()),
+    ] {
         let mut c = HubCookies::default();
         c.absorb_header(bad);
         assert_eq!(c.browser, None, "{bad}");
@@ -70,11 +91,20 @@ fn desk_login_locks_out_per_ip_and_sessions_expire() {
     let t0 = Instant::now();
 
     for _ in 1..DESK_MAX_FAILURES {
-        assert_eq!(desk.login(ip(1), "WRONG-PIN", t0, &mut rng), DeskLogin::WrongPin);
+        assert_eq!(
+            desk.login(ip(1), "WRONG-PIN", t0, &mut rng),
+            DeskLogin::WrongPin
+        );
     }
-    assert_eq!(desk.login(ip(1), "WRONG-PIN", t0, &mut rng), DeskLogin::LockedOut);
+    assert_eq!(
+        desk.login(ip(1), "WRONG-PIN", t0, &mut rng),
+        DeskLogin::LockedOut
+    );
     // Even the right PIN is refused while locked out; other devices are unaffected.
-    assert_eq!(desk.login(ip(1), "abcd efgh", t0, &mut rng), DeskLogin::LockedOut);
+    assert_eq!(
+        desk.login(ip(1), "abcd efgh", t0, &mut rng),
+        DeskLogin::LockedOut
+    );
     assert!(desk.locked_out(ip(1), t0));
     let other = desk.login(ip(2), "abcdefgh", t0, &mut rng);
     assert!(matches!(other, DeskLogin::Granted(_)), "{other:?}");
@@ -87,9 +117,18 @@ fn desk_login_locks_out_per_ip_and_sessions_expire() {
     };
 
     assert!(desk.is_desk(Some(session), later));
-    assert!(desk.is_desk(Some(session), later + DESK_SESSION_TTL - std::time::Duration::from_secs(1)));
-    assert!(!desk.is_desk(Some(session), later + DESK_SESSION_TTL), "session must expire");
-    assert!(!desk.is_desk(Some(CookieSecret::generate(&mut rng)), later), "unknown token");
+    assert!(desk.is_desk(
+        Some(session),
+        later + DESK_SESSION_TTL - std::time::Duration::from_secs(1)
+    ));
+    assert!(
+        !desk.is_desk(Some(session), later + DESK_SESSION_TTL),
+        "session must expire"
+    );
+    assert!(
+        !desk.is_desk(Some(CookieSecret::generate(&mut rng)), later),
+        "unknown token"
+    );
     assert!(!desk.is_desk(None, later));
 
     desk.logout(Some(session));
@@ -110,16 +149,31 @@ fn desk_sessions_are_bounded_and_disabled_without_pin() {
         sessions.push((s, at));
     }
     let now = t0 + std::time::Duration::from_secs(MAX_DESK_SESSIONS as u64 + 1);
-    let live = sessions.iter().filter(|(s, _)| desk.is_desk(Some(*s), now)).count();
+    let live = sessions
+        .iter()
+        .filter(|(s, _)| desk.is_desk(Some(*s), now))
+        .count();
     assert_eq!(live, MAX_DESK_SESSIONS);
-    assert!(!desk.is_desk(Some(sessions[0].0), now), "oldest session is evicted first");
+    assert!(
+        !desk.is_desk(Some(sessions[0].0), now),
+        "oldest session is evicted first"
+    );
 
     let mut off = DeskAccess::new(None);
     assert!(!off.enabled());
-    assert_eq!(off.login(ip(1), "ABCDEFGH", t0, &mut rng), DeskLogin::NotConfigured);
+    assert_eq!(
+        off.login(ip(1), "ABCDEFGH", t0, &mut rng),
+        DeskLogin::NotConfigured
+    );
 }
 
-fn post(author: PeerId, slot: u8, inc: u32, life: PostLifecycleView, trust: TrustBadge) -> PostView {
+fn post(
+    author: PeerId,
+    slot: u8,
+    inc: u32,
+    life: PostLifecycleView,
+    trust: TrustBadge,
+) -> PostView {
     PostView {
         key: BoardKey { author, slot },
         slot_inc: inc,
@@ -153,7 +207,13 @@ fn close_rights_matrix() {
     let mine = post(hub, 3, 2, PostLifecycleView::Open, TrustBadge::Verified);
     let reused = post(hub, 3, 3, PostLifecycleView::Open, TrustBadge::Verified);
     let theirs = post(mesh, 3, 2, PostLifecycleView::Open, TrustBadge::Verified);
-    let answered = post(hub, 3, 2, PostLifecycleView::Answered(BTreeSet::from([mesh])), TrustBadge::Verified);
+    let answered = post(
+        hub,
+        3,
+        2,
+        PostLifecycleView::Answered(BTreeSet::from([mesh])),
+        TrustBadge::Verified,
+    );
     let closed = post(hub, 3, 2, PostLifecycleView::Closed, TrustBadge::Verified);
     let quarantined = post(hub, 3, 2, PostLifecycleView::Open, TrustBadge::Quarantined);
 
@@ -163,8 +223,12 @@ fn close_rights_matrix() {
         hub_is_coordinator: coord,
         owners: &owners,
     };
-    let owner_v = Viewer::Guest { browser: Some(owner) };
-    let stranger_v = Viewer::Guest { browser: Some(stranger) };
+    let owner_v = Viewer::Guest {
+        browser: Some(owner),
+    };
+    let stranger_v = Viewer::Guest {
+        browser: Some(stranger),
+    };
     let anon_v = Viewer::Guest { browser: None };
 
     // (viewer, hub is coordinator, post, expected)
@@ -181,7 +245,11 @@ fn close_rights_matrix() {
         (Viewer::Desk, false, &mine, true),
     ];
     for (i, (viewer, coord, p, want)) in cases.iter().enumerate() {
-        assert_eq!(rights(*viewer, *coord).may_close(p), *want, "case {i}: {viewer:?} coord={coord}");
+        assert_eq!(
+            rights(*viewer, *coord).may_close(p),
+            *want,
+            "case {i}: {viewer:?} coord={coord}"
+        );
     }
     // Nobody closes a closed or quarantined post.
     for viewer in [owner_v, stranger_v, anon_v, Viewer::Desk] {
@@ -202,10 +270,20 @@ fn guest_rows_match_only_same_origin_at_same_version() {
     let mut rng = ChaCha8Rng::seed_from_u64(5);
     let phone = CookieSecret::generate(&mut rng).fingerprint();
     let other = CookieSecret::generate(&mut rng).fingerprint();
-    let ana = |b| GuestOrigin::Browser { browser: b, name: "ana".into() };
+    let ana = |b| GuestOrigin::Browser {
+        browser: b,
+        name: "ana".into(),
+    };
     let mut rows = GuestRows::default();
     rows.record(4, 7, 70, ana(phone));
-    rows.record(5, 7, 71, GuestOrigin::Radio { sender: "ch0:golden".into() });
+    rows.record(
+        5,
+        7,
+        71,
+        GuestOrigin::Radio {
+            sender: "ch0:golden".into(),
+        },
+    );
 
     let current = |slot: u8| match slot {
         4 => Some((7, 70)),
@@ -213,10 +291,29 @@ fn guest_rows_match_only_same_origin_at_same_version() {
         _ => None,
     };
     assert_eq!(rows.reusable_slot(&ana(phone), current), Some(4));
-    assert_eq!(rows.reusable_slot(&ana(other), current), None, "other phone, same name");
-    let joe = GuestOrigin::Browser { browser: phone, name: "joe".into() };
-    assert_eq!(rows.reusable_slot(&joe, current), None, "same phone, other name");
-    assert_eq!(rows.reusable_slot(&GuestOrigin::Radio { sender: "ch0:golden".into() }, current), Some(5));
+    assert_eq!(
+        rows.reusable_slot(&ana(other), current),
+        None,
+        "other phone, same name"
+    );
+    let joe = GuestOrigin::Browser {
+        browser: phone,
+        name: "joe".into(),
+    };
+    assert_eq!(
+        rows.reusable_slot(&joe, current),
+        None,
+        "same phone, other name"
+    );
+    assert_eq!(
+        rows.reusable_slot(
+            &GuestOrigin::Radio {
+                sender: "ch0:golden".into()
+            },
+            current
+        ),
+        Some(5)
+    );
     // Slot 4 was overwritten by someone else since: no longer Ana's.
     let evicted = |slot: u8| (slot == 4).then_some((7, 99));
     assert_eq!(rows.reusable_slot(&ana(phone), evicted), None);
@@ -227,13 +324,27 @@ fn guest_rows_file_round_trips_any_table_property() {
     use lantern::hub_access::{GuestOrigin, GuestRows, handle_key};
     use rand::Rng;
     let mut rng = ChaCha8Rng::seed_from_u64(6);
-    let pool = ["ana", "Élodie  Roux", "漢字", "a b", "x\nnew line", "  ", "\"quoted\" & <tag>", "pk:a1a1a1a1"];
+    let pool = [
+        "ana",
+        "Élodie  Roux",
+        "漢字",
+        "a b",
+        "x\nnew line",
+        "  ",
+        "\"quoted\" & <tag>",
+        "pk:a1a1a1a1",
+    ];
     for _ in 0..500 {
         let mut rows = GuestRows::default();
         for _ in 0..rng.gen_range(0..8) {
-            let Some(key) = handle_key(pool[rng.gen_range(0..pool.len())]) else { continue };
+            let Some(key) = handle_key(pool[rng.gen_range(0..pool.len())]) else {
+                continue;
+            };
             let origin = if rng.gen_bool(0.5) {
-                GuestOrigin::Browser { browser: CookieSecret::generate(&mut rng).fingerprint(), name: key }
+                GuestOrigin::Browser {
+                    browser: CookieSecret::generate(&mut rng).fingerprint(),
+                    name: key,
+                }
             } else {
                 GuestOrigin::Radio { sender: key }
             };
@@ -251,13 +362,23 @@ fn guest_rows_file_rejects_anything_the_hub_did_not_write() {
     let ana = "616e61"; // "ana"
     let ok = format!("lantern-guest-rows v1\n3 1 2 b {fp} {ana}\n4 1 5 r {ana}\n");
     assert!(GuestRows::parse(&ok).is_ok());
-    assert_eq!(GuestRows::parse("lantern-guest-rows v1\n"), Ok(GuestRows::default()));
+    assert_eq!(
+        GuestRows::parse("lantern-guest-rows v1\n"),
+        Ok(GuestRows::default())
+    );
 
-    let bad_line = |n| move |e: OwnerFileError| matches!(e, OwnerFileError::BadLine { line, .. } if line == n);
-    let header = Err(OwnerFileError::BadHeader { expected: "lantern-guest-rows v1" });
+    let bad_line =
+        |n| move |e: OwnerFileError| matches!(e, OwnerFileError::BadLine { line, .. } if line == n);
+    let header = Err(OwnerFileError::BadHeader {
+        expected: "lantern-guest-rows v1",
+    });
     assert_eq!(GuestRows::parse(""), header);
     assert_eq!(GuestRows::parse("lantern-guest-rows v2\n"), header);
-    assert_eq!(GuestRows::parse("lantern-post-owners v1\n"), header, "a posts file is not a guests file");
+    assert_eq!(
+        GuestRows::parse("lantern-post-owners v1\n"),
+        header,
+        "a posts file is not a guests file"
+    );
     for (line, why) in [
         (format!("256 1 2 r {ana}"), "slot range"),
         (format!("x 1 2 r {ana}"), "slot nan"),
@@ -278,7 +399,10 @@ fn guest_rows_file_rejects_anything_the_hub_did_not_write() {
         assert!(bad_line(2)(e.clone()), "{why}: {e:?}");
     }
     let dup = format!("lantern-guest-rows v1\n3 1 2 r {ana}\n3 1 9 r {ana}\n");
-    assert_eq!(GuestRows::parse(&dup), Err(OwnerFileError::DuplicateSlot { line: 3, slot: 3 }));
+    assert_eq!(
+        GuestRows::parse(&dup),
+        Err(OwnerFileError::DuplicateSlot { line: 3, slot: 3 })
+    );
 }
 
 #[test]
@@ -289,7 +413,12 @@ fn post_owner_file_round_trips_and_rejects_anything_else_property() {
     for _ in 0..500 {
         let mut owners = PostOwners::default();
         for _ in 0..rng.gen_range(0..10) {
-            owners.record(rng.r#gen(), rng.r#gen(), rng.r#gen(), CookieSecret::generate(&mut rng).fingerprint());
+            owners.record(
+                rng.r#gen(),
+                rng.r#gen(),
+                rng.r#gen(),
+                CookieSecret::generate(&mut rng).fingerprint(),
+            );
         }
         assert_eq!(PostOwners::parse(&owners.to_text()), Ok(owners));
     }
@@ -303,7 +432,9 @@ fn post_owner_file_round_trips_and_rejects_anything_else_property() {
     let fp = "ab".repeat(32);
     assert_eq!(
         PostOwners::parse("lantern-guest-rows v1\n"),
-        Err(OwnerFileError::BadHeader { expected: "lantern-post-owners v1" })
+        Err(OwnerFileError::BadHeader {
+            expected: "lantern-post-owners v1"
+        })
     );
     for (line, why) in [
         (format!("3 1 4294967296 {fp}"), "seq range"),
@@ -313,10 +444,16 @@ fn post_owner_file_round_trips_and_rejects_anything_else_property() {
         (format!("300 1 2 {fp}"), "slot range"),
     ] {
         let e = PostOwners::parse(&format!("lantern-post-owners v1\n{line}\n")).unwrap_err();
-        assert!(matches!(e, OwnerFileError::BadLine { line: 2, .. }), "{why}: {e:?}");
+        assert!(
+            matches!(e, OwnerFileError::BadLine { line: 2, .. }),
+            "{why}: {e:?}"
+        );
     }
     let dup = format!("lantern-post-owners v1\n3 1 2 {fp}\n3 1 3 {fp}\n");
-    assert_eq!(PostOwners::parse(&dup), Err(OwnerFileError::DuplicateSlot { line: 3, slot: 3 }));
+    assert_eq!(
+        PostOwners::parse(&dup),
+        Err(OwnerFileError::DuplicateSlot { line: 3, slot: 3 })
+    );
 }
 
 #[test]
@@ -354,5 +491,8 @@ fn wp2_theme_cookie_coordinator_name_and_telemetry_freshness() {
     tel.record_hub_heard(h1, 2000, Some(7), Some(-82));
     assert_eq!(tel.hub_links[&h1].last_snr_db, Some(7));
     tel.record_team_heard(TeamKey { hub: h1, slot: 0 }, 2000);
-    assert_eq!(tel.team_last_heard_secs[&TeamKey { hub: h1, slot: 0 }], 2000);
+    assert_eq!(
+        tel.team_last_heard_secs[&TeamKey { hub: h1, slot: 0 }],
+        2000
+    );
 }

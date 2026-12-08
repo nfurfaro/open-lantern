@@ -169,9 +169,7 @@ fn argon2id_raw_unchecked(
     out: &mut [u8],
 ) -> Result<(), KdfError> {
     if salt.len() < 8 {
-        return Err(KdfError::InvalidParams(
-            "argon2id salt must be >= 8 bytes",
-        ));
+        return Err(KdfError::InvalidParams("argon2id salt must be >= 8 bytes"));
     }
     if out.len() < 4 || out.len() > u32::MAX as usize {
         return Err(KdfError::InvalidParams(
@@ -524,7 +522,17 @@ fn gb(v: &mut [u64; 128], a: usize, b: usize, c: usize, d: usize) {
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn permute_p(v: &mut [u64; 128], i0: usize, i1: usize, i2: usize, i3: usize, i4: usize, i5: usize, i6: usize, i7: usize) {
+fn permute_p(
+    v: &mut [u64; 128],
+    i0: usize,
+    i1: usize,
+    i2: usize,
+    i3: usize,
+    i4: usize,
+    i5: usize,
+    i6: usize,
+    i7: usize,
+) {
     gb(v, i0, i2, i4, i6);
     gb(v, i0 + 1, i2 + 1, i4 + 1, i6 + 1);
     gb(v, i1, i3, i5, i7);

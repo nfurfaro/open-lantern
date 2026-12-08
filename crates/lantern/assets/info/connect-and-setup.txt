@@ -1,7 +1,7 @@
 1. Connect to this hub (no internet needed)
 On your phone, tablet, or laptop, open Wi-Fi settings and join the network named:
 
-  LANTERN-HALL
+  Lantern
 
 The Lantern board should pop open automatically. If it does not open on its own, open any web browser and visit:
 

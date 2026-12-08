@@ -9,11 +9,11 @@ fn examples_people_will_actually_type() {
     let yes = [
         ("dave", "Dave", Score::Phrase),
         ("DAV", "Dave", Score::Phrase),
-        ("dvae", "Dave", Score::Typo),       // swapped letters
-        ("jon", "John D.", Score::Typo),     // missing letter
+        ("dvae", "Dave", Score::Typo),   // swapped letters
+        ("jon", "John D.", Score::Typo), // missing letter
         ("john d", "John D.", Score::Phrase),
         ("d john", "John D.", Score::Prefix), // words in any order
-        ("elodie", "Élodie", Score::Phrase), // accents folded
+        ("elodie", "Élodie", Score::Phrase),  // accents folded
         ("insul", "insulin cooler", Score::Phrase),
         ("insluin", "insulin cooler", Score::Typo),
         ("watr", "20L drinking water", Score::Typo),
@@ -27,11 +27,11 @@ fn examples_people_will_actually_type() {
         assert_eq!(fuzzy_score(q, text), Some(want), "{q:?} vs {text:?}");
     }
     let no = [
-        ("x", "Dave"),           // 1-2 letters only match as a prefix
+        ("x", "Dave"), // 1-2 letters only match as a prefix
         ("av", "Dave"),
         ("zzz", "Dave"),
         ("water", "Dave all good"),
-        ("dave smith", "Dave"),  // every query word must match
+        ("dave smith", "Dave"),   // every query word must match
         ("insurance", "insulin"), // too many edits
         ("", "Dave"),
         ("  -- ", "Dave"),
@@ -55,7 +55,9 @@ const ALPHABET: &[char] = &[
 ];
 
 fn word(rng: &mut ChaCha8Rng, len: usize) -> String {
-    (0..len).map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())]).collect()
+    (0..len)
+        .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())])
+        .collect()
 }
 
 /// A word whose length is drawn from `lens`.
@@ -96,14 +98,20 @@ fn contained_words_always_match_and_typos_within_allowance_match_property() {
         let len = rng.gen_range(1..12);
         let w = word(&mut rng, len);
         let text = sentence(&mut rng, &w);
-        assert!(fuzzy_score(&w, &text).is_some(), "{w:?} must match {text:?}");
+        assert!(
+            fuzzy_score(&w, &text).is_some(),
+            "{w:?} must match {text:?}"
+        );
 
         // Typo tolerance applies to typed queries of 3+ characters (shorter ones are
         // prefix-only by design), so only those are expected to match.
         if len >= 3 {
             let typo = one_edit(&mut rng, &w);
             if typo.chars().count() >= 3 {
-                assert!(fuzzy_score(&typo, &text).is_some(), "1 edit {typo:?} (of {w:?}) vs {text:?}");
+                assert!(
+                    fuzzy_score(&typo, &text).is_some(),
+                    "1 edit {typo:?} (of {w:?}) vs {text:?}"
+                );
                 one += 1;
             }
         }
@@ -111,12 +119,18 @@ fn contained_words_always_match_and_typos_within_allowance_match_property() {
             let first = one_edit(&mut rng, &w);
             let typo2 = one_edit(&mut rng, &first);
             if typo2.chars().count() >= 6 {
-                assert!(fuzzy_score(&typo2, &text).is_some(), "2 edits {typo2:?} (of {w:?}) vs {text:?}");
+                assert!(
+                    fuzzy_score(&typo2, &text).is_some(),
+                    "2 edits {typo2:?} (of {w:?}) vs {text:?}"
+                );
                 two += 1;
             }
         }
     }
-    assert!(one > 2000 && two > 700, "coverage: {one} one-edit, {two} two-edit cases");
+    assert!(
+        one > 2000 && two > 700,
+        "coverage: {one} one-edit, {two} two-edit cases"
+    );
 }
 
 #[test]
@@ -128,17 +142,26 @@ fn adding_text_never_loses_a_match_and_case_accents_never_matter_property() {
         let text = sentence(&mut rng, &inner);
         let more = format!("{text} {}", word_in(&mut rng, 1..8));
         if let Some(s) = fuzzy_score(&q, &text) {
-            assert!(fuzzy_score(&q, &more).is_some_and(|m| m >= s), "{q:?}: {text:?} -> {more:?}");
+            assert!(
+                fuzzy_score(&q, &more).is_some_and(|m| m >= s),
+                "{q:?}: {text:?} -> {more:?}"
+            );
         }
         let shouty = text.to_uppercase().replace('E', "É").replace('A', "Ä");
-        assert_eq!(fuzzy_score(&q, &text), fuzzy_score(&q, &shouty), "{q:?} vs {shouty:?}");
+        assert_eq!(
+            fuzzy_score(&q, &text),
+            fuzzy_score(&q, &shouty),
+            "{q:?} vs {shouty:?}"
+        );
     }
 }
 
 #[test]
 fn arbitrary_unicode_never_panics_property() {
     let mut rng = ChaCha8Rng::seed_from_u64(0xBAD5);
-    let pool = ['a', 'Z', 'é', 'ß', '漢', '🔥', ' ', '-', '\'', '"', '<', '\u{301}', '\u{0}', 'İ'];
+    let pool = [
+        'a', 'Z', 'é', 'ß', '漢', '🔥', ' ', '-', '\'', '"', '<', '\u{301}', '\u{0}', 'İ',
+    ];
     for _ in 0..3000 {
         let mk = |rng: &mut ChaCha8Rng| -> String {
             let n = rng.gen_range(0..40);

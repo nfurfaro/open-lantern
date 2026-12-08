@@ -146,8 +146,7 @@ async fn send_http_raw(
         .map(|c| format!("Cookie: {c}\r\n"))
         .unwrap_or_default();
     let mut head = if body.is_empty() && content_type.is_none() {
-        format!("{method} {path} HTTP/1.1\r\nHost: lantern.local\r\n{cookie_hdr}\r\n")
-            .into_bytes()
+        format!("{method} {path} HTTP/1.1\r\nHost: lantern.local\r\n{cookie_hdr}\r\n").into_bytes()
     } else {
         let ct = content_type.unwrap_or("application/x-www-form-urlencoded");
         format!(
@@ -355,7 +354,11 @@ fn dst_r2_s1_shared_single_radio_neighbor_walkups() {
             }
         }
         assert_eq!(
-            hub.lock().unwrap().project_deduped_view().roll_call_sorted.len(),
+            hub.lock()
+                .unwrap()
+                .project_deduped_view()
+                .roll_call_sorted
+                .len(),
             8
         );
     }
@@ -721,8 +724,7 @@ async fn dst_r2_s4_dead_rtc_raspberry_pi_reboot_clock_regress() {
     }
 
     // Boot 2: Battery swapped off-grid -> Linux boots at stale SD image date (20,209 < 20,790).
-    let (hub2, _, _) =
-        boot_hub_from_disk(&vpath, pass, "camp", DAY_STALE_PI_IMAGE, None, &mut rng);
+    let (hub2, _, _) = boot_hub_from_disk(&vpath, pass, "camp", DAY_STALE_PI_IMAGE, None, &mut rng);
     assert_eq!(
         hub2.lock().unwrap().observed_epoch,
         0,
@@ -930,7 +932,9 @@ fn dst_r2_s6_usb_radio_hot_unplug_and_auto_reconnect_state_machine() {
     let dummy_digest = compute_sync_digest(&hub.lock().unwrap().runtime.state, 9).encode();
     let mut raw_push = vec![0x84u8, 0x08, 0xEC, 0xFF];
     raw_push.extend_from_slice(&dummy_digest);
-    radio1.rx_chunks.push_back(Ok(wrap_meshcore_rx_frame(&raw_push)));
+    radio1
+        .rx_chunks
+        .push_back(Ok(wrap_meshcore_rx_frame(&raw_push)));
 
     let out1 = session1.poll_once(&mut radio1, &hub, |_| {}, t0 + Duration::from_millis(50));
     assert_eq!(out1, SerialPollOutcome::ReadActive);
@@ -973,7 +977,9 @@ fn dst_r2_s6_usb_radio_hot_unplug_and_auto_reconnect_state_machine() {
     // `[0x08, channel_idx=0, path_len=1, txt_type=0, ts(4B), text...]`):
     let mut ch_msg = vec![0x08u8, 0, 1, 0, 1, 0, 0, 0];
     ch_msg.extend_from_slice(b"Ranger: HELP hikers stranded at creek");
-    radio2.rx_chunks.push_back(Ok(wrap_meshcore_rx_frame(&ch_msg)));
+    radio2
+        .rx_chunks
+        .push_back(Ok(wrap_meshcore_rx_frame(&ch_msg)));
 
     let out2 = session2.poll_once(
         &mut radio2,
@@ -1004,7 +1010,10 @@ fn dst_r2_s6_usb_radio_hot_unplug_and_auto_reconnect_state_machine() {
         frame.len() > 5
             && frame[0] == 0x3C
             && frame[3] == 0x19
-            && matches!(OpsWireFrame::decode(&frame[5..]), Ok(OpsWireFrame::SyncDigest(_)))
+            && matches!(
+                OpsWireFrame::decode(&frame[5..]),
+                Ok(OpsWireFrame::SyncDigest(_))
+            )
     });
     assert!(
         sent_catchup_digest,
@@ -1045,18 +1054,29 @@ async fn dst_r2_s7_usb_ferry_sneakernet_live_desk_http_and_vault_lock() {
         let _live_lock = VaultFileLock::try_acquire(&vpath_b).expect("acquire live hub lock");
         let second = VaultFileLock::try_acquire(&vpath_b);
         assert!(
-            second.is_err()
-                && second.err().unwrap().kind() == std::io::ErrorKind::WouldBlock,
+            second.is_err() && second.err().unwrap().kind() == std::io::ErrorKind::WouldBlock,
             "concurrent offline CLI must fail fast with WouldBlock instead of clobbering live Hub"
         );
     }
 
     let pin_a = DeskPin::parse("2345-6789").unwrap();
     let pin_b = DeskPin::parse("9876-5432").unwrap();
-    let (hub_a, _, _) =
-        boot_hub_from_disk(&vpath_a, pass_a, "mountain", DAY_ACTIVE, Some(pin_a), &mut rng);
-    let (hub_b, _, _) =
-        boot_hub_from_disk(&vpath_b, pass_b, "mountain", DAY_ACTIVE, Some(pin_b), &mut rng);
+    let (hub_a, _, _) = boot_hub_from_disk(
+        &vpath_a,
+        pass_a,
+        "mountain",
+        DAY_ACTIVE,
+        Some(pin_a),
+        &mut rng,
+    );
+    let (hub_b, _, _) = boot_hub_from_disk(
+        &vpath_b,
+        pass_b,
+        "mountain",
+        DAY_ACTIVE,
+        Some(pin_b),
+        &mut rng,
+    );
 
     // Residents check in on CreekHub (A) and SummitHub (B) with 0% RF / 0% Wi-Fi between them:
     for (hub, handle, status, note) in [
@@ -1077,7 +1097,10 @@ async fn dst_r2_s7_usb_ferry_sneakernet_live_desk_http_and_vault_lock() {
         assert_eq!(code, 303);
     }
     // Drain initial local eager queues so we can verify `.bfferry` import queues newly merged ops!
-    let _ = hub_b.lock().unwrap().drain_eager_rf_frames(MAX_RAW_PAYLOAD_LEN);
+    let _ = hub_b
+        .lock()
+        .unwrap()
+        .drain_eager_rf_frames(MAX_RAW_PAYLOAD_LEN);
     let _ = hub_b.lock().unwrap().drain_eager_udp_txs();
 
     // Unauthenticated guest cannot download or upload `/desk/ferry*`:
@@ -1221,7 +1244,12 @@ async fn dst_r2_s7_usb_ferry_sneakernet_live_desk_http_and_vault_lock() {
         );
     }
     assert_eq!(
-        hub_a.lock().unwrap().project_deduped_view().roll_call_sorted.len(),
+        hub_a
+            .lock()
+            .unwrap()
+            .project_deduped_view()
+            .roll_call_sorted
+            .len(),
         2,
         "CreekHub (A) converged with both Liam and Zoe"
     );

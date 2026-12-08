@@ -24,6 +24,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use lantern_crypto::derive_key;
+use lantern_meshcore::meshcore::{
+    MAX_RAW_PAYLOAD_LEN, MeshCoreCommand, MeshCoreEvent, MeshCoreStreamDecoder,
+};
+use lantern_meshcore::serial::SerialPort;
 use lantern_ops::{
     BlobHash, BoardKey, CheckInView, ClockBadge, GeoPoint, MAX_ASSIGNED_UNIT_LEN,
     MAX_GUEST_HANDLE_LEN, MAX_GUEST_NOTE_LEN, MAX_POST_BODY_LEN, MAX_POST_PLACE_LEN,
@@ -32,10 +36,6 @@ use lantern_ops::{
     SignedOpsTxV1, SubjectKey, TaskState, TeamKey, TrustBadge, Urgency, WelfareStatus,
     compute_repair_ops, compute_sync_digest, encode_tx_for_mtu,
 };
-use lantern_meshcore::meshcore::{
-    MAX_RAW_PAYLOAD_LEN, MeshCoreCommand, MeshCoreEvent, MeshCoreStreamDecoder,
-};
-use lantern_meshcore::serial::SerialPort;
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -153,11 +153,7 @@ impl RateLimiter {
     fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
         if self.buckets.len() >= MAX_TRACKED_IPS && !self.buckets.contains_key(&ip) {
             // Evict the stalest bucket to keep memory strictly bounded.
-            if let Some((&oldest_ip, _)) = self
-                .buckets
-                .iter()
-                .min_by_key(|(_, b)| b.last_refill)
-            {
+            if let Some((&oldest_ip, _)) = self.buckets.iter().min_by_key(|(_, b)| b.last_refill) {
                 self.buckets.remove(&oldest_ip);
             }
         }
@@ -165,7 +161,9 @@ impl RateLimiter {
             tokens: self.burst,
             last_refill: now,
         });
-        let elapsed = now.saturating_duration_since(bucket.last_refill).as_secs_f64();
+        let elapsed = now
+            .saturating_duration_since(bucket.last_refill)
+            .as_secs_f64();
         bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.burst);
         bucket.last_refill = now;
         if bucket.tokens >= 1.0 {
@@ -437,7 +435,9 @@ pub fn render_status_chips(s: &HubStatusView) -> String {
     match s.people_today {
         0 => {}
         1 => out.push_str("<span class=ch>Updates from 1 person today</span>"),
-        n => out.push_str(&format!("<span class=ch>Updates from {n} people today</span>")),
+        n => out.push_str(&format!(
+            "<span class=ch>Updates from {n} people today</span>"
+        )),
     }
     out
 }
@@ -789,7 +789,8 @@ impl HubServerState {
             if let Some((_, tx)) = self.trickle_repairs.remove(&h)
                 && let Ok(chunks) = encode_tx_for_mtu(&tx, max_mtu)
             {
-                if self.rf_repair_backoff.len() >= 256 && !self.rf_repair_backoff.contains_key(&h)
+                if self.rf_repair_backoff.len() >= 256
+                    && !self.rf_repair_backoff.contains_key(&h)
                     && let Some((&oldest_h, _)) =
                         self.rf_repair_backoff.iter().min_by_key(|(_, (_, t))| *t)
                 {
@@ -841,7 +842,8 @@ impl HubServerState {
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                self.telemetry.record_hub_heard(author, now_secs, None, None);
+                self.telemetry
+                    .record_hub_heard(author, now_secs, None, None);
             }
             return Ok(false);
         }
@@ -869,12 +871,11 @@ impl HubServerState {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            self.telemetry.record_hub_heard(author, now_secs, None, None);
+            self.telemetry
+                .record_hub_heard(author, now_secs, None, None);
         }
         let newly_committed = !already_had && now_committed;
-        if newly_committed
-            && let Some(ref mut sink) = self.outbound_tx_sink
-        {
+        if newly_committed && let Some(ref mut sink) = self.outbound_tx_sink {
             sink(&tx_for_sink);
         }
         Ok(newly_committed)
@@ -939,7 +940,7 @@ fn bulletin_age_label(c: ClockBadge) -> String {
     }
 }
 
-/// Pinned coordinator bulletin card (`C8`), or empty when nothing is pinned.
+/// Pinned coordinator bulletin bar (`C8`), or empty when nothing is pinned.
 ///
 /// Worst case ~880 B (112 B body fully entity-escaped), always rendered ahead of the
 /// size-capped Roll Call / Board sections so it can never be truncated away.
@@ -948,10 +949,10 @@ pub fn render_bulletin_card(view: &ProjectedView, petnames: &BTreeMap<PeerId, St
         return String::new();
     };
     format!(
-        "<div class=pin><div class=ph>📌 FROM COORDINATOR · {}<span>{} · Verified</span></div><p>{}</p></div>",
+        "<div class=pin><span class=pb>EOC NOTICE</span><span class=ptx>{}</span><span class=pm>FROM COORDINATOR · {} · {} · Verified</span></div>",
+        html_escape(&b.body),
         html_escape(&short_peer(&b.author, petnames)),
         bulletin_age_label(b.clock),
-        html_escape(&b.body),
     )
 }
 
@@ -987,22 +988,22 @@ fn page_head_themed(title: &str, theme: HubTheme) -> String {
         HubTheme::Light => (" class=light", "light"),
     };
     format!(
-        "<!doctype html><html lang=en-CA{cls}><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><meta name=color-scheme content={scheme}><title>{title}</title><link rel=stylesheet href=\"{}\">",
+        "<!doctype html><html lang=en-CA{cls}><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><meta name=color-scheme content={scheme}><title>{title}</title><link rel=icon href=/logo.jpg><link rel=stylesheet href=\"{}\">",
         stylesheet_href()
     )
 }
 
-fn page_head(title: &str) -> String {
-    page_head_themed(title, HubTheme::Dark)
-}
-
-/// Headline counts shown as the header's stat tiles.
+/// Headline counts shown in the Command & Resident Switchboard KPI cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HubCounts {
     /// Roll Call rows pinned for HELP.
     pub need_help: usize,
     /// Board NEEDs with no responder yet.
     pub open_needs: usize,
+    /// Roll Call rows checked in SAFE.
+    pub checked_safe: usize,
+    /// Live open OFFER posts ready to match/loan.
+    pub ready_offers: usize,
     /// Open NEEDs that share a category with at least one open OFFER.
     pub possible_matches: usize,
     /// The Triage Rose category furthest short (see [`most_needed`]); `None` when nothing is.
@@ -1021,6 +1022,20 @@ impl HubCounts {
                 .board_sorted
                 .iter()
                 .filter(|p| p.unanswered_need_top)
+                .count(),
+            checked_safe: view
+                .roll_call_sorted
+                .iter()
+                .filter(|r| r.status == WelfareStatus::Safe && r.trust != TrustBadge::Quarantined)
+                .count(),
+            ready_offers: view
+                .board_sorted
+                .iter()
+                .filter(|p| {
+                    p.post_kind == PostKind::Offer
+                        && p.trust != TrustBadge::Quarantined
+                        && p.lifecycle == PostLifecycleView::Open
+                })
                 .count(),
             possible_matches: match_groups(view).iter().map(|g| g.needs.len()).sum(),
             most_needed: most_needed(view),
@@ -1070,42 +1085,32 @@ impl PageCtx<'_> {
     }
 }
 
-/// Site header shared by every page: brand row with live radio chips, then four stat tiles
-/// that double as navigation (each count links to the filtered view behind it).
-pub fn render_header(ctx: &PageCtx<'_>, counts: &HubCounts) -> String {
+/// Site header shared by every page: brand pill, inline radio/mesh telemetry, and utility buttons.
+pub fn render_header(ctx: &PageCtx<'_>, _counts: &HubCounts) -> String {
     let desk_chip = if ctx.is_desk() {
-        "<a class=\"ch dk\" href=/desk><i></i>Desk mode</a>"
+        "<a class=\"ch dk\" href=/desk><i></i>Desk</a>"
     } else if ctx.desk_enabled {
-        "<a class=\"ch inf\" href=/desk>Hub desk</a>"
+        "<a class=\"ch inf\" href=/desk>Desk PIN</a>"
     } else {
         ""
     };
-    let tone = |n: usize, hot: &'static str| if n > 0 { hot } else { "z" };
-    let most = match counts.most_needed {
-        Some(t) => format!(
-            "<a class=\"k o mn\" href=\"{}\"><b>{}</b><span>most needed<span class=sx>{} short</span></span></a>",
-            board_href(Some(PostKind::Need), Some(BoardCategory::Rose(t.q_code)), None),
-            html_escape(qcode_short_name(t.q_code)),
-            t.short(),
-        ),
-        None => "<a class=\"k z mn\" href=/rose><b>—</b>nothing short</a>".to_string(),
-    };
     let theme_chip = match ctx.theme {
-        HubTheme::Dark => "<a class=\"ch inf\" href=\"/theme?m=light\">☀ Daylight</a>",
-        HubTheme::Light => "<a class=\"ch inf\" href=\"/theme?m=dark\">☾ Night</a>",
+        HubTheme::Dark => {
+            "<a class=\"ch inf thm\" href=\"/theme?m=light\" title=\"Switch to Daylight mode\" aria-label=\"Switch to Daylight mode\">☀</a>"
+        }
+        HubTheme::Light => {
+            "<a class=\"ch inf thm\" href=\"/theme?m=dark\" title=\"Switch to Night mode\" aria-label=\"Switch to Night mode\">☾</a>"
+        }
+    };
+    let map_chip = if ctx.has_map_tiles {
+        "<a class=\"ch inf\" href=/map>Map</a>"
+    } else {
+        ""
     };
     format!(
-        "<header class=hb><div class=w><div class=hr><a class=brand href=/><img class=lg src=/logo.jpg alt=\"\" width=36 height=36>Lantern</a><span class=chn>{}</span><div class=st>{}{theme_chip}<a class=\"ch inf\" href=/guide>Quickstart</a><a class=\"ch inf\" href=/summary>Shift summary</a><a class=\"ch inf\" href=/info>⇩ Info &amp; files</a>{desk_chip}</div></div></div></header><div class=sb><nav class=\"w kp\" aria-label=Summary><a class=\"k {}\" href=\"/roll?s=help\"><b>{}</b>need help</a>{most}<a class=\"k {}\" href=\"/board?k=need\"><b>{}</b>{}</a><a class=\"k {}\" href=/matches><b>{}</b>{}</a></nav></div>",
+        "<header class=hb><div class=w><div class=hr><a class=brand href=/><img class=lg src=/logo.jpg alt=\"\" width=34 height=34>Lantern</a><span class=chn>{}</span><div class=tlm>{}</div><div class=st>{theme_chip}<a class=\"ch inf\" href=/guide>Quickstart</a><a class=\"ch inf\" href=/summary>Shift Sheet</a><a class=\"ch inf\" href=/info>Files</a>{map_chip}{desk_chip}</div></div></div></header>",
         html_escape(ctx.channel_name),
         render_status_chips(&ctx.status),
-        tone(counts.need_help, "r"),
-        counts.need_help,
-        tone(counts.open_needs, "o"),
-        counts.open_needs,
-        if counts.open_needs == 1 { "open need" } else { "open needs" },
-        tone(counts.possible_matches, "m"),
-        counts.possible_matches,
-        if counts.possible_matches == 1 { "possible match" } else { "possible matches" },
     )
 }
 
@@ -1136,7 +1141,9 @@ pub enum HubQueryError {
 impl std::fmt::Display for HubQueryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::UnknownStatus(s) => write!(f, "unknown status filter '{s}' (use help, safe or away)"),
+            Self::UnknownStatus(s) => {
+                write!(f, "unknown status filter '{s}' (use help, safe or away)")
+            }
             Self::UnknownPostKind(k) => write!(f, "unknown post filter '{k}' (use need or offer)"),
             Self::UnknownCategory(c) => write!(
                 f,
@@ -1232,7 +1239,11 @@ impl BoardFilter {
             PostKind::Need => "need",
             PostKind::Offer => "offer",
         };
-        let category = if post.q_code == QCode::NONE { "" } else { qcode_plain_name(post.q_code) };
+        let category = if post.q_code == QCode::NONE {
+            ""
+        } else {
+            qcode_plain_name(post.q_code)
+        };
         fuzzy_score(q, &format!("{} {kind} {category} {author}", post.body))
     }
 
@@ -1392,7 +1403,12 @@ fn render_roll_controls(
     filter: &RollFilter,
     active: Option<Option<WelfareStatus>>,
 ) -> String {
-    let count = |s: WelfareStatus| view.roll_call_sorted.iter().filter(|r| r.status == s).count();
+    let count = |s: WelfareStatus| {
+        view.roll_call_sorted
+            .iter()
+            .filter(|r| r.status == s)
+            .count()
+    };
     let chip = |status: Option<WelfareStatus>, cls: &str, label: &str, n: usize| {
         let on = if active == Some(status) { " on" } else { "" };
         format!(
@@ -1408,9 +1424,24 @@ fn render_roll_controls(
     format!(
         "<nav class=fl>{}{}{}{}</nav><form class=sr method=get action=/roll role=search>{hidden_status}<input type=search name=q value=\"{}\" placeholder=\"Find a name or note (typos OK)\" maxlength={MAX_ROLL_QUERY_LEN} aria-label=\"Search roll call\"><button>Find</button></form>",
         chip(None, "", "All", view.roll_call_sorted.len()),
-        chip(Some(WelfareStatus::Help), " h", "Need help", count(WelfareStatus::Help)),
-        chip(Some(WelfareStatus::Safe), " s", "Safe", count(WelfareStatus::Safe)),
-        chip(Some(WelfareStatus::Away), " a", "Away", count(WelfareStatus::Away)),
+        chip(
+            Some(WelfareStatus::Help),
+            " h",
+            "Need help",
+            count(WelfareStatus::Help)
+        ),
+        chip(
+            Some(WelfareStatus::Safe),
+            " s",
+            "Safe",
+            count(WelfareStatus::Safe)
+        ),
+        chip(
+            Some(WelfareStatus::Away),
+            " a",
+            "Away",
+            count(WelfareStatus::Away)
+        ),
         html_escape(filter.query.as_deref().unwrap_or("")),
     )
 }
@@ -1420,11 +1451,116 @@ fn see_all(href: &str, label: &str) -> String {
     format!("<a class=more href={href}>{label} →</a>")
 }
 
+/// Compact inline pill for the overview's `ROLL CALL · RECENT CHECK-INS` panel (no tall cards).
+fn render_roll_chip(row: &CheckInView, petnames: &BTreeMap<PeerId, String>) -> String {
+    let (cls, tag) = if row.trust == TrustBadge::Quarantined {
+        ("q", "UNVERIFIED")
+    } else {
+        match row.status {
+            WelfareStatus::Help => ("h", "HELP"),
+            WelfareStatus::Safe => ("s", "SAFE"),
+            WelfareStatus::Away => ("a", "AWAY"),
+        }
+    };
+    let name = html_escape(&roll_name(row, petnames));
+    let note = if row.note.is_empty() {
+        String::new()
+    } else {
+        format!("<span class=rcn> · {}</span>", html_escape(&row.note))
+    };
+    format!("<span class=\"rc {cls}\"><b>{tag}</b> {name}{note}</span>")
+}
+
+/// One row of the overview's `ACTIVE TRIAGE MATRIX` table (`GET /`).
+fn render_triage_row(
+    post: &PostView,
+    petnames: &BTreeMap<PeerId, String>,
+    matched: &BTreeSet<u8>,
+    rights: &CloseRights<'_>,
+    csrf_nonce: &str,
+) -> String {
+    let (sev_cls, sev_txt, data_k) = if post.post_kind == PostKind::Offer {
+        ("s-off", "Offer", "off")
+    } else {
+        match post.urgency {
+            Urgency::Emergency => ("s-emg", "Emergency", "urg"),
+            Urgency::Urgent => ("s-urg", "Urgent", "urg"),
+            Urgency::Standard => ("s-std", "Standard", "std"),
+        }
+    };
+    let cat = if post.q_code == QCode::NONE {
+        "OTHER"
+    } else {
+        qcode_short_name(post.q_code)
+    };
+    let cat_esc = html_escape(&cat.to_ascii_uppercase());
+    let body = html_escape(&post.body);
+    let place = if post.place.is_empty() {
+        "—".to_string()
+    } else {
+        html_escape(&post.place)
+    };
+    let (st_cls, st_txt) = match &post.lifecycle {
+        PostLifecycleView::Closed => ("st-m", "CLOSED".to_string()),
+        PostLifecycleView::Answered(resps) => {
+            let first = resps
+                .first()
+                .map(|p| html_escape(&short_peer(p, petnames)))
+                .unwrap_or_else(|| "ANSWERED".to_string());
+            ("st-k", format!("{first} · ✓"))
+        }
+        PostLifecycleView::Open => match post.task_state {
+            TaskState::Assigned if !post.assigned_unit.is_empty() => {
+                ("st-k", format!("{} · ✓", html_escape(&post.assigned_unit)))
+            }
+            TaskState::Matched => ("st-k", "MATCHED · ✓".to_string()),
+            TaskState::Done => ("st-k", "DONE · ✓".to_string()),
+            TaskState::Hold => ("st-a", "HOLD".to_string()),
+            _ if post.post_kind == PostKind::Offer => ("st-k", "READY · ✓".to_string()),
+            _ if is_matchable_post(post) && matched.contains(&post.q_code.to_byte()) => {
+                ("st-k", "⇄ MATCH".to_string())
+            }
+            _ if matches!(post.urgency, Urgency::Emergency | Urgency::Urgent) => {
+                ("st-a", "UNASSIGNED".to_string())
+            }
+            _ => ("st-a", "OPEN".to_string()),
+        },
+    };
+    let target_k = format!(
+        "{}:{}:{}:{}",
+        hex::encode(&post.key.author.0[..8]),
+        post.key.slot,
+        post.slot_inc,
+        post.slot_seq,
+    );
+    let close_btn = if rights.may_close(post) {
+        format!(" <button class=cb form=cl name=k value=\"{target_k}\">Close</button>")
+    } else {
+        String::new()
+    };
+    let assign_drawer = if rights.viewer == Viewer::Desk
+        && !matches!(post.lifecycle, PostLifecycleView::Closed)
+        && post.trust != TrustBadge::Quarantined
+    {
+        let csrf_esc = html_escape(csrf_nonce);
+        let unit_val = html_escape(&post.assigned_unit);
+        format!(
+            "<details class=asgd><summary>Assign</summary><form method=post action=/assign><input type=hidden name=csrf value=\"{csrf_esc}\"><input type=hidden name=k value=\"{target_k}\"><input type=hidden name=confirmed value=1><select name=state aria-label=Status><option value=assigned>Assigned</option><option value=matched>Matched</option><option value=hold>Hold</option><option value=done>Done</option><option value=unassigned>Unassigned</option></select><input name=unit placeholder=Unit maxlength=16 value=\"{unit_val}\"><button>Save</button></form></details>"
+        )
+    } else {
+        String::new()
+    };
+    let age = age_word(post.clock);
+    format!(
+        "<tr data-k={data_k}><td class=\"sv {sev_cls}\"><i></i>{sev_txt}</td><td><span class=catb>{cat_esc}</span></td><td class=det>{body}{assign_drawer}</td><td class=pl>{place}</td><td class=stc><span class=\"stp {st_cls}\">{st_txt}</span>{close_btn}</td><td class=age>{age}</td></tr>"
+    )
+}
+
 /// Render the zero-JS Shelter Hub overview (`GET /`).
 ///
 /// Every list is count-capped ([`OVERVIEW_MAX_TILES`], [`OVERVIEW_MAX_POSTS`],
 /// [`OVERVIEW_MAX_FILES`]) so the page stays inside [`FIRST_LOAD_BUDGET_BYTES`] regardless of
-/// how busy the shelter is; HELP tiles and unanswered NEEDs sort first so they are never the
+/// how busy the shelter is; HELP rows and unanswered NEEDs sort first so they are never the
 /// ones pushed to the "See all" pages.
 pub fn render_hub_index_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String {
     let (petnames, csrf_nonce) = (ctx.petnames, ctx.csrf_nonce);
@@ -1434,93 +1570,152 @@ pub fn render_hub_index_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String 
     out.push_str(&page_head_themed("Lantern", ctx.theme));
     out.push_str(&render_header(ctx, &counts));
     out.push_str("<main class=w>");
-    out.push_str(&render_bulletin_card(view, petnames));
-    out.push_str("<div class=qs><span><b>New here?</b> No internet needed — check in, post a need or offer, or message by radio.</span><a href=/guide>Quickstart &amp; radio cheat sheet →</a></div>");
-
-    out.push_str("<div class=top><div class=forms>");
-    out.push_str(&format!(
-        "<form method=post action=/checkin><input type=hidden name=csrf value=\"{csrf_esc}\"><div class=ft>Check-In</div><input name=handle placeholder=Name maxlength=20 required><select name=status><option value=safe>Safe</option><option value=help>Need Help</option><option value=away>Away</option></select><input name=note placeholder=Note maxlength=32><button>Send</button></form>"
-    ));
-    out.push_str(&format!(
-        "<form method=post action=/post><input type=hidden name=csrf value=\"{csrf_esc}\"><div class=ft>Post to Board<a class=fh href=/rose#cats>What's each category?</a></div><select name=kind><option value=need>Need</option><option value=offer>Offer</option></select><select name=code aria-label=Category><option value=none>Other</option><option value=med>Medical</option><option value=h2o>Water</option><option value=pwr>Power</option><option value=shl>Shelter</option><option value=sar>Search &amp; rescue</option><option value=tool>Tools</option><option value=haz>Hazard</option><option value=com>Comms</option></select><select name=urgency aria-label=Urgency><option value=standard>Standard</option><option value=urgent>Urgent</option><option value=emergency>Emergency</option></select><input name=place placeholder=Where maxlength=20><input name=text placeholder=Details maxlength=64 required><button>Post</button></form>"
-    ));
-    out.push_str("</div><a class=rcard href=/rose><div class=rhead><span>TRIAGE ROSE</span><span class=rx>EXPAND ⤢</span></div><img class=rad src=/radar.svg width=340 height=314 alt=\"Triage Rose: needs and offers by category. Open for details.\"></a></div>");
-
-    // 0a. Synced Hubs freshness strip (shown when peer hubs have been heard or outbox is non-empty).
-    if let Some(tel) = ctx.telemetry
-        && (!tel.hub_links.is_empty() || ctx.outbox_queued > 0)
-    {
-        let live_cnt = tel
-            .hub_links
-            .values()
-            .filter(|s| hub_freshness(s.last_heard_secs, ctx.now_epoch_secs) == HubFreshness::Live)
-            .count();
-        out.push_str(&format!(
-            "<div class=hs><span class=hsl>SYNCED HUBS ({}/{} live)</span><span class=\"ch ok\"><i></i>{} · HERE</span>",
-            live_cnt + 1,
-            tel.hub_links.len() + 1,
-            html_escape(ctx.channel_name),
-        ));
-        for (peer, stats) in tel.hub_links.iter().take(6) {
-            let age_m = ctx.now_epoch_secs.saturating_sub(stats.last_heard_secs) / 60;
-            let (cls, age_txt) = match hub_freshness(stats.last_heard_secs, ctx.now_epoch_secs) {
-                HubFreshness::Live => ("ok", format!("{age_m}m")),
-                HubFreshness::Stale => ("wn", format!("{age_m}m old")),
-                HubFreshness::Silent => ("rd", format!("{}h silent", (age_m / 60).max(1))),
-            };
-            out.push_str(&format!(
-                "<span class=\"ch {cls}\"><i></i>{} · {age_txt}</span>",
-                html_escape(&short_peer(peer, petnames)),
-            ));
-        }
-        if ctx.outbox_queued > 0 {
-            out.push_str(&format!(
-                "<span class=\"ch wn\"><i></i>Outbox: {} queued</span>",
-                ctx.outbox_queued
-            ));
-        }
-        out.push_str("</div>");
+    if view.bulletin.is_some() {
+        out.push_str(&render_bulletin_card(view, petnames));
+    } else {
+        out.push_str("<div class=qs><span class=qsb>OFFLINE HUB</span><span class=qst>No internet needed — check in, post a need or offer, or message by radio.</span><a href=/guide>Quickstart &amp; radio cheat sheet →</a></div>");
     }
 
-    // 0b. Field Teams (0x0B TeamCheckIn), shown when any teams are active.
+    let radar_src = match ctx.theme {
+        HubTheme::Dark => "/radar.svg",
+        HubTheme::Light => "/radar.svg?t=light",
+    };
+    let tone = |n: usize, hot: &'static str| if n > 0 { hot } else { "z" };
+
+    // 0. Situation strip (info cleanly separated from actions, non-sticky).
+    out.push_str(&format!(
+        "<nav class=kp aria-label=Summary><a class=\"k {}\" href=\"/roll?s=help\"><span>Need Help</span><b>{:02}</b></a><a class=\"k {}\" href=\"/board?k=need\"><span>Open Needs</span><b>{:02}</b></a><a class=\"k {}\" href=\"/roll?s=safe\"><span>Checked Safe</span><b>{:02}</b></a><a class=\"k {}\" href=\"/board?k=offer\"><span>Ready Offers</span><b>{:02}</b></a></nav>",
+        tone(counts.need_help, "r"),
+        counts.need_help,
+        tone(counts.open_needs, "o"),
+        counts.open_needs,
+        tone(counts.checked_safe, "s"),
+        counts.checked_safe,
+        tone(counts.ready_offers, "f"),
+        counts.ready_offers,
+    ));
+
+    // Hero 2-column deck: 2 always-visible action cards on the left, Triage Rose on the right.
+    out.push_str(&format!(
+        "<div class=deck><div class=acts><div class=\"mod act act-ci\"><div class=mhd><span>Check In</span><span class=subh>Household welfare status</span></div><form method=post action=/checkin><input type=hidden name=csrf value=\"{csrf_esc}\"><div class=flw><label>Name / Household<input name=handle placeholder=\"e.g. Tremblay (3)\" maxlength=20 required></label><label>Status<select name=status aria-label=Status><option value=safe>Safe</option><option value=help>Need Help</option></select></label><label>Location / Note<input name=note placeholder=\"e.g. 9th Ave S · heat ok\" maxlength=32></label><button class=btn-k>Post</button></div></form></div><div class=\"mod act act-post\"><div class=mhd><span>Post Need or Offer</span><a class=fh href=/rose#cats>What&#39;s each category?</a></div><form method=post action=/post><input type=hidden name=csrf value=\"{csrf_esc}\"><div class=flw><label>Kind<select name=kind><option value=need>Need</option><option value=offer>Offer</option></select></label><label>Category<select name=code aria-label=Category><option value=none>Other</option><option value=med>Medical</option><option value=h2o>Water</option><option value=pwr>Power</option><option value=shl>Shelter</option><option value=sar>Search &amp; rescue</option><option value=tool>Tools</option><option value=haz>Hazard</option><option value=com>Comms</option></select></label><label class=urg-f>Urgency<select name=urgency aria-label=Urgency><option value=standard>Standard</option><option value=urgent>Urgent</option><option value=emergency>Emergency</option></select></label></div><div class=\"flw flw2\"><label class=fpl>Place<input name=place placeholder=\"e.g. 9th Ave S\" maxlength=20></label><label class=fdt>Details<input name=text placeholder=\"Supplies, skills, or help needed\" maxlength=64 required></label><button>Post</button></div></form></div></div><a class=rcard href=/rose><div class=rhead><span>Triage Rose</span><span class=rx>EXPAND ↗</span></div><img class=rad src=\"{radar_src}\" width=352 height=330 alt=\"Triage Rose: needs and offers by category. Open for details.\"></a></div>"
+    ));
+
+    // Field Teams (0x0B TeamCheckIn), when active.
     if !view.teams_sorted.is_empty() {
-        out.push_str(&format!(
-            "<section id=teams><h2>Field Teams <span>{}</span></h2><div class=g>",
-            view.teams_sorted.len()
-        ));
-        for team in view.teams_sorted.iter().take(12) {
-            let (cls, st) = match team.status {
-                WelfareStatus::Help => ("h", "NEED HELP"),
-                WelfareStatus::Safe => ("s", "SAFE"),
-                WelfareStatus::Away => ("a", "AWAY"),
+        out.push_str("<section id=teams class=\"mod ftmod\"><div class=mhd><span>Field Teams · Active Transponders</span></div><div class=xpgrid>");
+        for team in view.teams_sorted.iter().take(6) {
+            let overdue_mins = ctx
+                .telemetry
+                .and_then(|t| t.team_last_heard_secs.get(&team.key).copied())
+                .and_then(|heard| {
+                    lantern_ops::team_overdue_minutes(
+                        team.active_in_field,
+                        team.interval_mins,
+                        heard,
+                        ctx.now_epoch_secs,
+                    )
+                });
+            let is_alert = team.status == WelfareStatus::Help || overdue_mins.is_some();
+            let cls = if is_alert { " over" } else { "" };
+            let (st_top, st_bot) = if let Some(ov) = overdue_mins {
+                ("OVERDUE".to_string(), format!("+{ov:02} MIN"))
+            } else {
+                match team.status {
+                    WelfareStatus::Help => ("NEED HELP".to_string(), "URGENT".to_string()),
+                    WelfareStatus::Safe => {
+                        if team.active_in_field && team.interval_mins > 0 {
+                            ("ACTIVE".to_string(), format!("{}M INT", team.interval_mins))
+                        } else {
+                            (
+                                "SAFE".to_string(),
+                                age_word(team.clock).to_ascii_uppercase(),
+                            )
+                        }
+                    }
+                    WelfareStatus::Away => (
+                        "AWAY".to_string(),
+                        age_word(team.clock).to_ascii_uppercase(),
+                    ),
+                }
             };
+            let t_cls = if is_alert { "over" } else { "ok" };
             let cs = html_escape(&team.callsign);
             let sec = html_escape(&team.sector);
             let pax = if team.headcount > 0 {
-                format!(" ({})", team.headcount)
+                format!(" · {} PAX", team.headcount)
             } else {
                 String::new()
             };
+            let sec_line = if sec.is_empty() {
+                String::new()
+            } else {
+                format!("<small>SECTOR: {sec}</small>")
+            };
             out.push_str(&format!(
-                "<div class=\"t {cls}\"><i>{st}</i><b>{cs}{pax}</b><p>{sec}</p><small>{}</small></div>",
-                age_word(team.clock)
+                "<div class=\"xpdr{cls}\"><div><b>{cs}{pax}</b>{sec_line}</div><div class=\"xpt {t_cls}\"><span>{st_top}</span><b>{st_bot}</b></div></div>"
             ));
         }
         out.push_str("</div></section>");
     }
 
-    // 1. Roll Call tiles (HELP-first), capped.
-    let total = view.roll_call_sorted.len();
+    // 1. Active Triage Matrix (full-width table replacing board cards), zero-JS filter pills.
+    let posts = view.board_sorted.len();
+    let visible_posts = &view.board_sorted[..posts.min(OVERVIEW_MAX_POSTS)];
+    let urg_cnt = visible_posts
+        .iter()
+        .filter(|p| {
+            p.post_kind == PostKind::Need
+                && matches!(p.urgency, Urgency::Emergency | Urgency::Urgent)
+        })
+        .count();
+    let off_cnt = visible_posts
+        .iter()
+        .filter(|p| p.post_kind == PostKind::Offer)
+        .count();
+    out.push_str("<section id=board class=\"mod bfwrap\"><input type=radio name=bf id=bf-all checked><input type=radio name=bf id=bf-urg><input type=radio name=bf id=bf-off>");
     out.push_str(&format!(
-        "<section id=roll><h2>Roll Call <span>{total}</span></h2>"
+        "<div class=bfbar><span class=mht>Needs &amp; Offers</span><div class=bfp><label for=bf-all>All ({posts})</label><label for=bf-urg>Emergency &amp; Urgent ({urg_cnt})</label><label for=bf-off>Offers ({off_cnt})</label></div></div>"
     ));
-    out.push_str(&render_roll_controls(view, &RollFilter::default(), None));
+    if posts == 0 {
+        out.push_str("<p class=empty>No active triage items yet.</p>");
+    } else {
+        let matched = matched_need_offer_codes(view);
+        out.push_str("<div class=tmw><table class=tm><thead><tr><th>Severity</th><th>Category</th><th>Details</th><th>Place</th><th>Status</th><th class=ar2>Age</th></tr></thead><tbody>");
+        for post in visible_posts {
+            out.push_str(&render_triage_row(
+                post,
+                petnames,
+                &matched,
+                &ctx.rights,
+                csrf_nonce,
+            ));
+        }
+        out.push_str("</tbody></table></div>");
+        if posts > OVERVIEW_MAX_POSTS {
+            out.push_str(&see_all(
+                "/board",
+                &format!("See all {}", plural(posts, "post", "posts")),
+            ));
+        }
+    }
+    out.push_str("</section>");
+    // Single shared hidden Close form referenced by `form=cl` buttons (zero JS, saves ~220B/row).
+    out.push_str(&format!(
+        "<form id=cl class=cf method=post action=/close><input type=hidden name=csrf value=\"{csrf_esc}\"></form>"
+    ));
+
+    // 2. Bottom 2-column row: Roll Call · Recent Check-Ins (compact pills) | Synced LoRa Hubs.
+    let total = view.roll_call_sorted.len();
+    out.push_str("<div class=bgrid>");
+    out.push_str(&format!(
+        "<section id=roll class=mod><div class=mhd><span>Roll Call · Who&#39;s Checked In</span><a class=mc2 href=/roll>{total} LOGGED</a></div>"
+    ));
     if total == 0 {
         out.push_str("<p class=empty>No check-ins yet.</p>");
     } else {
-        out.push_str("<div class=g>");
+        out.push_str("<div class=rcp>");
         for row in view.roll_call_sorted.iter().take(OVERVIEW_MAX_TILES) {
-            out.push_str(&render_roll_tile(row, petnames));
+            out.push_str(&render_roll_chip(row, petnames));
         }
         out.push_str("</div>");
         if total > OVERVIEW_MAX_TILES {
@@ -1529,33 +1724,38 @@ pub fn render_hub_index_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String 
     }
     out.push_str("</section>");
 
-    // 2. Mutual-Aid Board (unanswered NEED-first), capped.
-    let posts = view.board_sorted.len();
-    out.push_str(&format!(
-        "<section id=board><h2>Board <span>{posts}</span></h2>"
-    ));
-    if posts == 0 {
-        out.push_str("<p class=empty>No posts yet.</p>");
+    let hubs_right = if ctx.outbox_queued > 0 {
+        format!("{} QUEUED", ctx.outbox_queued)
     } else {
-        let matched = matched_need_offer_codes(view);
-        out.push_str("<div class=pg>");
-        for post in view.board_sorted.iter().take(OVERVIEW_MAX_POSTS) {
-            out.push_str(&render_board_card(post, petnames, &matched, &ctx.rights, csrf_nonce));
-        }
-        out.push_str("</div>");
-        if posts > OVERVIEW_MAX_POSTS {
-            out.push_str(&see_all("/board", &format!("See all {}", plural(posts, "post", "posts"))));
-        }
-    }
-    out.push_str("</section>");
-    // Single shared hidden Close form referenced by `form=cl` buttons (zero JS, saves ~220B/card).
+        "ONLINE".to_string()
+    };
     out.push_str(&format!(
-        "<form id=cl class=cf method=post action=/close><input type=hidden name=csrf value=\"{csrf_esc}\"></form>"
+        "<section id=hubs class=mod><div class=mhd><span>Synced Hubs</span><span class=mc2>{hubs_right}</span></div><div class=hlist><div class=hrow><span>{} (local)</span><span class=hk>LOCAL · 0 HOPS</span></div>",
+        html_escape(ctx.channel_name),
     ));
+    if let Some(tel) = ctx.telemetry
+        && !tel.hub_links.is_empty()
+    {
+        for (peer, stats) in tel.hub_links.iter().take(6) {
+            let age_m = ctx.now_epoch_secs.saturating_sub(stats.last_heard_secs) / 60;
+            let (cls, age_txt) = match hub_freshness(stats.last_heard_secs, ctx.now_epoch_secs) {
+                HubFreshness::Live => ("hm", format!("RX {age_m}m ago")),
+                HubFreshness::Stale => ("ha", format!("STALE · {age_m}m")),
+                HubFreshness::Silent => ("hr2", format!("SILENT · {}h", (age_m / 60).max(1))),
+            };
+            out.push_str(&format!(
+                "<div class=hrow><span>{}</span><span class={cls}>{age_txt}</span></div>",
+                html_escape(&short_peer(peer, petnames)),
+            ));
+        }
+    } else {
+        out.push_str("<div class=hrow><span class=hm>No remote hubs heard</span><span class=hm>STANDBY</span></div>");
+    }
+    out.push_str("</div></section></div>");
 
     // 3. Verified File Shelf (`GET /blob/<blake3_hex>`), capped.
     if !view.blob_sorted.is_empty() {
-        out.push_str("<h2>Files</h2>");
+        out.push_str("<section class=mod style=\"margin-top:12px\"><div class=mhd><span>Verified Files</span><a class=mc2 href=/info>ALL FILES</a></div>");
         for pin in view.blob_sorted.iter().take(OVERVIEW_MAX_FILES) {
             let fname = html_escape(&pin.filename);
             let sz = format_human_size(pin.size);
@@ -1574,6 +1774,7 @@ pub fn render_hub_index_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String 
         if view.blob_sorted.len() > OVERVIEW_MAX_FILES {
             out.push_str(&see_all("/info", "All files"));
         }
+        out.push_str("</section>");
     }
     out.push_str("</main>");
     out.push_str(&render_footer(ctx));
@@ -1590,7 +1791,11 @@ fn render_footer(ctx: &PageCtx<'_>) -> String {
 }
 
 /// Render `GET /roll`: the full Roll Call as tiles, filtered by status and/or search text.
-pub fn render_roll_page_html(ctx: &PageCtx<'_>, view: &ProjectedView, filter: &RollFilter) -> String {
+pub fn render_roll_page_html(
+    ctx: &PageCtx<'_>,
+    view: &ProjectedView,
+    filter: &RollFilter,
+) -> String {
     let petnames = ctx.petnames;
     // Best matches first; ties keep the view's HELP-first order (stable sort).
     let mut scored: Vec<(Score, &CheckInView)> = view
@@ -1602,7 +1807,7 @@ pub fn render_roll_page_html(ctx: &PageCtx<'_>, view: &ProjectedView, filter: &R
     let shown: Vec<&CheckInView> = scored.into_iter().map(|(_, r)| r).collect();
     let total = view.roll_call_sorted.len();
     let mut out = String::with_capacity(8 * 1024);
-    out.push_str(&page_head("Lantern · Roll Call"));
+    out.push_str(&page_head_themed("Lantern · Roll Call", ctx.theme));
     out.push_str(&render_header(ctx, &HubCounts::of(view)));
     out.push_str("<main class=w><a class=back href=/>← Overview</a>");
     out.push_str(&format!(
@@ -1806,19 +2011,15 @@ pub fn parse_stock_radio_ops_text(raw: &str) -> Option<StockRadioOpsSubmission> 
             note,
         }),
         Target::Aid(_) if q_code == QCode::NONE && note.is_empty() => None,
-        Target::Aid(kind) => Some(StockRadioOpsSubmission::AidPost {
-            kind,
-            q_code,
-            note,
-        }),
+        Target::Aid(kind) => Some(StockRadioOpsSubmission::AidPost { kind, q_code, note }),
     }
 }
 
 /// Non-name English words that can follow `FOR` in normal check-in prose (`"SAFE for now"`,
 /// `"AWAY for 3 days"`), excluded from unpunctuated inline `FOR <Name>` proxy detection.
 const NON_SUBJECT_WORDS_AFTER_FOR: &[&str] = &[
-    "now", "today", "tonight", "tomorrow", "here", "there", "good", "us", "all", "everyone",
-    "me", "help", "water", "food", "fuel", "power", "days", "hours", "weeks", "a", "an", "the",
+    "now", "today", "tonight", "tomorrow", "here", "there", "good", "us", "all", "everyone", "me",
+    "help", "water", "food", "fuel", "power", "days", "hours", "weeks", "a", "an", "the",
 ];
 
 fn clean_proxy_subject(raw_subj: &str) -> Option<String> {
@@ -1894,9 +2095,7 @@ fn peel_inline_proxy_subject(note: &str) -> Option<(String, String)> {
 ///
 /// Plain messages without a proxy subject (`"SAFE generator running"`) return `(None, submission)`
 /// and continue updating the radio owner's own row.
-pub fn parse_stock_radio_ops_proxy(
-    raw: &str,
-) -> Option<(Option<String>, StockRadioOpsSubmission)> {
+pub fn parse_stock_radio_ops_proxy(raw: &str) -> Option<(Option<String>, StockRadioOpsSubmission)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -1908,7 +2107,8 @@ pub fn parse_stock_radio_ops_proxy(
         let tail = tail
             .trim_start_matches(STOCK_RADIO_TOKEN_SEPARATORS)
             .trim_start();
-        if let (Some(subj), Some(sub)) = (clean_proxy_subject(tok), parse_stock_radio_ops_text(tail))
+        if let (Some(subj), Some(sub)) =
+            (clean_proxy_subject(tok), parse_stock_radio_ops_text(tail))
         {
             return Some((Some(subj), sub));
         }
@@ -1979,11 +2179,7 @@ pub fn parse_stock_radio_ops_proxy(
                 ))
             }
         }
-        StockRadioOpsSubmission::AidPost {
-            kind,
-            q_code,
-            note,
-        } => {
+        StockRadioOpsSubmission::AidPost { kind, q_code, note } => {
             if let Some((subj, clean_note)) = peel_inline_proxy_subject(&note)
                 && (q_code != QCode::NONE || !clean_note.is_empty())
             {
@@ -1998,11 +2194,7 @@ pub fn parse_stock_radio_ops_proxy(
             } else {
                 Some((
                     None,
-                    StockRadioOpsSubmission::AidPost {
-                        kind,
-                        q_code,
-                        note,
-                    },
+                    StockRadioOpsSubmission::AidPost { kind, q_code, note },
                 ))
             }
         }
@@ -2102,7 +2294,10 @@ fn build_guest_checkin_tx(
 ) -> Result<(SignedOpsTxV1, u8), lantern_ops::WireError> {
     let hub_id = hub.runtime.state.config.self_id;
     let slot = origin
-        .and_then(|o| hub.guest_rows.reusable_slot(o, |s| guest_row_version(hub, s)))
+        .and_then(|o| {
+            hub.guest_rows
+                .reusable_slot(o, |s| guest_row_version(hub, s))
+        })
         .unwrap_or_else(|| hub.runtime.state.select_guest_slot(hub_id));
     let atom = OpsAtom::GuestCheckIn {
         slot,
@@ -2110,10 +2305,10 @@ fn build_guest_checkin_tx(
         handle,
         note,
     };
-    let tx = hub
-        .runtime
-        .state
-        .build_local_tx(&hub.runtime.local_kp, hub.observed_epoch, &[atom])?;
+    let tx =
+        hub.runtime
+            .state
+            .build_local_tx(&hub.runtime.local_kp, hub.observed_epoch, &[atom])?;
     Ok((tx, slot))
 }
 
@@ -2131,7 +2326,13 @@ fn remember_guest_origin(hub: &mut HubServerState, slot: u8, origin: Option<Gues
 
 /// After a committed Board post, remember which browser made it, and save the table if the
 /// Hub persists it (same failure policy as [`remember_guest_origin`]).
-fn remember_post_owner(hub: &mut HubServerState, slot: u8, slot_inc: u32, slot_seq: u32, owner: Fingerprint) {
+fn remember_post_owner(
+    hub: &mut HubServerState,
+    slot: u8,
+    slot_inc: u32,
+    slot_seq: u32,
+    owner: Fingerprint,
+) {
     hub.post_owners.record(slot, slot_inc, slot_seq, owner);
     if let Some(files) = &hub.owner_files {
         save_owner_file(&files.posts, &hub.post_owners.to_text());
@@ -2153,7 +2354,10 @@ impl OwnerFiles {
             p.push(ext);
             PathBuf::from(p)
         };
-        Self { guests: with(".guests"), posts: with(".posts") }
+        Self {
+            guests: with(".guests"),
+            posts: with(".posts"),
+        }
     }
 }
 
@@ -2177,7 +2381,10 @@ fn load_owner_file<T: Default>(
 /// request: the next change rewrites the whole file.
 fn save_owner_file(path: &Path, text: &str) {
     if let Err(e) = write_private_file_atomically(path, text.as_bytes()) {
-        eprintln!("lantern: could not save ownership table to {}: {e}", path.display());
+        eprintln!(
+            "lantern: could not save ownership table to {}: {e}",
+            path.display()
+        );
     }
 }
 
@@ -2271,10 +2478,13 @@ pub fn ingest_stock_radio_ops_text_at(
         None => (base_handle, None),
     };
 
-    let combined_radio_id = sender_identity.and_then(handle_key).map(|base_id| match &sub_key_opt {
-        Some(sk) => handle_key(&format!("{base_id}/{sk}")).unwrap_or(base_id),
-        None => base_id,
-    });
+    let combined_radio_id =
+        sender_identity
+            .and_then(handle_key)
+            .map(|base_id| match &sub_key_opt {
+                Some(sk) => handle_key(&format!("{base_id}/{sk}")).unwrap_or(base_id),
+                None => base_id,
+            });
 
     let epoch = hub.observed_epoch;
     let tx = match parsed {
@@ -2290,11 +2500,7 @@ pub fn ingest_stock_radio_ops_text_at(
             remember_guest_origin(hub, slot, origin);
             return Ok(true);
         }
-        StockRadioOpsSubmission::AidPost {
-            kind,
-            q_code,
-            note,
-        } => {
+        StockRadioOpsSubmission::AidPost { kind, q_code, note } => {
             let self_id = hub.runtime.state.config.self_id;
             let body = StockRadioOpsSubmission::aid_post_body(&handle, &note);
             let dedup_sender = combined_radio_id
@@ -2560,9 +2766,10 @@ async fn read_bounded_request<S: AsyncRead + Unpin>(
 
     let read_res = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let n = stream.read(&mut tmp).await.map_err(|_| {
-                HttpResponse::text("400 Bad Request", "socket read error")
-            })?;
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|_| HttpResponse::text("400 Bad Request", "socket read error"))?;
             if n == 0 {
                 break;
             }
@@ -2618,7 +2825,10 @@ async fn read_bounded_request<S: AsyncRead + Unpin>(
     }
 
     let Some(hend) = header_end else {
-        return Err(HttpResponse::text("400 Bad Request", "incomplete HTTP headers"));
+        return Err(HttpResponse::text(
+            "400 Bad Request",
+            "incomplete HTTP headers",
+        ));
     };
     let hdr_str = std::str::from_utf8(&buf[..hend])
         .map_err(|_| HttpResponse::text("400 Bad Request", "invalid header UTF-8"))?;
@@ -2830,11 +3040,7 @@ fn sanitize_disp_name(filename: &str, hash: BlobHash) -> String {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
-    if safe.is_empty() {
-        hash.to_hex()
-    } else {
-        safe
-    }
+    if safe.is_empty() { hash.to_hex() } else { safe }
 }
 
 fn resolve_safe_blob_file(
@@ -2843,7 +3049,10 @@ fn resolve_safe_blob_file(
     blob_hash: BlobHash,
 ) -> Result<PathBuf, HttpResponse> {
     if !is_safe_single_filename(filename) {
-        return Err(HttpResponse::text("403 Forbidden", "unsafe pinned filename"));
+        return Err(HttpResponse::text(
+            "403 Forbidden",
+            "unsafe pinned filename",
+        ));
     }
     let Ok(canon_dir) = fs::canonicalize(blob_dir) else {
         return Err(HttpResponse::text(
@@ -2906,7 +3115,12 @@ fn load_verified_manifest_file(
     if meta.len() > MAX_PACK_MANIFEST_BYTES {
         return None;
     }
-    let cache_key = (canon.clone(), meta.len(), meta.modified().ok(), expected_hash);
+    let cache_key = (
+        canon.clone(),
+        meta.len(),
+        meta.modified().ok(),
+        expected_hash,
+    );
     if let Ok(guard) = VERIFIED_MANIFEST_CACHE.lock()
         && let Some(cached) = guard.get(&cache_key)
     {
@@ -3237,7 +3451,7 @@ pub fn render_info_page_html(
     blob_dir: Option<&Path>,
 ) -> String {
     let mut out = String::with_capacity(4096);
-    out.push_str(&page_head("Lantern · Info &amp; Files"));
+    out.push_str(&page_head_themed("Lantern · Info &amp; Files", ctx.theme));
     out.push_str(&render_header(ctx, &HubCounts::of(view)));
     out.push_str("<main class=w><a class=back href=/>← Overview</a>");
 
@@ -3251,7 +3465,10 @@ pub fn render_info_page_html(
         let mut by_section: BTreeMap<&str, Vec<&pack::PackItemV1>> = BTreeMap::new();
         for item in &manifest.items {
             covered_hashes.insert(item.blake3);
-            by_section.entry(item.section.as_str()).or_default().push(item);
+            by_section
+                .entry(item.section.as_str())
+                .or_default()
+                .push(item);
         }
         for (section, items) in by_section {
             out.push_str(&format!("<div class=cat>{}</div>", html_escape(section)));
@@ -3401,11 +3618,15 @@ pub fn parse_desk_notice(raw_query: &str) -> Result<DeskNotice, HubQueryError> {
 }
 
 /// Render `GET /desk`: PIN form, or the signed-in desk panel (including live Team Pairing & USB `.bfferry` sync).
-pub fn render_desk_page_html(ctx: &PageCtx<'_>, view: &ProjectedView, notice: DeskNotice) -> String {
+pub fn render_desk_page_html(
+    ctx: &PageCtx<'_>,
+    view: &ProjectedView,
+    notice: DeskNotice,
+) -> String {
     let csrf_esc = html_escape(ctx.csrf_nonce);
     let hub_id_hex = ctx.rights.hub_id.to_hex();
     let mut out = String::with_capacity(4096);
-    out.push_str(&page_head("Lantern · Hub desk"));
+    out.push_str(&page_head_themed("Lantern · Hub desk", ctx.theme));
     out.push_str(&render_header(ctx, &HubCounts::of(view)));
     out.push_str("<main class=w><a class=back href=/>← Overview</a><h2>Hub desk</h2>");
     if !ctx.desk_enabled {
@@ -3449,8 +3670,12 @@ pub fn render_desk_page_html(ctx: &PageCtx<'_>, view: &ProjectedView, notice: De
         return out;
     }
     let msg = match notice {
-        DeskNotice::WrongPin => "<p class=bad>That PIN didn't work. Check the PIN file on the Hub and try again.</p>",
-        DeskNotice::LockedOut => "<p class=bad>Too many wrong PINs from this device. Wait 10 minutes, then try again.</p>",
+        DeskNotice::WrongPin => {
+            "<p class=bad>That PIN didn't work. Check the PIN file on the Hub and try again.</p>"
+        }
+        DeskNotice::LockedOut => {
+            "<p class=bad>Too many wrong PINs from this device. Wait 10 minutes, then try again.</p>"
+        }
         _ => "",
     };
     out.push_str(&format!(
@@ -3494,12 +3719,18 @@ fn select_local_team_slot(state: &HubServerState, hub: PeerId, callsign: &str) -
 }
 
 /// Checks the form's CSRF nonce; `Err` carries the ready 403.
-fn require_csrf(state: &HubServerState, form: &BTreeMap<String, String>) -> Result<(), HttpResponse> {
+fn require_csrf(
+    state: &HubServerState,
+    form: &BTreeMap<String, String>,
+) -> Result<(), HttpResponse> {
     let csrf = form.get("csrf").map(String::as_str).unwrap_or("");
     if ct_eq(csrf, &state.config.csrf_nonce) {
         Ok(())
     } else {
-        Err(HttpResponse::text("403 Forbidden", "invalid or missing CSRF nonce"))
+        Err(HttpResponse::text(
+            "403 Forbidden",
+            "invalid or missing CSRF nonce",
+        ))
     }
 }
 
@@ -3509,7 +3740,12 @@ fn browser_identity(cookies: &HubCookies) -> (CookieSecret, Option<String>) {
         Some(b) => (b, None),
         None => {
             let b = CookieSecret::generate(&mut rand::rngs::OsRng);
-            let cookie = set_cookie(BROWSER_COOKIE, &b, BROWSER_COOKIE_MAX_AGE_SECS, SameSite::Lax);
+            let cookie = set_cookie(
+                BROWSER_COOKIE,
+                &b,
+                BROWSER_COOKIE_MAX_AGE_SECS,
+                SameSite::Lax,
+            );
             (b, Some(cookie))
         }
     }
@@ -3536,8 +3772,12 @@ fn parse_close_target(
         }
         let pfx = hex::decode(parts[0]).map_err(|_| bad("invalid author prefix"))?;
         let slot = parts[1].parse::<u8>().map_err(|_| bad("invalid slot"))?;
-        let slot_inc = parts[2].parse::<u32>().map_err(|_| bad("invalid slot_inc"))?;
-        let slot_seq = parts[3].parse::<u32>().map_err(|_| bad("invalid slot_seq"))?;
+        let slot_inc = parts[2]
+            .parse::<u32>()
+            .map_err(|_| bad("invalid slot_inc"))?;
+        let slot_seq = parts[3]
+            .parse::<u32>()
+            .map_err(|_| bad("invalid slot_seq"))?;
         let author = state
             .runtime
             .state
@@ -3556,8 +3796,12 @@ fn parse_close_target(
             .map_err(|_| bad("invalid author length"))?;
         let num = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
         let slot = num("s").parse::<u8>().map_err(|_| bad("invalid slot"))?;
-        let slot_inc = num("i").parse::<u32>().map_err(|_| bad("invalid slot_inc"))?;
-        let slot_seq = num("q").parse::<u32>().map_err(|_| bad("invalid slot_seq"))?;
+        let slot_inc = num("i")
+            .parse::<u32>()
+            .map_err(|_| bad("invalid slot_inc"))?;
+        let slot_seq = num("q")
+            .parse::<u32>()
+            .map_err(|_| bad("invalid slot_seq"))?;
         Ok((PeerId(author), slot, slot_inc, slot_seq))
     }
 }
@@ -3573,7 +3817,10 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => {
             let view = state.project_deduped_view();
-            HttpResponse::html(render_hub_index_html(&page_ctx(state, viewer, theme, now), &view))
+            HttpResponse::html(render_hub_index_html(
+                &page_ctx(state, viewer, theme, now),
+                &view,
+            ))
         }
         ("GET", "/theme") => {
             let mut next_theme = HubTheme::Dark;
@@ -3629,7 +3876,10 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
             let Some(ref dir) = state.config.map_tiles_dir else {
                 return HttpResponse::text("404 Not Found", "offline map tiles not configured");
             };
-            let tile_path = dir.join(z.to_string()).join(x.to_string()).join(format!("{y}.png"));
+            let tile_path = dir
+                .join(z.to_string())
+                .join(x.to_string())
+                .join(format!("{y}.png"));
             match fs::metadata(&tile_path) {
                 Ok(m) if m.is_file() && m.len() <= 512 * 1024 => match fs::read(&tile_path) {
                     Ok(bytes) => {
@@ -3740,8 +3990,16 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
             body: HUB_LOGO_JPG.to_vec(),
         },
         ("GET", "/radar.svg") => {
+            let mut svg_theme = theme;
+            for pair in req.query.split('&') {
+                if let Some(("t", v)) = pair.split_once('=')
+                    && let Some(parsed) = HubTheme::parse(v)
+                {
+                    svg_theme = parsed;
+                }
+            }
             let view = state.project_deduped_view();
-            let svg = render_needs_offers_radar_svg(&view);
+            let svg = render_needs_offers_radar_svg_themed(&view, svg_theme);
             HttpResponse {
                 status: "200 OK",
                 content_type: "image/svg+xml; charset=utf-8",
@@ -3807,12 +4065,21 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 browser: browser.fingerprint(),
                 name,
             });
-            let (tx, slot) = match build_guest_checkin_tx(state, origin.as_ref(), status, handle, note) {
-                Ok(t) => t,
-                Err(e) => return HttpResponse::text("400 Bad Request", &format!("invalid check-in: {e}")),
-            };
+            let (tx, slot) =
+                match build_guest_checkin_tx(state, origin.as_ref(), status, handle, note) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return HttpResponse::text(
+                            "400 Bad Request",
+                            &format!("invalid check-in: {e}"),
+                        );
+                    }
+                };
             if let Err(e) = commit_hub_local_tx(state, tx) {
-                return HttpResponse::text("500 Internal Server Error", &format!("checkin failed: {e}"));
+                return HttpResponse::text(
+                    "500 Internal Server Error",
+                    &format!("checkin failed: {e}"),
+                );
             }
             remember_guest_origin(state, slot, origin);
             if let Some(k) = tap_key
@@ -3820,8 +4087,10 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
             {
                 if state.recent_cookieless_submits.len() >= MAX_COOKIELESS_SUBMIT_CACHE
                     && !state.recent_cookieless_submits.contains_key(&k)
-                    && let Some((&oldest_k, _)) =
-                        state.recent_cookieless_submits.iter().min_by_key(|(_, r)| r.at)
+                    && let Some((&oldest_k, _)) = state
+                        .recent_cookieless_submits
+                        .iter()
+                        .min_by_key(|(_, r)| r.at)
                 {
                     state.recent_cookieless_submits.remove(&oldest_k);
                 }
@@ -3943,17 +4212,24 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 &[atom],
             ) {
                 Ok(t) => t,
-                Err(e) => return HttpResponse::text("400 Bad Request", &format!("invalid post: {e}")),
+                Err(e) => {
+                    return HttpResponse::text("400 Bad Request", &format!("invalid post: {e}"));
+                }
             };
             if let Err(e) = commit_hub_local_tx(state, tx) {
-                return HttpResponse::text("500 Internal Server Error", &format!("post failed: {e}"));
+                return HttpResponse::text(
+                    "500 Internal Server Error",
+                    &format!("post failed: {e}"),
+                );
             }
             remember_post_owner(state, slot, slot_inc, slot_seq, browser.fingerprint());
             if let Some(k) = tap_key {
                 if state.recent_cookieless_submits.len() >= MAX_COOKIELESS_SUBMIT_CACHE
                     && !state.recent_cookieless_submits.contains_key(&k)
-                    && let Some((&oldest_k, _)) =
-                        state.recent_cookieless_submits.iter().min_by_key(|(_, r)| r.at)
+                    && let Some((&oldest_k, _)) = state
+                        .recent_cookieless_submits
+                        .iter()
+                        .min_by_key(|(_, r)| r.at)
                 {
                     state.recent_cookieless_submits.remove(&oldest_k);
                 }
@@ -3990,7 +4266,10 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 })
                 .filter(|p| p.slot_inc == slot_inc && p.slot_seq == slot_seq)
             else {
-                return HttpResponse::text("404 Not Found", "post not found (it may have been replaced)");
+                return HttpResponse::text(
+                    "404 Not Found",
+                    "post not found (it may have been replaced)",
+                );
             };
             // Authorize before the Hub signs anything with its (coordinator) key.
             if !page_ctx(state, viewer, theme, now).rights.may_close(post) {
@@ -4011,10 +4290,15 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 &[atom],
             ) {
                 Ok(t) => t,
-                Err(e) => return HttpResponse::text("403 Forbidden", &format!("close denied: {e}")),
+                Err(e) => {
+                    return HttpResponse::text("403 Forbidden", &format!("close denied: {e}"));
+                }
             };
             if let Err(e) = commit_hub_local_tx(state, tx) {
-                return HttpResponse::text("500 Internal Server Error", &format!("close failed: {e}"));
+                return HttpResponse::text(
+                    "500 Internal Server Error",
+                    &format!("close failed: {e}"),
+                );
             }
             HttpResponse::redirect("/")
         }
@@ -4076,10 +4360,15 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 &[atom],
             ) {
                 Ok(t) => t,
-                Err(e) => return HttpResponse::text("400 Bad Request", &format!("invalid assign: {e}")),
+                Err(e) => {
+                    return HttpResponse::text("400 Bad Request", &format!("invalid assign: {e}"));
+                }
             };
             if let Err(e) = commit_hub_local_tx(state, tx) {
-                return HttpResponse::text("500 Internal Server Error", &format!("assign failed: {e}"));
+                return HttpResponse::text(
+                    "500 Internal Server Error",
+                    &format!("assign failed: {e}"),
+                );
             }
             HttpResponse::redirect("/")
         }
@@ -4089,7 +4378,10 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 return resp;
             }
             let callsign = truncate_utf8(
-                form.get("callsign").map(String::as_str).unwrap_or("").trim(),
+                form.get("callsign")
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .trim(),
                 MAX_TEAM_CALLSIGN_LEN,
             );
             if callsign.is_empty() {
@@ -4136,10 +4428,18 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 &[atom],
             ) {
                 Ok(t) => t,
-                Err(e) => return HttpResponse::text("400 Bad Request", &format!("invalid team check-in: {e}")),
+                Err(e) => {
+                    return HttpResponse::text(
+                        "400 Bad Request",
+                        &format!("invalid team check-in: {e}"),
+                    );
+                }
             };
             if let Err(e) = commit_hub_local_tx(state, tx) {
-                return HttpResponse::text("500 Internal Server Error", &format!("team check-in failed: {e}"));
+                return HttpResponse::text(
+                    "500 Internal Server Error",
+                    &format!("team check-in failed: {e}"),
+                );
             }
             let now_secs = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -4157,13 +4457,21 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
             }
             let attempt = form.get("pin").map(String::as_str).unwrap_or("");
             let coord_name = form.get("name").map(String::as_str);
-            match state
-                .desk
-                .login_with_name(peer_ip, attempt, coord_name, now, &mut rand::rngs::OsRng)
-            {
+            match state.desk.login_with_name(
+                peer_ip,
+                attempt,
+                coord_name,
+                now,
+                &mut rand::rngs::OsRng,
+            ) {
                 DeskLogin::Granted(session) => HttpResponse::redirect("/").with_header(
                     "Set-Cookie",
-                    set_cookie(DESK_COOKIE, &session, DESK_SESSION_TTL.as_secs(), SameSite::Strict),
+                    set_cookie(
+                        DESK_COOKIE,
+                        &session,
+                        DESK_SESSION_TTL.as_secs(),
+                        SameSite::Strict,
+                    ),
                 ),
                 DeskLogin::WrongPin => HttpResponse::redirect("/desk?e=pin"),
                 DeskLogin::LockedOut => HttpResponse::redirect("/desk?e=locked"),
@@ -4198,7 +4506,13 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 .runtime
                 .channel_name
                 .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
                 .collect();
             HttpResponse {
                 status: "200 OK",
@@ -4246,9 +4560,9 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 };
             }
             match state.import_ferry_bytes(&bundle_bytes, now) {
-                Ok((total, added)) => HttpResponse::redirect(&format!(
-                    "/desk?ok=ferry&n={added}&t={total}"
-                )),
+                Ok((total, added)) => {
+                    HttpResponse::redirect(&format!("/desk?ok=ferry&n={added}&t={total}"))
+                }
                 Err(e) => {
                     if is_multipart {
                         HttpResponse::redirect("/desk?e=ferry")
@@ -4359,9 +4673,13 @@ pub async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 Err(p) => p.into_inner(),
             };
             if !guard.check_rate_limit(peer_ip) {
-                Err(HttpResponse::text("429 Too Many Requests", "rate limit exceeded"))
+                Err(HttpResponse::text(
+                    "429 Too Many Requests",
+                    "rate limit exceeded",
+                ))
             } else {
-                authorize_verified_blob(&guard, seg).map(|plan| (plan, Arc::clone(&guard.blob_cache)))
+                authorize_verified_blob(&guard, seg)
+                    .map(|plan| (plan, Arc::clone(&guard.blob_cache)))
             }
         };
         match auth_result {
@@ -4443,177 +4761,254 @@ pub async fn serve_hub(
 /// the 192 px master `assets/lantern-logo.png`; shown at 36 CSS px so it is crisp at 2x DPR.
 pub const HUB_LOGO_JPG: &[u8] = include_bytes!("../assets/lantern-logo-72.jpg");
 
-/// Zero-JS stylesheet served at `GET /s.css?v=<hash>` (Warm Hearth + Lantern & Glacier colorblind-safe triage).
-pub const HUB_STYLESHEET_CSS: &str = r#":root{--bg:#14110f;--s:#1d1815;--s2:#26201c;--b:rgba(255,235,210,.10);--bh:rgba(255,235,210,.24);--t:#f7f1e8;--m:#b0a394;--a:#f59e0b;--as:#fbbf24;--r:#f97316;--rh:#fb923c;--mt:#38322c;--k:#38bdf8;--ks:#1a4f66;--mono:ui-monospace,SFMono-Regular,Menlo,monospace}
+/// Zero-JS Field Instrument stylesheet served at `GET /s.css?v=<hash>` (Night Glass default + Braun/OP-1 Daylight `html.light`).
+pub const HUB_STYLESHEET_CSS: &str = r#":root{--bg:#14110f;--s:#1d1815;--s2:#161210;--tk:#26201c;--b:rgba(255,235,210,.11);--bh:rgba(255,235,210,.22);--t:#f7f1e8;--m:#b0a394;--a:#f97316;--as:#fb923c;--ad:rgba(249,115,22,.14);--r:#ef4444;--rh:#f87171;--rd:rgba(239,68,68,.15);--mt:#38322c;--k:#38bdf8;--ks:rgba(56,189,248,.13);--mono:ui-monospace,SFMono-Regular,Menlo,Monaco,monospace;--serif:Georgia,"Iowan Old Style",serif}
+html.light{--bg:#ede8e0;--s:#faf7f2;--s2:#f1ece4;--tk:#fff;--b:rgba(28,22,18,.12);--bh:rgba(28,22,18,.24);--t:#1a1613;--m:#635a52;--a:#c9580c;--as:#b54a06;--ad:rgba(201,88,12,.12);--r:#d12f23;--rh:#b91c1c;--rd:rgba(209,47,35,.10);--mt:#dcd4c8;--k:#0284c7;--ks:rgba(2,132,199,.10)}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
-body{font:14px/1.45 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;background:var(--bg);color:var(--t);margin:0}
-.w{max-width:900px;margin:0 auto;padding:0 16px}
+body{font:14px/1.45 -apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif;background:radial-gradient(ellipse at 18% 0%,rgba(245,158,11,.08),transparent 52%),var(--bg);color:var(--t);margin:0}
+html.light body{background:var(--bg)}
+.w{max-width:1160px;margin:0 auto;padding:0 18px}
 main.w{padding-bottom:48px}
 a{color:var(--k);text-decoration:none;font-weight:600}
 a:hover{text-decoration:underline}
-h2{font:700 11px/1 var(--mono);text-transform:uppercase;letter-spacing:.12em;color:var(--m);margin:22px 0 10px}
-h2 span{color:var(--t);background:var(--s2);border:1px solid var(--b);border-radius:9px;padding:2px 7px;margin-left:6px;letter-spacing:0}
-.hb{background:radial-gradient(90% 160% at 0 0,rgba(245,158,11,.14),transparent 60%),linear-gradient(180deg,#1c1612,#1a1512);padding:14px 0 10px}
-.sb{position:-webkit-sticky;position:sticky;top:0;z-index:20;background:#1a1512;border-bottom:1px solid var(--b);box-shadow:0 6px 16px rgba(0,0,0,.35);padding:8px 0;margin-bottom:14px}
-@supports ((-webkit-backdrop-filter:blur(1px)) or (backdrop-filter:blur(1px))){.sb{background:rgba(26,21,18,.82);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}}
-section,h2{scroll-margin-top:84px}
-.hr{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.brand{font:700 23px/1 Georgia,"Iowan Old Style",serif;color:var(--t);display:flex;align-items:center;gap:10px;letter-spacing:-.01em}
-.brand:hover{text-decoration:none}
-.lg{border-radius:10px;box-shadow:0 0 0 1px rgba(245,158,11,.3),0 0 18px rgba(245,158,11,.3)}
-.chn{font:600 12px/1 var(--mono);color:var(--m);border:1px solid var(--b);border-radius:6px;padding:4px 7px}
-.st{display:flex;flex-wrap:wrap;gap:6px;margin-left:auto}
-.ch{font:600 12px/1 system-ui,sans-serif;color:var(--m);border:1px solid var(--b);border-radius:20px;padding:5px 10px;background:rgba(0,0,0,.25)}
-.ch i{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--d);margin-right:6px;vertical-align:1px;box-shadow:0 0 6px var(--d)}
+h2{font:700 12px/1 inherit;letter-spacing:.04em;color:var(--m);margin:20px 0 10px;text-transform:uppercase}
+h2 span{color:var(--t);background:var(--s2);border:1px solid var(--b);border-radius:6px;padding:2px 7px;margin-left:6px;letter-spacing:0;font-family:var(--mono)}
+.hb{background:var(--s);border-bottom:1px solid var(--b);padding:11px 0;margin-bottom:16px}
+section,h2{scroll-margin-top:64px}
+.hr{display:flex;align-items:center;gap:12px;flex-wrap:nowrap}
+.brand{font:700 22px/1 var(--serif);letter-spacing:-.01em;color:var(--t);display:inline-flex;align-items:center;gap:10px;white-space:nowrap}
+.brand:hover{text-decoration:none;color:var(--as)}
+.lg{width:34px;height:34px;border-radius:8px;border:1px solid rgba(245,158,11,.38);box-shadow:0 0 14px rgba(245,158,11,.22);display:block}
+.chn{font:600 12px/1 var(--mono);color:var(--m);background:var(--s2);border:1px solid var(--b);border-radius:6px;padding:5px 10px;white-space:nowrap}
+.tlm{display:flex;align-items:center;gap:12px;flex-wrap:wrap;min-width:0;margin-left:4px}
+.tlm .ch{border:0;background:transparent;padding:0;font-size:11.5px;letter-spacing:.03em;color:var(--m);text-transform:none}
+.st{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;margin-left:auto}
+.ch{font:600 11.5px/1 var(--mono);letter-spacing:.04em;color:var(--m);border:1px solid var(--b);border-radius:7px;padding:7px 11px;background:var(--s2);white-space:nowrap}
+.ch i{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--d);margin-right:6px;vertical-align:0;box-shadow:0 0 6px var(--d)}
 .ok{--d:var(--k);color:var(--k)}
 .wn{--d:var(--a);color:var(--as)}
-.kp{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
-.k{display:flex;align-items:center;gap:10px;padding:8px 12px;border-radius:12px;border:1px solid var(--b);background:rgba(0,0,0,.25);color:var(--m);font:700 10.5px/1.2 var(--mono);text-transform:uppercase;letter-spacing:.08em;transition:border-color .15s,transform .15s}
-.k b{font:800 24px/1 var(--mono);color:var(--t);letter-spacing:-.03em}
-.k:hover{text-decoration:none;border-color:var(--bh);transform:translateY(-1px)}
+.ch.inf{color:var(--t);background:var(--s2)}
+.ch.inf:hover{text-decoration:none;border-color:var(--a);color:var(--as)}
+.ch.thm{padding:6px 10px;font-size:14px;line-height:1}
+.kp{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:0 0 14px}
+.k{display:flex;align-items:center;gap:12px;padding:11px 15px;border-radius:10px;border:1px solid var(--b);background:var(--s);color:var(--m);font:600 12px/1.1 inherit;transition:border-color .15s}
+.k b{order:-1;font:700 24px/1 var(--mono);color:var(--t);font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.k:hover{text-decoration:none;border-color:var(--bh)}
 .k.z b{color:var(--m)}
-.k.r{border-color:rgba(249,115,22,.65);background:linear-gradient(180deg,rgba(249,115,22,.2),rgba(249,115,22,.06));color:var(--rh)}
+.k.r{border-color:rgba(239,68,68,.42);background:linear-gradient(150deg,var(--rd),var(--s2) 68%)}
 .k.r b{color:var(--rh)}
-.k.r b::after,.t.h i::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--r);margin-left:8px;vertical-align:middle;box-shadow:0 0 10px var(--r);animation:p 1.3s infinite}
-.k.o{color:var(--rh)}
-.k.o b{color:var(--rh)}
-.k.m{border-color:rgba(245,158,11,.5);color:var(--as)}
-.k.m b{color:var(--as)}
-.k.mn b{font-size:20px;letter-spacing:-.01em}
-.k.o.mn{border-color:rgba(249,115,22,.45);background:linear-gradient(180deg,rgba(249,115,22,.12),rgba(0,0,0,.2))}
-.sx{display:block;margin-top:2px;text-transform:none;letter-spacing:0;font-weight:600}
-.ch.inf{color:var(--k)}
-.ch.inf:hover{text-decoration:none;border-color:var(--bh)}
+.k.o b{color:var(--as)}
+.k.s b{color:var(--k)}
+.k.f b{color:var(--t)}
 @keyframes p{50%{opacity:.25}}
-.back{display:inline-block;font-size:13px;margin:2px 0 4px}
-.c{background:linear-gradient(180deg,var(--s2),var(--s));border:1px solid var(--b);border-left:4px solid var(--ac,var(--a));border-radius:12px;padding:10px 14px;margin:8px 0;display:grid;grid-template-columns:minmax(120px,26%) 1fr;gap:4px 14px;align-items:center;transition:border-color .15s}
+.back{display:inline-block;font:600 12px/1 var(--mono);text-transform:uppercase;letter-spacing:.06em;margin:2px 0 6px}
+.c{background:var(--s);border:1px solid var(--b);border-left:3px solid var(--ac,var(--a));border-radius:10px;padding:10px 14px;margin:8px 0;display:grid;grid-template-columns:minmax(120px,26%) 1fr;gap:4px 14px;align-items:center}
 .c:hover{border-top-color:var(--bh);border-right-color:var(--bh);border-bottom-color:var(--bh)}
-.l{font:700 13px/1.3 var(--mono);color:var(--ac,var(--t))}
+.l{font:700 11.5px/1.3 var(--mono);color:var(--ac,var(--t));letter-spacing:.04em}
 .sub{font-size:11.5px;color:var(--m);margin-top:2px}
-.top{display:grid;grid-template-columns:1fr minmax(240px,290px);gap:12px;margin:12px 0}
-.rcard{background:linear-gradient(180deg,var(--s2),var(--s));border:1px solid var(--b);border-radius:12px;padding:12px}
-a.rcard{display:block;color:inherit;font-weight:inherit;transition:border-color .15s}
-a.rcard:hover{text-decoration:none;border-color:var(--bh)}
-.rx{color:var(--as)}
-.rbig{max-width:520px;margin:10px auto 16px}
+.deck{display:grid;grid-template-columns:1fr 360px;gap:16px;margin:14px 0;align-items:stretch}
+.mod{background:var(--s);border:1px solid var(--b);border-radius:12px;padding:16px}
+.mhd{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--b);font:700 13px/1 inherit;color:var(--t)}
+.mhd .mc2{color:var(--as);font:600 10.5px/1 var(--mono);letter-spacing:.08em}
+.rcard{display:flex;flex-direction:column;background:var(--s);border:1px solid var(--b);border-radius:12px;padding:16px;color:inherit;font-weight:inherit;transition:border-color .15s}
+a.rcard:hover{text-decoration:none;border-color:var(--a)}
+.rx{color:var(--as);font:600 10.5px/1 var(--mono);letter-spacing:.08em}
+.rbig{max-width:440px;margin:10px auto 14px}
+.rleg{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:0 0 14px}
+.rl{display:flex;align-items:center;gap:8px;padding:8px 11px;border-radius:8px;border:1px solid var(--b);background:var(--s);font-size:12px;color:var(--m)}
+.rl b{font:600 10px/1 var(--mono);letter-spacing:.08em;display:block;margin-bottom:2px}
+.rl i{width:7px;height:7px;border-radius:50%;flex:none}
+.rl.rcr i{background:var(--r)}.rl.rcr b{color:var(--rh)}
+.rl.rgp i{background:var(--a)}.rl.rgp b{color:var(--as)}
+.rl.rmt i{background:var(--m)}.rl.rmt b{color:var(--t)}
+.rl.rsr i{background:var(--k)}.rl.rsr b{color:var(--k)}
 .rt{width:100%;border-collapse:collapse;margin:0 0 16px;font-size:14px}
 .rt th{text-align:left;font:700 10.5px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--m);padding:8px 10px;border-bottom:1px solid var(--b)}
 .rt td{padding:9px 10px;border-bottom:1px solid var(--b)}
-.kr{color:var(--rh)}
+.kr{color:var(--r)}
 .km{color:var(--m)}
 .kk{color:var(--k)}
 .ok2{color:var(--t)}
 .z{color:var(--m)}
-.rhead{display:flex;justify-content:space-between;font:700 10.5px/1 var(--mono);letter-spacing:.1em;color:var(--m);margin-bottom:6px}
-.rad{width:100%;height:auto;display:block;border-radius:8px;background:var(--bg)}
-.forms{display:flex;flex-direction:column;gap:10px}
-.forms form{flex:1;background:linear-gradient(180deg,var(--s2),var(--s));border:1px solid var(--b);border-radius:12px;padding:12px;margin:0;display:flex;flex-wrap:wrap;gap:8px;align-items:center;align-content:center}
-.ft{width:100%;font:700 11px/1 var(--mono);letter-spacing:.09em;text-transform:uppercase;color:var(--m)}
-input,select,button{background:var(--bg);color:var(--t);border:1px solid var(--b);border-radius:8px;padding:8px 10px;font:inherit;font-size:14px;transition:border-color .15s}
-input{flex:1;min-width:100px}
+.rhead{display:flex;justify-content:space-between;align-items:center;font:700 13px/1 inherit;color:var(--t);margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--b)}
+.rad{width:100%;height:auto;display:block;border-radius:9px;background:var(--s2);border:1px solid var(--b);margin:auto 0}
+.acts{display:flex;flex-direction:column;gap:14px}
+.act{flex:1;display:flex;flex-direction:column;justify-content:center}
+.act form{margin:0}
+.subh{font:500 12px/1 inherit;color:var(--m)}
+.act-ci:has(select[name=status] option[value=help]:checked){border-color:rgba(239,68,68,.55);background:linear-gradient(150deg,var(--rd),var(--s) 65%)}
+.act-ci:has(select[name=status] option[value=help]:checked) .btn-k{background:var(--r);color:#fff}
+.flw{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end}
+.flw2{margin-top:10px}
+.flw label{flex:1;min-width:120px;display:flex;flex-direction:column;gap:5px;font:600 11.5px/1 inherit;color:var(--m)}
+.flw label:has(select){flex:0 0 auto;min-width:105px}
+.act-post .flw label:has(select){flex:1 1 110px}
+.flw .fpl{flex:1 1 140px}
+.flw .fdt{flex:2 1 200px}
+.act-post form:has(select[name=kind] option[value=offer]:checked) .urg-f{display:none}
+.ftmod{margin:0 0 14px}
+input,select,button{background:var(--bg);color:var(--t);border:1px solid var(--b);border-radius:8px;padding:9px 11px;font:inherit;font-size:13.5px;transition:border-color .15s}
 input:focus,select:focus{outline:none;border-color:var(--a)}
-button{background:var(--a);color:#1a1207;border:0;font-weight:700;cursor:pointer;padding:8px 14px;transition:filter .15s,transform .1s}
+button{background:var(--a);color:#14110f;border:0;font:700 13.5px/1 inherit;cursor:pointer;padding:10px 18px;white-space:nowrap;transition:filter .15s,transform .1s}
 button:hover{filter:brightness(1.08)}
 button:active{transform:scale(.98)}
+.btn-k{background:var(--k);color:#0b1924}
+.btn-r{background:var(--r);color:#fff}
+.ftsec{margin-top:auto;padding-top:14px}
+.ftlbl{font:600 10.5px/1 var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--m);margin-bottom:8px}
+.xpgrid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+.xpdr{background:var(--s2);border:1px solid var(--b);border-radius:9px;padding:10px 13px;display:flex;justify-content:space-between;align-items:center;gap:10px;font-family:var(--mono)}
+.xpdr.over,.xpdr.h{border-color:rgba(239,68,68,.55);background:var(--rd)}
+.xpdr b{font-size:12.5px;letter-spacing:.04em;display:block;color:var(--t)}
+.xpdr small{font-size:10px;color:var(--m);display:block;margin-top:3px;letter-spacing:.04em}
+.xpt{font-size:11px;font-weight:700;text-align:right;white-space:nowrap;display:flex;flex-direction:column;gap:2px}
+.xpt span{font-size:10px;letter-spacing:.06em}
+.xpt b{font-size:12px}
+.xpt.ok,.xpt.ok b{color:var(--k)}
+.xpt.over,.xpt.over b{color:var(--rh)}
+.bfwrap input[type=radio]{position:absolute;opacity:0;pointer-events:none}
+.bfbar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--b)}
+.mht{font:700 13.5px/1 inherit;color:var(--t)}
+.bfp{display:flex;gap:6px;flex-wrap:wrap}
+.bfp label{font:600 11px/1 var(--mono);letter-spacing:.05em;padding:6px 10px;border-radius:7px;border:1px solid var(--b);background:var(--s2);color:var(--m);cursor:pointer}
+#bf-all:checked~.bfbar label[for=bf-all],#bf-urg:checked~.bfbar label[for=bf-urg],#bf-off:checked~.bfbar label[for=bf-off]{background:var(--ad);border-color:var(--a);color:var(--as);font-weight:700}
+#bf-urg:checked~.tmw tr[data-k=off],#bf-urg:checked~.tmw tr[data-k=std],#bf-off:checked~.tmw tr[data-k=urg],#bf-off:checked~.tmw tr[data-k=std]{display:none}
+.tmw{overflow-x:auto}
+.tm{width:100%;border-collapse:collapse;font-size:14px}
+.tm th{text-align:left;font:600 10.5px/1 var(--mono);letter-spacing:.09em;text-transform:uppercase;color:var(--m);padding:6px 12px 10px 0;border-bottom:1px solid var(--b)}
+.tm td{padding:13px 12px 13px 0;border-bottom:1px solid var(--b);vertical-align:middle}
+.tm tbody tr:last-child td{border-bottom:0}
+.sv{font:700 13px/1 inherit;white-space:nowrap}
+.sv i{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:7px;vertical-align:1px}
+.s-emg{color:var(--rh)}.s-emg i{background:var(--r);box-shadow:0 0 6px var(--r)}
+.s-urg{color:var(--as)}.s-urg i{background:var(--a)}
+.s-std{color:var(--m)}.s-std i{background:var(--bh)}
+.s-off{color:var(--k)}.s-off i{background:var(--k)}
+.catb{display:inline-block;font:600 10.5px/1 var(--mono);letter-spacing:.06em;padding:4px 8px;border-radius:6px;border:1px solid var(--b);background:var(--s2);color:var(--t);white-space:nowrap}
+.det{color:var(--t);line-height:1.4;min-width:220px}
+.pl{font:500 12.5px/1.3 var(--mono);color:var(--m);white-space:nowrap}
+.stc{white-space:nowrap}
+.stp{display:inline-block;min-width:96px;text-align:center;font:600 10.5px/1 var(--mono);letter-spacing:.05em;padding:5px 10px;border-radius:6px;border:1px solid var(--b)}
+.st-k{color:var(--k);border-color:rgba(56,189,248,.42);background:var(--ks)}
+.st-a{color:var(--as);border-color:rgba(249,115,22,.42);background:var(--ad)}
+.st-m{color:var(--m);background:var(--s2)}
+.age,.ar2{text-align:right;font:500 12px/1 var(--mono);color:var(--m);white-space:nowrap;padding-right:0}
+.bgrid{display:grid;grid-template-columns:1.45fr 1fr;gap:16px;margin-top:16px;align-items:start}
+.rcp{display:flex;flex-wrap:wrap;gap:8px}
+.rc{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:8px;border:1px solid var(--b);background:var(--s2);font-size:13px;color:var(--t)}
+.rc b{font:700 10.5px/1 var(--mono);letter-spacing:.05em}
+.rc.h{border-color:rgba(239,68,68,.5);background:var(--rd)}
+.rc.h b{color:var(--rh)}
+.rc.s b{color:var(--k)}
+.rc.a b{color:var(--m)}
+.rc.q{border-style:dashed;opacity:.85}
+.rc.q b{color:var(--as)}
+.rcn{color:var(--m)}
+.hlist{display:flex;flex-direction:column}
+.hrow{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--b);font:500 13px/1.2 var(--mono)}
+.hrow:last-child{border-bottom:0;padding-bottom:0}
+.hrow:first-child{padding-top:2px}
+.hk{color:var(--k);font-weight:700;font-size:11px;letter-spacing:.06em}
+.hm{color:var(--m);font-size:12px}
+.ha{color:var(--as);font-size:12px}
+.hr2{color:var(--rh);font-size:12px}
 .fl{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px}
-.fc{font:600 13px/1 system-ui,sans-serif;color:var(--t);border:1px solid var(--b);background:var(--s);border-radius:20px;padding:7px 12px}
-.fc b{color:var(--m);margin-left:3px}
-.fc.h b{color:var(--rh)}
+.fc{font:600 11.5px/1 var(--mono);letter-spacing:.04em;text-transform:uppercase;color:var(--t);border:1px solid var(--b);background:var(--s);border-radius:7px;padding:6px 10px}
+.fc b{color:var(--m);margin-left:4px}
+.fc.h b{color:var(--r)}
 .fc.s b{color:var(--k)}
 .fc.a b{color:var(--as)}
-.fc:hover{text-decoration:none;border-color:var(--bh)}
-.fc.on{background:var(--t);border-color:var(--t);color:var(--bg)}
-.fc.on b{color:var(--bg)}
+.fc:hover{text-decoration:none;border-color:var(--a)}
+.fc.on{background:var(--ad);border-color:var(--a);color:var(--as)}
+.fc.on b{color:var(--as)}
 .fc.zc{opacity:.5}
 .sr{display:flex;gap:6px;margin:0 0 12px;max-width:440px}
-.g{display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:8px}
-.t{--c:var(--m);min-width:0;min-height:104px;display:flex;flex-direction:column;gap:3px;padding:10px 11px;background:linear-gradient(180deg,var(--s2),var(--s));border:1px solid var(--b);border-top:3px solid var(--c);border-radius:12px}
-.t i{font:700 10px/1.1 var(--mono);letter-spacing:.07em;text-transform:uppercase;color:var(--c);font-style:normal;margin-bottom:3px}
-.t.h i::before{margin:0 6px 0 0;width:7px;height:7px;vertical-align:0}
-.t b{font-size:15px;line-height:1.2;overflow-wrap:anywhere}
-.t p{margin:0;font-size:13px;line-height:1.3;overflow-wrap:anywhere}
-.t small{margin-top:auto;padding-top:4px;color:var(--m);font-size:11px}
-.t.h{--c:var(--r);background:linear-gradient(180deg,rgba(249,115,22,.2),rgba(249,115,22,.05));border-color:rgba(249,115,22,.5)}
+.g{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
+.t{--c:var(--m);min-width:0;min-height:92px;display:flex;flex-direction:column;gap:3px;padding:9px 11px;background:var(--s);border:1px solid var(--b);border-top:3px solid var(--c);border-radius:10px}
+.t i{font:700 10px/1.1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--c);font-style:normal;margin-bottom:2px}
+.t.h i::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--r);margin:0 6px 0 0;vertical-align:0;box-shadow:0 0 8px var(--r);animation:p 1.8s infinite}
+.t b{font-size:14.5px;line-height:1.2;overflow-wrap:anywhere}
+.t p{margin:0;font-size:12.5px;line-height:1.3;overflow-wrap:anywhere;color:var(--m)}
+.t small{margin-top:auto;padding-top:4px;color:var(--m);font:500 10.5px/1 var(--mono)}
+.t.h{--c:var(--r);background:linear-gradient(180deg,var(--rd),var(--s));border-color:rgba(239,68,68,.45)}
 .t.s{--c:var(--k)}
 .t.a{--c:var(--a)}
 .t.q{border-style:dashed;opacity:.8}
-.pg{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px}
-.pt{min-width:0;min-height:132px;display:flex;flex-direction:column;gap:6px;padding:10px 12px;background:linear-gradient(180deg,var(--s2),var(--s));border:1px solid var(--b);border-top:3px solid var(--ac,var(--a));border-radius:12px}
-.pt .l{font-size:11.5px;letter-spacing:.04em}
-.pt .bb{margin:0;font-size:15px;line-height:1.3;overflow-wrap:anywhere}
+.pg{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px}
+.pt{min-width:0;min-height:126px;display:flex;flex-direction:column;gap:6px;padding:11px 12px;background:var(--s);border:1px solid var(--b);border-top:3px solid var(--ac,var(--a));border-radius:10px}
+.pt .l{font-size:11px;letter-spacing:.05em}
+.pt .bb{margin:0;font-size:14.5px;line-height:1.35;overflow-wrap:anywhere}
 .pf{margin-top:auto;display:flex;justify-content:space-between;align-items:flex-end;gap:8px}
-.pf .sub{margin:0;line-height:1.35}
+.pf .sub{margin:0;line-height:1.35;font-family:var(--mono);font-size:10.5px}
 .cd{display:block;color:var(--m);font-size:12px;margin-top:2px}
-.fh{float:right;font:600 12px/1 system-ui,sans-serif;text-transform:none;letter-spacing:0}
+.fh{float:right;font:600 11px/1 var(--mono);text-transform:none;letter-spacing:0}
 .rs{color:var(--m);margin:0 0 10px}
-.empty{color:var(--m);border:1px dashed var(--b);border-radius:12px;padding:14px;text-align:center}
-.more{display:inline-block;margin:10px 0 4px;font-size:13px}
+.empty{color:var(--m);border:1px dashed var(--b);border-radius:10px;padding:14px;text-align:center;font-family:var(--mono);font-size:12px;margin:0}
+.more{display:inline-block;margin:10px 0 0;font:600 11.5px/1 var(--mono);text-transform:uppercase;letter-spacing:.06em}
 .hint{color:var(--m)}
-.q{color:var(--rh);font-weight:700}
+.q{color:var(--r);font-weight:700}
 .br{display:flex;justify-content:space-between;align-items:center;gap:10px}
 .cf{display:none}
-a.mc{font:600 12px/1 system-ui,sans-serif;color:var(--as);border:1px solid rgba(245,158,11,.52);background:rgba(245,158,11,.10);border-radius:20px;padding:5px 10px}
-a.mc:hover{text-decoration:none;background:rgba(245,158,11,.18)}
+a.mc{font:600 11px/1 var(--mono);text-transform:uppercase;letter-spacing:.05em;color:var(--as);border:1px solid rgba(249,115,22,.45);background:var(--ad);border-radius:7px;padding:5px 9px}
+a.mc:hover{text-decoration:none}
 .cat{font:700 11px/1 var(--mono);letter-spacing:.1em;color:var(--as);margin:16px 0 4px}
 .cat span{color:var(--m);font-weight:500;letter-spacing:0}
 .pr{display:grid;grid-template-columns:1fr 30px 1fr;align-items:center}
 .pr .c{grid-template-columns:1fr}
 .ar{text-align:center;color:var(--as);font:700 18px var(--mono)}
-.pin{background:linear-gradient(180deg,rgba(245,158,11,.12),rgba(245,158,11,.03));border:1px solid rgba(245,158,11,.42);border-left:4px solid var(--a);border-radius:12px;padding:11px 14px;margin:0 0 12px}
-.ph{font:700 10.5px/1.2 var(--mono);letter-spacing:.1em;color:var(--as);display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
-.ph span{color:var(--m);font-weight:600;letter-spacing:0}
-.pin p{margin:6px 0 0;font-size:15px;line-height:1.4;overflow-wrap:anywhere}
+.pin{display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:linear-gradient(90deg,var(--ad),var(--s) 44%);border:1px solid rgba(249,115,22,.38);border-radius:10px;padding:11px 15px;margin:0 0 14px}
+.pb{font:700 10px/1 var(--mono);letter-spacing:.08em;background:var(--a);color:#14110f;padding:4px 8px;border-radius:5px;white-space:nowrap}
+.ptx{font-size:14px;color:var(--t);flex:1;min-width:180px;overflow-wrap:anywhere}
+.pm{font:600 10.5px/1 var(--mono);letter-spacing:.05em;color:var(--as);margin-left:auto;white-space:nowrap}
+details.pin{display:block}
 details.pin summary{cursor:pointer;list-style:none}
 details.pin summary::-webkit-details-marker{display:none}
-details.pin summary::before{content:"▸ ";color:var(--a)}
+details.pin summary::before{content:"▸ ";color:var(--as)}
 details.pin[open] summary::before{content:"▾ "}
 .pin p.info-b{margin:10px 0 0;font-size:13.5px;line-height:1.55}
-.mt{font:700 10px/1 var(--mono);color:var(--as);border:1px solid var(--a);border-radius:6px;padding:2px 5px;margin-left:6px;vertical-align:1px}
-.cb{background:transparent;color:var(--m);border:1px solid var(--b);padding:4px 10px;font-size:11.5px;border-radius:7px}
+.qs{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;margin:0 0 14px;border:1px solid var(--b);border-radius:10px;background:var(--s);font-size:13.5px;color:var(--m)}
+.qsb{font:700 10px/1 var(--mono);letter-spacing:.08em;color:var(--as);background:var(--ad);border:1px solid rgba(249,115,22,.35);padding:3px 8px;border-radius:5px}
+.qst{flex:1;min-width:180px}
+.qs a{font:600 11.5px/1 var(--mono);letter-spacing:.04em;margin-left:auto}
+.mt{font:700 9.5px/1 var(--mono);color:var(--as);border:1px solid var(--a);border-radius:5px;padding:2px 5px;margin-left:5px;vertical-align:1px}
+.cb{background:transparent;color:var(--m);border:1px solid var(--bh);padding:4px 9px;font:600 10.5px/1 var(--mono);text-transform:uppercase;border-radius:6px;margin-left:6px}
 .cb:hover{color:var(--rh);border-color:var(--r);filter:none}
-.ch.dk{--d:var(--a);color:#1a1207;background:var(--a);border-color:var(--a)}
-.ch.dk i{background:#1a1207;box-shadow:none}
-.desk{background:linear-gradient(180deg,var(--s2),var(--s));border:1px solid var(--b);border-radius:12px;padding:14px;max-width:520px}
+.ch.dk{--d:#14110f;color:#14110f;background:var(--a);border-color:var(--a)}
+.ch.dk i{background:#14110f;box-shadow:none}
+.desk{background:var(--s);border:1px solid var(--b);border-radius:12px;padding:14px;max-width:560px}
 .desk p{margin:0 0 10px}
 .desk form{display:flex;gap:8px;flex-wrap:wrap}
 .bad{color:var(--rh);font-weight:600}
-code{font:12.5px var(--mono);background:var(--bg);border:1px solid var(--b);border-radius:5px;padding:1px 5px}
-footer{padding-bottom:28px;font-size:12.5px}
+code{font:12px var(--mono);background:var(--s2);border:1px solid var(--b);border-radius:5px;padding:1px 5px}
+footer{padding-bottom:28px;font:500 12px/1 var(--mono)}
 footer a{color:var(--m)}
-@media(max-width:680px){.top,.pr{grid-template-columns:1fr}.c{grid-template-columns:1fr}.ar{transform:rotate(90deg)}.kp{gap:6px}.k{flex-direction:column;align-items:flex-start;gap:3px;padding:6px 8px;font-size:9px;letter-spacing:.03em;border-radius:10px}.k b{font-size:19px}.k.mn b{font-size:15px}.sx{display:none}.k.r b::after{width:6px;height:6px;margin-left:5px}.sb{padding:6px 0}.st{margin-left:0;width:100%}.brand{font-size:20px}.lg{width:30px;height:30px}.rcard{max-width:340px;width:100%;justify-self:center}.rt{font-size:13px}.rt th,.rt td{padding:7px 4px}.pg{grid-template-columns:1fr 1fr}.fl.sc{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding-bottom:2px;margin-right:-16px;padding-right:16px}.fl.sc::-webkit-scrollbar{display:none}.fl.sc .fc{flex:none}.pt{padding:9px 10px;min-height:120px}.pt .bb{font-size:14px}}
-@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
-html.light{--bg:#f6f2ec;--s:#fff;--s2:#efe9e0;--b:rgba(28,22,17,.14);--bh:rgba(28,22,17,.3);--t:#1c1611;--m:#665b4f;--a:#9f5f0a;--as:#9f5f0a;--r:#c85a17;--rh:#c43026;--mt:#e6ddd1;--k:#236198;--ks:#d8e9f8}
-html.light .hb,html.light .sb{background:#fff;box-shadow:0 2px 10px rgba(28,22,17,.08)}
-html.light .ch,html.light .k{background:var(--s2)}
-.mpt{cursor:pointer;font:600 11px/1 var(--mono);color:var(--k);border:1px solid var(--b);border-radius:6px;padding:3px 8px}
+.mpt{cursor:pointer;font:600 11px/1 var(--mono);color:var(--k);border:1px solid var(--b);border-radius:6px;padding:4px 8px;background:var(--s)}
 .tctrl{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:8px 0}
 .tmap{position:relative;width:100%;aspect-ratio:4/3;overflow:hidden;border:1px solid var(--b);border-radius:12px;background:var(--s);margin:8px 0 14px}
 .tgrid{display:grid;grid-template-columns:repeat(4,1fr);width:100%;height:100%}
-.tgrid img{display:block;width:100%;height:100%;object-fit:cover;filter:invert(1) hue-rotate(180deg) brightness(.86) contrast(.92) sepia(.16)}
+.tgrid img{display:block;width:100%;height:100%;object-fit:cover;filter:invert(1) hue-rotate(180deg) brightness(.86) contrast(.92) sepia(.12)}
 html.light .tgrid img{filter:none}
 .tovr{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
-.emg,.urg,.asg{font:700 10px/1 var(--mono);border-radius:5px;padding:2px 5px;margin-left:5px;vertical-align:1px}
-.emg{background:#e05246;color:#fff}
-.urg{border:1px solid var(--r);color:var(--rh)}
-.asg{border:1px solid var(--k);color:var(--k)}
-.hs{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 10px}
-.hsl{font:700 10px/1 var(--mono);letter-spacing:.08em;color:var(--m)}
-.ch.rd{--d:#e05246;color:#ff8e85}
+.emg,.urg,.asg{font:700 9.5px/1 var(--mono);border-radius:5px;padding:2px 5px;margin-left:5px;vertical-align:1px}
+.emg{background:var(--r);color:#fff}
+.urg{border:1px solid var(--a);color:var(--as);background:var(--ad)}
+.asg{border:1px solid var(--k);color:var(--k);background:var(--ks)}
 .asgd{margin-top:6px;font-size:11.5px}
-.asgd summary{cursor:pointer;color:var(--k);font:600 11px/1 var(--mono)}
+.asgd summary{cursor:pointer;color:var(--k);font:600 10.5px/1 var(--mono);text-transform:uppercase;letter-spacing:.05em}
 .asgd form{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px}
 .asgd select,.asgd input{padding:4px 6px;font-size:11.5px;min-width:0}
-.asgd button{padding:4px 8px;font-size:11px}
+.asgd button{padding:5px 8px;font-size:10.5px}
 .sum h2{margin-top:16px}
 .sum table{width:100%;border-collapse:collapse;font-size:13px;margin:6px 0 14px}
 .sum th,.sum td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--b)}
-.qs{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 12px;margin:0 0 10px;border:1px solid var(--b);border-radius:10px;background:var(--s);font-size:12.5px;color:var(--m)}
-.qs b{color:var(--t)}
 .gcard{background:var(--s);border:1px solid var(--b);border-radius:12px;padding:12px 14px;margin:10px 0}
 .gcard p,.gcard li{margin:5px 0;line-height:1.5}
 .gcard ol,.gcard ul{margin:6px 0 0;padding-left:20px}
-@media print{body{background:#fff!important;color:#000!important}.hb,.sb,footer,.back{display:none!important}a{color:#000!important}}
+@media(max-width:920px){.hr{flex-wrap:wrap}.st{flex-wrap:wrap;margin-left:0;width:100%}.deck,.bgrid{grid-template-columns:1fr}.xpgrid{grid-template-columns:1fr}}
+@media(max-width:680px){.pr{grid-template-columns:1fr}.c{grid-template-columns:1fr}.ar{transform:rotate(90deg)}.kp,.rleg{grid-template-columns:repeat(2,1fr);gap:8px}.k b{font-size:22px}.tkeys{grid-template-columns:1fr}.rcard{max-width:360px;width:100%;justify-self:center}.rt{font-size:13px}.rt th,.rt td{padding:7px 4px}.pg{grid-template-columns:1fr}.fl.sc{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding-bottom:2px;margin-right:-16px;padding-right:16px}.fl.sc::-webkit-scrollbar{display:none}.fl.sc .fc{flex:none}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+@media print{body{background:#fff!important;background-image:none!important;color:#000!important}.hb,footer,.back{display:none!important}a{color:#000!important}}
 "#;
 
 /// The eight canonical disaster categories, in Triage Rose order (clockwise from the top).
@@ -4634,6 +5029,8 @@ pub struct CategoryTally {
     pub q_code: QCode,
     pub needs: u32,
     pub offers: u32,
+    /// Whether any live Need in this category is flagged `Urgency::Emergency`.
+    pub has_emergency: bool,
 }
 
 impl CategoryTally {
@@ -4654,11 +5051,17 @@ pub fn category_tallies(view: &ProjectedView) -> [CategoryTally; 8] {
         q_code,
         needs: 0,
         offers: 0,
+        has_emergency: false,
     });
     for post in view.board_sorted.iter().filter(|p| is_live_post(p)) {
         if let Some(t) = tallies.iter_mut().find(|t| t.q_code == post.q_code) {
             match post.post_kind {
-                PostKind::Need => t.needs += 1,
+                PostKind::Need => {
+                    t.needs += 1;
+                    if post.urgency == Urgency::Emergency {
+                        t.has_emergency = true;
+                    }
+                }
                 PostKind::Offer => t.offers += 1,
             }
         }
@@ -4689,16 +5092,35 @@ pub fn qcode_short_name(q: QCode) -> &'static str {
     }
 }
 
+/// 3-letter uppercase tactical sector code for the Triage Rose axes (`MED`, `WTR`, `PWR`, etc.).
+pub fn qcode_rose_code(q: QCode) -> &'static str {
+    match q {
+        QCode::Med => "MED",
+        QCode::H2o => "WTR",
+        QCode::Pwr => "PWR",
+        QCode::Shl => "SHL",
+        QCode::Sar => "RSC",
+        QCode::Tool => "TLS",
+        QCode::Haz => "HZD",
+        QCode::Com => "COM",
+        QCode::Custom(_) => "OTH",
+    }
+}
+
 /// Render `GET /rose`: the Triage Rose at full size, what its colours mean, a per-category
 /// table, and how to tag a post from a stock radio.
 pub fn render_rose_page_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String {
     let tallies = category_tallies(view);
     let mut out = String::with_capacity(4096);
-    out.push_str(&page_head("Lantern · Triage Rose"));
+    out.push_str(&page_head_themed("Lantern · Triage Rose", ctx.theme));
     out.push_str(&render_header(ctx, &HubCounts::of(view)));
+    let radar_src = match ctx.theme {
+        HubTheme::Dark => "/radar.svg",
+        HubTheme::Light => "/radar.svg?t=light",
+    };
     out.push_str("<main class=w><a class=back href=/>← Overview</a><h2>Triage Rose</h2>");
-    out.push_str("<p class=hint>Each slice is one kind of need. The longer the slice, the more open posts. <b class=kr>Orange</b> is needs nobody has offered yet. <b class=km>Dark</b> is needs that have an offer to match. <b class=kk>Blue</b> is spare offers with no need yet. The number in the middle counts every need still short.</p>");
-    out.push_str("<div class=rbig><img class=rad src=/radar.svg width=340 height=314 alt=\"Triage Rose chart. The table below has the same numbers.\"></div>");
+    out.push_str("<div class=rleg><div class=\"rl rcr\"><i></i><div><b>CRIT</b>Emergency need</div></div><div class=\"rl rgp\"><i></i><div><b>GAP</b>Unmet need</div></div><div class=\"rl rmt\"><i></i><div><b>MATCHED</b>Need + offer</div></div><div class=\"rl rsr\"><i></i><div><b>SURPLUS</b>Spare offer</div></div></div>");
+    out.push_str(&format!("<div class=rbig><img class=rad src=\"{radar_src}\" width=352 height=330 alt=\"Triage Rose chart. The table below has the same numbers.\"></div>"));
     out.push_str("<table class=rt id=cats><thead><tr><th>Category</th><th>Needs</th><th>Offers</th><th>Status</th><th>Radio code</th></tr></thead><tbody>");
     for t in &tallies {
         let status = match (t.short(), t.spare()) {
@@ -4723,13 +5145,12 @@ pub fn render_rose_page_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String 
 }
 
 /// Outer radius of the Triage Rose status rim (SVG units); its highlight reaches `+ 2`.
-pub const ROSE_RIM_OUT: f64 = 111.0;
+pub const ROSE_RIM_OUT: f64 = 109.0;
 /// Minimum clear space between the rim highlight and the nearest corner of any label.
 pub const ROSE_LABEL_GAP: f64 = 6.0;
 /// Triage Rose `viewBox` as `(x, y, width, height)`.
-pub const ROSE_VIEWBOX: (f64, f64, f64, f64) = (-170.0, -148.0, 340.0, 314.0);
-/// Vertical extent of a two-line axis label relative to its anchor `y`: the name is centred
-/// at `y - 3` (10.5 px) and the delta at `y + 9` (9 px).
+pub const ROSE_VIEWBOX: (f64, f64, f64, f64) = (-176.0, -148.0, 352.0, 330.0);
+/// Vertical extent of a two-line axis label relative to its anchor `y`.
 pub const ROSE_LABEL_Y_SPAN: (f64, f64) = (-9.0, 14.0);
 
 /// Anchor `(x, y, text-anchor)` for axis `i`'s label.
@@ -4764,20 +5185,95 @@ pub fn rose_label_position(i: usize) -> (f64, f64, &'static str) {
     }
 }
 
-/// Render a zero-JS 8-sector 45° Nightingale Rose (Coxcomb) SVG using the colorblind-safe
-/// Lantern & Glacier palette (`#f97316` unmet needs, `#38322c` matched pairs, `#1a4f66`/`#38bdf8`
-/// surplus offers) across the 8 canonical disaster Q-Codes (`MED`, `H2O`, `PWR`, `SHL`, `SAR`,
-/// `TOOL`, `HAZ`, `COM`), scaled linearly 1:1 from `r_core = 18` to `r_max = 96`.
+/// Render the calibrated Night-Glass 8-sector Triage Rose SVG (default dark theme).
 pub fn render_needs_offers_radar_svg(view: &ProjectedView) -> String {
+    render_needs_offers_radar_svg_themed(view, HubTheme::Dark)
+}
+
+/// Render a zero-JS 8-sector 45° Nightingale Rose (Coxcomb) SVG calibrated for Field Instrument
+/// Night Glass (`HubTheme::Dark`) or Braun/OP-1 Daylight (`HubTheme::Light`) across the 8 canonical
+/// disaster Q-Codes (`MED`, `H2O`, `PWR`, `SHL`, `SAR`, `TOOL`, `HAZ`, `COM`).
+pub fn render_needs_offers_radar_svg_themed(view: &ProjectedView, theme: HubTheme) -> String {
     let tallies = category_tallies(view);
     let needs: [u32; 8] = std::array::from_fn(|i| tallies[i].needs);
     let offers: [u32; 8] = std::array::from_fn(|i| tallies[i].offers);
 
+    let (
+        bg,
+        ring,
+        track,
+        matched_fill,
+        crit_fill,
+        crit_rim,
+        gap_fill,
+        gap_rim,
+        surplus_fill,
+        surplus_stroke,
+        lbl_crit,
+        lbl_gap,
+        lbl_surplus,
+        lbl_muted,
+        hub_bg,
+        hub_stroke,
+        hub_crit,
+        hub_gap,
+        hub_ok,
+        pill_bg,
+        pill_stroke,
+    ) = match theme {
+        HubTheme::Dark => (
+            "#14110f",
+            "#2d2621",
+            "rgba(255,235,210,0.06)",
+            "#38322c",
+            "#ef4444",
+            "#f87171",
+            "#f97316",
+            "#fb923c",
+            "#1a5c78",
+            "#38bdf8",
+            "#f87171",
+            "#fdba74",
+            "#7dd3fc",
+            "#9c8f81",
+            "#1d1815",
+            "#4b4037",
+            "#ef4444",
+            "#f97316",
+            "#38bdf8",
+            "#1d1815",
+            "#322a24",
+        ),
+        HubTheme::Light => (
+            "#f1ece4",
+            "#d5cdc2",
+            "rgba(28,22,18,0.07)",
+            "#d5cdc2",
+            "#d12f23",
+            "#d12f23",
+            "#ea580c",
+            "#ea580c",
+            "#bae6fd",
+            "#0284c7",
+            "#b91c1c",
+            "#c2410c",
+            "#0369a1",
+            "#635a52",
+            "#faf7f2",
+            "#b8aea2",
+            "#d12f23",
+            "#ea580c",
+            "#0284c7",
+            "#faf7f2",
+            "#d5cdc2",
+        ),
+    };
+
     let step = 45.0f64;
-    let gap = 2.6f64;
-    let r_core = 18.0f64;
+    let gap = 4.2f64;
+    let r_core = 24.0f64;
     let r_max = 96.0f64;
-    let r_rim_in = 104.0f64;
+    let r_rim_in = 103.0f64;
     let r_rim_out = ROSE_RIM_OUT;
 
     let max_val = needs
@@ -4806,35 +5302,31 @@ pub fn render_needs_offers_radar_svg(view: &ProjectedView) -> String {
 
     let mut svg = String::with_capacity(4096);
     svg.push_str(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"-170 -148 340 314\" role=\"img\" aria-label=\"Nightingale Rose chart showing matched pairs, unmet needs in lantern orange, and surplus offers in glacier blue across 8 community domains\">",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"-176 -148 352 330\" role=\"img\" aria-label=\"Nightingale Rose chart showing critical deficits, unmet gaps, and surplus offers across 8 community domains\">",
     );
     svg.push_str("<style>text{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}</style>");
-    svg.push_str("<rect x=\"-170\" y=\"-148\" width=\"340\" height=\"314\" fill=\"#14110f\"/>");
+    svg.push_str(&format!(
+        "<rect x=\"-176\" y=\"-148\" width=\"352\" height=\"330\" fill=\"{bg}\"/>"
+    ));
 
-    // Concentric subtle guide rings
+    // Concentric guide rings + subtle outer status track
     for (idx, f) in [0.33f64, 0.66, 1.0].iter().enumerate() {
         let r = r_core + f * (r_max - r_core);
-        let dash = match idx {
-            1 => "3 3",
-            2 => "1.5 3",
-            _ => "none",
-        };
+        let dash = if idx == 0 { "none" } else { "2 4" };
         svg.push_str(&format!(
-            "<circle cx=\"0\" cy=\"0\" r=\"{r:.1}\" fill=\"none\" stroke=\"rgba(255,235,210,0.09)\" stroke-width=\"1\" stroke-dasharray=\"{dash}\"/>"
+            "<circle cx=\"0\" cy=\"0\" r=\"{r:.1}\" fill=\"none\" stroke=\"{ring}\" stroke-width=\"1\" stroke-dasharray=\"{dash}\"/>"
         ));
     }
-
-    // Outer status track ring
     svg.push_str(&format!(
-        "<circle cx=\"0\" cy=\"0\" r=\"{:.1}\" fill=\"none\" stroke=\"rgba(255,235,210,0.06)\" stroke-width=\"{:.1}\"/>",
+        "<circle cx=\"0\" cy=\"0\" r=\"{:.1}\" fill=\"none\" stroke=\"{track}\" stroke-width=\"{:.1}\"/>",
         (r_rim_in + r_rim_out) / 2.0,
         r_rim_out - r_rim_in
     ));
 
     let mut total_unmet: u32 = 0;
+    let mut any_crit_deficit = false;
     for (i, tally) in tallies.iter().enumerate() {
         let name = tally.q_code.mnemonic();
-        // SVG is XML: "Search & rescue" must be escaped or the whole chart fails to render.
         let plain = html_escape(qcode_plain_name(tally.q_code));
         let label = html_escape(qcode_short_name(tally.q_code));
         let a_start = (i as f64) * step - step / 2.0 + gap / 2.0;
@@ -4845,9 +5337,15 @@ pub fn render_needs_offers_radar_svg(view: &ProjectedView) -> String {
         let matched = n.min(o);
         let deficit = n.saturating_sub(o);
         let surplus = o.saturating_sub(n);
+        let is_crit = deficit > 0 && tally.has_emergency;
+        if is_crit {
+            any_crit_deficit = true;
+        }
         total_unmet += deficit;
 
-        let summary = if deficit > 0 {
+        let summary = if is_crit {
+            format!("-{deficit} critical")
+        } else if deficit > 0 {
             format!("-{deficit} unmet")
         } else if surplus > 0 {
             format!("+{surplus} surplus")
@@ -4861,69 +5359,82 @@ pub fn render_needs_offers_radar_svg(view: &ProjectedView) -> String {
         let r_matched = scale(matched);
         if matched > 0 {
             svg.push_str(&format!(
-                "<path d=\"{}\" fill=\"#38322c\"/>",
+                "<path d=\"{}\" fill=\"{matched_fill}\"/>",
                 annular_wedge(r_core, r_matched, a_start, a_end)
             ));
         }
         if deficit > 0 {
             let r_need = scale(n);
+            let (w_fill, w_rim) = if is_crit {
+                (crit_fill, crit_rim)
+            } else {
+                (gap_fill, gap_rim)
+            };
             svg.push_str(&format!(
-                "<path d=\"{}\" fill=\"#f97316\"/>",
+                "<path d=\"{}\" fill=\"{w_fill}\" fill-opacity=\"0.92\"/>",
                 annular_wedge(r_matched, r_need, a_start, a_end)
             ));
             svg.push_str(&format!(
-                "<path d=\"{}\" fill=\"#fb923c\"/>",
-                annular_wedge(r_rim_in, r_rim_out + 2.0, a_start, a_end)
+                "<path d=\"{}\" fill=\"{w_rim}\"/>",
+                annular_wedge(r_rim_in, r_rim_out + 1.5, a_start, a_end)
             ));
         } else if surplus > 0 {
             let r_offer = scale(o);
             svg.push_str(&format!(
-                "<path d=\"{}\" fill=\"#1a4f66\" stroke=\"rgba(56,189,248,0.45)\" stroke-width=\"0.8\"/>",
+                "<path d=\"{}\" fill=\"{surplus_fill}\" stroke=\"{surplus_stroke}\" stroke-width=\"1.2\"/>",
                 annular_wedge(r_matched, r_offer, a_start, a_end)
             ));
             svg.push_str(&format!(
-                "<path d=\"{}\" fill=\"#38bdf8\" opacity=\"0.82\"/>",
-                annular_wedge(r_rim_in + 1.5, r_rim_out - 0.5, a_start, a_end)
+                "<path d=\"{}\" fill=\"{surplus_stroke}\"/>",
+                annular_wedge(r_rim_in + 1.0, r_rim_out, a_start, a_end)
             ));
         }
 
         let (lx, ly, anchor) = rose_label_position(i);
-        let label_color = if deficit > 0 {
-            "#fdba74"
+        let (label_color, delta_opt) = if is_crit {
+            (lbl_crit, Some(format!("-{deficit}")))
+        } else if deficit > 0 {
+            (lbl_gap, Some(format!("-{deficit}")))
         } else if surplus > 0 {
-            "#7dd3fc"
+            (lbl_surplus, Some(format!("+{surplus}")))
         } else {
-            "#9c8f81"
+            (lbl_muted, None)
         };
-        let delta_color = if deficit > 0 { "#ffedd5" } else { "#85796c" };
-        let delta_text = if deficit > 0 {
-            format!("-{deficit}")
-        } else if surplus > 0 {
-            format!("+{surplus}")
+        if let Some(delta) = delta_opt {
+            svg.push_str(&format!(
+                "<text x=\"{lx:.1}\" y=\"{:.1}\" text-anchor=\"{anchor}\" dominant-baseline=\"middle\" fill=\"{label_color}\" font-size=\"10.5\" font-weight=\"700\">{label}</text><text x=\"{lx:.1}\" y=\"{:.1}\" text-anchor=\"{anchor}\" dominant-baseline=\"middle\" fill=\"{label_color}\" font-size=\"9.5\" font-weight=\"700\">{delta}</text></g>",
+                ly - 3.0,
+                ly + 9.0
+            ));
         } else {
-            "OK".to_string()
-        };
-        svg.push_str(&format!(
-            "<text x=\"{lx:.1}\" y=\"{:.1}\" text-anchor=\"{anchor}\" dominant-baseline=\"middle\" fill=\"{label_color}\" font-size=\"10.5\" font-weight=\"800\">{label}</text><text x=\"{lx:.1}\" y=\"{:.1}\" text-anchor=\"{anchor}\" dominant-baseline=\"middle\" fill=\"{delta_color}\" font-size=\"9\" font-weight=\"700\">{delta_text}</text></g>",
-            ly - 3.0,
-            ly + 9.0
-        ));
+            svg.push_str(&format!(
+                "<text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"{anchor}\" dominant-baseline=\"middle\" fill=\"{label_color}\" font-size=\"10\" font-weight=\"600\">{label}</text></g>"
+            ));
+        }
     }
 
-    // Center dark hub showing total unmet GAPS count
-    let hub_fill = if total_unmet > 0 {
-        "#fb923c"
+    // Center instrument hub showing 2-digit DEFICITS count
+    let hub_fill = if any_crit_deficit {
+        hub_crit
+    } else if total_unmet > 0 {
+        hub_gap
     } else {
-        "#38bdf8"
+        hub_ok
     };
     svg.push_str(&format!(
-        "<circle cx=\"0\" cy=\"0\" r=\"{r_core:.0}\" fill=\"#14110f\" stroke=\"rgba(255,235,210,0.16)\" stroke-width=\"1.2\"/><text x=\"0\" y=\"-2.5\" text-anchor=\"middle\" dominant-baseline=\"middle\" fill=\"{hub_fill}\" font-size=\"11.5\" font-weight=\"800\">{total_unmet}</text><text x=\"0\" y=\"8\" text-anchor=\"middle\" dominant-baseline=\"middle\" fill=\"#9c8f81\" font-size=\"6.8\" font-weight=\"700\">GAPS</text>"
+        "<circle cx=\"0\" cy=\"0\" r=\"{r_core:.0}\" fill=\"{hub_bg}\" stroke=\"{hub_stroke}\" stroke-width=\"1.4\"/><text x=\"0\" y=\"-4\" text-anchor=\"middle\" dominant-baseline=\"middle\" fill=\"{hub_fill}\" font-size=\"17\" font-weight=\"800\">{total_unmet:02}</text><text x=\"0\" y=\"9.5\" text-anchor=\"middle\" dominant-baseline=\"middle\" fill=\"{lbl_muted}\" font-size=\"6.8\" font-weight=\"700\" letter-spacing=\"0.8\">DEFICITS</text>"
     ));
 
-    // Compact bottom legend
-    svg.push_str("<rect x=\"-102\" y=\"149\" width=\"8\" height=\"8\" rx=\"2\" fill=\"#f97316\"/><text x=\"-90\" y=\"156\" fill=\"#b0a394\" font-size=\"9\">Unmet</text>");
-    svg.push_str("<rect x=\"-38\" y=\"149\" width=\"8\" height=\"8\" rx=\"2\" fill=\"#38322c\"/><text x=\"-26\" y=\"156\" fill=\"#b0a394\" font-size=\"9\">Matched</text>");
-    svg.push_str("<rect x=\"34\" y=\"149\" width=\"8\" height=\"8\" rx=\"2\" fill=\"#1a4f66\" stroke=\"#38bdf8\" stroke-width=\"0.8\"/><text x=\"46\" y=\"156\" fill=\"#b0a394\" font-size=\"9\">Surplus</text>");
+    // Bottom 3-pill legend (CRIT / GAP / SURPLUS)
+    svg.push_str(&format!(
+        "<rect x=\"-155\" y=\"150\" width=\"98\" height=\"24\" rx=\"6\" fill=\"{pill_bg}\" stroke=\"{pill_stroke}\"/><circle cx=\"-123\" cy=\"162\" r=\"3.2\" fill=\"{hub_crit}\"/><text x=\"-113\" y=\"163\" dominant-baseline=\"middle\" fill=\"{lbl_crit}\" font-size=\"9.5\" font-weight=\"600\" letter-spacing=\"0.8\">CRIT</text>"
+    ));
+    svg.push_str(&format!(
+        "<rect x=\"-49\" y=\"150\" width=\"98\" height=\"24\" rx=\"6\" fill=\"{pill_bg}\" stroke=\"{pill_stroke}\"/><circle cx=\"-14\" cy=\"162\" r=\"3.2\" fill=\"{hub_gap}\"/><text x=\"-4\" y=\"163\" dominant-baseline=\"middle\" fill=\"{lbl_gap}\" font-size=\"9.5\" font-weight=\"600\" letter-spacing=\"0.8\">GAP</text>"
+    ));
+    svg.push_str(&format!(
+        "<rect x=\"57\" y=\"150\" width=\"98\" height=\"24\" rx=\"6\" fill=\"{pill_bg}\" stroke=\"{pill_stroke}\"/><circle cx=\"77\" cy=\"162\" r=\"3.2\" fill=\"{hub_ok}\"/><text x=\"87\" y=\"163\" dominant-baseline=\"middle\" fill=\"{lbl_surplus}\" font-size=\"9.5\" font-weight=\"600\" letter-spacing=\"0.8\">SURPLUS</text>"
+    ));
     svg.push_str("</svg>");
     svg
 }
@@ -5003,7 +5514,7 @@ pub fn render_matches_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String {
     let petnames = ctx.petnames;
     let groups = match_groups(view);
     let mut out = String::with_capacity(2048);
-    out.push_str(&page_head("Lantern · Matches"));
+    out.push_str(&page_head_themed("Lantern · Matches", ctx.theme));
     out.push_str(&render_header(ctx, &HubCounts::of(view)));
     let needs: usize = groups.iter().map(|g| g.needs.len()).sum();
     out.push_str(&format!(
@@ -5069,7 +5580,10 @@ fn render_board_card(
     };
     let assign_badge = match post.task_state {
         TaskState::Assigned if !post.assigned_unit.is_empty() => {
-            format!("<span class=asg>{}</span>", html_escape(&post.assigned_unit))
+            format!(
+                "<span class=asg>{}</span>",
+                html_escape(&post.assigned_unit)
+            )
         }
         TaskState::Matched => "<span class=asg>MATCHED</span>".to_string(),
         TaskState::Hold => "<span class=urg>HOLD</span>".to_string(),
@@ -5130,8 +5644,15 @@ fn render_board_card(
     } else {
         String::new()
     };
+    let data_k = if post.post_kind == PostKind::Offer {
+        "off"
+    } else if matches!(post.urgency, Urgency::Emergency | Urgency::Urgent) {
+        "urg"
+    } else {
+        "std"
+    };
     format!(
-        "<div class=pt style=\"--ac:{ac}\"><div class=l>{kind}{q}{badge}{urg_badge}{assign_badge}</div><p class=bb>{body}</p>{place_line}<div class=pf><div class=sub>{life}<br>{} · {}</div>{close_btn}</div>{assign_drawer}</div>",
+        "<div class=pt data-k={data_k} style=\"--ac:{ac}\"><div class=l>{kind}{q}{badge}{urg_badge}{assign_badge}</div><p class=bb>{body}</p>{place_line}<div class=pf><div class=sub>{life}<br>{} · {}</div>{close_btn}</div>{assign_drawer}</div>",
         // Every web and stock-radio post is signed by this Hub on someone's behalf, so the
         // signature only vouches for the Hub, not the person (`#13`).
         if post.key.author == rights.hub_id && post.trust == TrustBadge::Verified {
@@ -5226,7 +5747,8 @@ pub fn resolve_tile_viewport(dir: &Path, query: &str) -> Option<TileViewport> {
                                 if let Some(ys) = ns.strip_suffix(".png")
                                     && let Ok(y) = ys.parse::<u32>()
                                 {
-                                    first_tile = Some((z, x.saturating_sub(1), y.saturating_sub(1)));
+                                    first_tile =
+                                        Some((z, x.saturating_sub(1), y.saturating_sub(1)));
                                     break;
                                 }
                             }
@@ -5335,7 +5857,9 @@ pub fn render_map_page_html(
             "<span class=mpt style=\"opacity:.45;cursor:default\">+ Zoom in</span>".to_string()
         };
         let zoom_out_btn = if vp.z > vp.min_z {
-            format!("<a class=mpt href=\"/map?z={z_out}&amp;x={x_out}&amp;y={y_out}\">− Zoom out</a>")
+            format!(
+                "<a class=mpt href=\"/map?z={z_out}&amp;x={x_out}&amp;y={y_out}\">− Zoom out</a>"
+            )
         } else {
             "<span class=mpt style=\"opacity:.45;cursor:default\">− Zoom out</span>".to_string()
         };
@@ -5373,7 +5897,9 @@ pub fn render_map_page_html(
                 ));
             }
         }
-        out.push_str("</div><svg class=tovr xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 768\">");
+        out.push_str(
+            "</div><svg class=tovr xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 768\">",
+        );
         let project = |lat: f64, lon: f64| -> Option<(f64, f64)> {
             let (fx, fy) = lat_lon_to_tile_xy(lat, lon, vp.z);
             let px = (fx - vp.x0 as f64) * 256.0;
@@ -5392,13 +5918,12 @@ pub fn render_map_page_html(
                 "<g transform=\"translate({hx:.1},{hy:.1})\"><circle r=\"16\" fill=\"rgba(92,164,234,0.28)\" stroke=\"#5ca4ea\" stroke-width=\"2\"/><circle r=\"6\" fill=\"#5ca4ea\" stroke=\"#fff\" stroke-width=\"2\"/><text x=\"12\" y=\"4\" fill=\"#fff\" stroke=\"#110e0b\" stroke-width=\"3\" paint-order=\"stroke\" font-family=\"monospace\" font-size=\"13\" font-weight=\"700\">{hlbl} (HUB)</text></g>"
             ));
         }
-        for p in view
-            .board_sorted
-            .iter()
-            .filter(|p| p.lifecycle != PostLifecycleView::Closed && p.trust != TrustBadge::Quarantined)
-        {
+        for p in view.board_sorted.iter().filter(|p| {
+            p.lifecycle != PostLifecycleView::Closed && p.trust != TrustBadge::Quarantined
+        }) {
             if let Some(g) = p.geo
-                && let Some((px, py)) = project(f64::from(g.lat_e5) / 1e5, f64::from(g.lon_e5) / 1e5)
+                && let Some((px, py)) =
+                    project(f64::from(g.lat_e5) / 1e5, f64::from(g.lon_e5) / 1e5)
             {
                 let fill = match (p.post_kind, p.urgency) {
                     (_, Urgency::Emergency) => "#e05246",
@@ -5417,9 +5942,14 @@ pub fn render_map_page_html(
         }
         for t in &view.teams_sorted {
             if let Some(g) = t.geo
-                && let Some((px, py)) = project(f64::from(g.lat_e5) / 1e5, f64::from(g.lon_e5) / 1e5)
+                && let Some((px, py)) =
+                    project(f64::from(g.lat_e5) / 1e5, f64::from(g.lon_e5) / 1e5)
             {
-                let fill = if t.status == WelfareStatus::Help { "#e05246" } else { "#5ca4ea" };
+                let fill = if t.status == WelfareStatus::Help {
+                    "#e05246"
+                } else {
+                    "#5ca4ea"
+                };
                 let cs = html_escape(&t.callsign);
                 out.push_str(&format!(
                     "<g transform=\"translate({px:.1},{py:.1})\"><rect x=\"-7\" y=\"-7\" width=\"14\" height=\"14\" rx=\"3\" fill=\"{fill}\" stroke=\"#fff\" stroke-width=\"1.8\"/><text x=\"12\" y=\"4\" fill=\"#fff\" stroke=\"#110e0b\" stroke-width=\"3\" paint-order=\"stroke\" font-family=\"monospace\" font-size=\"12\" font-weight=\"700\">{cs} ({})</text></g>",
@@ -5468,7 +5998,11 @@ pub fn render_map_page_html(
         let place = if p.place.is_empty() {
             html_escape(&p.body)
         } else {
-            format!("<b>{}</b> — {}", html_escape(&p.place), html_escape(&p.body))
+            format!(
+                "<b>{}</b> — {}",
+                html_escape(&p.place),
+                html_escape(&p.body)
+            )
         };
         let unit = if p.assigned_unit.is_empty() {
             "Unassigned".to_string()
@@ -5644,7 +6178,7 @@ pub fn render_full_board_html(
     };
 
     let mut out = String::with_capacity(8 * 1024);
-    out.push_str(&page_head("Lantern · Board"));
+    out.push_str(&page_head_themed("Lantern · Board", ctx.theme));
     out.push_str(&render_header(ctx, &HubCounts::of(view)));
     out.push_str("<main class=w><a class=back href=/>← Overview</a>");
     out.push_str(&render_bulletin_card(view, petnames));
@@ -5692,7 +6226,12 @@ pub fn render_full_board_html(
     // Search keeps the chosen kind and category.
     let hidden = |name: &str, value: Option<String>| {
         value
-            .map(|v| format!("<input type=hidden name={name} value=\"{}\">", html_escape(&v)))
+            .map(|v| {
+                format!(
+                    "<input type=hidden name={name} value=\"{}\">",
+                    html_escape(&v)
+                )
+            })
             .unwrap_or_default()
     };
     out.push_str(&format!(
@@ -5746,7 +6285,13 @@ pub fn render_full_board_html(
         let matched = matched_need_offer_codes(view);
         out.push_str("<div class=pg>");
         for (_, post) in scored {
-            out.push_str(&render_board_card(post, petnames, &matched, &ctx.rights, ctx.csrf_nonce));
+            out.push_str(&render_board_card(
+                post,
+                petnames,
+                &matched,
+                &ctx.rights,
+                ctx.csrf_nonce,
+            ));
         }
         out.push_str("</div>");
     }
@@ -6192,12 +6737,9 @@ pub fn ingest_meshcore_event_with_mode(
                             for tx in repairs {
                                 if let Ok(h) = tx.op_hash()
                                     && !state.overheard_rf_ops.contains_key(&h)
-                                    && state
-                                        .rf_repair_backoff
-                                        .get(&h)
-                                        .is_none_or(|(cnt, _)| {
-                                            *cnt < MAX_RF_REPAIR_ATTEMPTS_BEFORE_COOLDOWN
-                                        })
+                                    && state.rf_repair_backoff.get(&h).is_none_or(|(cnt, _)| {
+                                        *cnt < MAX_RF_REPAIR_ATTEMPTS_BEFORE_COOLDOWN
+                                    })
                                 {
                                     state
                                         .trickle_repairs
@@ -6218,13 +6760,9 @@ pub fn ingest_meshcore_event_with_mode(
                                 let Ok(h) = tx.op_hash() else {
                                     continue;
                                 };
-                                if state
-                                    .rf_repair_backoff
-                                    .get(&h)
-                                    .is_some_and(|(cnt, _)| {
-                                        *cnt >= MAX_RF_REPAIR_ATTEMPTS_BEFORE_COOLDOWN
-                                    })
-                                {
+                                if state.rf_repair_backoff.get(&h).is_some_and(|(cnt, _)| {
+                                    *cnt >= MAX_RF_REPAIR_ATTEMPTS_BEFORE_COOLDOWN
+                                }) {
                                     continue;
                                 }
                                 if let Ok(chunks) = encode_tx_for_mtu(&tx, MAX_RAW_PAYLOAD_LEN) {
@@ -6319,9 +6857,9 @@ pub fn ingest_udp_datagram(
                 return Ok(Vec::new());
             }
             let newly_learned = peer_table.touch(src, now);
-            state.udp_repair_cooldown.retain(|_, (_, t)| {
-                now.saturating_duration_since(*t) < REPAIR_UNACCEPTED_COOLDOWN
-            });
+            state
+                .udp_repair_cooldown
+                .retain(|_, (_, t)| now.saturating_duration_since(*t) < REPAIR_UNACCEPTED_COOLDOWN);
             let repairs = compute_repair_ops(&state.runtime.state, &digest);
             for tx in repairs {
                 let Ok(h) = tx.op_hash() else {
@@ -6533,7 +7071,12 @@ impl MeshCoreSerialSession {
                     self.radio = RadioLink::Up;
                     set_hub_radio_link(st_mc, RadioLink::Up);
                 }
-                for ev in self.decoder.push_bytes(&self.buf[..n]).into_iter().flatten() {
+                for ev in self
+                    .decoder
+                    .push_bytes(&self.buf[..n])
+                    .into_iter()
+                    .flatten()
+                {
                     if matches!(ev, MeshCoreEvent::MsgWaiting)
                         && let Ok(f) = MeshCoreCommand::SyncNextMessage.to_serial_frame()
                         && serial.write_all(&f).is_err()
@@ -6903,12 +7446,8 @@ pub fn run_meshcore_civic_hub<R: RngCore + rand::CryptoRng>(
                     continue;
                 };
                 loop {
-                    match session.poll_once(
-                        &mut serial,
-                        &st_mc,
-                        std::thread::sleep,
-                        Instant::now(),
-                    ) {
+                    match session.poll_once(&mut serial, &st_mc, std::thread::sleep, Instant::now())
+                    {
                         SerialPollOutcome::ReadActive => {}
                         SerialPollOutcome::IdleHealthy => {
                             std::thread::sleep(Duration::from_millis(25));

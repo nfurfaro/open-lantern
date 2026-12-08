@@ -285,7 +285,9 @@ async fn dst_r5_s1_vault_snapshot_bitrot_fuzzer_and_fat32_trailing_nuls() {
     // and `lantern.desk` after an unjournaled SD power cut!
     let guests_path = dir.join("sidecar.enc.guests");
     let posts_path = dir.join("sidecar.enc.posts");
-    let raw_guests = fs::read_to_string(&guests_path).unwrap().replace('\n', "\r\n");
+    let raw_guests = fs::read_to_string(&guests_path)
+        .unwrap()
+        .replace('\n', "\r\n");
     fs::write(&guests_path, format!("{raw_guests}\0\0\0\0")).unwrap();
     fs::write(&posts_path, "lantern-post-owners v1\r\n\0\0\0").unwrap();
 
@@ -356,7 +358,15 @@ fn dst_r5_s2_ten_hub_mixed_transport_hidden_terminal_and_eager_bridge() {
                 5..=7 => DAY0 + 1,
                 _ => DAY0,
             };
-            make_hub_in_mesh(kp, cid, &peer_ids, epoch, ferry_secret, None, 5210 + idx as u64)
+            make_hub_in_mesh(
+                kp,
+                cid,
+                &peer_ids,
+                epoch,
+                ferry_secret,
+                None,
+                5210 + idx as u64,
+            )
         })
         .collect();
 
@@ -499,7 +509,10 @@ fn dst_r5_s2_ten_hub_mixed_transport_hidden_terminal_and_eager_bridge() {
                 |_| Ok(()),
             )
             .unwrap();
-        let (slot, inc, seq) = h.runtime.state.select_post_slot(h.runtime.state.config.self_id);
+        let (slot, inc, seq) = h
+            .runtime
+            .state
+            .select_post_slot(h.runtime.state.config.self_id);
         h.runtime
             .publish_local_atoms(
                 ep,
@@ -533,9 +546,10 @@ fn dst_r5_s2_ten_hub_mixed_transport_hidden_terminal_and_eager_bridge() {
         // 1. Hidden-terminal LoRa digest + `<= 172B` repair exchange (`25%` packet loss)
         for &(a, b) in &lora_edges {
             for &(sender, receiver) in &[(a, b), (b, a)] {
-                let digest = compute_sync_digest(&hubs[sender].runtime.state, round * 31 + sender as u32)
-                    .encode()
-                    .to_vec();
+                let digest =
+                    compute_sync_digest(&hubs[sender].runtime.state, round * 31 + sender as u32)
+                        .encode()
+                        .to_vec();
                 if rng.gen_ratio_loss(&mut rng_helper(round, sender, receiver, 1), 25) {
                     continue;
                 }
@@ -584,9 +598,11 @@ fn dst_r5_s2_ten_hub_mixed_transport_hidden_terminal_and_eager_bridge() {
                 if rng.gen_range(0..100) < 20 {
                     continue;
                 }
-                let digest =
-                    compute_sync_digest(&hubs[sender].runtime.state, 500 + round * 17 + sender as u32)
-                        .encode();
+                let digest = compute_sync_digest(
+                    &hubs[sender].runtime.state,
+                    500 + round * 17 + sender as u32,
+                )
+                .encode();
                 let mut pt = UdpPeerTable::new();
                 let src_sa = SocketAddr::new(
                     IpAddr::V4(Ipv4Addr::new(192, 168, 4, 10 + sender as u8)),
@@ -702,7 +718,8 @@ async fn dst_r5_s3_pack_manifest_toctou_symlink_escape_and_disk_amplification() 
     let mut present_hashes = Vec::new();
     let mut missing_hashes = Vec::new();
     for i in 0..10usize {
-        let content = format!("Official Regional Emergency Sheet #{i} — Water & Shelter").into_bytes();
+        let content =
+            format!("Official Regional Emergency Sheet #{i} — Water & Shelter").into_bytes();
         let h = BlobHash::hash_bytes(&content);
         let fname = format!("guide-{i:02}.txt");
         if i < 7 {
@@ -848,7 +865,10 @@ async fn dst_r5_s3_pack_manifest_toctou_symlink_escape_and_disk_amplification() 
         miss_req.as_bytes(),
     )
     .await;
-    assert_eq!(miss_code, 404, "missing partial-pack item must return clean 404");
+    assert_eq!(
+        miss_code, 404,
+        "missing partial-pack item must return clean 404"
+    );
 
     // --- Part C: Oversized `4 MiB` `lantern-pack.json` replacement invalidates cache & fails closed ---
     fs::write(&manifest_path, vec![b' '; 4 * 1024 * 1024]).unwrap();
@@ -976,7 +996,21 @@ fn dst_r5_s4_meshcore_uart_noise_false_sync_desync_and_10k_stream_fuzzer() {
                     encode_serial_frame(FRAME_RADIO_TO_HOST, &p).unwrap()
                 }
                 2 => {
-                    let mut p = vec![RESP_CODE_CONTACT_MSG_RECV, 1, 2, 3, 4, 5, 6, 1, 0, 9, 9, 9, 9];
+                    let mut p = vec![
+                        RESP_CODE_CONTACT_MSG_RECV,
+                        1,
+                        2,
+                        3,
+                        4,
+                        5,
+                        6,
+                        1,
+                        0,
+                        9,
+                        9,
+                        9,
+                        9,
+                    ];
                     p.extend_from_slice(b"SAFE");
                     encode_serial_frame(FRAME_RADIO_TO_HOST, &p).unwrap()
                 }
@@ -1053,7 +1087,10 @@ async fn dst_r5_s5_captive_portal_cna_auto_popup_probes_ios_android_windows_linu
         // Android / ChromeOS ConnectivityCheck
         ("connectivitycheck.gstatic.com", "/generate_204"),
         ("clients3.google.com", "/gen_204"),
-        ("connectivitycheck.android.com", "/connectivitycheck/generate_204"),
+        (
+            "connectivitycheck.android.com",
+            "/connectivitycheck/generate_204",
+        ),
         // Windows NCSI
         ("www.msftconnecttest.com", "/connecttest.txt"),
         ("www.msftncsi.com", "/ncsi.txt"),

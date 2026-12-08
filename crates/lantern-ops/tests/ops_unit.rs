@@ -5,11 +5,12 @@ use std::collections::BTreeSet;
 use lantern_crypto::{MaskKeypair, derive_key};
 use lantern_ops::{
     BlobHash, BoardKey, ClearQuarantineAction, ClockBadge, DEFAULT_MAX_POST_SLOTS, FlockTag,
-    MAX_BULLETIN_LEN, MAX_WIRE_POST_SLOT, OpsAlarmReason, OpsAtom, OpsAtomWire, OpsConfig, OpsEffect, OpsEvent, OpsState, OpsWireFrame, PeerId, PostKind,
-    PostLifecycleView, QCode, SIGNED_TX_MAX_LEN, SNAPSHOT_MAGIC, SYNC_DIGEST_V1_LEN,
-    SignedOpsTxV1, SnapshotError, SubjectKey, SyncDigestV1, TrustBadge, WelfareStatus, WireError,
-    compute_repair_ops, compute_sync_digest, open_ferry_bundle, open_snapshot, project_clock,
-    project_view, seal_ferry_bundle, seal_ferry_bundle_with_salt, seal_pending_snapshot, step,
+    MAX_BULLETIN_LEN, MAX_WIRE_POST_SLOT, OpsAlarmReason, OpsAtom, OpsAtomWire, OpsConfig,
+    OpsEffect, OpsEvent, OpsState, OpsWireFrame, PeerId, PostKind, PostLifecycleView, QCode,
+    SIGNED_TX_MAX_LEN, SNAPSHOT_MAGIC, SYNC_DIGEST_V1_LEN, SignedOpsTxV1, SnapshotError,
+    SubjectKey, SyncDigestV1, TrustBadge, WelfareStatus, WireError, compute_repair_ops,
+    compute_sync_digest, open_ferry_bundle, open_snapshot, project_clock, project_view,
+    seal_ferry_bundle, seal_ferry_bundle_with_salt, seal_pending_snapshot, step,
 };
 use rand::SeedableRng;
 use rand::seq::SliceRandom;
@@ -211,7 +212,10 @@ fn sync_digest_v1_exact_32_byte_wire_roundtrip() {
     assert_eq!(raw[0], 0x20);
     let decoded = SyncDigestV1::decode(&raw).unwrap();
     assert_eq!(decoded, d);
-    assert_eq!(OpsWireFrame::decode(&raw).unwrap(), OpsWireFrame::SyncDigest(d));
+    assert_eq!(
+        OpsWireFrame::decode(&raw).unwrap(),
+        OpsWireFrame::SyncDigest(d)
+    );
 }
 
 #[test]
@@ -361,7 +365,12 @@ fn ferry_bundle_white_noise_roundtrip_and_tamper_rejection() {
     );
 
     let mut rng = ChaCha20Rng::from_seed([11u8; 32]);
-    let sealed = seal_ferry_bundle(&[tx1.clone(), tx2.clone(), tx1.clone()], &TEST_FERRY_SECRET, &mut rng).unwrap();
+    let sealed = seal_ferry_bundle(
+        &[tx1.clone(), tx2.clone(), tx1.clone()],
+        &TEST_FERRY_SECRET,
+        &mut rng,
+    )
+    .unwrap();
 
     // Zero cleartext & zero magic header on wire!
     assert!(!sealed.windows(6).any(|w| w == b"BFOPS1" || w == b"BFFRY1"));
@@ -387,7 +396,8 @@ fn ferry_bundle_white_noise_roundtrip_and_tamper_rejection() {
 
     // Deterministic salt produces identical ciphertext regardless of input ordering.
     let salt = [0x5Au8; 16];
-    let b1 = seal_ferry_bundle_with_salt(&[tx1.clone(), tx2.clone()], &TEST_FERRY_SECRET, salt).unwrap();
+    let b1 =
+        seal_ferry_bundle_with_salt(&[tx1.clone(), tx2.clone()], &TEST_FERRY_SECRET, salt).unwrap();
     let b2 = seal_ferry_bundle_with_salt(&[tx2, tx1], &TEST_FERRY_SECRET, salt).unwrap();
     assert_eq!(b1, b2);
 }
@@ -591,7 +601,13 @@ fn p2_c3_forged_relay_rejected_and_hub_cannot_spoof_member() {
         OpsEvent::ReceiveOpsBatch {
             carrier: r.carol,
             carrier_sig_valid: true,
-            ops: vec![authentic_help, forged_safe, hub_spoof, mallory_tx, hub2_guest],
+            ops: vec![
+                authentic_help,
+                forged_safe,
+                hub_spoof,
+                mallory_tx,
+                hub2_guest,
+            ],
         },
     );
 
@@ -599,14 +615,22 @@ fn p2_c3_forged_relay_rejected_and_hub_cannot_spoof_member() {
     let ana_row = &view.roll_call_view[&SubjectKey::Member(r.ana)];
     assert_eq!(ana_row.status, WelfareStatus::Help);
     assert_eq!(ana_row.trust, TrustBadge::Verified);
-    assert!(!view.roll_call_view.contains_key(&SubjectKey::Member(r.hub1)));
-    assert!(!view.roll_call_view.contains_key(&SubjectKey::Member(r.mallory)));
+    assert!(
+        !view
+            .roll_call_view
+            .contains_key(&SubjectKey::Member(r.hub1))
+    );
+    assert!(
+        !view
+            .roll_call_view
+            .contains_key(&SubjectKey::Member(r.mallory))
+    );
     assert_eq!(
         view.roll_call_view[&SubjectKey::Guest {
             hub: r.hub2,
             slot: 0
         }]
-        .trust,
+            .trust,
         TrustBadge::GuestViaHub
     );
 }
@@ -658,7 +682,12 @@ fn p3_c4_c7_restore_incarnation_autobump_and_dead_clock_sos() {
     ana = s;
 
     // Advance epoch to Friday (day 104); Bo's Monday Safe shows AgeDays(4), Ana's SOS is ClockUnverified & pinned top!
-    let (s, _) = commit_event(&ana, OpsEvent::AdvanceEpoch { observed_epoch: 104 });
+    let (s, _) = commit_event(
+        &ana,
+        OpsEvent::AdvanceEpoch {
+            observed_epoch: 104,
+        },
+    );
     ana = s;
     let bo_mon = sign_tx(
         &r.bo_kp,
@@ -691,13 +720,25 @@ fn p3_c4_c7_restore_incarnation_autobump_and_dead_clock_sos() {
     );
 
     // +31d epoch jump must quarantine with EpochSpikeQuarantined until ConfirmEpochJump.
-    let (s_spike, eff_spike) = step(&ana, OpsEvent::AdvanceEpoch { observed_epoch: 135 });
+    let (s_spike, eff_spike) = step(
+        &ana,
+        OpsEvent::AdvanceEpoch {
+            observed_epoch: 135,
+        },
+    );
     assert_eq!(s_spike.committed.epoch_floor, 104);
     assert_eq!(
         eff_spike,
-        vec![OpsEffect::EmitOpsAlarm(OpsAlarmReason::EpochSpikeQuarantined)]
+        vec![OpsEffect::EmitOpsAlarm(
+            OpsAlarmReason::EpochSpikeQuarantined
+        )]
     );
-    let (s_conf, _) = commit_event(&ana, OpsEvent::ConfirmEpochJump { confirmed_epoch: 135 });
+    let (s_conf, _) = commit_event(
+        &ana,
+        OpsEvent::ConfirmEpochJump {
+            confirmed_epoch: 135,
+        },
+    );
     assert_eq!(s_conf.committed.epoch_floor, 135);
     assert_eq!(project_clock(137, 135), ClockBadge::Unverified);
 
@@ -715,7 +756,9 @@ fn p3_c4_c7_restore_incarnation_autobump_and_dead_clock_sos() {
     assert_eq!(spare.committed.local_seq, 0);
     assert_eq!(
         eff_bump,
-        vec![OpsEffect::EmitOpsAlarm(OpsAlarmReason::IncarnationAutoBumped)]
+        vec![OpsEffect::EmitOpsAlarm(
+            OpsAlarmReason::IncarnationAutoBumped
+        )]
     );
 }
 
@@ -757,7 +800,11 @@ fn p4_f2_all_or_nothing_tx_and_wal_gate_and_disk_fail() {
         },
     );
     assert!(eff.is_empty());
-    assert!(!st.committed.roll_call.contains_key(&SubjectKey::Member(r.carol)));
+    assert!(
+        !st.committed
+            .roll_call
+            .contains_key(&SubjectKey::Member(r.carol))
+    );
 
     // WAL gate: LocalPublishTx emits ONLY PersistOpsDelta; DiskCommitFail aborts without BroadcastOpsFrame!
     let tx = st
@@ -844,14 +891,16 @@ fn c2_hub_guest_cap_protects_help_and_quarantines_on_block() {
             hub: r.hub1,
             slot: 0
         }]
-        .trust,
+            .trust,
         TrustBadge::Quarantined
     );
-    assert!(!view.roll_call_view[&SubjectKey::Guest {
-        hub: r.hub1,
-        slot: 0
-    }]
-    .help_pinned_top);
+    assert!(
+        !view.roll_call_view[&SubjectKey::Guest {
+            hub: r.hub1,
+            slot: 0
+        }]
+            .help_pinned_top
+    );
 
     // Coordinator Dana keeps slot 0 and dismisses slot 1!
     let clear_tx = st
@@ -881,17 +930,13 @@ fn c2_hub_guest_cap_protects_help_and_quarantines_on_block() {
             hub: r.hub1,
             slot: 0
         }]
-        .trust,
+            .trust,
         TrustBadge::GuestViaHub
     );
-    assert!(
-        !view2
-            .roll_call_view
-            .contains_key(&SubjectKey::Guest {
-                hub: r.hub1,
-                slot: 1
-            })
-    );
+    assert!(!view2.roll_call_view.contains_key(&SubjectKey::Guest {
+        hub: r.hub1,
+        slot: 1
+    }));
 }
 
 // ============================================================================
@@ -978,7 +1023,12 @@ fn c1_c5_c6_board_lifecycle_slot_reuse_anti_zombie_and_vouch_strip() {
         OpsEvent::ReceiveOpsBatch {
             carrier: r.bo,
             carrier_sig_valid: true,
-            ops: vec![bo_ans, dana_cosign_blob2, ana_open_need.clone(), ana_open_offer],
+            ops: vec![
+                bo_ans,
+                dana_cosign_blob2,
+                ana_open_need.clone(),
+                ana_open_offer,
+            ],
         },
     );
     st = s;
@@ -1031,7 +1081,10 @@ fn c1_c5_c6_board_lifecycle_slot_reuse_anti_zombie_and_vouch_strip() {
         },
     );
     st = s;
-    assert_eq!(project_view(&st).board_view[&k0].lifecycle, PostLifecycleView::Closed);
+    assert_eq!(
+        project_view(&st).board_view[&k0].lifecycle,
+        PostLifecycleView::Closed
+    );
 }
 
 // ============================================================================
@@ -1091,7 +1144,12 @@ fn p7_p5_two_island_salted_digest_sync_and_op_log_compaction() {
         },
     );
     let repair_to_west = match east_eff.as_slice() {
-        [OpsEffect::SendRepairBatch { to_peer, missing_ops }] => {
+        [
+            OpsEffect::SendRepairBatch {
+                to_peer,
+                missing_ops,
+            },
+        ] => {
             assert_eq!(*to_peer, r.bo);
             missing_ops.clone()
         }
@@ -1254,8 +1312,16 @@ fn c8_bulletin_registers_converge_in_every_arrival_order() {
         }
         let regs = &st.committed.bulletins;
         assert_eq!(regs.len(), 2);
-        assert_eq!((regs[&r.dana].inc, regs[&r.dana].seq), (1, 2), "stale dana op overwrote register");
-        assert_eq!((regs[&r.bo].inc, regs[&r.bo].seq), (1, 2), "stale bo op overwrote register");
+        assert_eq!(
+            (regs[&r.dana].inc, regs[&r.dana].seq),
+            (1, 2),
+            "stale dana op overwrote register"
+        );
+        assert_eq!(
+            (regs[&r.bo].inc, regs[&r.bo].seq),
+            (1, 2),
+            "stale bo op overwrote register"
+        );
         assert_eq!(pinned(&st), expected, "order {order:?}");
     };
     run(&idx);
@@ -1291,7 +1357,11 @@ fn c8_newest_wins_block_falls_back_and_non_coordinator_rejected() {
         r.ana,
         vec![bulletin_tx(&r.dana_kp, 1, 1, 1, "Water at arena")],
     );
-    let st2 = receive(&st1, r.ana, vec![bulletin_tx(&r.bo_kp, 1, 1, 2, "Boil water")]);
+    let st2 = receive(
+        &st1,
+        r.ana,
+        vec![bulletin_tx(&r.bo_kp, 1, 1, 2, "Boil water")],
+    );
     assert_eq!(pinned(&st2), Some((r.bo, 2, "Boil water".into())));
     assert_eq!(st2.next_bulletin_lamport(), Ok(3));
 
@@ -1327,7 +1397,11 @@ fn c8_equivocating_bulletins_at_equal_inc_seq_join_deterministically() {
     let a = bulletin_tx(&r.dana_kp, 1, 1, 4, "aaa");
     let b = bulletin_tx(&r.dana_kp, 1, 1, 4, "bbb");
     let base = OpsState::new(bulletin_config(&r, r.ana), 100);
-    let ab = receive(&receive(&base, r.ana, vec![a.clone()]), r.ana, vec![b.clone()]);
+    let ab = receive(
+        &receive(&base, r.ana, vec![a.clone()]),
+        r.ana,
+        vec![b.clone()],
+    );
     let ba = receive(&receive(&base, r.ana, vec![b]), r.ana, vec![a]);
     assert_eq!(ab.committed.bulletins, ba.committed.bulletins);
     assert_eq!(pinned(&ab), Some((r.dana, 4, "bbb".into())));
@@ -1424,10 +1498,7 @@ fn tx_half_0x22_out_of_order_reassembly_tamper_rejection_and_pre_hardening_snaps
     let mut bad_h1 = h1;
     bad_h1.data[0] ^= 0x80;
     assert!(reasm.push_half(h0).unwrap().is_none());
-    assert_eq!(
-        reasm.push_half(bad_h1),
-        Err(WireError::HalfHashMismatch)
-    );
+    assert_eq!(reasm.push_half(bad_h1), Err(WireError::HalfHashMismatch));
 
     // Invalid half_idx >= 2 rejected at decode boundary.
     let mut bad_raw = chunks[0].clone();
@@ -1507,7 +1578,11 @@ fn wp1_wire_roundtrip_and_mtu_fit() {
         }],
     );
     let raw_open = open_v2.encode().expect("encode max OpenPostV2");
-    assert!(raw_open.len() <= SIGNED_TX_MAX_LEN, "got {}", raw_open.len());
+    assert!(
+        raw_open.len() <= SIGNED_TX_MAX_LEN,
+        "got {}",
+        raw_open.len()
+    );
     let dec_open = SignedOpsTxV1::decode(&raw_open).expect("decode OpenPostV2");
     assert_eq!(dec_open, open_v2);
     dec_open.verify(&TEST_CHANNEL_ID).expect("sig valid");
@@ -1739,7 +1814,10 @@ fn wp1_assign_post_out_of_order_convergence_and_block_revocation() {
     // Blocking coordinator Dana immediately revokes Dana's assignment & confirmation.
     let (st_revoked, _) = step(&st_a, OpsEvent::BlockPeer { peer: r.dana });
     let view_revoked = project_view(&st_revoked);
-    assert_eq!(view_revoked.board_sorted[0].task_state, TaskState::Unassigned);
+    assert_eq!(
+        view_revoked.board_sorted[0].task_state,
+        TaskState::Unassigned
+    );
     assert_eq!(view_revoked.board_sorted[0].assigned_unit, "");
     assert!(!view_revoked.board_sorted[0].confirmed);
 }

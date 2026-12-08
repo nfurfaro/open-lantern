@@ -7,9 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use lantern_crypto::{
-    MaskKeypair, MaskPublicKey, derive_key, sign_domain_v2, verify_domain_v2,
-};
+use lantern_crypto::{MaskKeypair, MaskPublicKey, derive_key, sign_domain_v2, verify_domain_v2};
 use lantern_ops::{OpsConfig, OpsEffect, OpsEvent, OpsState, PeerId, step};
 use rand::rngs::OsRng;
 use rand::{CryptoRng, RngCore};
@@ -244,12 +242,8 @@ impl LanternVault {
             res?
         };
 
-        let mut rt = OpsRuntime::from_parts(
-            ch.flock_id_hex.clone(),
-            ch.name.clone(),
-            local_kp,
-            state,
-        );
+        let mut rt =
+            OpsRuntime::from_parts(ch.flock_id_hex.clone(), ch.name.clone(), local_kp, state);
 
         // Advance advisory coarse UTC-day floor (`C7`). If the Hub was initialized with an
         // uncalibrated clock (`epoch_floor == 0`) and now sees a plausible wall clock, bootstrap
@@ -346,7 +340,10 @@ impl LanternVault {
         {
             return decode_32(hex_sec);
         }
-        Ok(derive_key(DOMAIN_V2_OPS_FERRY_CHANNEL_SECRET, &[channel_id]))
+        Ok(derive_key(
+            DOMAIN_V2_OPS_FERRY_CHANNEL_SECRET,
+            &[channel_id],
+        ))
     }
 
     /// Export a signed `lantern1:<hex>` team invite token (carrying this Hub's `PeerId` plus all
@@ -581,7 +578,9 @@ impl LanternPeerInvite {
             &raw[..sig_off],
             &sig,
         )
-        .map_err(|_| OpsRuntimeError::Operation("peer invite signature verification failed".into()))?;
+        .map_err(|_| {
+            OpsRuntimeError::Operation("peer invite signature verification failed".into())
+        })?;
 
         let mut channel_id = [0u8; 16];
         channel_id.copy_from_slice(&raw[37..53]);
