@@ -371,8 +371,8 @@ impl MultiLanternCluster {
             }
             LinkMedium::MeshCoreRaw172 => {
                 let mut rf_frames: Vec<(usize, usize, Vec<u8>)> = Vec::new();
-                for src in 0..n {
-                    let frames = self.hubs[src]
+                for (src, hub) in self.hubs.iter().enumerate().take(n) {
+                    let frames = hub
                         .lock()
                         .unwrap()
                         .drain_eager_rf_frames(MAX_RAW_PAYLOAD_LEN);
@@ -856,13 +856,13 @@ async fn dst_b5_b6_hardened_trickle_suppression_and_echo_dedup() {
     let now = cluster.now();
 
     // Hubs 0..3 all hear Ana's stock-radio SOS + NEED on ch0 (Bridge mode), while Hub 4 runs `SyncOnly`.
-    for h in 0..5 {
+    for (h, hub) in cluster.hubs.iter().enumerate().take(5) {
         let mode = if h == 4 {
             MeshCoreBridgeMode::SyncOnly
         } else {
             MeshCoreBridgeMode::Bridge
         };
-        let mut g = cluster.hubs[h].lock().unwrap();
+        let mut g = hub.lock().unwrap();
         for txt in [
             "Ana: HELP trapped in flooded basement",
             "Ana: NEED MED insulin",
@@ -929,8 +929,8 @@ async fn dst_b5_b6_hardened_trickle_suppression_and_echo_dedup() {
     .unwrap();
 
     let base_now = cluster.now();
-    for h in 0..4 {
-        let mut g = cluster.hubs[h].lock().unwrap();
+    for hub in cluster.hubs.iter().take(4) {
+        let mut g = hub.lock().unwrap();
         ingest_meshcore_event_with_mode(
             &mut g,
             &MeshCoreEvent::RawDataPush {
@@ -949,17 +949,17 @@ async fn dst_b5_b6_hardened_trickle_suppression_and_echo_dedup() {
     let mut total_rf_repair_frames = 0usize;
     for step_ms in (50..=1300).step_by(50) {
         let t = base_now + Duration::from_millis(step_ms);
-        for responder in 0..4 {
-            let frames = cluster.hubs[responder].lock().unwrap().flush_due_rf_repairs(
+        for (responder, resp_hub) in cluster.hubs.iter().enumerate().take(4) {
+            let frames = resp_hub.lock().unwrap().flush_due_rf_repairs(
                 t,
                 MAX_RAW_PAYLOAD_LEN,
                 MAX_RF_REPAIR_TXS_PER_STEP,
             );
             total_rf_repair_frames += frames.len();
             for raw in frames {
-                for other in 0..4 {
+                for (other, other_hub) in cluster.hubs.iter().enumerate().take(4) {
                     if other != responder {
-                        let mut g = cluster.hubs[other].lock().unwrap();
+                        let mut g = other_hub.lock().unwrap();
                         ingest_meshcore_event(
                             &mut g,
                             &MeshCoreEvent::RawDataPush {

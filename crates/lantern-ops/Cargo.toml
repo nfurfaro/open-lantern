@@ -3,6 +3,8 @@ name = "lantern-ops"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Pure deterministic core, 32B salted sync digests, self-signed ops wire codecs, encrypted .bfferry bundles, and WAL snapshot MAC for Blackfeather v2 blackout operations (Spine 5)"
 
 [dependencies]

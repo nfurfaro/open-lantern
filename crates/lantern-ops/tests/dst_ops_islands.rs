@@ -694,10 +694,10 @@ impl DstCluster {
         self.partition = PartitionMode::Connected;
 
         // 1. Drain any pending staged commits.
-        for i in 0..NODE_COUNT {
-            if self.nodes[i].staged.is_some() {
-                let (post, _) = step(&self.nodes[i], OpsEvent::DiskCommitOk);
-                self.nodes[i] = post;
+        for node in &mut self.nodes {
+            if node.staged.is_some() {
+                let (post, _) = step(node, OpsEvent::DiskCommitOk);
+                *node = post;
             }
         }
 
@@ -710,21 +710,21 @@ impl DstCluster {
             max_epoch = max_epoch.max(n.committed.epoch_floor);
         }
 
-        for i in 0..NODE_COUNT {
+        for node in &mut self.nodes {
             for &b in &all_blocked {
-                let (post, _) = step(&self.nodes[i], OpsEvent::BlockPeer { peer: b });
-                self.nodes[i] = post;
+                let (post, _) = step(node, OpsEvent::BlockPeer { peer: b });
+                *node = post;
             }
-            if self.nodes[i].committed.epoch_floor < max_epoch {
+            if node.committed.epoch_floor < max_epoch {
                 let (s1, eff1) = step(
-                    &self.nodes[i],
+                    node,
                     OpsEvent::ConfirmEpochJump {
                         confirmed_epoch: max_epoch,
                     },
                 );
                 assert!(eff1.contains(&OpsEffect::PersistOpsDelta));
                 let (s2, _) = step(&s1, OpsEvent::DiskCommitOk);
-                self.nodes[i] = s2;
+                *node = s2;
             }
         }
 
@@ -870,21 +870,21 @@ impl DstCluster {
             let victim = [self.peers[2], self.peers[4], self.peers[3]][rng.gen_range(0..3)];
             self.revocations += 1;
             all_blocked.insert(victim);
-            for i in 0..NODE_COUNT {
-                let (post, _) = step(&self.nodes[i], OpsEvent::BlockPeer { peer: victim });
-                self.nodes[i] = post;
+            for node in &mut self.nodes {
+                let (post, _) = step(node, OpsEvent::BlockPeer { peer: victim });
+                *node = post;
             }
             let ref_post = project_view(&self.nodes[0]);
             check_view_invariants(&ref_post, &all_blocked);
-            for i in 0..NODE_COUNT {
-                check_bulletin(&self.nodes[i]);
+            for node in &self.nodes {
+                check_bulletin(node);
             }
             let (p, c, f) = check_bulletin(&self.nodes[0]);
             self.bulletins_pinned += usize::from(p);
             self.bulletin_clears_won += usize::from(c);
             self.bulletin_fallbacks += usize::from(f);
-            for i in 1..NODE_COUNT {
-                let v = project_view(&self.nodes[i]);
+            for (i, node) in self.nodes.iter().enumerate().skip(1) {
+                let v = project_view(node);
                 assert_eq!(
                     v, ref_post,
                     "P1 post-revocation convergence mismatch between node 0 and node {i}!"

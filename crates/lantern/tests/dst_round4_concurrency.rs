@@ -1216,6 +1216,11 @@ async fn dst_r4_s6_live_desk_pair_ferry_blockpeer_racing_half_frames() {
                     Ok(())
                 },
             );
+            // Spine 5 `F2`/`P6`: `BlockPeer` latches immediately in RAM without staging a WAL
+            // delta (`Vec::new()` effects), so the shell explicitly flushes `blocked_latch` to disk.
+            if let Some(ref mut p) = persistence {
+                p.sync_runtime(&g.runtime).unwrap();
+            }
             g.persistence = persistence;
             res.unwrap();
         })
