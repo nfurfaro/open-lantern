@@ -842,6 +842,7 @@ async fn dst_r3_s5_rapid_usb_radio_flap_storm_eager_queue_survival() {
     let params = MeshCoreSerialParams {
         self_id,
         ch_idx: 0,
+        beacon_ch_idx: 0,
         mode: MeshCoreBridgeMode::Bridge,
         ssid: "FLAP".into(),
         beacon_secs: 0,

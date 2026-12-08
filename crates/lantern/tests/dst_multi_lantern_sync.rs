@@ -958,7 +958,10 @@ async fn dst_b5_b6_hardened_trickle_suppression_and_echo_dedup() {
         assert_eq!(counts.need_help, 1, "4x echoed HELP collapsed to 1!");
         assert_eq!(counts.open_needs, 1, "4x echoed NEED collapsed to 1!");
         let beacon = format_civic_beacon(&g0, "Lantern");
-        assert!(beacon.contains("HELP(1) NEED(1)"), "beacon={beacon}");
+        assert!(
+            beacon.contains("1 HELP, 1 NEED | Join #lantern or Wi-Fi: Lantern"),
+            "beacon={beacon}"
+        );
     }
 
     // B5 Hardened: Now measure Trickle RF suppression when a 6th empty hub broadcasts ONE SyncDigestV1

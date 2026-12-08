@@ -828,10 +828,13 @@ async fn meshcore_civic_event_sync_beacon_and_apk_uf2_file_shelf_labels() {
             ingest_meshcore_event(&mut g, &other_ch, Some(0), std::time::Instant::now()).unwrap();
         assert_eq!(g.runtime.project_view().roll_call_sorted.len(), 1);
 
-        // Beacon summarizes HELP count & Wi-Fi SSID cleanly.
-        let beacon = format_civic_beacon(&g, "SHELTER-CHECKIN");
-        assert!(beacon.contains("HELP(1)"));
-        assert!(beacon.contains("SHELTER-CHECKIN"));
+        // Beacon summarizes HELP/NEED counts, #lantern channel & Wi-Fi SSID cleanly.
+        let beacon = format_civic_beacon(&g, "Lantern");
+        assert!(
+            beacon.contains("Lantern Hub [")
+                && beacon.contains("1 HELP, 0 NEED | Join #lantern or Wi-Fi: Lantern"),
+            "beacon={beacon}"
+        );
 
         // An empty peer sending a 32B SyncDigestV1 via RawDataPush gets repair SignedOpsTxV1 bytes.
         let mut empty_peer = g.runtime.state.clone();

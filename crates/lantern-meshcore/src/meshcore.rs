@@ -28,6 +28,14 @@ pub const CMD_SEND_CHANNEL_TXT_MSG: u8 = 0x03;
 pub const CMD_GET_CONTACTS: u8 = 0x04;
 pub const CMD_SYNC_NEXT_MESSAGE: u8 = 0x0A;
 pub const CMD_SEND_RAW_DATA: u8 = 0x19;
+pub const CMD_SET_CHANNEL: u8 = 0x20;
+
+/// Default MeshCore public hashtag channel name for Open Lantern radio ops.
+pub const LANTERN_HASHTAG_CHANNEL: &str = "#lantern";
+/// First 16 bytes of `SHA-256("#lantern")` per MeshCore hashtag channel derivation.
+pub const LANTERN_HASHTAG_SECRET: [u8; 16] = [
+    0x65, 0x03, 0x91, 0x3e, 0x74, 0x67, 0xe1, 0x95, 0xe3, 0xe0, 0x44, 0xb7, 0xa8, 0xd2, 0xf7, 0xf5,
+];
 
 // Radio -> Host response & push opcodes
 pub const RESP_CODE_OK: u8 = 0x00;
@@ -71,6 +79,12 @@ pub enum MeshCoreCommand {
     SyncNextMessage,
     /// Transmit raw custom binary bytes (`CMD_SEND_RAW_DATA = 0x19`).
     SendRawData { path: Vec<u8>, payload: Vec<u8> },
+    /// Create or update a channel slot (`CMD_SET_CHANNEL = 0x20`, 50 bytes: `[0x20, idx, name(32B), secret(16B)]`).
+    SetChannel {
+        channel_idx: u8,
+        name: String,
+        secret: [u8; 16],
+    },
 }
 
 impl MeshCoreCommand {
@@ -128,6 +142,25 @@ impl MeshCoreCommand {
                 out.push(path.len() as u8);
                 out.extend_from_slice(path);
                 out.extend_from_slice(payload);
+            }
+            Self::SetChannel {
+                channel_idx,
+                name,
+                secret,
+            } => {
+                let nb = name.as_bytes();
+                if nb.len() > 31 || nb.contains(&0) {
+                    return Err(MeshCoreError::MalformedFrame(
+                        "channel name must be <= 31 bytes and contain no NUL",
+                    ));
+                }
+                out.reserve(50);
+                out.push(CMD_SET_CHANNEL);
+                out.push(*channel_idx);
+                let mut padded = [0u8; 32];
+                padded[..nb.len()].copy_from_slice(nb);
+                out.extend_from_slice(&padded);
+                out.extend_from_slice(secret);
             }
         }
         Ok(out)
@@ -622,6 +655,42 @@ mod tests {
             Err(MeshCoreError::MalformedFrame(
                 "PUSH_CODE_RAW_DATA truncated"
             ))
+        );
+    }
+
+    #[test]
+    fn set_channel_encodes_exact_50_byte_companion_frame_and_rejects_invalid_names() {
+        let cmd = MeshCoreCommand::SetChannel {
+            channel_idx: 1,
+            name: LANTERN_HASHTAG_CHANNEL.into(),
+            secret: LANTERN_HASHTAG_SECRET,
+        };
+        let p = cmd.to_payload().unwrap();
+        assert_eq!(p.len(), 50);
+        assert_eq!(p[0], CMD_SET_CHANNEL);
+        assert_eq!(p[1], 1);
+        assert_eq!(&p[2..10], b"#lantern");
+        assert!(p[10..34].iter().all(|&b| b == 0));
+        assert_eq!(&p[34..50], &LANTERN_HASHTAG_SECRET);
+
+        // Oversized (>31B) and interior NUL names fail closed.
+        assert!(
+            MeshCoreCommand::SetChannel {
+                channel_idx: 1,
+                name: "a".repeat(32),
+                secret: [0u8; 16],
+            }
+            .to_payload()
+            .is_err()
+        );
+        assert!(
+            MeshCoreCommand::SetChannel {
+                channel_idx: 1,
+                name: "#lan\0tern".into(),
+                secret: [0u8; 16],
+            }
+            .to_payload()
+            .is_err()
         );
     }
 }

@@ -25,7 +25,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use lantern_crypto::derive_key;
 use lantern_meshcore::meshcore::{
-    MAX_RAW_PAYLOAD_LEN, MeshCoreCommand, MeshCoreEvent, MeshCoreStreamDecoder,
+    LANTERN_HASHTAG_CHANNEL, LANTERN_HASHTAG_SECRET, MAX_RAW_PAYLOAD_LEN, MeshCoreCommand,
+    MeshCoreEvent, MeshCoreStreamDecoder,
 };
 use lantern_meshcore::serial::SerialPort;
 use lantern_ops::{
@@ -1597,7 +1598,7 @@ pub fn render_hub_index_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String 
 
     // Hero 2-column deck: 2 always-visible action cards on the left, Triage Rose on the right.
     out.push_str(&format!(
-        "<div class=deck><div class=acts><div class=\"mod act act-ci\"><div class=mhd><span>Check In</span><span class=subh>Household welfare status</span></div><form method=post action=/checkin><input type=hidden name=csrf value=\"{csrf_esc}\"><div class=flw><label>Name / Household<input name=handle placeholder=\"e.g. Tremblay (3)\" maxlength=20 required></label><label>Status<select name=status aria-label=Status><option value=safe>Safe</option><option value=help>Need Help</option></select></label><label>Location / Note<input name=note placeholder=\"e.g. 9th Ave S · heat ok\" maxlength=32></label><button class=btn-k>Post</button></div></form></div><div class=\"mod act act-post\"><div class=mhd><span>Post Need or Offer</span><a class=fh href=/rose#cats>What&#39;s each category?</a></div><form method=post action=/post><input type=hidden name=csrf value=\"{csrf_esc}\"><div class=flw><label>Kind<select name=kind><option value=need>Need</option><option value=offer>Offer</option></select></label><label>Category<select name=code aria-label=Category><option value=none>Other</option><option value=med>Medical</option><option value=h2o>Water</option><option value=pwr>Power</option><option value=shl>Shelter</option><option value=sar>Search &amp; rescue</option><option value=tool>Tools</option><option value=haz>Hazard</option><option value=com>Comms</option></select></label><label class=urg-f>Urgency<select name=urgency aria-label=Urgency><option value=standard>Standard</option><option value=urgent>Urgent</option><option value=emergency>Emergency</option></select></label></div><div class=\"flw flw2\"><label class=fpl>Place<input name=place placeholder=\"e.g. 9th Ave S\" maxlength=20></label><label class=fdt>Details<input name=text placeholder=\"Supplies, skills, or help needed\" maxlength=64 required></label><button>Post</button></div></form></div></div><a class=rcard href=/rose><div class=rhead><span>Triage Rose</span><span class=rx>EXPAND ↗</span></div><img class=rad src=\"{radar_src}\" width=352 height=330 alt=\"Triage Rose: needs and offers by category. Open for details.\"></a></div>"
+        "<div class=deck><div class=acts><div class=\"mod act act-ci\"><div class=mhd><span>Check In</span><span class=subh>Household welfare status</span></div><form method=post action=/checkin><input type=hidden name=csrf value=\"{csrf_esc}\"><div class=flw><label>Name / Household<input name=handle placeholder=\"e.g. Alex Chen (3)\" maxlength=20 required></label><label>Status<select name=status aria-label=Status><option value=safe>Safe</option><option value=help>Need Help</option></select></label><label>Location / Note<input name=note placeholder=\"e.g. Pine St N · heat ok\" maxlength=32></label><button class=btn-k>Post</button></div></form></div><div class=\"mod act act-post\"><div class=mhd><span>Post Need or Offer</span><a class=fh href=/rose#cats>What&#39;s each category?</a></div><form method=post action=/post><input type=hidden name=csrf value=\"{csrf_esc}\"><div class=flw><label>Kind<select name=kind><option value=need>Need</option><option value=offer>Offer</option></select></label><label>Category<select name=code aria-label=Category><option value=none>Other</option><option value=med>Medical</option><option value=h2o>Water</option><option value=pwr>Power</option><option value=shl>Shelter</option><option value=sar>Search &amp; rescue</option><option value=tool>Tools</option><option value=haz>Hazard</option><option value=com>Comms</option></select></label><label class=urg-f>Urgency<select name=urgency aria-label=Urgency><option value=standard>Standard</option><option value=urgent>Urgent</option><option value=emergency>Emergency</option></select></label></div><div class=\"flw flw2\"><label class=fpl>Place<input name=place placeholder=\"e.g. Pine St N\" maxlength=20></label><label class=fdt>Details<input name=text placeholder=\"Supplies, skills, or help needed\" maxlength=64 required></label><button>Post</button></div></form></div></div><a class=rcard href=/rose><div class=rhead><span>Triage Rose</span><span class=rx>EXPAND ↗</span></div><img class=rad src=\"{radar_src}\" width=352 height=330 alt=\"Triage Rose: needs and offers by category. Open for details.\"></a></div>"
     ));
 
     // Field Teams (0x0B TeamCheckIn), when active.
@@ -4962,9 +4963,10 @@ a.mc:hover{text-decoration:none}
 .ptx{font-size:14px;color:var(--t);flex:1;min-width:180px;overflow-wrap:anywhere}
 .pm{font:600 10.5px/1 var(--mono);letter-spacing:.05em;color:var(--as);margin-left:auto;white-space:nowrap}
 details.pin{display:block}
-details.pin summary{cursor:pointer;list-style:none}
+details.pin summary{cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:10px;font:700 11px/1.2 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--as)}
+details.pin summary span{color:var(--m);font-weight:600;letter-spacing:0;margin-left:auto}
 details.pin summary::-webkit-details-marker{display:none}
-details.pin summary::before{content:"▸ ";color:var(--as)}
+details.pin summary::before{content:"▸ ";color:var(--as);margin-right:4px}
 details.pin[open] summary::before{content:"▾ "}
 .pin p.info-b{margin:10px 0 0;font-size:13.5px;line-height:1.55}
 .qs{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;margin:0 0 14px;border:1px solid var(--b);border-radius:10px;background:var(--s);font-size:13.5px;color:var(--m)}
@@ -5139,7 +5141,7 @@ pub fn render_rose_page_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String 
         ));
     }
     out.push_str("</tbody></table>");
-    out.push_str("<div class=desk><p><b>Texting from a radio?</b> Start your message with <code>NEED</code> or <code>OFFER</code>, then the radio code, then the details. For example <code>NEED H2O 20L for a family of 5</code> or <code>OFFER PWR phone charging at the gym</code>. To check in, send <code>SAFE</code>, <code>HELP</code> or <code>AWAY</code> with a short note.</p></div>");
+    out.push_str("<div class=desk><p><b>Texting from a MeshCore radio?</b> Join the <code>#lantern</code> hashtag channel (no key needed), then start your message with <code>NEED</code> or <code>OFFER</code>, the radio code, and details — e.g. <code>NEED H2O 20L for a family of 5</code> or <code>OFFER PWR phone charging at the gym</code>. To check in, send <code>SAFE</code>, <code>HELP</code> or <code>AWAY</code> with a short note.</p></div>");
     out.push_str("<p class=more><a href=/matches>See possible matches →</a></p></main>");
     out
 }
@@ -6035,14 +6037,14 @@ pub fn render_guide_page_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String
     );
     out.push_str(
         "<h2>1. Using This Page</h2><div class=gcard><ol>\
-<li><b>Check In:</b> Enter your name, pick <b>Safe</b>, <b>Need Help</b>, or <b>Away</b>, and add a short note. Sending again with the same name from your phone updates your status.</li>\
+<li><b>Check In:</b> Enter your name, pick <b>Safe</b> or <b>Need Help</b>, and add a short note. Sending again with the same name from your phone updates your status.</li>\
 <li><b>Post a Need or Offer:</b> Choose <b>Need</b> or <b>Offer</b>, a category, urgency (<b>Emergency</b>, <b>Urgent</b>, or <b>Standard</b>), and a landmark like <code>12th St S</code> or <code>Rec Centre</code>.</li>\
 <li><b>Close When Resolved:</b> You can close posts made from your own phone. Keep posts short so they fit over long-range radio.</li>\
 </ol></div>",
     );
     out.push_str(
-        "<h2>2. Radio Message Cheat Sheet (MeshCore / Meshtastic)</h2><div class=gcard>\
-<p>If you are out of Wi-Fi range with a handheld radio on the community channel, start your message with one of these keywords and it will appear on the board automatically:</p>\
+        "<h2>2. Radio Message Cheat Sheet (MeshCore)</h2><div class=gcard>\
+<p>If you are out of Wi-Fi range with a handheld MeshCore radio, join the <code>#lantern</code> hashtag channel (no key needed) and start your message with one of these keywords — it will appear on the board automatically:</p>\
 <table><thead><tr><th>To do this</th><th>Send this format</th><th>Example</th></tr></thead><tbody>\
 <tr><td>Check in safe</td><td><code>SAFE [note]</code> or <code>OK</code></td><td><code>SAFE all good at home</code></td></tr>\
 <tr><td>Ask for help</td><td><code>HELP [code] [note]</code> or <code>SOS</code></td><td><code>HELP MED need insulin</code></td></tr>\
@@ -6374,7 +6376,10 @@ impl std::str::FromStr for MeshCoreBridgeMode {
 pub struct MeshCoreCivicConfig {
     pub meshcore_port: Option<PathBuf>,
     pub meshcore_mode: MeshCoreBridgeMode,
+    /// MeshCore channel slot monitored for structured radio ops (default `1` = `#lantern`).
     pub channel_idx: u8,
+    /// MeshCore channel slot used for optional discovery beacons (default `0` = `Public`).
+    pub beacon_channel_idx: u8,
     pub wifi_ssid: String,
     pub beacon_interval_secs: u64,
     pub udp_bind: Option<String>,
@@ -6627,7 +6632,7 @@ pub fn format_civic_beacon(state: &HubServerState, wifi_ssid: &str) -> String {
         .filter(|p| p.unanswered_need_top)
         .count();
     format!(
-        "OPS-HUB [{}]: HELP({help}) NEED({needs}) | WiFi: {wifi_ssid}",
+        "Lantern Hub [{}]: {help} HELP, {needs} NEED | Join {LANTERN_HASHTAG_CHANNEL} or Wi-Fi: {wifi_ssid}",
         state.runtime.channel_name
     )
 }
@@ -7000,6 +7005,7 @@ pub struct MeshCoreSerialSession {
     radio: RadioLink,
     self_id: PeerId,
     ch_idx: u8,
+    beacon_ch_idx: u8,
     mode: MeshCoreBridgeMode,
     ssid: String,
     beacon_secs: u64,
@@ -7013,7 +7019,10 @@ pub struct MeshCoreSerialSession {
 #[derive(Debug, Clone)]
 pub struct MeshCoreSerialParams {
     pub self_id: PeerId,
+    /// MeshCore channel slot monitored for structured radio ops (default `1` = `#lantern`).
     pub ch_idx: u8,
+    /// MeshCore channel slot used for optional discovery beacons (default `0` = `Public`).
+    pub beacon_ch_idx: u8,
     pub mode: MeshCoreBridgeMode,
     pub ssid: String,
     pub beacon_secs: u64,
@@ -7036,12 +7045,26 @@ impl MeshCoreSerialSession {
         {
             serial.write_all(&init_frame)?;
         }
+        // Auto-provision the `#lantern` hashtag channel on non-Public slots (`ch_idx != 0`)
+        // so operators never need to pre-configure the hub's USB companion radio manually.
+        if params.mode == MeshCoreBridgeMode::Bridge
+            && params.ch_idx != 0
+            && let Ok(ch_frame) = (MeshCoreCommand::SetChannel {
+                channel_idx: params.ch_idx,
+                name: LANTERN_HASHTAG_CHANNEL.to_string(),
+                secret: LANTERN_HASHTAG_SECRET,
+            })
+            .to_serial_frame()
+        {
+            serial.write_all(&ch_frame)?;
+        }
         Ok(Self {
             decoder: MeshCoreStreamDecoder::new(),
             buf: [0u8; 512],
             radio: RadioLink::Starting,
             self_id: params.self_id,
             ch_idx: params.ch_idx,
+            beacon_ch_idx: params.beacon_ch_idx,
             mode: params.mode,
             ssid: params.ssid,
             beacon_secs: params.beacon_secs,
@@ -7207,7 +7230,7 @@ impl MeshCoreSerialSession {
             };
             let cmd = MeshCoreCommand::SendChannelTxtMsg {
                 txt_type: 0,
-                channel_idx: self.ch_idx,
+                channel_idx: self.beacon_ch_idx,
                 timestamp: 0,
                 text: msg,
             };
@@ -7396,6 +7419,7 @@ pub fn run_meshcore_civic_hub<R: RngCore + rand::CryptoRng>(
     if let Some(mc_path) = civic.meshcore_port.clone() {
         let st_mc = Arc::clone(&hub_state);
         let ch_idx = civic.channel_idx;
+        let beacon_ch_idx = civic.beacon_channel_idx;
         let mode = civic.meshcore_mode;
         let ssid = civic.wifi_ssid.clone();
         let beacon_secs = civic.beacon_interval_secs;
@@ -7432,6 +7456,7 @@ pub fn run_meshcore_civic_hub<R: RngCore + rand::CryptoRng>(
                     MeshCoreSerialParams {
                         self_id,
                         ch_idx,
+                        beacon_ch_idx,
                         mode,
                         ssid: ssid.clone(),
                         beacon_secs,

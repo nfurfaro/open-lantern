@@ -8,13 +8,21 @@ Lantern is an offline, zero-JavaScript community check-in board, mutual-aid tria
 - **Source:** [github.com/nfurfaro/open-lantern](https://github.com/nfurfaro/open-lantern)
 - **License:** Dual-licensed under `MIT OR Apache-2.0`
 
+![Lantern community check-in board, Triage Rose, and Needs & Offers](lantern-site/img/lantern-board.jpg)
+
 ## What Lantern Does
 
 - **Zero-JS `<4 KB` Web Portal:** Serves HELP-first Roll Call, Needs & Offers mutual-aid matching, pinned coordinator bulletins, and a colorblind-safe Triage Rose SVG chart that loads instantly on any phone over local Wi-Fi.
 - **Verified Offline Shelf (`/blob/<blake3>`):** Distributes local emergency maps, guides, Android `.apk` installers, and radio `.uf2` firmware over Wi-Fi—each checked live against its 32-byte BLAKE3 hash.
-- **Stock MeshCore LoRa Bridge & Sync:** Connects over USB serial to a stock MeshCore Companion radio so field radios can text `HELP`, `SAFE`, `NEED`, or `OFFER`, while separate Lantern Hubs reconcile boards through stock repeaters using 32-byte XOR sync digests and stateless 2-half `<=172B` frames.
+- **Stock MeshCore LoRa Bridge & Sync:** Connects over USB serial to a stock MeshCore Companion radio and auto-provisions the `#lantern` hashtag channel so field radios can text `HELP`, `SAFE`, `NEED`, or `OFFER` without cluttering `Public`, while separate Lantern Hubs reconcile boards through stock repeaters using 32-byte XOR sync digests and stateless 2-half `<=172B` frames.
 - **Wi-Fi / HaLow UDP Sync:** Reconciles multiple Lantern Hubs over local Wi-Fi, Ethernet, or Wi-Fi HaLow links with eager push, RFC 6206 Trickle suppression, and order-independent CRDT convergence.
 - **Encrypted Local Vault (`LNVT1`):** Persists hub keys and ops WAL in an atomic `0600` encrypted vault (Argon2id + BLAKE3-SIV-ChaCha20) with `0600` passphrase and desk-PIN sidecars.
+
+### Triage Rose & Mutual-Aid Matching
+
+| Triage Rose (`/rose`) | Possible Matches (`/matches`) |
+| --- | --- |
+| ![Triage Rose sector balance](lantern-site/img/lantern-rose.jpg) | ![Instant Need and Offer matches](lantern-site/img/lantern-matches.jpg) |
 
 ## Quickstart
 

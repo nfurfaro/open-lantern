@@ -74,9 +74,13 @@ struct Cli {
     #[arg(long, default_value = "bridge")]
     meshcore_mode: MeshCoreBridgeMode,
 
-    /// MeshCore channel index to monitor & beacon on (default 0).
-    #[arg(long, default_value_t = 0)]
+    /// MeshCore channel index for structured radio ops (default 1 = auto-provisioned `#lantern`; use 0 for Public).
+    #[arg(long, default_value_t = 1)]
     channel_idx: u8,
+
+    /// MeshCore channel index for optional discovery beacons (default 0 = Public).
+    #[arg(long, default_value_t = 0)]
+    beacon_channel_idx: u8,
 
     /// Local Wi-Fi SSID announced in optional civic beacons.
     #[arg(long, default_value = "Lantern")]
@@ -390,6 +394,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         meshcore_port: cli.meshcore_port,
         meshcore_mode: cli.meshcore_mode,
         channel_idx: cli.channel_idx,
+        beacon_channel_idx: cli.beacon_channel_idx,
         wifi_ssid: cli.wifi_ssid,
         beacon_interval_secs: cli.beacon_interval_secs,
         udp_bind: cli.udp,

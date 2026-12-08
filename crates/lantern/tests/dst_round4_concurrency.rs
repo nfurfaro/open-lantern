@@ -492,6 +492,7 @@ async fn dst_r4_s2_four_actor_slow_sd_fsync_contention() {
             MeshCoreSerialParams {
                 self_id,
                 ch_idx: 0,
+                beacon_ch_idx: 0,
                 mode: MeshCoreBridgeMode::Bridge,
                 ssid: "Lantern".into(),
                 beacon_secs: 0,

@@ -917,6 +917,7 @@ fn dst_r2_s6_usb_radio_hot_unplug_and_auto_reconnect_state_machine() {
     let params = MeshCoreSerialParams {
         self_id,
         ch_idx: 0,
+        beacon_ch_idx: 0,
         mode: MeshCoreBridgeMode::Bridge,
         ssid: "LANTERN".into(),
         beacon_secs: 0,
@@ -1370,6 +1371,70 @@ async fn dst_r2_s8_guest_slot_saturation_help_protection() {
     assert_eq!(
         help_count, 16,
         "C2 invariant: ZERO HELP rows may be evicted while SAFE/AWAY slots exist"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hybrid_lantern_hashtag_channel_auto_provisions_and_beacons_on_public() {
+    use lantern_meshcore::meshcore::{
+        CMD_APP_START, CMD_SEND_CHANNEL_TXT_MSG, CMD_SET_CHANNEL, LANTERN_HASHTAG_SECRET,
+    };
+    let dir = temp_test_dir("hybrid-ch1");
+    let mut rng = ChaCha20Rng::seed_from_u64(2026_1208);
+    let pass = "hybrid-ch1-pass";
+    let sk = derive_lantern_session_key_for_test(pass, &mut rng).unwrap();
+    let mut vault = LanternVault::initialize("PineRidgeHub", &mut rng);
+    vault.ensure_channel("pine-ridge-demo", &mut rng).unwrap();
+    let vpath = dir.join("pine.enc");
+    save_lantern_vault_with_session_key(&vpath, &sk, &vault, &mut rng).unwrap();
+    let (hub, _, _) = boot_hub_from_disk(&vpath, pass, "pine-ridge-demo", DAY_ACTIVE, None, &mut rng);
+    let self_id = hub.lock().unwrap().runtime.state.config.self_id;
+    let t0 = Instant::now();
+
+    let params = MeshCoreSerialParams {
+        self_id,
+        ch_idx: 1,
+        beacon_ch_idx: 0,
+        mode: MeshCoreBridgeMode::Bridge,
+        ssid: "Lantern".into(),
+        beacon_secs: 30,
+        sync_secs: 60,
+    };
+    let mut radio = SimulatedUsbRadio::new();
+    let mut sess =
+        MeshCoreSerialSession::connect_and_init(&mut radio, &hub, params, 1, t0).unwrap();
+
+    // Connect sends AppStart (0x01) + SetChannel (0x20) provisioning slot 1 = #lantern.
+    assert_eq!(
+        radio.tx_frames.len(),
+        2,
+        "AppStart + SetChannel sent on connect"
+    );
+    assert_eq!(radio.tx_frames[0][3], CMD_APP_START);
+    let set_ch = &radio.tx_frames[1][3..];
+    assert_eq!(set_ch.len(), 50);
+    assert_eq!(set_ch[0], CMD_SET_CHANNEL);
+    assert_eq!(set_ch[1], 1);
+    assert_eq!(&set_ch[2..10], b"#lantern");
+    assert_eq!(&set_ch[34..50], &LANTERN_HASHTAG_SECRET);
+
+    // Advance past beacon_secs -> discovery beacon goes out on beacon_ch_idx = 0 (Public).
+    let _ = sess.poll_once(&mut radio, &hub, |_| {}, t0 + Duration::from_secs(31));
+    let beacon_frame = radio
+        .tx_frames
+        .iter()
+        .find(|f| f.len() > 4 && f[3] == CMD_SEND_CHANNEL_TXT_MSG)
+        .expect("discovery beacon frame emitted");
+    assert_eq!(
+        beacon_frame[5], 0,
+        "discovery beacon must target Public (ch0)"
+    );
+    let beacon_txt = std::str::from_utf8(&beacon_frame[10..]).unwrap();
+    assert_eq!(
+        beacon_txt,
+        "Lantern Hub [pine-ridge-demo]: 0 HELP, 0 NEED | Join #lantern or Wi-Fi: Lantern"
     );
 
     let _ = fs::remove_dir_all(&dir);
