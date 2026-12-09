@@ -201,25 +201,28 @@ impl DstCluster {
                 assert_eq!(restored.blocked_latch, self.nodes[node_idx].blocked_latch);
             }
 
-            // Inject ~15% WAL disk failure (`P4`, `P6`).
-            if rng.gen_bool(0.15) {
-                self.wal_failures += 1;
-                let latched_before = self.nodes[node_idx].blocked_latch.clone();
-                let committed_before = self.nodes[node_idx].committed.clone();
-                let (after_fail, fail_effs) = step(&self.nodes[node_idx], OpsEvent::DiskCommitFail);
-                assert!(after_fail.staged.is_none());
-                assert_eq!(after_fail.committed, committed_before);
-                assert_eq!(after_fail.blocked_latch, latched_before);
-                assert_eq!(
-                    fail_effs,
-                    vec![OpsEffect::EmitOpsAlarm(OpsAlarmReason::DiskCommitFailed)]
-                );
-                self.nodes[node_idx] = after_fail;
-            } else {
-                let (after_ok, ok_effs) = step(&self.nodes[node_idx], OpsEvent::DiskCommitOk);
-                assert!(after_ok.staged.is_none());
-                self.nodes[node_idx] = after_ok;
-                self.handle_committed_effects(node_idx, &ok_effs, rng);
+            // Inject ~15% WAL disk failure (`P4`, `P6`) when a staged delta is awaiting commit.
+            if self.nodes[node_idx].staged.is_some() {
+                if rng.gen_bool(0.15) {
+                    self.wal_failures += 1;
+                    let latched_before = self.nodes[node_idx].blocked_latch.clone();
+                    let committed_before = self.nodes[node_idx].committed.clone();
+                    let (after_fail, fail_effs) =
+                        step(&self.nodes[node_idx], OpsEvent::DiskCommitFail);
+                    assert!(after_fail.staged.is_none());
+                    assert_eq!(after_fail.committed, committed_before);
+                    assert_eq!(after_fail.blocked_latch, latched_before);
+                    assert_eq!(
+                        fail_effs,
+                        vec![OpsEffect::EmitOpsAlarm(OpsAlarmReason::DiskCommitFailed)]
+                    );
+                    self.nodes[node_idx] = after_fail;
+                } else {
+                    let (after_ok, ok_effs) = step(&self.nodes[node_idx], OpsEvent::DiskCommitOk);
+                    assert!(after_ok.staged.is_none());
+                    self.nodes[node_idx] = after_ok;
+                    self.handle_committed_effects(node_idx, &ok_effs, rng);
+                }
             }
         } else {
             self.handle_committed_effects(node_idx, &effs, rng);

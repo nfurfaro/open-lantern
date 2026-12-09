@@ -1,8 +1,10 @@
 /target/
 *.enc
 *.pass
+*.key
 *.desk
 *.guests
 *.posts
+*.lock
 *.tmp
 .DS_Store

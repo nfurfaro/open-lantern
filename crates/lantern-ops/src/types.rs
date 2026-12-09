@@ -23,11 +23,12 @@ pub const DOMAIN_V2_OPS_STATE_MAC: &str = "blackfeather-v2-ops-state-mac";
 /// Domain-separation context for salted 8-bucket anti-entropy sync digests (`P7`).
 pub const DOMAIN_V2_OPS_SYNC_BUCKET: &str = "blackfeather-v2-ops-sync-bucket";
 
-/// Default maximum isolated `[Guest via Hub]` slots per Shelter Hub (`C2`).
-pub const DEFAULT_MAX_GUESTS_PER_HUB: u8 = 32;
-/// Default maximum bounded board post slots per Flock member / Shelter Hub (`C5`; matches
-/// `DEFAULT_MAX_GUESTS_PER_HUB = 32` so shared Shelter Hubs can hold dozens of concurrent posts).
-pub const DEFAULT_MAX_POST_SLOTS: u8 = 32;
+/// Default maximum isolated `[Guest via Hub]` slots per Shelter Hub (`C2`, `D8`).
+pub const DEFAULT_MAX_GUESTS_PER_HUB: u16 = 1024;
+/// Hard wire sanity ceiling for guest slot indices (`0..=4095`).
+pub const MAX_WIRE_GUEST_SLOT: u16 = 4095;
+/// Default maximum bounded board post slots per Flock member / Shelter Hub (`C5`, `D8`).
+pub const DEFAULT_MAX_POST_SLOTS: u8 = 128;
 /// Default maximum active `BlobPin` records retained per signing Flock member (`P5` bounded memory).
 pub const DEFAULT_MAX_BLOBS_PER_MEMBER: u8 = 32;
 /// Default maximum automatic coarse UTC-day floor advance per step (`C7`).
@@ -50,6 +51,8 @@ pub const MAX_BULLETIN_LEN: usize = 112;
 pub const DEFAULT_MAX_TEAMS_PER_HUB: u8 = 32;
 /// Maximum UTF-8 byte length of a plain landmark / place string on `OpenPostV2` (`0x09`).
 pub const MAX_POST_PLACE_LEN: usize = 20;
+/// Maximum UTF-8 byte length of an optional poster contact / pickup spot on `OpenPostV2` (`0x09`).
+pub const MAX_POST_CONTACT_LEN: usize = 18;
 /// Maximum UTF-8 byte length of an assigned unit callsign on `AssignPost` (`0x0A`).
 pub const MAX_ASSIGNED_UNIT_LEN: usize = 16;
 /// Maximum UTF-8 byte length of a field team callsign on `TeamCheckIn` (`0x0B`).
@@ -508,7 +511,7 @@ pub enum ClockBadge {
 #[serde(rename_all = "snake_case")]
 pub enum SubjectKey {
     Member(PeerId),
-    Guest { hub: PeerId, slot: u8 },
+    Guest { hub: PeerId, slot: u16 },
 }
 
 /// Mutual-Aid Board table key partitioning fixed post slots per author (`C5`).
@@ -810,6 +813,9 @@ pub struct PostSlotRecord {
     /// Plain-language landmark / location (`<= 20B`).
     #[serde(default)]
     pub place: String,
+    /// Optional poster name / pickup spot (`<= 18B`, `0x09 OpenPostV2` flag `0x10`).
+    #[serde(default)]
+    pub contact: String,
     /// Optional fixed-point geo coordinate for `/map.svg`.
     #[serde(default)]
     pub geo: Option<GeoPoint>,
@@ -835,9 +841,32 @@ impl PostSlotRecord {
             urgency: Urgency::Standard,
             confirmed: false,
             place: String::new(),
+            contact: String::new(),
             geo: None,
             assignments: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// Winning unblocked coordinator assignment (`0x0A AssignPost`), ordered by `(lamport, state.rank(), coord)`.
+    pub fn winning_assignment_live(&self, blocked: &BTreeSet<PeerId>) -> Option<&PostAssignmentRecord> {
+        self.assignments
+            .iter()
+            .filter(|(coord, _)| !blocked.contains(coord))
+            .max_by(|(c1, a1), (c2, a2)| {
+                a1.lamport
+                    .cmp(&a2.lamport)
+                    .then_with(|| a1.state.rank().cmp(&a2.state.rank()))
+                    .then_with(|| c1.cmp(c2))
+            })
+            .map(|(_, a)| a)
+    }
+
+    /// True if confirmed at open or by the winning unblocked coordinator assignment (`C6`).
+    pub fn is_confirmed_live(&self, blocked: &BTreeSet<PeerId>) -> bool {
+        self.confirmed
+            || self
+                .winning_assignment_live(blocked)
+                .is_some_and(|a| a.confirmed)
     }
 }
 
@@ -860,6 +889,8 @@ pub struct PostView {
     pub confirmed: bool,
     #[serde(default)]
     pub place: String,
+    #[serde(default)]
+    pub contact: String,
     #[serde(default)]
     pub geo: Option<GeoPoint>,
     #[serde(default)]
@@ -977,7 +1008,7 @@ pub enum OpsAtom {
         note: String,
     },
     GuestCheckIn {
-        slot: u8,
+        slot: u16,
         status: WelfareStatus,
         handle: String,
         note: String,
@@ -1011,11 +1042,11 @@ pub enum OpsAtom {
     ClearQuarantine {
         action: ClearQuarantineAction,
         hub: PeerId,
-        slot: u8,
+        slot: u16,
     },
     /// Coordinator-only pinned bulletin (`C8`). `lamport >= 1`; empty `body` clears the pin.
     SetBulletin { lamport: u32, body: String },
-    /// Extended Need/Offer post (`0x09`) with urgency, confirmed flag, plain landmark, and optional geo pin.
+    /// Extended Need/Offer post (`0x09`) with urgency, confirmed flag, plain landmark, optional contact, and optional geo pin.
     OpenPostV2 {
         slot: u8,
         slot_inc: u32,
@@ -1027,6 +1058,7 @@ pub enum OpsAtom {
         geo: Option<GeoPoint>,
         place: String,
         body: String,
+        contact: String,
     },
     /// Coordinator task assignment & confirmation (`0x0A`) on an existing board post.
     AssignPost {

@@ -11,11 +11,11 @@ Lantern is an offline, zero-JavaScript community check-in board, mutual-aid tria
 
 ## What Lantern Does
 
-- **Zero-JS `<4 KB` Web Portal:** Serves HELP-first Roll Call, Needs & Offers mutual-aid matching, pinned coordinator bulletins, and a colorblind-safe Triage Rose SVG chart that loads instantly on any phone over local Wi-Fi.
+- **Zero-JS `<4 KB` Web Portal:** Serves HELP-first Roll Call (up to `1,024` guests per hall, `N × 1,024` across synced halls), Needs & Offers mutual-aid matching with poster contact info, pinned Official Notices, and a colorblind-safe Needs vs. Offers SVG chart that loads instantly on any phone over local Wi-Fi.
 - **Verified Offline Shelf (`/blob/<blake3>`):** Distributes local emergency maps, guides, Android `.apk` installers, and radio `.uf2` firmware over Wi-Fi—each checked live against its 32-byte BLAKE3 hash.
-- **Stock MeshCore LoRa Bridge & Sync:** Connects over USB serial to a stock MeshCore Companion radio and auto-provisions the `#lantern` hashtag channel so field radios can text `HELP`, `SAFE`, `NEED`, or `OFFER` without cluttering `Public`, while separate Lantern Hubs reconcile boards through stock repeaters using 32-byte XOR sync digests and stateless 2-half `<=172B` frames.
-- **Wi-Fi / HaLow UDP Sync:** Reconciles multiple Lantern Hubs over local Wi-Fi, Ethernet, or Wi-Fi HaLow links with eager push, RFC 6206 Trickle suppression, and order-independent CRDT convergence.
-- **Encrypted Local Vault (`LNVT1`):** Persists hub keys and ops WAL in an atomic `0600` encrypted vault (Argon2id + BLAKE3-SIV-ChaCha20) with `0600` passphrase and desk-PIN sidecars.
+- **Stock MeshCore & Meshtastic LoRa Bridge & Sync:** Connects over USB serial to stock MeshCore Companion radios (`#lantern`), stock Meshtastic radios (secondary `ch1 = "lantern"` via `TEXT_MESSAGE_APP` + `PRIVATE_APP 256`), or **both simultaneously** on one Hub to bridge Roll Call, Mutual-Aid posts, and Official Notices between MeshCore and Meshtastic halls and handhelds.
+- **Zero-Code Multi-Hall Linking & Wi-Fi / HaLow UDP Sync:** Pre-pair a whole town's shelters before a storm (`--init-fleet`), or tap `[ Link & Sync ]` in `/desk` on live `HubBeaconV1` discovery frames—with automatic `Adopt & Merge`, eager push, RFC 6206 Trickle suppression, and order-independent CRDT convergence.
+- **Encrypted Local Vault (`LNVT1`):** Persists hub keys, encrypted ownership tables, and ops WAL in an atomic `0600` encrypted vault (raw 32-byte keyfile or Argon2id + BLAKE3-SIV-ChaCha20) with `0600` sidecars.
 
 ### Triage Rose & Mutual-Aid Matching
 
@@ -25,72 +25,84 @@ Lantern is an offline, zero-JavaScript community check-in board, mutual-aid tria
 
 ## Quickstart
 
+### Option A — Turnkey Raspberry Pi / Linux Shelter Appliance (Port 80 Captive Portal)
+
+Download the prebuilt static archive (`lantern-*-aarch64-unknown-linux-musl.tar.gz` for Raspberry Pi, or `x86_64-unknown-linux-musl` for laptops) from GitHub Releases, extract it, and run the turnkey installer:
+
+```sh
+tar -xzf lantern-*-aarch64-unknown-linux-musl.tar.gz
+cd lantern-*/appliance
+sudo ./install-appliance.sh --hall-name "Pine Ridge" --meshcore-port /dev/ttyLANTERN_RADIO
+```
+
+This configures `hostapd` (`SSID: Lantern`, `ap_isolate=1`), `dnsmasq` (DHCP + wildcard captive DNS so phones auto-pop the board immediately), stable USB radio `udev` rules, an unprivileged `lantern` `systemd` service (`CAP_NET_BIND_SERVICE` on port `80`), and prints a ready-to-laminate `/var/lib/lantern/KIT-CARD.txt` containing the staff Desk PIN.
+
+### Option B — Local Dev / Non-Root Run (Port 8080, Build from Source)
+
 Build the `lantern` binary (Rust 2024 edition):
 
 ```sh
 cargo build --release -p lantern
 ```
 
-Start your first Hub for a hall named `pine-ridge` (`--init` creates `lantern.enc`, a `0600` `lantern.pass` passphrase file, and a `0600` `lantern.desk` staff PIN file on first run):
+Start a local Hub on non-root port `:8080` (`--init` creates `lantern.enc`, a `0600` `lantern.enc.key` raw keyfile, and a `0600` `lantern.enc.desk` staff PIN file on first run):
 
 ```sh
-target/release/lantern --init --channel pine-ridge --listen 0.0.0.0:8080 --blob-dir ./pack
+target/release/lantern --init --channel pine-ridge --hall-name "Pine Ridge" --listen 0.0.0.0:8080 --blob-dir ./pack
 ```
 
 Open `http://127.0.0.1:8080/` in a browser for the community board, and `http://127.0.0.1:8080/desk` for shelter staff sign-in (see [docs/guides/HUB_DESK_SIGN_IN.md](docs/guides/HUB_DESK_SIGN_IN.md)).
 
 ## Multi-Lantern Pairing & Sync
 
-Lantern uses a bounded commutative CRDT (no leaders, no voting quorums, no wall-clock dependency). Two or more Hubs in separate halls pair with signed `lantern1:` invite tokens and synchronize over MeshCore LoRa, UDP (Wi-Fi / HaLow), or both.
+Lantern uses a bounded commutative CRDT (no leaders, no voting quorums, no wall-clock dependency).
 
-### 1. Pair Two Hubs
+### 1. Pre-Storm Fleet Kits (Zero Codes During an Emergency)
 
-On **Hub A** (already initialized):
-
-```sh
-lantern --vault hub-a.enc --channel pine-ridge --export-peer-invite
-```
-
-This prints Hub A's 64-hex Ed25519 public key and a signed `lantern1:...` invite token.
-
-On **Hub B**, join Hub A's channel (prints Hub B's 64-hex public key):
+Generate pre-paired, ready-to-copy shelter kits for every hall in your town before a storm:
 
 ```sh
-lantern --vault hub-b.enc --init --join "lantern1:<token-from-hub-a>"
+lantern --init-fleet ./town-kits --halls "Pine Ridge Arena,Oak School,Firehall 2"
 ```
 
-Back on **Hub A**, authorize Hub B's public key into the roster:
+Each folder (`01-pine-ridge-arena/`, `02-oak-school/`, `03-firehall-2/`) contains a pre-paired `lantern.enc`, `lantern.enc.key`, `lantern.enc.desk`, and printable `KIT-CARD.txt`. Turn any two halls on and they sync automatically with zero manual pairing.
+
+### 2. Live 1-Tap Linking or Signed Invite Tokens
+
+Unpaired Hubs that hear each other over MeshCore, Meshtastic, or UDP appear automatically under **Nearby Hubs** in `/desk` with a 2-word radio check code. Both desks tap **Link & Sync** to merge boards automatically. You can also pair offline with signed `lantern1:` tokens (`--export-peer-invite` / `--join` / `--allow-peer`).
+
+### 3. Run Over Stock MeshCore, Stock Meshtastic, or Both (Dual-Radio Bridge)
+
+Plug in a stock MeshCore radio, a stock Meshtastic radio, or **both at once** to bridge communities across both LoRa ecosystems:
 
 ```sh
-lantern --vault hub-a.enc --channel pine-ridge --allow-peer <hub-b-pubkey-hex>
+lantern --vault lantern.enc --channel pine-ridge --listen 0.0.0.0:8080 \
+  --meshcore-port /dev/ttyACM0 --meshcore-mode bridge \
+  --meshtastic-port /dev/ttyUSB0 --meshtastic-mode bridge
 ```
 
-### 2. Run Over Stock MeshCore LoRa
+- MeshCore auto-provisions `#lantern` on `ch1` (`--channel-idx 1`).
+- Meshtastic auto-provisions secondary channel `ch1 = "lantern"` (`PSK = SHA256("#lantern")[0..16]`) so primary `ch0` (`LongFast`) is never spammed with raw sync frames.
+- Use `--meshcore-mode sync-only` or `--meshtastic-mode sync-only` on a second Hub within the same RF footprint to avoid duplicate text ingestion while keeping full raw sync active.
 
-Plug in a stock MeshCore Companion radio via USB serial (`/dev/ttyACM0` on Linux, `/dev/cu.usbmodem*` on macOS):
+### 4. Run Over Camp Wi-Fi / HaLow UDP
 
 ```sh
-lantern --vault hub-a.enc --channel pine-ridge --listen 0.0.0.0:8080 --meshcore-port /dev/ttyACM0 --meshcore-mode bridge --channel-idx 0
+lantern --vault lantern.enc --channel pine-ridge --listen 0.0.0.0:8080 --udp 0.0.0.0:4242 --udp-peer 192.168.4.2:4242 --sync-interval-secs 60
 ```
 
-Use `--meshcore-mode sync-only` on a second Hub within the same RF footprint to avoid duplicate `ch0` text ingestion while keeping full raw repeater sync active.
-
-### 3. Run Over Camp Wi-Fi / HaLow UDP
-
-```sh
-lantern --vault hub-a.enc --channel pine-ridge --listen 0.0.0.0:8080 --udp 0.0.0.0:4242 --udp-peer 192.168.4.2:4242 --sync-interval-secs 60
-```
-
-You can combine `--meshcore-port` and `--udp` / `--udp-peer` on the same Hub for simultaneous LoRa + Wi-Fi/HaLow sync.
+You can combine `--meshcore-port`, `--meshtastic-port`, and `--udp` / `--udp-peer` on the same Hub for simultaneous LoRa + Wi-Fi/HaLow sync.
 
 ## Workspace Crate Map
 
 | Crate | Role | Purity / Boundary |
 |---|---|---|
 | [`crates/lantern-crypto`](crates/lantern-crypto) | Ed25519/X25519 keypairs, BLAKE3 KDF & SIV-ChaCha20 AEAD, domain-separated signatures | Pure deterministic core |
-| [`crates/lantern-ops`](crates/lantern-ops) | Spine 5 CRDT engine (`step(state, event) -> (state', effects)`), 32B salted sync digests, self-signed wire codecs, WAL snapshot MAC | Pure deterministic core (zero `HashMap`, zero wall clock, zero ambient RNG) |
+| [`crates/lantern-ops`](crates/lantern-ops) | Spine 5 CRDT engine (`step(state, event) -> (state', effects)`), 32B salted sync digests, self-signed wire codecs, `HubBeaconV1`/`HubLinkGrantV1`, WAL snapshot MAC | Pure deterministic core (zero `HashMap`, zero wall clock, zero ambient RNG) |
 | [`crates/lantern-meshcore`](crates/lantern-meshcore) | Stock MeshCore Companion serial framing/codec (`0x02`/`0x03`/`0x07`/`0x08`/`0x19`/`0x84`) and `O_NOFOLLOW` USB serial driver | Zero workspace dependencies |
-| [`crates/lantern`](crates/lantern) | Standalone `lantern` binary, zero-JS HTTP Hub, `LNVT1` encrypted vault, desk access control, verified pack loader, MeshCore & UDP sync shell | Imperative shell |
+| [`crates/lantern-meshtastic`](crates/lantern-meshtastic) | Stock Meshtastic USB serial (`0x94 0xC3`) minimal proto3 codec (`TEXT_MESSAGE_APP`, `NODEINFO_APP`, `ADMIN_APP`, `PRIVATE_APP 256`) and `O_NOFOLLOW` USB serial driver | Zero workspace dependencies |
+| [`crates/lantern`](crates/lantern) | Standalone `lantern` binary, zero-JS HTTP Hub, `LNVT1` encrypted vault, desk access control, verified pack loader, multi-radio `RadioTransport` & UDP sync shell | Imperative shell |
+| [`deploy/appliance`](deploy/appliance) | Turnkey Raspberry Pi / Linux captive-portal appliance (`lantern.service`, `hostapd` with `ap_isolate=1`, `dnsmasq` wildcard captive DNS, USB radio `udev` rules, `install-appliance.sh`) | Linux/Pi deployment |
 
 ## Formal Specification & Verification (Spine 5)
 

@@ -159,9 +159,9 @@ async fn first_load_wire_bytes(state: &Arc<Mutex<HubServerState>>) -> usize {
 async fn hub_index_fits_first_load_budget_zero_js_and_html_escapes_untrusted_input() {
     let fix = spawn_test_hub("index-xss", 50.0).await;
 
-    // Submit a guest check-in containing malicious XSS payload in handle & note.
+    // Submit a guest check-in containing malicious XSS payload in handle (<=20B) & note (<=32B).
     let form = format!(
-        "csrf={}&handle=%3Cscript%3Ealert(1)%3C%2Fscript%3E&status=help&note=%3Cimg+src%3Dx+onerror%3Dalert(2)%3E",
+        "csrf={}&handle=%3Cscript%3Ex%3C%2Fscript%3E&status=help&note=%3Cimg+src%3Dx+onerror%3Dalert(2)%3E",
         fix.csrf
     );
     let req = format!(
@@ -208,11 +208,11 @@ async fn hub_index_fits_first_load_budget_zero_js_and_html_escapes_untrusted_inp
         "expected escaped untrusted input in HTML: {html}"
     );
     assert!(
-        html.contains("href=\"/roll?s=help\"><span>Need Help</span><b>01</b>"),
+        html.contains("href=\"/roll?s=help\"><span>Need Help</span><b>1</b>"),
         "switchboard should show HELP count: {html}"
     );
     assert!(
-        html.contains("href=\"/board?k=need\"><span>Open Needs</span><b>01</b>"),
+        html.contains("href=\"/board?k=need\"><span>Open Needs</span><b>1</b>"),
         "switchboard should show unanswered NEED count: {html}"
     );
     assert!(
@@ -246,18 +246,18 @@ async fn hub_badges_matched_need_offer_pairs_and_highlights_radar_axes() {
     assert_eq!(status, 200);
     let html = String::from_utf8(body).unwrap();
     assert!(!html.to_ascii_lowercase().contains("<script"));
-    // Only the H2O Need matches in the overview matrix; MED has no Offer and NONE never matches.
-    assert_eq!(html.matches("⇄ MATCH").count(), 1, "{html}");
+    // Both H2O and OTHER (`QCode::NONE`) match in the overview matrix (`WP-2.3`); MED has no Offer.
+    assert_eq!(html.matches("⇄ MATCH").count(), 2, "{html}");
     assert!(
-        html.contains("href=\"/board?k=offer\"><span>Ready Offers</span><b>02</b>"),
+        html.contains("href=\"/board?k=offer\"><span>Ready Offers</span><b>2</b>"),
         "switchboard ready offers tile missing: {html}"
     );
-    // Action forms precede the Triage Rose on the hero deck.
+    // Action forms precede Needs vs. Offers on the hero deck.
     let acts_at = html.find("class=acts").unwrap();
     let radar_at = html.find("class=rcard").unwrap();
     assert!(
         acts_at < radar_at,
-        "Action forms precede Triage Rose"
+        "Action forms precede Needs vs. Offers"
     );
 
     let (_, _, board) = send_raw_http(
@@ -268,9 +268,9 @@ async fn hub_badges_matched_need_offer_pairs_and_highlights_radar_axes() {
     assert_eq!(
         String::from_utf8(board)
             .unwrap()
-            .matches("class=mt>")
+            .matches("class=mt ")
             .count(),
-        2
+        4
     );
 
     let (status, _, matches) = send_raw_http(
@@ -282,7 +282,7 @@ async fn hub_badges_matched_need_offer_pairs_and_highlights_radar_axes() {
     let matches = String::from_utf8(matches).unwrap();
     assert!(!matches.to_ascii_lowercase().contains("<script"));
     assert!(
-        matches.contains("Possible matches <span>1</span>"),
+        matches.contains("Possible matches <span>2</span>"),
         "{matches}"
     );
     assert!(
@@ -290,13 +290,17 @@ async fn hub_badges_matched_need_offer_pairs_and_highlights_radar_axes() {
         "{matches}"
     );
     assert!(
-        matches.contains("Need 20L water") && matches.contains("Filter at gym"),
+        matches.contains("OTHER <span>1 need · 1 offer</span>"),
         "{matches}"
     );
     assert!(
-        !matches.contains("Insulin") && !matches.contains("Spare blankets"),
+        matches.contains("Need 20L water")
+            && matches.contains("Filter at gym")
+            && matches.contains("Ride to clinic")
+            && matches.contains("Spare blankets"),
         "{matches}"
     );
+    assert!(!matches.contains("Insulin"), "{matches}");
 
     let (_, _, svg) = send_raw_http(
         &fix.state,
@@ -315,7 +319,7 @@ async fn hub_badges_matched_need_offer_pairs_and_highlights_radar_axes() {
             && svg.contains("MED: 1 needs, 0 offers (-1 unmet)")
             && svg.contains(">Medical</text>")
             && svg.contains(">-1</text>")
-            && svg.contains(">DEFICITS</text>"),
+            && svg.contains(">SHORT</text>"),
         "{svg}"
     );
 
@@ -888,6 +892,7 @@ fn post_view(
         urgency: Default::default(),
         confirmed: false,
         place: String::new(),
+        contact: String::new(),
         geo: None,
         task_state: Default::default(),
         assigned_unit: String::new(),
@@ -930,13 +935,14 @@ fn match_groups_only_pair_open_verified_tagged_posts() {
         teams_sorted: Vec::new(),
     };
     let groups = match_groups(&view);
-    assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].q_code, QCode::Pwr);
-    assert_eq!(groups[0].needs.len(), 2);
-    assert_eq!(groups[0].offers.len(), 1);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].q_code, QCode::NONE);
+    assert_eq!(groups[1].q_code, QCode::Pwr);
+    assert_eq!(groups[1].needs.len(), 2);
+    assert_eq!(groups[1].offers.len(), 1);
     assert_eq!(
         matched_need_offer_codes(&view),
-        BTreeSet::from([QCode::Pwr.to_byte()])
+        BTreeSet::from([QCode::NONE.to_byte(), QCode::Pwr.to_byte()])
     );
     let status = HubStatusView {
         radio: RadioLink::NotConfigured,
@@ -961,10 +967,13 @@ fn match_groups_only_pair_open_verified_tagged_posts() {
         outbox_queued: 0,
         now_epoch_secs: 0,
         has_map_tiles: false,
+        coordinator_name: None,
+        remote_peers: &[],
+        discovered_hubs: &[],
     };
     let page = render_matches_html(&ctx, &view);
     assert!(
-        page.contains("Possible matches <span>2</span>") && page.contains("2 needs · 1 offer"),
+        page.contains("Possible matches <span>3</span>") && page.contains("2 needs · 1 offer"),
         "{page}"
     );
 }
@@ -1211,8 +1220,8 @@ async fn lantern_warm_hearth_css_nightingale_rose_and_budgeted_populated_index()
     let svg0 = String::from_utf8(svg0_body).unwrap();
     assert!(!svg0.to_ascii_lowercase().contains("<script"));
     assert!(
-        svg0.contains("fill=\"#38bdf8\" font-size=\"17\" font-weight=\"800\">00</text>"),
-        "zero-gap hub must render 00 in #38bdf8: {svg0}"
+        svg0.contains("fill=\"#38bdf8\" font-size=\"17\" font-weight=\"800\">0</text>"),
+        "zero-gap hub must render 0 in #38bdf8: {svg0}"
     );
 
     // 3. Populate board with deficit (MED: 3 needs, 1 offer -> -2), surplus (PWR: 1 need, 3 offers -> +2),
@@ -1262,9 +1271,9 @@ async fn lantern_warm_hearth_css_nightingale_rose_and_budgeted_populated_index()
         ">Power</text>",
         ">+2</text>",
         ">Water</text>",
-        "fill=\"#f97316\" font-size=\"17\" font-weight=\"800\">02</text>",
-        ">DEFICITS</text>",
-        ">CRIT</text>",
+        "fill=\"#f97316\" font-size=\"17\" font-weight=\"800\">2</text>",
+        ">SHORT</text>",
+        ">URGENT</text>",
         ">GAP</text>",
         ">SURPLUS</text>",
     ] {
@@ -1291,7 +1300,7 @@ async fn lantern_warm_hearth_css_nightingale_rose_and_budgeted_populated_index()
     assert!(!html.to_ascii_lowercase().contains("<script"));
     assert!(html.contains("<title>Lantern</title>"), "{html}");
     assert!(html.contains("class=brand"), "{html}");
-    assert!(html.contains("Triage Rose"), "{html}");
+    assert!(html.contains("Needs vs. Offers"), "{html}");
     assert!(html.contains("href=/info"), "{html}");
     assert!(!html.to_ascii_lowercase().contains("county"), "{html}");
 }
@@ -1654,6 +1663,12 @@ async fn guests_close_only_their_own_posts_and_desk_closes_mesh_posts() {
     );
     assert!(mine.contains("Mesh insulin"));
     let ana_key = first_close_key(&mine).unwrap();
+    let ana_csrf = mine
+        .split("name=csrf value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("ana guest csrf")
+        .to_string();
 
     // Find the mesh post's close key from a desk view later; first prove guests can't use it.
     let mesh_key = {
@@ -1679,17 +1694,17 @@ async fn guests_close_only_their_own_posts_and_desk_closes_mesh_posts() {
         (Some(stranger), &ana_key),
         (Some(ana.as_str()), &mesh_key),
     ] {
-        let (st, _) = post_as(&fix, "/close", &format!("csrf={csrf}&k={key}"), cookie).await;
+        let (st, _) = post_as(&fix, "/close", &format!("csrf={ana_csrf}&k={key}"), cookie).await;
         assert_eq!(st, 403, "{cookie:?} closing {key}");
     }
     assert_eq!(lifecycle_of(&fix, "Water for Ana"), PostLifecycleView::Open);
     assert_eq!(lifecycle_of(&fix, "Mesh insulin"), PostLifecycleView::Open);
 
-    // Ana closes her own post.
+    // Ana closes her own post using her bf_id-bound CSRF token.
     let (st, _) = post_as(
         &fix,
         "/close",
-        &format!("csrf={csrf}&k={ana_key}"),
+        &format!("csrf={ana_csrf}&k={ana_key}"),
         Some(&ana),
     )
     .await;
@@ -1723,6 +1738,12 @@ async fn guests_close_only_their_own_posts_and_desk_closes_mesh_posts() {
     assert!(hdrs.contains("HttpOnly; SameSite=Strict"), "{hdrs}");
 
     let (_, _, desk_board) = get_as(&fix, "/board", Some(&desk)).await;
+    let desk_csrf = desk_board
+        .split("name=csrf value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("desk csrf")
+        .to_string();
     assert!(
         desk_board.contains("class=\"ch dk\" href=/desk><i></i>Desk</a>"),
         "{desk_board}"
@@ -1734,7 +1755,7 @@ async fn guests_close_only_their_own_posts_and_desk_closes_mesh_posts() {
     let (st, _) = post_as(
         &fix,
         "/close",
-        &format!("csrf={csrf}&k={mesh_key}"),
+        &format!("csrf={desk_csrf}&k={mesh_key}"),
         Some(&desk),
     )
     .await;
@@ -1745,7 +1766,13 @@ async fn guests_close_only_their_own_posts_and_desk_closes_mesh_posts() {
     );
 
     // Signing out revokes the session server-side, not just in the browser.
-    let (st, hdrs) = post_as(&fix, "/desk/logout", &format!("csrf={csrf}"), Some(&desk)).await;
+    let (st, hdrs) = post_as(
+        &fix,
+        "/desk/logout",
+        &format!("csrf={desk_csrf}"),
+        Some(&desk),
+    )
+    .await;
     assert_eq!(st, 303);
     assert!(
         hdrs.contains("Set-Cookie: bf_desk=; Path=/; Max-Age=0"),
@@ -2057,6 +2084,12 @@ async fn guests_can_still_close_their_own_posts_after_a_restart() {
     restart_hub(&fix, &vault, true);
     let (_, _, board) = get_as(&fix, "/board", Some(&ana)).await;
     let key = first_close_key(&board).expect("Close is back after reload");
+    let ana_csrf = board
+        .split("name=csrf value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("ana csrf after reload")
+        .to_string();
     let (_, _, stranger) = get_as(
         &fix,
         "/board",
@@ -2068,7 +2101,7 @@ async fn guests_can_still_close_their_own_posts_after_a_restart() {
         None,
         "a stranger still gets no Close"
     );
-    let (st, _) = post_as(&fix, "/close", &format!("csrf={csrf}&k={key}"), Some(&ana)).await;
+    let (st, _) = post_as(&fix, "/close", &format!("csrf={ana_csrf}&k={key}"), Some(&ana)).await;
     assert_eq!(st, 303);
     assert_eq!(
         lifecycle_of(&fix, "Water for Ana"),
@@ -2077,7 +2110,7 @@ async fn guests_can_still_close_their_own_posts_after_a_restart() {
 }
 
 /// Handle currently held in this Hub's guest slot `slot`.
-fn guest_slot_handle(fix: &TestHubFixture, slot: u8) -> Option<String> {
+fn guest_slot_handle(fix: &TestHubFixture, slot: u16) -> Option<String> {
     let g = fix.state.lock().unwrap();
     let hub = g.runtime.state.config.self_id;
     g.runtime
@@ -2091,6 +2124,15 @@ fn guest_slot_handle(fix: &TestHubFixture, slot: u8) -> Option<String> {
 #[tokio::test]
 async fn evicted_row_is_never_reclaimed_from_its_new_occupant() {
     let fix = spawn_test_hub("evict", 2_000.0).await;
+    {
+        fix.state
+            .lock()
+            .unwrap()
+            .runtime
+            .state
+            .config
+            .max_guests_per_hub = 32;
+    }
     let cap = fix
         .state
         .lock()
@@ -2176,9 +2218,15 @@ async fn radio_senders_update_their_own_row_and_unattributed_text_never_replaces
     }
     let rows = roll_rows(&fix);
     let count = |h: &str| rows.iter().filter(|r| r.0 == h).count();
+    // D9 monotonic HELP protection: unauthenticated channel `SAFE` cannot overwrite `golden`'s
+    // active `HELP` row (allocates a separate `"golden (radio)"` non-HELP row instead).
     assert_eq!(count("golden"), 1, "{rows:?}");
     assert!(
-        rows.contains(&("golden".to_string(), WelfareStatus::Safe)),
+        rows.contains(&("golden".to_string(), WelfareStatus::Help)),
+        "unauthenticated channel SAFE must not erase HELP: {rows:?}"
+    );
+    assert!(
+        rows.contains(&("golden (radio)".to_string(), WelfareStatus::Safe)),
         "{rows:?}"
     );
     assert_eq!(count("kestrel"), 1);
@@ -2197,7 +2245,7 @@ async fn radio_senders_update_their_own_row_and_unattributed_text_never_replaces
         rows.contains(&("mc-010203".to_string(), WelfareStatus::Away)),
         "{rows:?}"
     );
-    assert_eq!(rows.len(), 6, "{rows:?}");
+    assert_eq!(rows.len(), 7, "{rows:?}");
 }
 
 #[tokio::test]
@@ -2350,10 +2398,21 @@ async fn wp3_http_post_v2_assign_team_theme_map_and_summary() {
         })
         .expect("bf_desk cookie");
 
+    let (_, _, desk_page) = get_as(&fix, "/desk", Some(&desk_cookie)).await;
+    let desk_csrf = desk_page
+        .split("name=csrf value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("desk csrf")
+        .to_string();
+
+    let desk_assign_form = format!(
+        "csrf={desk_csrf}&k={target_k}&state=assigned&unit=Engine+1&confirmed=1"
+    );
     let assign_auth = format!(
         "POST /assign HTTP/1.1\r\nHost: localhost\r\nCookie: {desk_cookie}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
-        assign_form.len(),
-        assign_form
+        desk_assign_form.len(),
+        desk_assign_form
     );
     let (status, _, _) = send_raw_http(&fix.state, assign_auth.as_bytes()).await;
     assert_eq!(status, 303);
@@ -2365,13 +2424,28 @@ async fn wp3_http_post_v2_assign_team_theme_map_and_summary() {
         assert!(v.board_sorted[0].confirmed);
     }
 
-    // 4. POST /team -> commits TeamCheckIn and records shell telemetry.
-    let team_form = format!(
-        "csrf={}&callsign=SAR+Team+2&sector=North+Creek&headcount=4&status=help&interval=30",
+    // 4. POST /team without Desk session -> 403 Forbidden (C-1); with Desk session -> 303.
+    let unauth_team_form = format!(
+        "csrf={}&callsign=Rogue+Team&sector=West&headcount=2&status=help&interval=30",
         fix.csrf
     );
-    let team_req = format!(
+    let unauth_team_req = format!(
         "POST /team HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+        unauth_team_form.len(),
+        unauth_team_form
+    );
+    let (status, _, _) = send_raw_http(&fix.state, unauth_team_req.as_bytes()).await;
+    assert_eq!(status, 403, "unauthenticated POST /team must be rejected");
+    assert!(
+        fix.state.lock().unwrap().runtime.state.committed.teams.is_empty(),
+        "rejected POST /team must not mutate committed teams"
+    );
+
+    let team_form = format!(
+        "csrf={desk_csrf}&callsign=SAR+Team+2&sector=North+Creek&headcount=4&status=help&interval=30"
+    );
+    let team_req = format!(
+        "POST /team HTTP/1.1\r\nHost: localhost\r\nCookie: {desk_cookie}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
         team_form.len(),
         team_form
     );
@@ -2396,7 +2470,7 @@ async fn wp3_http_post_v2_assign_team_theme_map_and_summary() {
     let home = String::from_utf8(home_body).unwrap();
     assert!(
         home.contains("class=light")
-            && home.contains("SAR Team 2 · 4 PAX")
+            && home.contains("SAR Team 2 · 4 people")
             && home.contains("Engine 1")
     );
 
@@ -2468,4 +2542,567 @@ async fn zero_js_offline_tile_map_serves_tiles_rejects_traversal_and_projects_pi
     assert!(parse_geo_coords("99.0, 0.0").is_none());
 
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn wp1_1_session_bound_csrf_origin_dummy_desk_cookie_and_csp() {
+    use lantern::hub_access::{DeskAccess, DeskPin};
+
+    let fix = spawn_test_hub("wp1-1-hardening", 200.0).await;
+    let pin = DeskPin::parse("3456-7892").unwrap();
+    fix.state.lock().unwrap().desk = DeskAccess::new(Some(pin.clone()));
+
+    // 1. Strict CSP on HTML and /radar.svg (L-3).
+    let (st, hdrs, _) =
+        send_raw_http(&fix.state, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(st, 200);
+    assert!(hdrs.contains("base-uri 'none'"), "{hdrs}");
+    assert!(hdrs.contains("frame-ancestors 'none'"), "{hdrs}");
+    assert!(!hdrs.contains("object-src"), "{hdrs}");
+    assert!(!hdrs.contains("frame-src"), "{hdrs}");
+
+    let (st, hdrs, _) = send_raw_http(
+        &fix.state,
+        b"GET /radar.svg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(hdrs.contains("Content-Security-Policy:"), "{hdrs}");
+    assert!(hdrs.contains("frame-ancestors 'none'"), "{hdrs}");
+
+    // 2. Cross-site Origin mismatch on POST -> 403 Forbidden (H-3).
+    let bad_origin_body = format!("csrf={}&handle=Eve&status=safe&note=hi", fix.csrf);
+    let bad_origin_req = format!(
+        "POST /checkin HTTP/1.1\r\nHost: lantern.local\r\nOrigin: http://evil.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{bad_origin_body}",
+        bad_origin_body.len()
+    );
+    let (st, _, _) = send_raw_http(&fix.state, bad_origin_req.as_bytes()).await;
+    assert_eq!(st, 403, "mismatched Origin must be rejected");
+
+    // Matching Origin passes.
+    let good_origin_req = format!(
+        "POST /checkin HTTP/1.1\r\nHost: lantern.local\r\nOrigin: http://lantern.local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{bad_origin_body}",
+        bad_origin_body.len()
+    );
+    let (st, _, _) = send_raw_http(&fix.state, good_origin_req.as_bytes()).await;
+    assert_eq!(st, 303, "matching Origin must succeed");
+
+    // 3. Dummy bf_desk cookie MUST NOT unlock 256 KiB upload cap on POST /desk/ferry (H-6).
+    let payload_16k = vec![b'A'; 16 * 1024];
+    let dummy_ferry_req = [
+        format!(
+            "POST /desk/ferry HTTP/1.1\r\nHost: lantern.local\r\nCookie: bf_desk=00112233445566778899aabbccddeeff\r\nContent-Length: {}\r\n\r\n",
+            payload_16k.len()
+        )
+        .as_bytes(),
+        &payload_16k,
+    ]
+    .concat();
+    let (st, _, body) = send_raw_http(&fix.state, &dummy_ferry_req).await;
+    assert_eq!(
+        st, 413,
+        "dummy bf_desk cookie must hit 8 KiB 413 cap, not 256 KiB"
+    );
+    assert!(
+        String::from_utf8_lossy(&body).contains("8192"),
+        "413 body must report 8192 cap: {}",
+        String::from_utf8_lossy(&body)
+    );
+
+    // 4. Desk-only POST routes reject guest/anon CSRF token even with valid Desk cookie (H-3).
+    let (st, hdrs) = post_as(
+        &fix,
+        "/desk/login",
+        &format!("csrf={}&pin={}", fix.csrf, pin.display()),
+        None,
+    )
+    .await;
+    assert_eq!(st, 303);
+    let desk_cookie = set_cookie_value(&hdrs, "bf_desk").expect("bf_desk cookie");
+    let (st, _) = post_as(
+        &fix,
+        "/team",
+        &format!("csrf={}&callsign=BadCsrf&status=safe", fix.csrf),
+        Some(&desk_cookie),
+    )
+    .await;
+    assert_eq!(
+        st, 403,
+        "anon/guest CSRF token must be rejected on Desk-only POST /team"
+    );
+    assert!(
+        fix.state
+            .lock()
+            .unwrap()
+            .runtime
+            .state
+            .committed
+            .teams
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn wp1_2_channel_proxy_rate_limit_and_udp_unauth_digest_drop() {
+    use lantern::ops_hub::{UdpPeerTable, ingest_udp_datagram};
+    use lantern_meshcore::meshcore::MeshCoreEvent;
+    use lantern_ops::compute_sync_digest;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::{Duration, Instant};
+
+    let fix = spawn_test_hub("wp1-2-radio-udp", 200.0).await;
+    let t0 = Instant::now();
+
+    // 1. #lantern channel proxy check-ins capped to at most 4 new guest slot allocations per 30s.
+    {
+        let mut g = fix.state.lock().unwrap();
+        for i in 0..8usize {
+            let ev = MeshCoreEvent::ChannelMsgRecv {
+                channel_idx: 1,
+                path_len: 1,
+                txt_type: 0,
+                timestamp: 1_700_000_000 + i as u32,
+                text: format!("Spammer: @Victim{i} SAFE ok"),
+            };
+            ingest_meshcore_event(&mut g, &ev, Some(1), t0 + Duration::from_secs(1)).unwrap();
+        }
+    }
+    assert_eq!(
+        roll_rows(&fix).len(),
+        4,
+        "proxy burst within 30s must cap at 4 new guest slots"
+    );
+
+    // After 31s window expires, another proxy allocation is allowed.
+    {
+        let mut g = fix.state.lock().unwrap();
+        let ev = MeshCoreEvent::ChannelMsgRecv {
+            channel_idx: 1,
+            path_len: 1,
+            txt_type: 0,
+            timestamp: 1_700_000_050,
+            text: "Spammer: @VictimAfterWindow SAFE ok".to_string(),
+        };
+        ingest_meshcore_event(&mut g, &ev, Some(1), t0 + Duration::from_secs(32)).unwrap();
+    }
+    assert_eq!(roll_rows(&fix).len(), 5);
+
+    // 2. Unauthenticated UDP SyncDigest from unknown source IP MUST NOT poison UdpPeerTable
+    //    or reflect any ops (H-5).
+    let mut pt = UdpPeerTable::new();
+    let spoof_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 99, 66)), 4242);
+    let empty_digest_with_matching_flock = {
+        let g = fix.state.lock().unwrap();
+        let mut d = compute_sync_digest(&g.runtime.state, 42);
+        d.bucket_digests = [0u16; 8];
+        d.encode()
+    };
+    let out = {
+        let mut g = fix.state.lock().unwrap();
+        ingest_udp_datagram(
+            &mut g,
+            &mut pt,
+            spoof_sa,
+            &empty_digest_with_matching_flock,
+            99,
+            t0,
+        )
+        .unwrap()
+    };
+    assert!(
+        out.is_empty(),
+        "unknown UDP sender must receive zero reflected repairs"
+    );
+    assert!(
+        pt.active_addrs(t0).is_empty(),
+        "unauthenticated SyncDigest must not enter UdpPeerTable"
+    );
+}
+
+#[tokio::test]
+async fn wp1_3_desk_bulletin_blob_rescan_resolve_guest_and_durable_block_peer() {
+    use lantern::hub_access::{DeskAccess, DeskPin};
+    use lantern::ops_hub::sync_blob_dir_pins;
+
+    let fix = spawn_test_hub("wp1-3-core-features", 200.0).await;
+    let pin = DeskPin::parse("4567-8923").unwrap();
+    fix.state.lock().unwrap().desk = DeskAccess::new(Some(pin.clone()));
+
+    // Place an offline guide inside blob_dir and auto-pin via sync_blob_dir_pins.
+    fs::write(
+        fix.blob_dir.join("water-guide.txt"),
+        b"Boil creek water for 1 minute before drinking.",
+    )
+    .unwrap();
+    let pinned_count = {
+        let mut g = fix.state.lock().unwrap();
+        sync_blob_dir_pins(&mut g, &fix.blob_dir).unwrap()
+    };
+    assert!(
+        pinned_count >= 2,
+        "must pin lantern-pack.json + water-guide.txt, got {pinned_count}"
+    );
+    // Rescanning when unchanged is idempotent (0 new pins).
+    let pinned_again = {
+        let mut g = fix.state.lock().unwrap();
+        sync_blob_dir_pins(&mut g, &fix.blob_dir).unwrap()
+    };
+    assert_eq!(pinned_again, 0);
+
+    // Log in to Desk with coordinator name "Dana".
+    let (st, hdrs) = post_as(
+        &fix,
+        "/desk/login",
+        &format!("csrf={}&name=Dana&pin={}", fix.csrf, pin.display()),
+        None,
+    )
+    .await;
+    assert_eq!(st, 303);
+    let desk_cookie = set_cookie_value(&hdrs, "bf_desk").expect("desk cookie");
+    let (_, _, desk_html) = get_as(&fix, "/desk", Some(&desk_cookie)).await;
+    assert!(
+        desk_html.contains("Signed in as <b>Dana</b>"),
+        "desk banner must show coordinator_name: {desk_html}"
+    );
+    assert!(desk_html.contains("Official Notice"));
+    assert!(desk_html.contains("Rescan Info &amp; Files"));
+    assert!(desk_html.contains("Revoke Hub"));
+    let desk_csrf = desk_html
+        .split("name=csrf value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("desk csrf")
+        .to_string();
+
+    // 1. Official Notice: pin then clear via POST /desk/bulletin.
+    let (st, hdrs) = post_as(
+        &fix,
+        "/desk/bulletin",
+        &format!("csrf={desk_csrf}&action=pin&body=Water+truck+at+Pine+Ridge+2pm"),
+        Some(&desk_cookie),
+    )
+    .await;
+    assert_eq!(st, 303);
+    assert!(hdrs.contains("/desk?ok=bulletin"), "{hdrs}");
+    assert_eq!(
+        fix.state
+            .lock()
+            .unwrap()
+            .runtime
+            .project_view()
+            .bulletin
+            .as_ref()
+            .map(|b| b.body.as_str()),
+        Some("Water truck at Pine Ridge 2pm")
+    );
+    let (st, hdrs) = post_as(
+        &fix,
+        "/desk/bulletin",
+        &format!("csrf={desk_csrf}&action=clear"),
+        Some(&desk_cookie),
+    )
+    .await;
+    assert_eq!(st, 303);
+    assert!(hdrs.contains("/desk?ok=bulletin_cleared"), "{hdrs}");
+    assert!(
+        fix.state
+            .lock()
+            .unwrap()
+            .runtime
+            .project_view()
+            .bulletin
+            .is_none()
+    );
+
+    // 2. Rescan Info & Files via POST /desk/rescan-blobs after adding a second file.
+    fs::write(fix.blob_dir.join("shelter-map.txt"), b"Grid A1-D4").unwrap();
+    let (st, hdrs) = post_as(
+        &fix,
+        "/desk/rescan-blobs",
+        &format!("csrf={desk_csrf}"),
+        Some(&desk_cookie),
+    )
+    .await;
+    assert_eq!(st, 303);
+    assert!(hdrs.contains("/desk?ok=blobs&n=2"), "{hdrs}");
+
+    // 3. Guest HELP check-in -> Desk resolves Mark Safe via POST /desk/resolve-guest.
+    checkin_as(&fix, None, "Pat", "help").await;
+    let (hub_hex, slot) = {
+        let g = fix.state.lock().unwrap();
+        let row = g
+            .runtime
+            .project_view()
+            .roll_call_sorted
+            .into_iter()
+            .find(|r| r.handle == "Pat")
+            .unwrap();
+        match row.subject {
+            SubjectKey::Guest { hub, slot } => (hub.to_hex(), slot),
+            _ => panic!("expected guest"),
+        }
+    };
+    let (st, _) = post_as(
+        &fix,
+        "/desk/resolve-guest",
+        &format!("csrf={desk_csrf}&hub={hub_hex}&slot={slot}&action=safe&redirect=/roll"),
+        Some(&desk_cookie),
+    )
+    .await;
+    assert_eq!(st, 303);
+    assert!(
+        roll_rows(&fix).contains(&("Pat".to_string(), WelfareStatus::Safe)),
+        "Mark Safe must update HELP -> SAFE"
+    );
+
+    // 4. Remote Hub submits a guest row -> Desk revokes remote Hub via POST /desk/block-peer
+    //    (quarantining its row), then Desk dismisses the quarantined row via POST /desk/resolve-guest!
+    {
+        let mut g = fix.state.lock().unwrap();
+        let ch_id = g.runtime.state.config.channel_id;
+        let guest_tx = lantern_ops::SignedOpsTxV1::sign(
+            &fix.pinner_kp,
+            &ch_id,
+            1,
+            1,
+            20_500,
+            vec![lantern_ops::OpsAtomWire::GuestCheckIn {
+                slot: 0,
+                status: WelfareStatus::Help,
+                handle: "RogueGuest".into(),
+                note: "spoofed".into(),
+            }],
+        )
+        .unwrap();
+        g.runtime
+            .drive_event_with_persist(
+                OpsEvent::ReceiveOpsBatch {
+                    carrier: fix.pinner_id,
+                    carrier_sig_valid: true,
+                    ops: vec![guest_tx],
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+    }
+    let remote_hex = fix.pinner_id.to_hex();
+    let (st, hdrs) = post_as(
+        &fix,
+        "/desk/block-peer",
+        &format!("csrf={desk_csrf}&peer={remote_hex}"),
+        Some(&desk_cookie),
+    )
+    .await;
+    assert_eq!(st, 303);
+    assert!(hdrs.contains("/desk?ok=blocked"), "{hdrs}");
+    assert!(
+        fix.state
+            .lock()
+            .unwrap()
+            .runtime
+            .state
+            .blocked_latch
+            .contains(&fix.pinner_id)
+    );
+    let (st, _) = post_as(
+        &fix,
+        "/desk/resolve-guest",
+        &format!("csrf={desk_csrf}&hub={remote_hex}&slot=0&action=dismiss&redirect=/"),
+        Some(&desk_cookie),
+    )
+    .await;
+    assert_eq!(st, 303);
+    assert!(
+        !roll_rows(&fix).iter().any(|r| r.0 == "RogueGuest"),
+        "Dismiss must remove quarantined guest row from active Roll Call"
+    );
+}
+
+#[tokio::test]
+async fn wp2_3_plain_language_matches_summary_done_autoclose_and_utf8_400_preservation() {
+    let pin = lantern::hub_access::DeskPin::parse("2345-6789").unwrap();
+    let fix = spawn_test_hub("wp23", 100.0).await;
+    fix.state.lock().unwrap().desk = lantern::hub_access::DeskAccess::new(Some(pin.clone()));
+
+    // 1. Overlong UTF-8 handle returns styled HTML 400 preserving typed text (no silent truncation).
+    let long_handle = "Élodie-Marie-Charlottes"; // > 20 UTF-8 bytes
+    let form = format!(
+        "csrf={}&handle={}&status=help&note=gym",
+        fix.csrf,
+        "Élodie-Marie-Charlottes"
+    );
+    let req = format!(
+        "POST /checkin HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+        form.len(),
+        form
+    );
+    let (st, _, body) = send_raw_http(&fix.state, req.as_bytes()).await;
+    assert_eq!(st, 400);
+    let body_s = String::from_utf8(body).unwrap();
+    assert!(body_s.contains("Please shorten Name / Household"));
+    assert!(body_s.contains(long_handle), "must preserve user text: {body_s}");
+    assert!(body_s.contains("← Back to Board"));
+
+    // 2. Valid HELP check-in redirects with ?notice=checked_in and appears in /summary Urgent Help table.
+    let (st, hdrs) = post_as(
+        &fix,
+        "/checkin",
+        &format!("csrf={}&handle=Maria&status=help&note=42+Pine+St+no+power", fix.csrf),
+        None,
+    )
+    .await;
+    assert_eq!(st, 303);
+    assert!(hdrs.contains("Location: /?notice=checked_in"), "{hdrs}");
+
+    let (st, _, idx_body) = send_raw_http(
+        &fix.state,
+        b"GET /?notice=checked_in HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st, 200);
+    let idx = String::from_utf8(idx_body).unwrap();
+    assert!(idx.contains("✓ Check-in saved"), "{idx}");
+    assert!(idx.contains("Needs vs. Offers"));
+    assert!(idx.contains("Away / Evacuated"));
+    assert!(idx.contains("href=/matches>Matches</a>"));
+    assert!(idx.contains("Info &amp; Files"));
+    assert!(!idx.contains("EOC NOTICE"));
+    assert!(!idx.contains("Active Transponders"));
+    assert!(!idx.contains("LOCAL · 0 HOPS"));
+    assert!(!idx.contains("No remote hubs heard"));
+
+    let (st, _, sum_body) = send_raw_http(
+        &fix.state,
+        b"GET /summary HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st, 200);
+    let sum = String::from_utf8(sum_body).unwrap();
+    assert!(sum.contains("Urgent Help Check-Ins (Roll Call)"), "{sum}");
+    assert!(sum.contains("Maria") && sum.contains("42 Pine St no power"), "{sum}");
+
+    // 3. Post Need + Offer with Contact -> /matches renders contact + place + hall + age_word.
+    let (st, hdrs) = post_as(
+        &fix,
+        "/post",
+        &format!(
+            "csrf={}&kind=need&code=med&urgency=urgent&place=Gym&contact=Maria,+cot+4&text=Need+insulin+cooler",
+            fix.csrf
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(st, 303);
+    assert!(hdrs.contains("Location: /?notice=posted"), "{hdrs}");
+    post_board(&fix, "offer", "med", "Cold+pack+at+front+desk").await;
+
+    let (st, _, m_body) = send_raw_http(
+        &fix.state,
+        b"GET /matches HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st, 200);
+    let m_html = String::from_utf8(m_body).unwrap();
+    assert!(m_html.contains("Contact: Maria, cot 4"), "{m_html}");
+    assert!(m_html.contains("Gym") && m_html.contains("Today"), "{m_html}");
+
+    // 4. Desk POST /assign state=done auto-closes the Open post!
+    let (st, hdrs) = post_as(
+        &fix,
+        "/desk/login",
+        &format!("csrf={}&name=Alex&pin={}", fix.csrf, pin.display()),
+        None,
+    )
+    .await;
+    assert_eq!(st, 303);
+    let desk_cookie = set_cookie_value(&hdrs, "bf_desk").expect("desk cookie");
+    let (_, _, desk_html) = get_as(&fix, "/desk", Some(&desk_cookie)).await;
+    let desk_csrf = desk_html
+        .split("name=csrf value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("desk csrf")
+        .to_string();
+    let target_k = {
+        let g = fix.state.lock().unwrap();
+        let v = g.runtime.project_view();
+        let p = v
+            .board_sorted
+            .iter()
+            .find(|p| p.body == "Need insulin cooler")
+            .unwrap();
+        format!(
+            "{}:{}:{}:{}",
+            hex::encode(&p.key.author.0[..8]),
+            p.key.slot,
+            p.slot_inc,
+            p.slot_seq
+        )
+    };
+    let (st, hdrs) = post_as(
+        &fix,
+        "/assign",
+        &format!("csrf={desk_csrf}&k={target_k}&state=done&unit=Alex"),
+        Some(&desk_cookie),
+    )
+    .await;
+    assert_eq!(st, 303);
+    assert!(hdrs.contains("Location: /?notice=assigned"), "{hdrs}");
+    assert_eq!(
+        lifecycle_of(&fix, "Need insulin cooler"),
+        PostLifecycleView::Closed,
+        "marking an Open post Done without keep_open must auto-close it"
+    );
+
+    // 5. Distinct Wi-Fi guests named "Maria" with empty note at two different halls are NOT collapsed.
+    {
+        let hub_a = PeerId::from_label("hall-a");
+        let hub_b = PeerId::from_label("hall-b");
+        let r_a = lantern_ops::CheckInView {
+            subject: SubjectKey::Guest { hub: hub_a, slot: 0 },
+            status: WelfareStatus::Safe,
+            q_code: QCode::NONE,
+            handle: "Maria".into(),
+            note: String::new(),
+            trust: TrustBadge::GuestViaHub,
+            clock: ClockBadge::AgeDays(0),
+            help_pinned_top: false,
+            inc: 1,
+            seq: 1,
+        };
+        let r_b = lantern_ops::CheckInView {
+            subject: SubjectKey::Guest { hub: hub_b, slot: 0 },
+            status: WelfareStatus::Safe,
+            q_code: QCode::NONE,
+            handle: "Maria".into(),
+            note: String::new(),
+            trust: TrustBadge::GuestViaHub,
+            clock: ClockBadge::AgeDays(0),
+            help_pinned_top: false,
+            inc: 1,
+            seq: 1,
+        };
+        let raw_view = ProjectedView {
+            roll_call_view: BTreeMap::from([(r_a.subject, r_a.clone()), (r_b.subject, r_b.clone())]),
+            roll_call_sorted: vec![r_a, r_b],
+            board_view: BTreeMap::new(),
+            board_sorted: Vec::new(),
+            blob_view: BTreeMap::new(),
+            blob_sorted: Vec::new(),
+            bulletin: None,
+            teams_view: BTreeMap::new(),
+            teams_sorted: Vec::new(),
+        };
+        let deduped = lantern::ops_hub::dedup_multi_hub_echoes(
+            &raw_view,
+            hub_a,
+            &BTreeSet::from([hub_a, hub_b]),
+            &lantern::hub_access::PostOwners::default(),
+        );
+        assert_eq!(
+            deduped.roll_call_sorted.len(),
+            2,
+            "distinct Wi-Fi guests sharing first name + empty note across halls must NOT collapse"
+        );
+    }
 }

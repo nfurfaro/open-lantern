@@ -171,28 +171,26 @@ fn post_slot_atoms_roundtrip_across_full_slot_range_and_reject_out_of_bounds() {
     assert_eq!(
         bad.encode_into(&mut Vec::new()),
         Err(WireError::SlotOutOfBounds {
-            slot: over,
-            max: MAX_WIRE_POST_SLOT
+            slot: u16::from(over),
+            max: u16::from(MAX_WIRE_POST_SLOT)
         })
     );
-    // A hand-built frame carrying slot 32 in the 7-bit field must be rejected on decode.
+    // A hand-built MarkAnswered frame carrying slot 128 (> MAX_WIRE_POST_SLOT) must be rejected on decode.
     let mut raw = Vec::new();
-    OpsAtomWire::OpenPost {
-        post_kind: PostKind::Offer,
+    OpsAtomWire::MarkAnswered {
+        target_author_prefix: [0xAA; 8],
         slot: 0,
         slot_inc: 1,
         slot_seq: 1,
-        q_code: QCode::Med,
-        body: String::new(),
     }
     .encode_into(&mut raw)
     .unwrap();
-    raw[1] = 0x80 | over;
+    raw[9] = over;
     assert_eq!(
         OpsAtomWire::decode_from(&raw, &mut 0),
         Err(WireError::SlotOutOfBounds {
-            slot: over,
-            max: MAX_WIRE_POST_SLOT
+            slot: u16::from(over),
+            max: u16::from(MAX_WIRE_POST_SLOT)
         })
     );
 }
@@ -1575,6 +1573,7 @@ fn wp1_wire_roundtrip_and_mtu_fit() {
             geo: Some(geo),
             place: "H".repeat(MAX_POST_PLACE_LEN),
             body: "B".repeat(MAX_POST_BODY_LEN),
+            contact: "C".repeat(lantern_ops::MAX_POST_CONTACT_LEN),
         }],
     );
     let raw_open = open_v2.encode().expect("encode max OpenPostV2");
@@ -1664,6 +1663,7 @@ fn wp1_open_post_v2_urgency_ordering_and_coord_confirm() {
             geo: None,
             place: "Rec Centre".into(),
             body: "200L water jugs".into(),
+            contact: String::new(),
         }],
     );
     // Dana (coordinator) posts Emergency with confirmed=true and geo pin.
@@ -1683,6 +1683,7 @@ fn wp1_open_post_v2_urgency_ordering_and_coord_confirm() {
             geo: GeoPoint::new(49_51234, -117_29456),
             place: "Hwy 97 Bridge 3".into(),
             body: "Vehicle trapped by washout".into(),
+            contact: String::new(),
         }],
     );
     // Ana posts Urgent.
@@ -1702,6 +1703,7 @@ fn wp1_open_post_v2_urgency_ordering_and_coord_confirm() {
             geo: None,
             place: "Kootenay Rd km 4".into(),
             body: "Downed power lines".into(),
+            contact: String::new(),
         }],
     );
 
@@ -1747,6 +1749,7 @@ fn wp1_assign_post_out_of_order_convergence_and_block_revocation() {
             geo: None,
             place: "Rec Centre Bay 2".into(),
             body: "Insulin + cold pack".into(),
+            contact: String::new(),
         }],
     );
     let assign_tx = sign_tx(
@@ -1892,4 +1895,321 @@ fn wp1_team_checkin_crdt_and_overdue_helper() {
         team_overdue_minutes(true, 30, 1000, 1000 + 44 * 60),
         Some(14)
     );
+}
+
+#[test]
+fn wp1_2_h4_half_reassembler_survives_forged_half1_sabotage() {
+    use lantern_ops::{OpsHalfReassembler, OpsTxHalfV1, WireError, encode_tx_for_mtu};
+
+    let r = TestRoster::new();
+    let tx = sign_tx(
+        &r.dana_kp,
+        1,
+        1,
+        200,
+        &[OpsAtom::SetBulletin {
+            lamport: 5,
+            body: "EVACUATE NORTH CREEK ROAD IMMEDIATELY — BRIDGE WASHED OUT AT MILE 4 — SHELTER OPEN AT PINE RIDGE ARENA".into(),
+        }],
+    );
+    let halves_raw = encode_tx_for_mtu(&tx, 172).unwrap();
+    assert_eq!(halves_raw.len(), 2, "long bulletin must split into 2 halves");
+    let h0 = OpsTxHalfV1::decode(&halves_raw[0]).unwrap();
+    let h1 = OpsTxHalfV1::decode(&halves_raw[1]).unwrap();
+
+    let mut reasm = OpsHalfReassembler::default();
+    let auth = |p: &PeerId| *p == r.dana;
+
+    // 1. Legitimate half_0 arrives and passes signer check.
+    assert_eq!(reasm.push_half_authorized(h0.clone(), auth).unwrap(), None);
+
+    // 2. Attacker injects a wrong-total_len forged half_1 with matching op_tag6.
+    let mut forged_wrong_len = h1.clone();
+    forged_wrong_len.total_len = h1.total_len.saturating_add(1);
+    assert_eq!(
+        reasm.push_half_authorized(forged_wrong_len, auth),
+        Err(WireError::HalfHeaderInvalid)
+    );
+
+    // 3. Attacker injects a right-total_len garbage half_1 with matching op_tag6.
+    let mut forged_garbage = h1.clone();
+    for b in &mut forged_garbage.data {
+        *b ^= 0xA5;
+    }
+    assert_eq!(
+        reasm.push_half_authorized(forged_garbage, auth),
+        Err(WireError::HalfHashMismatch)
+    );
+
+    // 4. Legitimate half_1 arrives -> reassembly MUST STILL SUCCEED!
+    let assembled = reasm
+        .push_half_authorized(h1, auth)
+        .unwrap()
+        .expect("real half_1 must reassemble with preserved half_0");
+    assert_eq!(assembled, tx);
+}
+
+#[test]
+fn wp1_2_h5_noop_pruned_tx_replay_emits_zero_persist_effects() {
+    let r = TestRoster::new();
+    let st = OpsState::new(r.config(r.ana), 100);
+    let tx1 = sign_tx(
+        &r.bo_kp,
+        1,
+        1,
+        100,
+        &[OpsAtom::MemberCheckIn {
+            status: WelfareStatus::Safe,
+            q_code: QCode::NONE,
+            note: "older".into(),
+        }],
+    );
+    let tx2 = sign_tx(
+        &r.bo_kp,
+        1,
+        2,
+        100,
+        &[OpsAtom::MemberCheckIn {
+            status: WelfareStatus::Help,
+            q_code: QCode::Med,
+            note: "newer".into(),
+        }],
+    );
+    let (st, _) = commit_event(
+        &st,
+        OpsEvent::ReceiveOpsBatch {
+            carrier: r.bo,
+            carrier_sig_valid: true,
+            ops: vec![tx2.clone()],
+        },
+    );
+
+    // Replaying an already-committed tx OR an already-superseded/pruned older tx MUST NOT stage
+    // or emit `PersistOpsDelta`.
+    for stale in [tx2, tx1] {
+        let (next, eff) = step(
+            &st,
+            OpsEvent::ReceiveOpsBatch {
+                carrier: r.bo,
+                carrier_sig_valid: true,
+                ops: vec![stale],
+            },
+        );
+        assert!(eff.is_empty(), "no-op replay must emit zero effects: {eff:?}");
+        assert!(next.staged.is_none(), "no-op replay must not stage a WAL delta");
+        assert_eq!(next, st);
+    }
+}
+
+#[test]
+fn wp2_1_u16_guest_slot_1024_roundtrip_and_172b_single_frame_fit() {
+    use lantern_ops::{
+        DEFAULT_MAX_GUESTS_PER_HUB, MAX_GUEST_HANDLE_LEN, MAX_GUEST_NOTE_LEN, MAX_WIRE_GUEST_SLOT,
+    };
+
+    assert_eq!(DEFAULT_MAX_GUESTS_PER_HUB, 1024);
+    let r = TestRoster::new();
+    let tx = sign_tx(
+        &r.hub1_kp,
+        1,
+        1,
+        200,
+        &[OpsAtom::GuestCheckIn {
+            slot: 1023,
+            status: WelfareStatus::Help,
+            handle: "H".repeat(MAX_GUEST_HANDLE_LEN),
+            note: "N".repeat(MAX_GUEST_NOTE_LEN),
+        }],
+    );
+    let raw = tx.encode().expect("encode max-length u16 GuestCheckIn");
+    assert_eq!(
+        raw.len(),
+        172,
+        "max-length GuestCheckIn with u16 slot must fit single 172B LoRa frame"
+    );
+    let dec = SignedOpsTxV1::decode(&raw).expect("decode u16 GuestCheckIn");
+    assert_eq!(dec, tx);
+    dec.verify(&TEST_CHANNEL_ID).expect("sig valid");
+
+    // ClearQuarantine with u16 slot roundtrips and rejects > MAX_WIRE_GUEST_SLOT.
+    let cq = sign_tx(
+        &r.dana_kp,
+        1,
+        1,
+        200,
+        &[OpsAtom::ClearQuarantine {
+            action: ClearQuarantineAction::Keep,
+            hub: r.hub1,
+            slot: 1023,
+        }],
+    );
+    let cq_raw = cq.encode().expect("encode u16 ClearQuarantine");
+    assert_eq!(SignedOpsTxV1::decode(&cq_raw).unwrap(), cq);
+
+    let bad = OpsAtomWire::GuestCheckIn {
+        slot: MAX_WIRE_GUEST_SLOT + 1,
+        status: WelfareStatus::Safe,
+        handle: "ok".into(),
+        note: String::new(),
+    };
+    assert_eq!(
+        bad.encode_into(&mut Vec::new()),
+        Err(WireError::SlotOutOfBounds {
+            slot: MAX_WIRE_GUEST_SLOT + 1,
+            max: MAX_WIRE_GUEST_SLOT
+        })
+    );
+}
+
+#[test]
+fn wp2_1_open_post_v2_contact_zero_overhead_when_empty_and_239b_max_fit() {
+    use lantern_ops::{
+        GeoPoint, MAX_POST_BODY_LEN, MAX_POST_CONTACT_LEN, MAX_POST_PLACE_LEN, SIGNED_TX_MAX_LEN,
+        Urgency,
+    };
+
+    let r = TestRoster::new();
+    let geo = GeoPoint::new(49_51234, -117_29456).unwrap();
+    let no_contact = sign_tx(
+        &r.ana_kp,
+        1,
+        1,
+        200,
+        &[OpsAtom::OpenPostV2 {
+            slot: 127,
+            slot_inc: 1,
+            slot_seq: 1,
+            post_kind: PostKind::Need,
+            q_code: QCode::Med,
+            urgency: Urgency::Emergency,
+            confirmed: false,
+            geo: Some(geo),
+            place: "P".repeat(MAX_POST_PLACE_LEN),
+            body: "B".repeat(MAX_POST_BODY_LEN),
+            contact: String::new(),
+        }],
+    );
+    let raw_no_contact = no_contact.encode().unwrap();
+    // 50 header + (1 + 1 + 4 + 4 + 1 + 1 + 8 + 1 + 20 + 1 + 64 = 106) + 64 sig = 220B (0 contact overhead)
+    assert_eq!(raw_no_contact.len(), 220);
+
+    let with_contact = sign_tx(
+        &r.ana_kp,
+        1,
+        2,
+        200,
+        &[OpsAtom::OpenPostV2 {
+            slot: 127,
+            slot_inc: 1,
+            slot_seq: 1,
+            post_kind: PostKind::Need,
+            q_code: QCode::Med,
+            urgency: Urgency::Emergency,
+            confirmed: false,
+            geo: Some(geo),
+            place: "P".repeat(MAX_POST_PLACE_LEN),
+            body: "B".repeat(MAX_POST_BODY_LEN),
+            contact: "C".repeat(MAX_POST_CONTACT_LEN),
+        }],
+    );
+    let raw_with_contact = with_contact.encode().unwrap();
+    assert_eq!(raw_with_contact.len(), 239);
+    assert!(raw_with_contact.len() <= SIGNED_TX_MAX_LEN);
+    let dec = SignedOpsTxV1::decode(&raw_with_contact).unwrap();
+    assert_eq!(dec, with_contact);
+
+    let mut st = OpsState::new(r.config(r.ana), 200);
+    let (next, _) = commit_event(
+        &st,
+        OpsEvent::ReceiveOpsBatch {
+            carrier: r.ana,
+            carrier_sig_valid: true,
+            ops: vec![dec],
+        },
+    );
+    st = next;
+    let view = project_view(&st);
+    assert_eq!(view.board_sorted.len(), 1);
+    assert_eq!(
+        view.board_sorted[0].contact,
+        "C".repeat(MAX_POST_CONTACT_LEN)
+    );
+}
+
+#[test]
+fn wp2_1_slot_reuse_priority_protects_confirmed_emergency_urgent_over_200_standard_needs() {
+    use lantern_ops::{DEFAULT_MAX_POST_SLOTS, Urgency};
+
+    assert_eq!(DEFAULT_MAX_POST_SLOTS, 128);
+    let r = TestRoster::new();
+    let mut cfg = r.config(r.dana);
+    cfg.max_post_slots = 16;
+    let mut st = OpsState::new(cfg, 200);
+
+    // Seed 3 protected Needs on Dana (a Coordinator):
+    // slot 0: Confirmed Standard Need (highest tier = 7)
+    // slot 1: Unconfirmed Emergency Need (tier = 6)
+    // slot 2: Unconfirmed Urgent Need (tier = 5)
+    let protected = [
+        (Urgency::Standard, true, "CONFIRMED-NEED"),
+        (Urgency::Emergency, false, "EMERGENCY-NEED"),
+        (Urgency::Urgent, false, "URGENT-NEED"),
+    ];
+    for (urg, conf, label) in protected {
+        let (slot, sinc, sseq) = st.select_post_slot(r.dana);
+        let tx = st
+            .build_local_tx(
+                &r.dana_kp,
+                200,
+                &[OpsAtom::OpenPostV2 {
+                    slot,
+                    slot_inc: sinc,
+                    slot_seq: sseq,
+                    post_kind: PostKind::Need,
+                    q_code: QCode::Med,
+                    urgency: urg,
+                    confirmed: conf,
+                    geo: None,
+                    place: String::new(),
+                    body: label.into(),
+                    contact: String::new(),
+                }],
+            )
+            .unwrap();
+        let (next, _) = commit_event(&st, OpsEvent::LocalPublishTx { tx });
+        st = next;
+    }
+
+    // Flood 200 unconfirmed Standard Needs: they must recycle only the 13 Standard slots,
+    // never evicting the Confirmed, Emergency, or Urgent Needs!
+    for i in 0..200u32 {
+        let (slot, sinc, sseq) = st.select_post_slot(r.dana);
+        let tx = st
+            .build_local_tx(
+                &r.dana_kp,
+                200,
+                &[OpsAtom::OpenPostV2 {
+                    slot,
+                    slot_inc: sinc,
+                    slot_seq: sseq,
+                    post_kind: PostKind::Need,
+                    q_code: QCode::Tool,
+                    urgency: Urgency::Standard,
+                    confirmed: false,
+                    geo: None,
+                    place: String::new(),
+                    body: format!("std-{i}"),
+                    contact: String::new(),
+                }],
+            )
+            .unwrap();
+        let (next, _) = commit_event(&st, OpsEvent::LocalPublishTx { tx });
+        st = next;
+    }
+
+    let view = project_view(&st);
+    let bodies: BTreeSet<&str> = view.board_sorted.iter().map(|p| p.body.as_str()).collect();
+    assert!(bodies.contains("CONFIRMED-NEED"), "confirmed need evicted!");
+    assert!(bodies.contains("EMERGENCY-NEED"), "emergency need evicted!");
+    assert!(bodies.contains("URGENT-NEED"), "urgent need evicted!");
 }

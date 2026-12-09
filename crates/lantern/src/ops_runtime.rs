@@ -50,6 +50,49 @@ pub trait OpsPersistence: Send {
 
     /// Persist the committed runtime state after `DiskCommitOk`.
     fn sync_runtime(&mut self, runtime: &OpsRuntime) -> Result<(), OpsRuntimeError>;
+
+    /// Load encrypted guest-row and post-closer ownership tables from the vault (`D10` / WP-1.4).
+    fn load_ownership(&self, _flock_id_hex: &str) -> Result<(String, String), OpsRuntimeError> {
+        Ok((String::new(), String::new()))
+    }
+
+    /// Stage updated guest-row / post-closer ownership text in memory so the immediately following
+    /// `save_pending_ops` commits both WAL and ownership in a single atomic `fsync`.
+    fn stage_ownership(
+        &mut self,
+        _flock_id_hex: &str,
+        _guest_rows_text: Option<&str>,
+        _post_closers_text: Option<&str>,
+    ) {
+    }
+
+    /// Flush updated guest-row / post-closer ownership tables directly into the encrypted vault.
+    fn flush_ownership(
+        &mut self,
+        _flock_id_hex: &str,
+        _guest_rows_text: &str,
+        _post_closers_text: &str,
+    ) -> Result<(), OpsRuntimeError> {
+        Ok(())
+    }
+
+    /// Record a peer Hub's human-readable petname inside the channel metadata (`D13`).
+    fn record_peer_petname(&mut self, _flock_id_hex: &str, _peer: PeerId, _petname: &str) {}
+
+    /// Atomically persist an adopted channel (`D13` `Adopt & Merge`), set its `ferry_secret` and
+    /// `peer_petnames`, store its ownership tables, and remove the superseded `old_flock_id_hex`
+    /// so `resolve_channel` never encounters duplicate channel names.
+    fn adopt_channel_and_drop_old(
+        &mut self,
+        _old_flock_id_hex: &str,
+        _new_runtime: &OpsRuntime,
+        _ferry_secret: [u8; 32],
+        _peer_petnames: &BTreeMap<PeerId, String>,
+        _guest_rows_text: &str,
+        _post_closers_text: &str,
+    ) -> Result<(), OpsRuntimeError> {
+        Ok(())
+    }
 }
 
 /// Transport-agnostic Lantern Ops runtime wrapping pure `lantern_ops::step` with strict
@@ -122,23 +165,27 @@ impl OpsRuntime {
                 persist_fn(&self.state).err()
             };
 
-            let commit_ev = if persist_err.is_none() {
-                OpsEvent::DiskCommitOk
-            } else {
-                OpsEvent::DiskCommitFail
-            };
-            let (committed, post_effects) = step(&self.state, commit_ev);
-            self.state = committed;
+            if self.state.staged.is_some() {
+                let commit_ev = if persist_err.is_none() {
+                    OpsEvent::DiskCommitOk
+                } else {
+                    OpsEvent::DiskCommitFail
+                };
+                let (committed, post_effects) = step(&self.state, commit_ev);
+                self.state = committed;
 
-            for eff in post_effects {
-                match eff {
-                    OpsEffect::BroadcastOpsFrame(tx) => tx_to_broadcast.push(tx),
-                    OpsEffect::SendRepairBatch { missing_ops, .. } => {
-                        tx_to_broadcast.extend(missing_ops);
+                for eff in post_effects {
+                    match eff {
+                        OpsEffect::BroadcastOpsFrame(tx) => tx_to_broadcast.push(tx),
+                        OpsEffect::SendRepairBatch { missing_ops, .. } => {
+                            tx_to_broadcast.extend(missing_ops);
+                        }
+                        OpsEffect::EmitOpsAlarm(reason) => self.alarms.push(reason),
+                        OpsEffect::PersistOpsDelta => {}
                     }
-                    OpsEffect::EmitOpsAlarm(reason) => self.alarms.push(reason),
-                    OpsEffect::PersistOpsDelta => {}
                 }
+            } else if persist_err.is_some() {
+                self.alarms.push(OpsAlarmReason::DiskCommitFailed);
             }
 
             if let Some(err) = persist_err {

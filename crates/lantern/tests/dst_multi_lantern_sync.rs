@@ -646,6 +646,18 @@ async fn dst_hardened_multi_lantern_convergence_eager_push_and_full_size_ops() {
             let is_spoke = heal_topo == Topology::UdpHubAndSpoke;
             let mut cluster = MultiLanternCluster::new_shared_roster(0x2000 + seed, 4, is_spoke);
 
+            // In hub-and-spoke UDP (H-5), Hub 0 only learns dynamic spoke SocketAddrs from
+            // cryptographically signed frames (not unauthenticated SyncDigests), so each spoke
+            // announces itself with a signed check-in before lossy partition traffic begins.
+            if is_spoke {
+                for spoke in 1..4usize {
+                    cluster
+                        .guest_checkin(spoke, &format!("Spoke{spoke}Init"), "safe", "online", None)
+                        .await;
+                }
+                cluster.pump_eager_push(medium, heal_topo, 0.0, &mut rng);
+            }
+
             // Partitioned writes INCLUDING >172B full-length 60B posts & 95B bulletins!
             for step_i in 0..14 {
                 let h = rng.gen_range(0..4);
@@ -864,16 +876,35 @@ async fn dst_b4_hardened_udp_hub_and_spoke_eager_and_bidirectional_convergence()
     let mut rng = ChaCha20Rng::seed_from_u64(0xB404);
     let mut cluster = MultiLanternCluster::new_shared_roster(0xB404, 3, true);
 
-    // One initial SyncDigest tick lets Hub 0 learn Spoke 1 & Spoke 2's SocketAddrs.
+    // H-5: An unauthenticated SyncDigest tick MUST NOT poison Hub 0's UdpPeerTable or reflect ops!
     let _ = cluster.run_sync_tick(LinkMedium::Udp, Topology::UdpHubAndSpoke, 0.0, 1, &mut rng);
+    let t_check = cluster.now();
+    assert!(
+        cluster.udp_tables[0].active_addrs(t_check).is_empty(),
+        "Hub 0 must not learn unauthenticated UDP peers from SyncDigest"
+    );
 
-    // Now Spoke 1 checks in HELP and Spoke 2 posts NEED: Eager Push relays Spoke 1 <-> Hub 0 <-> Spoke 2
-    // in <10ms with ZERO periodic SyncDigest ticks needed!
+    // Now Spoke 1 checks in HELP and Spoke 2 posts NEED: their signed OpsTx frames authenticate
+    // both spokes in Hub 0's UdpPeerTable, and 1 sync tick reconciles Spoke 2 with Spoke 1's op.
     cluster
         .guest_checkin(1, "SpokeOneSOS", "help", "fire", None)
         .await;
     cluster
         .open_post(2, "need", "h2o", "water+needed", None)
+        .await;
+    cluster.pump_eager_push(LinkMedium::Udp, Topology::UdpHubAndSpoke, 0.0, &mut rng);
+    let t_check2 = cluster.now();
+    assert_eq!(
+        cluster.udp_tables[0].active_addrs(t_check2).len(),
+        2,
+        "Hub 0 must learn both spokes once they send cryptographically verified SignedTx frames"
+    );
+    let _ = cluster.run_sync_tick(LinkMedium::Udp, Topology::UdpHubAndSpoke, 0.0, 2, &mut rng);
+    assert!(cluster.all_converged());
+
+    // Subsequent eager push relays Spoke 1 <-> Hub 0 <-> Spoke 2 in <10ms with ZERO SyncDigest ticks!
+    cluster
+        .guest_checkin(1, "SpokeOneFollowup", "safe", "ok", None)
         .await;
     cluster.pump_eager_push(LinkMedium::Udp, Topology::UdpHubAndSpoke, 0.0, &mut rng);
 
@@ -882,7 +913,7 @@ async fn dst_b4_hardened_udp_hub_and_spoke_eager_and_bidirectional_convergence()
         "3-Hub UDP hub-and-spoke converged via eager push!"
     );
     let v0 = cluster.hubs[0].lock().unwrap().runtime.project_view();
-    assert_eq!(v0.roll_call_sorted.len(), 1);
+    assert_eq!(v0.roll_call_sorted.len(), 2);
     assert_eq!(v0.board_sorted.len(), 1);
 }
 
@@ -1245,4 +1276,335 @@ fn dst_b8_hardened_compact_op_log_dedup_and_bounded_blob_pins_converge() {
         compute_sync_digest(&st_fwd, 99).bucket_digests,
         compute_sync_digest(&st_rev, 99).bucket_digests
     );
+}
+
+#[test]
+fn wp2_2_init_fleet_pre_paired_zero_touch_convergence_and_petnames() {
+    use lantern::lantern_vault::{
+        LanternVaultPersistence, generate_fleet_kits, load_lantern_vault_with_session_key,
+    };
+    use std::fs;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "lantern-wp22-fleet-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    let mut rng = ChaCha20Rng::seed_from_u64(0x2201);
+    let halls = vec![
+        "Pine Ridge Arena".to_string(),
+        "Oak School".to_string(),
+        "Firehall 2".to_string(),
+    ];
+    let kits = generate_fleet_kits(&tmp, "pine-ridge", &halls, &mut rng).unwrap();
+    assert_eq!(kits.len(), 3);
+
+    let mut pins = BTreeSet::new();
+    let mut states = Vec::new();
+    for kit in &kits {
+        assert!(kit.dir.join("lantern.enc").exists());
+        assert!(kit.dir.join("lantern.enc.key").exists());
+        assert!(kit.dir.join("lantern.enc.desk").exists());
+        let card = fs::read_to_string(kit.dir.join("KIT-CARD.txt")).unwrap();
+        assert!(card.contains(&kit.hall_name));
+        assert!(card.contains(&kit.desk_pin_display));
+        pins.insert(kit.desk_pin_display.clone());
+
+        let key_hex = fs::read_to_string(kit.dir.join("lantern.enc.key")).unwrap();
+        let (vault, sk) =
+            load_lantern_vault_with_session_key(&kit.dir.join("lantern.enc"), key_hex.trim())
+                .unwrap();
+        let names = vault.build_petname_map();
+        assert_eq!(names.len(), 3, "fleet must pre-populate all 3 hall petnames");
+        let rt = vault.load_ops_runtime("pine-ridge", EPOCH_DAY).unwrap();
+        let cfg = HubConfig::new("127.0.0.1:0".into(), None, &mut rng);
+        let p = LanternVaultPersistence {
+            vault,
+            vault_path: kit.dir.join("lantern.enc"),
+            session_key: sk,
+        };
+        states.push(HubServerState::new(
+            rt,
+            names,
+            cfg,
+            EPOCH_DAY,
+            Some(Box::new(p)),
+        ));
+    }
+    assert_eq!(pins.len(), 3, "every hall kit must get a distinct Desk PIN");
+
+    // Zero pairing actions needed: Hall 0 publishes a check-in, RF frame syncs to Hall 1 & Hall 2!
+    let (tx, _) = states[0]
+        .runtime
+        .publish_guest_checkin(
+            EPOCH_DAY,
+            WelfareStatus::Help,
+            "Maria".into(),
+            "north gym".into(),
+            |_| Ok(()),
+        )
+        .unwrap();
+    let raw = tx.encode().unwrap();
+    let now = Instant::now();
+    for h in states.iter_mut().skip(1) {
+        ingest_meshcore_event(
+            h,
+            &MeshCoreEvent::RawDataPush {
+                last_snr_quarter_db: 20,
+                last_rssi_dbm: -70,
+                payload: raw.clone(),
+            },
+            Some(1),
+            now,
+        )
+        .unwrap();
+        let view = h.runtime.project_view();
+        assert_eq!(view.roll_call_sorted.len(), 1);
+        assert_eq!(view.roll_call_sorted[0].handle, "Maria");
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn wp2_2_hub_beacon_mutual_one_tap_link_adopt_and_merge_and_raw_hex_guard() {
+    use lantern::lantern_vault::{
+        LanternVault, LanternVaultPersistence, derive_lantern_keyfile_session_key,
+        load_lantern_vault_with_session_key, save_lantern_vault_with_session_key,
+    };
+    use lantern::ops_hub::LinkOutcome;
+    use lantern_ops::{OpsAtom, PostKind, QCode, Urgency, deterministic_link_winner, hub_sas_words};
+    use std::fs;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "lantern-wp22-beacon-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let mut rng = ChaCha20Rng::seed_from_u64(0x2202);
+    let raw_key = [0x42u8; 32];
+    let raw_key_hex = hex::encode(raw_key);
+
+    let make_independent_hub = |name: &str, vfile: &str, rng: &mut ChaCha20Rng| {
+        let mut v = LanternVault::initialize(name, rng);
+        v.ensure_channel("emergency", rng).unwrap();
+        let path = tmp.join(vfile);
+        let sk = derive_lantern_keyfile_session_key(&raw_key, rng);
+        save_lantern_vault_with_session_key(&path, &sk, &v, rng).unwrap();
+        let rt = v.load_ops_runtime("emergency", EPOCH_DAY).unwrap();
+        let names = v.build_petname_map();
+        let cfg = HubConfig::new("127.0.0.1:0".into(), None, rng);
+        let p = LanternVaultPersistence {
+            vault: v,
+            vault_path: path.clone(),
+            session_key: sk,
+        };
+        (
+            HubServerState::new(rt, names, cfg, EPOCH_DAY, Some(Box::new(p))),
+            path,
+        )
+    };
+
+    let (mut hub_a, path_a) = make_independent_hub("Pine Ridge", "a.enc", &mut rng);
+    let (mut hub_b, path_b) = make_independent_hub("Oak School", "b.enc", &mut rng);
+    let pk_a = hub_a.runtime.state.config.self_id;
+    let pk_b = hub_b.runtime.state.config.self_id;
+    assert_ne!(
+        hub_a.runtime.state.config.channel_id,
+        hub_b.runtime.state.config.channel_id
+    );
+
+    // 1. Both halls have live local activity BEFORE linking!
+    hub_a
+        .runtime
+        .publish_guest_checkin(
+            EPOCH_DAY,
+            WelfareStatus::Help,
+            "Maria".into(),
+            "gym".into(),
+            |_| Ok(()),
+        )
+        .unwrap();
+    let (slot_a, inc_a, seq_a) = hub_a.runtime.state.select_post_slot(pk_a);
+    hub_a
+        .runtime
+        .publish_local_atoms(
+            EPOCH_DAY,
+            &[OpsAtom::OpenPostV2 {
+                slot: slot_a,
+                slot_inc: inc_a,
+                slot_seq: seq_a,
+                post_kind: PostKind::Need,
+                q_code: QCode::Med,
+                urgency: Urgency::Emergency,
+                confirmed: true,
+                geo: None,
+                place: "Gym".into(),
+                body: "Need insulin".into(),
+                contact: "Maria, gym".into(),
+            }],
+            |_| Ok(()),
+        )
+        .unwrap();
+    hub_b
+        .runtime
+        .publish_guest_checkin(
+            EPOCH_DAY,
+            WelfareStatus::Safe,
+            "Sam".into(),
+            "library".into(),
+            |_| Ok(()),
+        )
+        .unwrap();
+
+    // 2. Manual raw 64-hex pairing MUST be rejected without a matching same-flock beacon!
+    assert!(
+        hub_a.pair_peer_or_invite(&pk_b.to_hex()).is_err(),
+        "raw 64-hex Hub ID must be rejected when no same-flock beacon was heard"
+    );
+
+    // 3. Exchange 0x23 HubBeaconV1 over 172B RF frames; verify symmetric 2-word SAS!
+    let now = Instant::now();
+    let beacon_a = hub_a.build_hub_beacon().unwrap().encode().unwrap();
+    let beacon_b = hub_b.build_hub_beacon().unwrap().encode().unwrap();
+    assert!(beacon_a.len() <= 127 && beacon_b.len() <= 127);
+    assert_eq!(hub_sas_words(pk_a, pk_b), hub_sas_words(pk_b, pk_a));
+
+    ingest_meshcore_event(
+        &mut hub_b,
+        &MeshCoreEvent::RawDataPush {
+            last_snr_quarter_db: 20,
+            last_rssi_dbm: -70,
+            payload: beacon_a,
+        },
+        Some(1),
+        now,
+    )
+    .unwrap();
+    ingest_meshcore_event(
+        &mut hub_a,
+        &MeshCoreEvent::RawDataPush {
+            last_snr_quarter_db: 20,
+            last_rssi_dbm: -70,
+            payload: beacon_b,
+        },
+        Some(1),
+        now,
+    )
+    .unwrap();
+    assert_eq!(hub_a.discovered_hubs[&pk_b].petname, "Oak School");
+    assert_eq!(hub_b.discovered_hubs[&pk_a].petname, "Pine Ridge");
+
+    // 4. Identify deterministic winner & adopter; test winning Desk tapping FIRST!
+    let winner_pk = deterministic_link_winner(true, pk_a, true, pk_b);
+    let (winner, adopter, winner_path, adopter_path) = if winner_pk == pk_a {
+        (&mut hub_a, &mut hub_b, &path_a, &path_b)
+    } else {
+        (&mut hub_b, &mut hub_a, &path_b, &path_a)
+    };
+    let adopter_pk = adopter.runtime.state.config.self_id;
+    let w_outcome = winner.approve_discovered_hub_link(adopter_pk, now).unwrap();
+    assert_eq!(w_outcome, LinkOutcome::LinkedAndSynced);
+    let grant_and_digest = winner.drain_rf_control_frames();
+    assert!(grant_and_digest.len() >= 2);
+    assert!(grant_and_digest[0].len() <= 168);
+
+    // Deliver HubLinkGrantV1 BEFORE adopter Desk approves -> MUST NOT force-adopt yet!
+    let orig_adopter_cid = adopter.runtime.state.config.channel_id;
+    for frame in &grant_and_digest {
+        ingest_meshcore_event(
+            adopter,
+            &MeshCoreEvent::RawDataPush {
+                last_snr_quarter_db: 20,
+                last_rssi_dbm: -70,
+                payload: frame.clone(),
+            },
+            Some(1),
+            now,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        adopter.runtime.state.config.channel_id, orig_adopter_cid,
+        "unapproved HubLinkGrantV1 must NOT force-adopt without local Desk confirmation"
+    );
+
+    // 5. Now adopter Desk taps [ Link & Sync ] -> consumes buffered grant & runs Adopt & Merge!
+    let a_outcome = adopter.approve_discovered_hub_link(winner_pk, now).unwrap();
+    assert_eq!(a_outcome, LinkOutcome::LinkedAndSynced);
+    assert_eq!(
+        adopter.runtime.state.config.channel_id,
+        winner.runtime.state.config.channel_id
+    );
+
+    // Exchange RF control + eager frames both directions so both halls converge completely!
+    for _ in 0..3 {
+        let mut to_w = adopter.drain_rf_control_frames();
+        to_w.extend(adopter.drain_eager_rf_frames(172));
+        for raw in to_w {
+            let replies = ingest_meshcore_event_with_mode(
+                winner,
+                &MeshCoreEvent::RawDataPush {
+                    last_snr_quarter_db: 20,
+                    last_rssi_dbm: -70,
+                    payload: raw,
+                },
+                Some(1),
+                MeshCoreBridgeMode::Bridge,
+                false,
+                now,
+            )
+            .unwrap();
+            for r in replies {
+                ingest_meshcore_event_with_mode(
+                    adopter,
+                    &MeshCoreEvent::RawDataPush {
+                        last_snr_quarter_db: 20,
+                        last_rssi_dbm: -70,
+                        payload: r,
+                    },
+                    Some(1),
+                    MeshCoreBridgeMode::Bridge,
+                    false,
+                    now,
+                )
+                .unwrap();
+            }
+        }
+        let mut to_a = winner.drain_rf_control_frames();
+        to_a.extend(winner.drain_eager_rf_frames(172));
+        for raw in to_a {
+            ingest_meshcore_event_with_mode(
+                adopter,
+                &MeshCoreEvent::RawDataPush {
+                    last_snr_quarter_db: 20,
+                    last_rssi_dbm: -70,
+                    payload: raw,
+                },
+                Some(1),
+                MeshCoreBridgeMode::Bridge,
+                false,
+                now,
+            )
+            .unwrap();
+        }
+    }
+
+    let vw = winner.runtime.project_view();
+    let va = adopter.runtime.project_view();
+    assert_eq!(vw, va, "both halls must converge after Adopt & Merge");
+    assert_eq!(vw.roll_call_sorted.len(), 2, "both Maria and Sam preserved");
+    assert_eq!(vw.board_sorted.len(), 1, "OpenPostV2 with contact preserved");
+    assert_eq!(vw.board_sorted[0].contact, "Maria, gym");
+
+    // Verify adopter's LNVT1 vault dropped the old superseded channel (exactly 1 channel on disk).
+    let (v_adopter_disk, _) =
+        load_lantern_vault_with_session_key(adopter_path, &raw_key_hex).unwrap();
+    assert_eq!(
+        v_adopter_disk.channels.len(),
+        1,
+        "superseded local channel must be removed from LNVT1 on Adopt & Merge"
+    );
+    let _ = winner_path;
+    let _ = fs::remove_dir_all(&tmp);
 }

@@ -1,0 +1,34 @@
+# Open Lantern stable USB serial udev rules (D7)
+# Installed to /etc/udev/rules.d/99-lantern-radio.rules
+#
+# Creates a stable /dev/ttyLANTERN_RADIO symlink so USB port re-enumeration
+# across power glitches or brownouts never strands /dev/ttyACM0 -> /dev/ttyACM1.
+# Also grants dialout group access so the unprivileged `lantern` service user
+# can open the serial radio without root privileges.
+#
+# For dual-radio bridges (MeshCore + Meshtastic on the same Pi), match by
+# ATTRS{serial}=="..." to assign /dev/ttyLANTERN_MESHCORE and
+# /dev/ttyLANTERN_MESHTASTIC explicitly.
+
+# Seeed Studio Wio Tracker L1 / XIAO nRF52840
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2886", ATTRS{idProduct}=="0045", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2886", ATTRS{idProduct}=="0057", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2886", ATTRS{idProduct}=="802f", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"
+
+# RAKwireless RAK4631 / Adafruit nRF52840 bootloader & USB-CDC
+SUBSYSTEM=="tty", ATTRS{idVendor}=="239a", ATTRS{idProduct}=="8029", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="239a", ATTRS{idProduct}=="0029", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"
+
+# LilyGO T-Echo (nRF52840)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="239a", ATTRS{idProduct}=="80f4", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1915", ATTRS{idProduct}=="520f", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"
+
+# Espressif ESP32-S3 Native USB-CDC (Heltec V3, T-Beam Supreme)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"
+
+# Silicon Labs CP210x USB-UART bridge (Heltec V3, T-Beam)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"
+
+# WCH CH340 / CH9102 USB-UART bridge
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d4", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"

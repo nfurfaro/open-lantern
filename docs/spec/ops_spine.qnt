@@ -664,7 +664,7 @@ module ops_spine {
       | StagedOpsDelta(sd) =>
           if (sd.signers_used.contains(peer)) StagedOpsNone else StagedOpsDelta(sd)
     }
-    ({ ...node, blocked_latch: next_blk, staged: next_staged }, Set())
+    ({ ...node, blocked_latch: next_blk, staged: next_staged }, Set(PersistOpsDelta))
   }
 
   // [owner] RecoverIncarnation (`C4`)

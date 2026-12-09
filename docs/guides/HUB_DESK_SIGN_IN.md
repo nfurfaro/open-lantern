@@ -1,6 +1,6 @@
 # Lantern Hub: How Shelter Staff Sign In (Desk Mode)
 
-The Lantern Hub's web pages are open to everyone on the shelter Wi-Fi. There are no user accounts. Shelter staff (coordinators) unlock extra powers in their browser with one shared **desk PIN**. This is called **desk mode**.
+The Lantern Hub's web pages are open to everyone on the shelter Wi-Fi. There are no user accounts. Shelter staff (coordinators) unlock extra powers in their browser with one shared **Desk PIN**. This is called **desk mode**.
 
 All shell commands below are single-line and work in Fish, Zsh, and Bash.
 
@@ -8,81 +8,93 @@ All shell commands below are single-line and work in Fish, Zsh, and Bash.
 
 ## 1. What desk mode gives you
 
-| | Guest (default) | Desk mode |
+| Action | Guest (default) | Desk mode |
 |---|---|---|
-| Check in on Roll Call, post a Need/Offer | ✅ | ✅ |
-| Close **their own** Board posts (same browser) | ✅ | ✅ |
+| Check in on Roll Call, post a Need or Offer | ✅ | ✅ |
+| Close **their own** Needs & Offers posts (same browser) | ✅ | ✅ |
 | Close **anyone's** post made at this Hub | ❌ | ✅ |
-| Close posts that arrived over the mesh radio | ❌ | ✅ (only if this Hub is a coordinator, which `lantern --init` sets up) |
+| Close posts that arrived from other linked halls | ❌ | ✅ (when this Hub is a coordinator, which `--init` sets up) |
+| **Assign & Confirm** posts (auto-closing when marked **Done**) | ❌ | ✅ |
+| Pin or clear an **Official Notice** banner across all linked halls | ❌ | ✅ |
+| **Mark Safe** or **Dismiss** Roll Call check-ins | ❌ | ✅ |
+| Log **Field Teams** (headcount, area, check-in interval) | ❌ | ✅ |
+| **Link & Sync** nearby halls (1-tap discovery or `lantern1:...` invite) and **Revoke** compromised Hubs | ❌ | ✅ |
+| Rescan **Info & Files** (`--blob-dir`) and carry **Sync Files** (`.lantern-sync`) on USB or phone | ❌ | ✅ |
 
-You can tell desk mode is on by the **Desk mode** chip in the page header. The footer then says **Desk mode is on · sign out**.
+You can tell desk mode is on by the **Desk** chip in the top-right header bar (when signed out, that chip reads **Desk PIN**). While signed in, the footer also shows **Desk mode is on · sign out**.
 
 ---
 
-## 2. Find the desk PIN
+## 2. Find the Desk PIN
 
-The first time the Hub starts with `--init`, it creates the PIN and stores it in a file next to the vault. Only the Hub's owner account can read that file (permissions 0600). The file name is the vault path with its extension replaced by `.desk`:
+The first time the Hub starts with `--init` (or when pre-built with `--init-fleet`), it creates the Desk PIN, prints it once in a boxed startup banner, and saves it with `0600` permissions next to the vault (`<vault>.desk`, e.g., `lantern.enc.desk`).
 
 | Vault | PIN file |
 |---|---|
-| `/tmp/lantern-live/lantern.enc` | `/tmp/lantern-live/lantern.desk` |
+| `/var/lib/lantern/lantern.enc` | `/var/lib/lantern/lantern.enc.desk` |
+| `/tmp/lantern-live/lantern.enc` | `/tmp/lantern-live/lantern.enc.desk` |
 
 On the Hub machine, run:
 
-```fish
-cat /tmp/lantern-live/lantern.desk
+```sh
+cat /var/lib/lantern/lantern.enc.desk
 ```
 
-The PIN is 8 characters, shown as `XXXX-XXXX`. It never uses look-alike characters (no `0`/`O`, no `1`/`I`/`L`), so it's easy to read aloud or copy by hand.
+(Legacy `<stem>.desk` files like `lantern.desk` are still read automatically if present.)
 
-When the Hub starts, it prints one of these lines:
-
-- `Desk mode on (PIN in …)`: the PIN file was found.
-- `Created 0600 desk PIN file at …`: this is the first `--init` run, and a new PIN was just made.
-- `Desk mode off: no desk PIN file at …`: there's no PIN, so nobody can sign in. See [§5](#5-turning-desk-mode-on-or-changing-the-pin).
-
-To keep the PIN somewhere else, start the Hub with `--desk-pin-file <path>`.
+The PIN is 8 characters, shown as `XXXX-XXXX`. It never uses look-alike characters (no `0`/`O`, no `1`/`I`/`L`), so it is easy to read aloud or copy by hand. To keep the PIN elsewhere, start the Hub with `--desk-pin-file <path>`.
 
 ---
 
 ## 3. Sign in
 
-1. Open **`/desk`** on the Hub, for example `http://<hub-address>:8080/desk`. Every page also links to it from the **Hub desk** footer link.
-2. Type the PIN. Upper or lower case both work, and the dash and spaces are optional (`abcd efgh` = `ABCD-EFGH`).
-3. Tap **Sign in**. You land back on the overview with the **Desk mode** chip showing.
+1. Tap **Desk PIN** in the top-right header bar on any page (or open `http://<hub-address>/desk`).
+2. Optionally enter your name (for example, `Alex`) — this pre-fills your name in **Assign** drawers and appears on `/desk` as *"Signed in as Alex."*
+3. Type the PIN. Upper or lower case both work, and dashes or spaces are optional (`abcd efgh` = `ABCD-EFGH`).
+4. Tap **Sign in**. You return to the board with the **Desk** chip active in the top-right bar.
 
-Desk mode only turns on in **that one browser**. Every staff phone or laptop signs in separately.
-
----
-
-## 4. Sign out and timeouts
-
-- **Sign out:** tap the footer link **Desk mode is on · sign out**. That opens `/desk`. Then tap **Sign out of desk mode**.
-- **Auto sign-out:** a session ends by itself after **12 hours**, which is one long shift.
-- **Hub restart:** every session ends, and staff sign in again. Guests are not affected, because their check-in rows and their right to close their own posts are saved next to the vault (`<vault>.guests`, `<vault>.posts`).
-- **Shared devices:** sign out before handing a device to a guest.
+Desk mode turns on only in **that one browser**. Every staff phone or laptop signs in separately.
 
 ---
 
-## 5. Turning desk mode on, or changing the PIN
+## 4. Day-to-day Desk workflows
 
-- **Turn it on:** start the Hub once with `--init` (keep all your usual flags). This creates the PIN file if it's missing. It never overwrites an existing one.
-- **Change the PIN** (for example, after a volunteer leaves): stop the Hub, delete the PIN file, and start it again with `--init` to get a new random PIN. You can also write your own 8-character PIN into the file, using only the characters `23456789ABCDEFGHJKMNPQRSTUVWXYZ`. A file that doesn't hold a valid PIN stops the Hub at startup with an error.
-- **Turn it off:** delete the PIN file and restart without `--init`. Then `/desk` says that desk mode isn't set up.
-
----
-
-## 6. Wrong PINs and lockout
-
-- If you type a wrong PIN, the page says *"That PIN didn't work."*
-- After **5 wrong PINs** from one device's IP address, that address is locked out for **10 minutes**. During a lockout, even the right PIN is refused. Other devices are not affected.
-- Lockouts and sessions live only in the Hub's memory, so restarting the Hub clears them.
+- **Official Notice:** Open **Desk** → **Official Notice**, enter a short announcement (up to 112 bytes), and tap **Pin Notice** (or **Clear Notice** to remove it across all linked halls).
+- **Assign & Confirm posts:** On any Need or Offer, open **Assign**, choose a status (`Assigned`, `Matched`, `Hold`, `Done`, `Unassigned`), enter the assigned unit/person, and tap **Save**. Marking a post **Done** automatically closes it unless you tick **Keep post open**.
+- **Resolve Roll Call check-ins:** On `/` or `/roll`, signed-in staff see **Mark Safe** (for local `Need Help` rows) and **Dismiss** buttons directly on each check-in.
+- **Field Teams:** Open **Desk** → **Field Team Check-In** to record team name, area, number of people, status, and expected check-in interval. Overdue teams automatically highlight at the top of the board.
+- **1-Tap Nearby Hub Linking:** Open **Desk** → **Nearby Hubs** and tap **Scan Nearby Hubs**. When another hall's Hub responds over LoRa or local Wi-Fi/HaLow, compare the two **Match words** (for example, `AMBER SPRUCE`) by voice or radio, then have both coordinators tap **Link & Sync**. Both halls automatically merge their check-ins and posts with zero codes to type. You can also link out-of-range halls via **Team Hubs** (`lantern1:...` invite) or carry updates on a USB stick/phone using **USB / Phone Sync File** (`.lantern-sync`; legacy `.bfferry` uploads are also accepted).
+- **Revoke a lost or compromised Hub:** Under **Desk** → **Team Hubs**, tap **Revoke Hub** next to the compromised hall. Its future updates are permanently dropped and its existing entries are marked **Unverified**.
 
 ---
 
-## 7. Security notes (read before a real deployment)
+## 5. Sign out and timeouts
 
-- **The PIN is shared.** Every closure is signed with the Hub's key, so the record shows that the Hub closed a post, not which staff member did. Only give the PIN to people you trust with every post on the Board.
-- **The Hub serves plain HTTP.** On open Wi-Fi, anyone listening nearby could capture the PIN as it's typed, and capture the session cookie afterwards. Where possible, sign in over a trusted link, for example the Hub's own Wi-Fi with WPA2 or a wired connection. Change the PIN if you suspect it has leaked.
-- **The session cookie (`bf_desk`)** is `HttpOnly` and `SameSite=Strict`, so other pages and sites can't use it. Every desk action also needs the page's CSRF token. The Hub stores only a fingerprint of the cookie, never the cookie itself.
-- **Don't print the PIN on public signs**, and don't put it in a QR code. Pass it to staff in person.
+- **Sign out:** tap **Desk** in the top-right header (or **Desk mode is on · sign out** in the footer), then tap **Sign out of desk mode**.
+- **Auto sign-out:** a session ends automatically after **12 hours** (one long shift).
+- **Hub restart:** Desk sessions end on restart, so staff sign in again. Guests are not affected — their check-in rows and ownership of their posts live encrypted inside the `LNVT1` vault (`lantern.enc`) and survive restarts.
+- **Shared devices:** sign out before handing a phone or tablet to a guest.
+
+---
+
+## 6. Turning desk mode on, or changing the PIN
+
+- **Turn it on:** start the Hub once with `--init`. This creates the `.desk` file if missing without overwriting an existing one.
+- **Change the PIN** (for example, after a shift change or leak): stop the Hub, delete `<vault>.desk`, and start it again with `--init` to generate a new random PIN — or write your own 8-character PIN using `23456789ABCDEFGHJKMNPQRSTUVWXYZ`.
+- **Turn it off:** delete `<vault>.desk` and restart without `--init`.
+
+---
+
+## 7. Wrong PINs and lockout
+
+- A wrong PIN shows *"That PIN didn't work."*
+- After **5 wrong PINs** from one IP address, that IP is locked out for **10 minutes** (even if other devices connect, locked-out IPs are preserved during table eviction).
+
+---
+
+## 8. Security notes
+
+- **The PIN is shared.** Actions are signed with the Hub's key. Share the PIN only with trusted shelter coordinators.
+- **The Hub serves plain HTTP** on offline shelter Wi-Fi so any phone captive portal opens without certificate warnings. Enable `ap_isolate=1` in `hostapd` (default in `deploy/appliance/hostapd-lantern.conf`) to block client-to-client Wi-Fi sniffing, and rotate the PIN if you suspect compromise.
+- **Session-bound CSRF + Origin checks:** Desk sessions use `HttpOnly; SameSite=Strict` cookies (`bf_desk`), session-bound CSRF tokens, and `Origin == Host` verification on every `POST`.
+- **Don't print the PIN on public signs** or QR codes — keep `KIT-CARD.txt` at the staff desk.

@@ -1,0 +1,865 @@
+//! WP-3.2 Deterministic Simulation Tests for `lantern-meshtastic` and heterogeneous multi-radio
+//! bridging (`D10` / `D12`):
+//! 1. Boot-log ASCII garbage + chunked `0x94 0xC3` stream recovery, automatic secondary
+//!    `ch1 = "lantern"` (`AdminMessage.set_channel`) provisioning, `NodeInfo` handle caching,
+//!    `D9` monotonic `HELP` protection, and `<= 172B` `send_raw_sync` enforcement.
+//! 2. 3-Hub heterogeneous topology (`Hub A [MeshCore]` <-> `Hub B [MeshCore + Meshtastic]` <->
+//!    `Hub C [Meshtastic]`) under 30% packet drop and out-of-order delivery proving `P1`
+//!    convergence of Roll Call, `239B` `OpenPostV2` 2-half posts, `Official Notice` bulletins,
+//!    and 1-tap `HubBeaconV1` / `HubLinkGrantV1` linking.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lantern::hub_access::{CloseRights, HubTheme, Viewer};
+use lantern::ops_hub::{
+    HubConfig, HubServerState, HubStatusView, MeshCoreBridgeMode, MeshSerialIo, PageCtx, RadioLink,
+    render_matches_html,
+};
+use lantern::ops_runtime::OpsRuntime;
+use lantern::radio_transport::{
+    MeshCoreTransport, MeshtasticSerialIo, MeshtasticTransport, RADIO_SYNC_MTU, RadioBridgeParams,
+    RadioBridgeSession, RadioError, RadioTransport,
+};
+use lantern_crypto::MaskKeypair;
+use lantern_meshcore::meshcore::{
+    CMD_APP_START, CMD_SEND_RAW_DATA, CMD_SET_CHANNEL, MeshCoreEvent,
+};
+use lantern_meshtastic::{
+    AdminMessage, BROADCAST_NODE_NUM, ChannelRole, ChannelSettings, FromRadio, FromRadioPayload,
+    LANTERN_MESHTASTIC_CHANNEL_IDX, LANTERN_MESHTASTIC_PSK, MeshPacket, MeshtasticChannel,
+    MeshtasticUser, NodeInfo, PORTNUM_ADMIN_APP, ToRadio, encode_serial_frame,
+};
+use lantern_ops::{
+    GeoPoint, OpsAtom, OpsConfig, OpsState, PeerId, PostKind, QCode, Urgency, WelfareStatus,
+};
+use rand::Rng;
+use rand::SeedableRng;
+use rand_chacha::ChaCha20Rng;
+
+const TEST_EPOCH: u32 = 20_550;
+
+// =============================================================================
+// Simulated Deterministic Serial Pipes (MeshCore & Meshtastic)
+// =============================================================================
+
+#[derive(Default)]
+struct SimSerialPipe {
+    rx_bytes: VecDeque<u8>,
+    tx_bytes: Vec<u8>,
+    max_chunk: usize,
+    healthy: bool,
+}
+
+impl SimSerialPipe {
+    fn new(max_chunk: usize) -> Self {
+        Self {
+            rx_bytes: VecDeque::new(),
+            tx_bytes: Vec::new(),
+            max_chunk: max_chunk.max(1),
+            healthy: true,
+        }
+    }
+
+    fn push_rx(&mut self, bytes: &[u8]) {
+        self.rx_bytes.extend(bytes);
+    }
+
+    fn take_tx(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.tx_bytes)
+    }
+
+    fn read_chunk_inner(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.healthy {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "unplugged"));
+        }
+        if self.rx_bytes.is_empty() {
+            return Ok(0);
+        }
+        let n = buf.len().min(self.max_chunk).min(self.rx_bytes.len());
+        for slot in &mut buf[..n] {
+            *slot = self.rx_bytes.pop_front().unwrap();
+        }
+        Ok(n)
+    }
+
+    fn write_all_inner(&mut self, data: &[u8]) -> io::Result<()> {
+        if !self.healthy {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "unplugged"));
+        }
+        self.tx_bytes.extend_from_slice(data);
+        Ok(())
+    }
+}
+
+impl MeshSerialIo for SimSerialPipe {
+    fn read_chunk(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_chunk_inner(buf)
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        self.write_all_inner(data)
+    }
+
+    fn is_healthy(&self) -> bool {
+        self.healthy
+    }
+}
+
+impl MeshtasticSerialIo for SimSerialPipe {
+    fn read_chunk(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_chunk_inner(buf)
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        self.write_all_inner(data)
+    }
+
+    fn is_healthy(&self) -> bool {
+        self.healthy
+    }
+}
+
+/// Extract all Host -> Radio `CMD_SEND_RAW_DATA` payloads written on a MeshCore serial wire.
+fn parse_meshcore_tx_raw_payloads(tx_bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 3 <= tx_bytes.len() {
+        if tx_bytes[pos] != 0x3C {
+            pos += 1;
+            continue;
+        }
+        let len = u16::from_le_bytes([tx_bytes[pos + 1], tx_bytes[pos + 2]]) as usize;
+        if pos + 3 + len > tx_bytes.len() {
+            break;
+        }
+        let body = &tx_bytes[pos + 3..pos + 3 + len];
+        pos += 3 + len;
+        if body.is_empty() {
+            continue;
+        }
+        match body[0] {
+            CMD_SEND_RAW_DATA => {
+                if body.len() >= 2 {
+                    let path_len = body[1] as usize;
+                    if 2 + path_len <= body.len() {
+                        out.push(body[2 + path_len..].to_vec());
+                    }
+                }
+            }
+            CMD_APP_START | CMD_SET_CHANNEL => {}
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Encode a Radio -> Host MeshCore `PUSH_CODE_RAW_DATA` (`0x84`) serial frame.
+fn encode_meshcore_rx_raw_push(payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + payload.len());
+    body.push(lantern_meshcore::meshcore::PUSH_CODE_RAW_DATA);
+    body.push(12); // snr
+    body.push(0xB0); // rssi
+    body.push(0xFF); // reserved byte per MeshCore PUSH_CODE_RAW_DATA wire layout
+    body.extend_from_slice(payload);
+    let mut frame = Vec::with_capacity(3 + body.len());
+    frame.push(0x3E);
+    frame.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    frame.extend_from_slice(&body);
+    frame
+}
+
+/// Extract all Host -> Radio `ToRadio` frames written on a Meshtastic `0x94 0xC3` serial wire.
+fn parse_meshtastic_tx_frames(tx_bytes: &[u8]) -> Vec<ToRadio> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= tx_bytes.len() {
+        if tx_bytes[pos] != 0x94 || tx_bytes[pos + 1] != 0xC3 {
+            pos += 1;
+            continue;
+        }
+        let len = u16::from_be_bytes([tx_bytes[pos + 2], tx_bytes[pos + 3]]) as usize;
+        if pos + 4 + len > tx_bytes.len() {
+            break;
+        }
+        if let Ok(tr) = ToRadio::from_protobuf_bytes(&tx_bytes[pos + 4..pos + 4 + len]) {
+            out.push(tr);
+        }
+        pos += 4 + len;
+    }
+    out
+}
+
+fn make_isolated_hub(
+    channel_name: &str,
+    hall_name: &str,
+    kp: MaskKeypair,
+    channel_id: [u8; 16],
+    ferry_secret: [u8; 32],
+    rng: &mut ChaCha20Rng,
+) -> Arc<Mutex<HubServerState>> {
+    let self_id = PeerId(*kp.public_key().as_bytes());
+    let mut set = BTreeSet::new();
+    set.insert(self_id);
+    let cfg = OpsConfig::production(self_id, channel_id, set.clone(), set.clone(), set);
+    let state = OpsState::new(cfg, TEST_EPOCH);
+    let rt = OpsRuntime::from_parts(hex::encode(channel_id), channel_name.to_string(), kp, state);
+    let mut petnames = BTreeMap::new();
+    petnames.insert(self_id, hall_name.to_string());
+    let mut hub_cfg = HubConfig::new("127.0.0.1:0".into(), None, rng);
+    hub_cfg.desk_pin = None;
+    let mut state = HubServerState::new(rt, petnames, hub_cfg, TEST_EPOCH, None);
+    state.set_ferry_secret(ferry_secret);
+    Arc::new(Mutex::new(state))
+}
+
+#[test]
+fn wp3_2_meshtastic_boot_noise_chunked_serial_admin_channel_provisioning_and_d9_help_guard() {
+    let mut rng = ChaCha20Rng::from_seed([0x31; 32]);
+    let kp = MaskKeypair::generate(&mut rng);
+    let hub = make_isolated_hub("pine-ridge", "Pine Ridge", kp, [0xA1; 16], [0xF1; 32], &mut rng);
+    let slot_id = hub.lock().unwrap().register_radio_transport(RadioLink::Starting);
+
+    // Chunked serial pipe delivering 9 bytes per read_chunk call!
+    let pipe = SimSerialPipe::new(9);
+    let mut transport = MeshtasticTransport::connect_and_init(
+        pipe,
+        LANTERN_MESHTASTIC_CHANNEL_IDX,
+        MeshCoreBridgeMode::Bridge,
+        true,
+    )
+    .expect("connect_and_init");
+
+    // 1. Verify WantConfigId was transmitted immediately on connect.
+    let init_tx = parse_meshtastic_tx_frames(&transport.serial_mut().take_tx());
+    assert!(
+        init_tx.iter().any(|f| matches!(f, ToRadio::WantConfigId(_))),
+        "must send WantConfigId on startup: {init_tx:?}"
+    );
+
+    // 2. Enforce <= 172B raw sync MTU guard.
+    let err = transport
+        .send_raw_sync(&[0x21u8; RADIO_SYNC_MTU + 1])
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        RadioError::FrameTooLarge {
+            len: 173,
+            max: 172
+        }
+    ));
+
+    // 3. Inject boot ASCII garbage + truncated magic + MyInfo + NodeInfo + ch0 Primary + ConfigComplete.
+    let mut stream = b"BOOT | ESP32-S3 Heltec V3 Meshtastic 2.6.0\r\n\x94\x00garbage\n".to_vec();
+    let handshake_frames = [
+        FromRadio {
+            id: 1,
+            payload: FromRadioPayload::MyInfo {
+                my_node_num: 0x0001_0001,
+            },
+        },
+        FromRadio {
+            id: 2,
+            payload: FromRadioPayload::NodeInfo(NodeInfo {
+                num: 0xA1B2_C3D4,
+                user: Some(MeshtasticUser {
+                    id: "!a1b2c3d4".into(),
+                    long_name: "Maria Chen".into(),
+                    short_name: "MCH".into(),
+                }),
+            }),
+        },
+        FromRadio {
+            id: 3,
+            payload: FromRadioPayload::Channel(MeshtasticChannel {
+                index: 0,
+                settings: ChannelSettings {
+                    psk: vec![1],
+                    name: String::new(),
+                },
+                role: ChannelRole::Primary,
+            }),
+        },
+        FromRadio {
+            id: 4,
+            payload: FromRadioPayload::ConfigCompleteId(0x4C4E_5452),
+        },
+    ];
+    for f in &handshake_frames {
+        stream.extend_from_slice(&f.to_serial_frame().unwrap());
+        stream.extend_from_slice(b"INFO | radio idle\r\n");
+    }
+    transport.serial_mut().push_rx(&stream);
+
+    // Poll until all 9-byte chunks are consumed.
+    for _ in 0..64 {
+        let _ = transport.poll_inbound().unwrap();
+    }
+    assert_eq!(transport.my_node_num(), Some(0x0001_0001));
+    assert_eq!(transport.cached_handle(0xA1B2_C3D4), Some("Maria Chen"));
+    assert!(
+        transport.provisioned_channel(),
+        "missing secondary 'lantern' channel must trigger AdminMessage.set_channel"
+    );
+
+    // Verify exact AdminMessage.set_channel packet written to serial.
+    let admin_tx = parse_meshtastic_tx_frames(&transport.serial_mut().take_tx());
+    let admin_pkt = admin_tx
+        .iter()
+        .find_map(|f| match f {
+            ToRadio::Packet(p) => Some(p),
+            _ => None,
+        })
+        .expect("AdminMessage.set_channel packet");
+    assert_eq!(admin_pkt.from, 0x0001_0001);
+    assert_eq!(admin_pkt.to, 0x0001_0001);
+    let data = admin_pkt.decoded.as_ref().unwrap();
+    assert_eq!(data.portnum, PORTNUM_ADMIN_APP);
+    let AdminMessage::SetChannel(ch) = AdminMessage::from_protobuf_bytes(&data.payload).unwrap();
+    assert_eq!(ch.index, 1);
+    assert_eq!(ch.role, ChannelRole::Secondary);
+    assert_eq!(ch.settings.name, "lantern");
+    assert_eq!(ch.settings.psk.as_slice(), LANTERN_MESHTASTIC_PSK.as_slice());
+
+    // 4. Receive Maria Chen's HELP on ch1, then a spoofed SAFE claiming to be the same NodeNum.
+    let mut help_pkt = MeshPacket::native_text(BROADCAST_NODE_NUM, 1, 10, 3, "HELP insulin needed");
+    help_pkt.from = 0xA1B2_C3D4;
+    let mut spoof_safe = MeshPacket::native_text(BROADCAST_NODE_NUM, 1, 11, 3, "SAFE all clear");
+    spoof_safe.from = 0xA1B2_C3D4;
+
+    let mut rx2 = Vec::new();
+    rx2.extend_from_slice(
+        &FromRadio {
+            id: 5,
+            payload: FromRadioPayload::Packet(help_pkt),
+        }
+        .to_serial_frame()
+        .unwrap(),
+    );
+    rx2.extend_from_slice(
+        &FromRadio {
+            id: 6,
+            payload: FromRadioPayload::Packet(spoof_safe),
+        }
+        .to_serial_frame()
+        .unwrap(),
+    );
+    transport.serial_mut().push_rx(&rx2);
+
+    let now = Instant::now();
+    for _ in 0..64 {
+        let events = transport.poll_inbound().unwrap();
+        let mut guard = hub.lock().unwrap();
+        for ev in events {
+            guard.ingest_radio_inbound(slot_id, ev, true, now).unwrap();
+        }
+    }
+
+    let view = hub.lock().unwrap().runtime.project_view();
+    assert!(
+        view.roll_call_sorted
+            .iter()
+            .any(|r| r.handle == "Maria Chen" && r.status == WelfareStatus::Help),
+        "D9 monotonic HELP guard must preserve Maria Chen's HELP row against unauth SAFE spoof: {:?}",
+        view.roll_call_sorted
+    );
+}
+
+#[test]
+fn wp3_2_three_hub_heterogeneous_meshcore_meshtastic_bridge_30pct_drop_and_one_tap_link() {
+    let mut rng = ChaCha20Rng::from_seed([0x32; 32]);
+    let kp_a = MaskKeypair::generate(&mut rng);
+    let kp_b = MaskKeypair::generate(&mut rng);
+    let kp_c = MaskKeypair::generate(&mut rng);
+    let id_a = PeerId(*kp_a.public_key().as_bytes());
+    let id_b = PeerId(*kp_b.public_key().as_bytes());
+    let id_c = PeerId(*kp_c.public_key().as_bytes());
+
+    // Start with three independent, unlinked shelters (zero pre-shared keys!).
+    let hub_a = make_isolated_hub("pine-ridge", "Pine Ridge", kp_a, [0x11; 16], [0xA1; 32], &mut rng);
+    let hub_b = make_isolated_hub("oak-school", "Oak School", kp_b, [0x22; 16], [0xB2; 32], &mut rng);
+    let hub_c = make_isolated_hub("river-hall", "River Hall", kp_c, [0x33; 16], [0xC3; 32], &mut rng);
+
+    let t0 = Instant::now();
+
+    // Register radio slots:
+    // Hub A: MeshCore (slot 0)
+    // Hub B: MeshCore (slot 0) + Meshtastic (slot 1) -> Dual-Radio Bridge!
+    // Hub C: Meshtastic (slot 0)
+    let a_mc_slot = hub_a.lock().unwrap().register_radio_transport(RadioLink::Starting);
+    let b_mc_slot = hub_b.lock().unwrap().register_radio_transport(RadioLink::Starting);
+    let b_mt_slot = hub_b.lock().unwrap().register_radio_transport(RadioLink::Starting);
+    let c_mt_slot = hub_c.lock().unwrap().register_radio_transport(RadioLink::Starting);
+    assert_eq!((a_mc_slot, b_mc_slot, b_mt_slot, c_mt_slot), (0, 0, 1, 0));
+
+    let mut tr_a_mc = MeshCoreTransport::connect_and_init(
+        SimSerialPipe::new(37),
+        1,
+        0,
+        MeshCoreBridgeMode::Bridge,
+    )
+    .unwrap();
+    let mut tr_b_mc = MeshCoreTransport::connect_and_init(
+        SimSerialPipe::new(41),
+        1,
+        0,
+        MeshCoreBridgeMode::Bridge,
+    )
+    .unwrap();
+    let mut tr_b_mt = MeshtasticTransport::connect_and_init(
+        SimSerialPipe::new(43),
+        1,
+        MeshCoreBridgeMode::Bridge,
+        true,
+    )
+    .unwrap();
+    let mut tr_c_mt = MeshtasticTransport::connect_and_init(
+        SimSerialPipe::new(29),
+        1,
+        MeshCoreBridgeMode::Bridge,
+        true,
+    )
+    .unwrap();
+
+    // Complete initial Meshtastic NodeDB handshake for B and C (including handheld user Sam Patel).
+    for (tr, my_num) in [(&mut tr_b_mt, 0x0000_00B1u32), (&mut tr_c_mt, 0x0000_00C1u32)] {
+        let mut hs = b"BOOT | Meshtastic OK\r\n".to_vec();
+        for f in [
+            FromRadio {
+                id: 1,
+                payload: FromRadioPayload::MyInfo { my_node_num: my_num },
+            },
+            FromRadio {
+                id: 2,
+                payload: FromRadioPayload::NodeInfo(NodeInfo {
+                    num: 0xDEAD_BEEF,
+                    user: Some(MeshtasticUser {
+                        id: "!deadbeef".into(),
+                        long_name: "Sam Patel".into(),
+                        short_name: "SMP".into(),
+                    }),
+                }),
+            },
+            FromRadio {
+                id: 3,
+                payload: FromRadioPayload::Channel(MeshtasticChannel::lantern_secondary(1)),
+            },
+            FromRadio {
+                id: 4,
+                payload: FromRadioPayload::ConfigCompleteId(0x4C4E_5452),
+            },
+        ] {
+            hs.extend_from_slice(&f.to_serial_frame().unwrap());
+        }
+        tr.serial_mut().push_rx(&hs);
+        let _ = tr.serial_mut().take_tx();
+    }
+    let _ = tr_a_mc.serial_mut().take_tx();
+    let _ = tr_b_mc.serial_mut().take_tx();
+
+    let mut sess_a_mc = RadioBridgeSession::new(
+        RadioBridgeParams::meshcore_default(a_mc_slot, id_a, MeshCoreBridgeMode::Bridge, "Lantern".into(), 0, 20),
+        10,
+        t0,
+    );
+    let mut sess_b_mc = RadioBridgeSession::new(
+        RadioBridgeParams::meshcore_default(b_mc_slot, id_b, MeshCoreBridgeMode::Bridge, "Lantern".into(), 0, 20),
+        20,
+        t0,
+    );
+    let mut sess_b_mt = RadioBridgeSession::new(
+        RadioBridgeParams::meshtastic_default(b_mt_slot, id_b, MeshCoreBridgeMode::Bridge, "Lantern".into(), 0, 20),
+        30,
+        t0,
+    );
+    let mut sess_c_mt = RadioBridgeSession::new(
+        RadioBridgeParams::meshtastic_default(c_mt_slot, id_c, MeshCoreBridgeMode::Bridge, "Lantern".into(), 0, 20),
+        40,
+        t0,
+    );
+
+    // Helper: run one round of polling all 4 transports and delivering air frames across:
+    //   MeshCore air (A <-> B) and Meshtastic air (B <-> C)
+    // with configurable packet drop probability and out-of-order shuffling!
+    let mut mc_from_a: Vec<Vec<u8>> = Vec::new();
+    let mut mc_from_b: Vec<Vec<u8>> = Vec::new();
+    let mut mt_from_b: Vec<(u32, MeshPacket)> = Vec::new();
+    let mut mt_from_c: Vec<(u32, MeshPacket)> = Vec::new();
+    let mut mt_rx_seq: u32 = 100;
+
+    let mut step_network =
+        |now: Instant, drop_pct: u8, extra_rx_c: Option<&[u8]>, rng: &mut ChaCha20Rng| {
+            if let Some(bytes) = extra_rx_c {
+                tr_c_mt.serial_mut().push_rx(bytes);
+            }
+            // Poll all 4 sessions (multiple small reads to drain chunked pipes cleanly).
+        for _ in 0..6 {
+            let _ = sess_a_mc.poll_once(&mut tr_a_mc, &hub_a, |_| {}, now);
+            let _ = sess_b_mc.poll_once(&mut tr_b_mc, &hub_b, |_| {}, now);
+            let _ = sess_b_mt.poll_once(&mut tr_b_mt, &hub_b, |_| {}, now);
+            let _ = sess_c_mt.poll_once(&mut tr_c_mt, &hub_c, |_| {}, now);
+        }
+
+        // Collect transmitted MeshCore raw payloads A -> B and B -> A.
+        mc_from_a.extend(parse_meshcore_tx_raw_payloads(&tr_a_mc.serial_mut().take_tx()));
+        mc_from_b.extend(parse_meshcore_tx_raw_payloads(&tr_b_mc.serial_mut().take_tx()));
+
+        // Collect transmitted Meshtastic MeshPackets B -> C and C -> B.
+        for tr in parse_meshtastic_tx_frames(&tr_b_mt.serial_mut().take_tx()) {
+            if let ToRadio::Packet(mut p) = tr {
+                p.from = 0x0000_00B1;
+                mt_from_b.push((0x0000_00B1, p));
+            }
+        }
+        for tr in parse_meshtastic_tx_frames(&tr_c_mt.serial_mut().take_tx()) {
+            if let ToRadio::Packet(mut p) = tr {
+                p.from = 0x0000_00C1;
+                mt_from_c.push((0x0000_00C1, p));
+            }
+        }
+
+        // Deliver MeshCore frames with drop_pct% drop and out-of-order reversal/shuffling!
+        let mut deliver_mc = |queue: &mut Vec<Vec<u8>>, dst: &mut MeshCoreTransport<SimSerialPipe>| {
+            if queue.len() > 1 {
+                queue.reverse();
+            }
+            for payload in queue.drain(..) {
+                if rng.gen_range(0..100) < drop_pct {
+                    continue;
+                }
+                dst.serial_mut().push_rx(&encode_meshcore_rx_raw_push(&payload));
+            }
+        };
+        deliver_mc(&mut mc_from_a, &mut tr_b_mc);
+        deliver_mc(&mut mc_from_b, &mut tr_a_mc);
+
+        // Deliver Meshtastic frames with drop_pct% drop, out-of-order shuffling, and random boot noise!
+        let mut deliver_mt = |queue: &mut Vec<(u32, MeshPacket)>,
+                              dst: &mut MeshtasticTransport<SimSerialPipe>| {
+            if queue.len() > 1 {
+                queue.reverse();
+            }
+            for (_from, pkt) in queue.drain(..) {
+                if rng.gen_range(0..100) < drop_pct {
+                    continue;
+                }
+                mt_rx_seq = mt_rx_seq.wrapping_add(1);
+                let fr = FromRadio {
+                    id: mt_rx_seq,
+                    payload: FromRadioPayload::Packet(pkt),
+                };
+                if rng.gen_bool(0.25) {
+                    dst.serial_mut().push_rx(b"DEBUG | lora rx ok\r\n");
+                }
+                dst.serial_mut()
+                    .push_rx(&encode_serial_frame(&fr.to_protobuf_bytes()).unwrap());
+            }
+        };
+        deliver_mt(&mut mt_from_b, &mut tr_c_mt);
+        deliver_mt(&mut mt_from_c, &mut tr_b_mt);
+    };
+
+    // -------------------------------------------------------------------------
+    // Phase 1: 1-Tap HubBeaconV1 Discovery & Mutual Linking across MeshCore + Meshtastic!
+    // -------------------------------------------------------------------------
+    let mut now = t0;
+    hub_a.lock().unwrap().queue_hub_beacon();
+    hub_b.lock().unwrap().queue_hub_beacon();
+    hub_c.lock().unwrap().queue_hub_beacon();
+    for _ in 0..6 {
+        now += Duration::from_secs(2);
+        step_network(now, 0, None, &mut rng);
+    }
+
+    // Hub B discovered BOTH Hub A (via MeshCore) and Hub C (via Meshtastic)!
+    // AND because Hub B relayed verified HubBeacons across radios, Hub A also discovered Hub C!
+    assert!(hub_b.lock().unwrap().discovered_hubs.contains_key(&id_a));
+    assert!(hub_b.lock().unwrap().discovered_hubs.contains_key(&id_c));
+    assert!(hub_a.lock().unwrap().discovered_hubs.contains_key(&id_b));
+    assert!(hub_c.lock().unwrap().discovered_hubs.contains_key(&id_b));
+    assert!(
+        hub_a.lock().unwrap().discovered_hubs.contains_key(&id_c),
+        "dual-radio Hub B must forward verified HubBeaconV1 from Meshtastic Hub C to MeshCore Hub A"
+    );
+
+    // First link Hub A <-> Hub B (mutual 1-tap approval over MeshCore).
+    hub_a.lock().unwrap().approve_discovered_hub_link(id_b, now).unwrap();
+    hub_b.lock().unwrap().approve_discovered_hub_link(id_a, now).unwrap();
+    for _ in 0..8 {
+        now += Duration::from_secs(2);
+        step_network(now, 0, None, &mut rng);
+    }
+    let ch_ab = hub_a.lock().unwrap().runtime.state.config.channel_id;
+    assert_eq!(
+        hub_b.lock().unwrap().runtime.state.config.channel_id,
+        ch_ab,
+        "Hub A and Hub B must converge on the same winning channel_id"
+    );
+
+    // Re-beacon so Hub C sees Hub B's updated channel state, then mutual 1-tap link Hub B <-> Hub C
+    // AND Hub A <-> Hub C so all 3 Hubs share the exact same channel_id and authorize all 3 keys!
+    hub_a.lock().unwrap().queue_hub_beacon();
+    hub_b.lock().unwrap().queue_hub_beacon();
+    hub_c.lock().unwrap().queue_hub_beacon();
+    for _ in 0..6 {
+        now += Duration::from_secs(2);
+        step_network(now, 0, None, &mut rng);
+    }
+    hub_b.lock().unwrap().approve_discovered_hub_link(id_c, now).unwrap();
+    hub_c.lock().unwrap().approve_discovered_hub_link(id_b, now).unwrap();
+    hub_a.lock().unwrap().approve_discovered_hub_link(id_c, now).unwrap();
+    hub_c.lock().unwrap().approve_discovered_hub_link(id_a, now).unwrap();
+    for _ in 0..10 {
+        now += Duration::from_secs(2);
+        step_network(now, 0, None, &mut rng);
+    }
+
+    let final_ch = hub_a.lock().unwrap().runtime.state.config.channel_id;
+    assert_eq!(hub_b.lock().unwrap().runtime.state.config.channel_id, final_ch);
+    assert_eq!(hub_c.lock().unwrap().runtime.state.config.channel_id, final_ch);
+
+    // Authorize all three Hub keys as members + hub_relays + coordinators (as peer-linking does).
+    for hub in [&hub_a, &hub_b, &hub_c] {
+        let mut g = hub.lock().unwrap();
+        for peer in [id_a, id_b, id_c] {
+            g.runtime.state.config.members.insert(peer);
+            g.runtime.state.config.hub_relays.insert(peer);
+            g.runtime.state.config.coordinators.insert(peer);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2: Publish Roll Call + 239B OpenPostV2 (2-half!) + Official Notice + Stock Radios
+    //          across MeshCore, Dual-Radio Bridge, and Meshtastic under 30% packet drop!
+    // -------------------------------------------------------------------------
+
+    // 1. Hub A (MeshCore): Wi-Fi Roll Call HELP + max-size 239B OpenPostV2 (requires 0x22 halves!).
+    {
+        let mut g = hub_a.lock().unwrap();
+        let (tx1, _) = g
+            .runtime
+            .publish_local_atoms(
+                TEST_EPOCH,
+                &[OpsAtom::GuestCheckIn {
+                    slot: 0,
+                    status: WelfareStatus::Help,
+                    handle: "Elena Park".into(),
+                    note: "Needs EpiPen at gym".into(),
+                }],
+                |_| Ok(()),
+            )
+            .unwrap();
+        g.enqueue_eager_tx(tx1);
+
+        let slot_inc = g.runtime.state.committed.local_inc;
+        let slot_seq = (g.runtime.state.committed.local_seq + 1) as u32;
+        let max_post = OpsAtom::OpenPostV2 {
+            slot: 0,
+            slot_inc,
+            slot_seq,
+            post_kind: PostKind::Need,
+            q_code: QCode::Med,
+            urgency: Urgency::Emergency,
+            confirmed: true,
+            geo: GeoPoint::new(49_51234, -117_29456),
+            place: "Pine Ridge Arena N!!".into(), // 20B
+            contact: "Elena, gym door 2!".into(),  // 18B
+            body: "Need pediatric inhaler and backup oxygen cylinder for 2 families".into(), // 64B
+        };
+        let (tx2, _) = g
+            .runtime
+            .publish_local_atoms(TEST_EPOCH, &[max_post], |_| Ok(()))
+            .unwrap();
+        let encoded_len = tx2.encode().unwrap().len();
+        assert!(
+            encoded_len > RADIO_SYNC_MTU && encoded_len <= 240,
+            "expected oversized 2-half OpenPostV2 tx (173..=240B), got {encoded_len}B"
+        );
+        g.enqueue_eager_tx(tx2);
+    }
+
+    // 2. Hub B (Dual-Radio Bridge): Official Notice bulletin!
+    {
+        let mut g = hub_b.lock().unwrap();
+        let (tx, _) = g
+            .runtime
+            .publish_local_atoms(
+                TEST_EPOCH,
+                &[OpsAtom::SetBulletin {
+                    lamport: 1,
+                    body: "Water tanker arriving at Oak School 14:00".into(),
+                }],
+                |_| Ok(()),
+            )
+            .unwrap();
+        g.enqueue_eager_tx(tx);
+    }
+
+    // 3. Hub C (Meshtastic): Stock Meshtastic handheld text check-in from Sam Patel (0xDEAD_BEEF)
+    //    AND a 239B OpenPostV2 Offer!
+    let sam_handheld_rx = {
+        let mut hand_pkt =
+            MeshPacket::native_text(BROADCAST_NODE_NUM, 1, 777, 3, "HELP water pump failed");
+        hand_pkt.from = 0xDEAD_BEEF;
+        let fr = FromRadio {
+            id: 9001,
+            payload: FromRadioPayload::Packet(hand_pkt),
+        };
+        let bytes = fr.to_serial_frame().unwrap();
+
+        let mut g = hub_c.lock().unwrap();
+        let slot_inc = g.runtime.state.committed.local_inc;
+        let slot_seq = (g.runtime.state.committed.local_seq + 1) as u32;
+        let max_offer = OpsAtom::OpenPostV2 {
+            slot: 1,
+            slot_inc,
+            slot_seq,
+            post_kind: PostKind::Offer,
+            q_code: QCode::Med,
+            urgency: Urgency::Urgent,
+            confirmed: false,
+            geo: GeoPoint::new(49_52000, -117_28000),
+            place: "River Hall East Wing".into(), // 20B
+            contact: "Dr. Patel, desk 4!".into(),  // 18B
+            body: "Spare nebulizer, pediatric inhalers and sterile bandages ready!!".into(), // 64B
+        };
+        let (tx, _) = g
+            .runtime
+            .publish_local_atoms(TEST_EPOCH, &[max_offer], |_| Ok(()))
+            .unwrap();
+        assert!(tx.encode().unwrap().len() > RADIO_SYNC_MTU);
+        g.enqueue_eager_tx(tx);
+        bytes
+    };
+
+    // Also inject a stock MeshCore handheld channel message on Hub A's MeshCore air!
+    {
+        let ev = MeshCoreEvent::ChannelMsgRecv {
+            channel_idx: 1,
+            path_len: 1,
+            txt_type: 0,
+            timestamp: 1,
+            text: "Liam: SAFE at North Bridge".into(),
+        };
+        let mut g = hub_a.lock().unwrap();
+        let _ = lantern::ops_hub::ingest_meshcore_event(&mut g, &ev, Some(1), now).unwrap();
+    }
+
+    // Drive deterministic anti-entropy + Trickle + eager cross-radio bridging under 30% packet drop
+    // and out-of-order delivery until all 3 Hubs converge!
+    for tick in 0..80 {
+        now += Duration::from_secs(5);
+        let rx_c = if tick == 0 {
+            Some(sam_handheld_rx.as_slice())
+        } else {
+            None
+        };
+        step_network(now, 30, rx_c, &mut rng);
+    }
+
+    // Verify P1 convergence across Hub A [MeshCore], Hub B [Dual], and Hub C [Meshtastic]!
+    let view_a = hub_a.lock().unwrap().runtime.project_view();
+    let view_b = hub_b.lock().unwrap().runtime.project_view();
+    let view_c = hub_c.lock().unwrap().runtime.project_view();
+
+    assert_eq!(
+        view_a.roll_call_view, view_b.roll_call_view,
+        "Hub A (MeshCore) and Hub B (Dual) Roll Call must converge"
+    );
+    assert_eq!(
+        view_b.roll_call_view, view_c.roll_call_view,
+        "Hub B (Dual) and Hub C (Meshtastic) Roll Call must converge"
+    );
+    assert_eq!(
+        view_a.board_view, view_b.board_view,
+        "Hub A (MeshCore) and Hub B (Dual) Board (incl. 239B 2-half OpenPostV2) must converge"
+    );
+    assert_eq!(
+        view_b.board_view, view_c.board_view,
+        "Hub B (Dual) and Hub C (Meshtastic) Board (incl. 239B 2-half OpenPostV2) must converge"
+    );
+    assert_eq!(view_a.bulletin, view_b.bulletin);
+    assert_eq!(view_b.bulletin, view_c.bulletin);
+
+    // Verify every single cross-ecosystem record arrived intact at the far end!
+    assert!(
+        view_c
+            .roll_call_sorted
+            .iter()
+            .any(|r| r.handle == "Elena Park" && r.status == WelfareStatus::Help),
+        "MeshCore Hub A guest Elena Park must reach Meshtastic Hub C"
+    );
+    assert!(
+        view_c
+            .roll_call_sorted
+            .iter()
+            .any(|r| r.handle == "Liam" && r.status == WelfareStatus::Safe),
+        "Stock MeshCore handheld user Liam must reach Meshtastic Hub C"
+    );
+    assert!(
+        view_a
+            .roll_call_sorted
+            .iter()
+            .any(|r| r.handle == "Sam Patel" && r.status == WelfareStatus::Help),
+        "Stock Meshtastic handheld user Sam Patel must reach MeshCore Hub A"
+    );
+    assert!(
+        view_c
+            .board_sorted
+            .iter()
+            .any(|p| p.contact == "Elena, gym door 2!" && p.place == "Pine Ridge Arena N!!"),
+        "239B 2-half OpenPostV2 Need from Hub A must reach Hub C intact"
+    );
+    assert!(
+        view_a
+            .board_sorted
+            .iter()
+            .any(|p| p.contact == "Dr. Patel, desk 4!" && p.place == "River Hall East Wing"),
+        "239B 2-half OpenPostV2 Offer from Hub C must reach Hub A intact"
+    );
+    assert_eq!(
+        view_a.bulletin.as_ref().map(|b| b.body.as_str()),
+        Some("Water tanker arriving at Oak School 14:00")
+    );
+    assert_eq!(
+        view_c.bulletin.as_ref().map(|b| b.body.as_str()),
+        Some("Water tanker arriving at Oak School 14:00")
+    );
+
+    // Sanity check /matches renders the cross-radio Need + Offer pair on Hub A!
+    let matches_html = {
+        let g = hub_a.lock().unwrap();
+        let ctx = PageCtx {
+            channel_name: &g.runtime.channel_name,
+            petnames: &g.petnames,
+            csrf_nonce: "tok",
+            status: HubStatusView {
+                radio: RadioLink::Up,
+                last_heard_secs: Some(1),
+                people_today: view_a.roll_call_sorted.len(),
+            },
+            rights: CloseRights {
+                viewer: Viewer::Guest { browser: None },
+                hub_id: id_a,
+                hub_is_coordinator: true,
+                owners: &g.post_owners,
+            },
+            desk_enabled: false,
+            theme: HubTheme::Dark,
+            telemetry: None,
+            outbox_queued: 0,
+            now_epoch_secs: 0,
+            has_map_tiles: false,
+            coordinator_name: None,
+            remote_peers: &[],
+            discovered_hubs: &[],
+        };
+        render_matches_html(&ctx, &view_a)
+    };
+    assert!(
+        matches_html.contains("Elena, gym door 2!") && matches_html.contains("Dr. Patel, desk 4!"),
+        "cross-radio Need + Offer match must appear on /matches: {matches_html}"
+    );
+}

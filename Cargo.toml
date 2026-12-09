@@ -4,6 +4,7 @@ members = [
     "crates/lantern-crypto",
     "crates/lantern-ops",
     "crates/lantern-meshcore",
+    "crates/lantern-meshtastic",
     "crates/lantern",
 ]
 
@@ -18,11 +19,11 @@ homepage = "https://openlantern.ca"
 lantern-crypto = { path = "crates/lantern-crypto" }
 lantern-ops = { path = "crates/lantern-ops" }
 lantern-meshcore = { path = "crates/lantern-meshcore" }
+lantern-meshtastic = { path = "crates/lantern-meshtastic" }
 
 blake3 = "1.8"
-chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive", "env"] }
-curve25519-dalek = { version = "4.1", features = ["zeroize"] }
+curve25519-dalek = { version = "4.1", default-features = false }
 ed25519-dalek = { version = "2.2", features = ["rand_core", "zeroize"] }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
@@ -35,7 +36,6 @@ serde_json = "1.0"
 subtle = "2.6"
 thiserror = "2.0"
 tokio = { version = "1.49", features = ["rt-multi-thread", "sync", "time", "macros"] }
-x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.8", features = ["derive"] }
 
 # Optimize cryptographic dependencies in dev/test builds so `cargo test` finishes

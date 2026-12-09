@@ -58,6 +58,8 @@ jobs:
           mkdir -p "dist/${ARCHIVE}"
           cp "target/${{ matrix.target }}/release/lantern" "dist/${ARCHIVE}/lantern"
           cp README.md LICENSE-MIT LICENSE-APACHE "dist/${ARCHIVE}/"
+          cp -r deploy/appliance "dist/${ARCHIVE}/appliance"
+          chmod +x "dist/${ARCHIVE}/appliance/install-appliance.sh"
           tar -C dist -czf "dist/${ARCHIVE}.tar.gz" "${ARCHIVE}"
 
       - name: Upload build artifact

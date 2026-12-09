@@ -1,0 +1,826 @@
+//! Transport-agnostic shell radio port (`RadioTransport`, `D10` / `D12`).
+//!
+//! Decouples the Lantern Hub's CRDT sync & stock-radio bridge from any specific LoRa companion
+//! firmware so a single Hub can attach **0, 1, or N** simultaneous radios (e.g., MeshCore +
+//! stock Meshtastic USB dongles) and automatically bridge Roll Call check-ins, Mutual-Aid posts,
+//! Official Notices, and 1-tap `HubBeaconV1` discovery across all attached transports + UDP.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lantern_meshcore::meshcore::{
+    LANTERN_HASHTAG_CHANNEL, LANTERN_HASHTAG_SECRET, MAX_RAW_PAYLOAD_LEN, MeshCoreCommand,
+    MeshCoreEvent, MeshCoreStreamDecoder,
+};
+use lantern_meshtastic::{
+    BROADCAST_NODE_NUM, FromRadioPayload, LANTERN_MESHTASTIC_CHANNEL_IDX, MeshPacket,
+    MeshtasticChannel, MeshtasticStreamDecoder, SerialPort as MeshtasticSerialPort, ToRadio,
+};
+use lantern_ops::{PeerId, compute_sync_digest};
+use thiserror::Error;
+
+use crate::ops_hub::{
+    HUB_BEACON_INTERVAL_SECS, HubServerState, MESHCORE_UART_PACE, MeshCoreBridgeMode, MeshSerialIo,
+    RadioLink, SerialPollOutcome, format_civic_beacon, parse_stock_radio_ops_proxy,
+    trickle_jittered_interval,
+};
+
+/// Single-frame raw binary sync payload budget enforced across ALL LoRa transports (`<= 172B`).
+pub const RADIO_SYNC_MTU: usize = MAX_RAW_PAYLOAD_LEN;
+
+/// Default Meshtastic inter-frame UART TX pacing (`100ms`) respecting firmware airtime throttling.
+pub const MESHTASTIC_UART_PACE: Duration = Duration::from_millis(100);
+
+/// Default Meshtastic anti-entropy `SyncDigestV1` cadence (`90s`, jittered `±25%`).
+pub const MESHTASTIC_DEFAULT_SYNC_SECS: u64 = 90;
+
+/// Maximum per-poll Trickle repairs flushed per radio step.
+const MAX_RADIO_REPAIR_TXS_PER_STEP: usize = 4;
+
+/// Maximum cached Meshtastic NodeDB `(NodeNum -> handle)` entries per transport.
+const MAX_MESHTASTIC_NODE_CACHE: usize = 256;
+
+/// Explicit radio link status reported by any [`RadioTransport`] implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadioLinkStatus {
+    Down,
+    Starting,
+    Up,
+}
+
+impl From<RadioLinkStatus> for RadioLink {
+    fn from(status: RadioLinkStatus) -> Self {
+        match status {
+            RadioLinkStatus::Down => RadioLink::Down,
+            RadioLinkStatus::Starting => RadioLink::Starting,
+            RadioLinkStatus::Up => RadioLink::Up,
+        }
+    }
+}
+
+/// Errors emitted by a [`RadioTransport`] implementation.
+#[derive(Debug, Error)]
+pub enum RadioError {
+    #[error("serial/transport I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("raw sync payload length {len} exceeds transport MTU {max} bytes")]
+    FrameTooLarge { len: usize, max: usize },
+    #[error("radio protocol error: {0}")]
+    Protocol(String),
+    #[error("radio transport disconnected")]
+    Disconnected,
+}
+
+/// Normalized inbound event emitted by any [`RadioTransport`] into the Hub shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RadioInbound {
+    /// Human-authored stock radio plain-text (`SAFE`/`HELP`/`AWAY`/`NEED`/`OFFER`/`FOR Name:`).
+    HumanText {
+        handle: String,
+        origin_key: Option<String>,
+        text: String,
+        /// When `true` (unauthenticated broadcast channel), `D9` prevents overwriting an active
+        /// `WelfareStatus::Help` row with `Safe`/`Away`.
+        monotonic_only_on_help: bool,
+    },
+    /// Raw binary Lantern sync or discovery control frame (`0x20`–`0x24`, `<= 172B`).
+    RawSyncFrame { payload: Vec<u8> },
+}
+
+/// Synchronous shell-boundary radio transport port (`D10` / `D12`).
+pub trait RadioTransport {
+    /// Human-readable transport identifier for logs (e.g. `"meshcore"`, `"meshtastic"`).
+    fn transport_name(&self) -> &'static str;
+
+    /// Poll for newly received inbound radio events without blocking indefinitely.
+    fn poll_inbound(&mut self) -> Result<Vec<RadioInbound>, RadioError>;
+
+    /// Transmit one raw binary sync/control frame (MUST enforce `payload.len() <= 172`).
+    fn send_raw_sync(&mut self, payload: &[u8]) -> Result<(), RadioError>;
+
+    /// Transmit an optional human-readable public discovery beacon text.
+    fn send_public_beacon(&mut self, text: &str) -> Result<(), RadioError>;
+
+    /// Current transport link health.
+    fn transport_status(&self) -> RadioLinkStatus;
+}
+
+// =============================================================================
+// 1. MeshCore Companion Serial Transport
+// =============================================================================
+
+/// Stock MeshCore Companion USB serial transport implementing [`RadioTransport`].
+pub struct MeshCoreTransport<P: MeshSerialIo> {
+    serial: P,
+    decoder: MeshCoreStreamDecoder,
+    buf: [u8; 512],
+    ch_idx: u8,
+    beacon_ch_idx: u8,
+    mode: MeshCoreBridgeMode,
+    status: RadioLinkStatus,
+}
+
+impl<P: MeshSerialIo> MeshCoreTransport<P> {
+    /// Initialize a MeshCore Companion serial session (`AppStart` + `#lantern` auto-provisioning).
+    pub fn connect_and_init(
+        mut serial: P,
+        ch_idx: u8,
+        beacon_ch_idx: u8,
+        mode: MeshCoreBridgeMode,
+    ) -> Result<Self, RadioError> {
+        if let Ok(init_frame) = (MeshCoreCommand::AppStart {
+            app_name: "lantern".to_string(),
+        })
+        .to_serial_frame()
+        {
+            serial.write_all(&init_frame)?;
+        }
+        if mode == MeshCoreBridgeMode::Bridge
+            && ch_idx != 0
+            && let Ok(ch_frame) = (MeshCoreCommand::SetChannel {
+                channel_idx: ch_idx,
+                name: LANTERN_HASHTAG_CHANNEL.to_string(),
+                secret: LANTERN_HASHTAG_SECRET,
+            })
+            .to_serial_frame()
+        {
+            serial.write_all(&ch_frame)?;
+        }
+        Ok(Self {
+            serial,
+            decoder: MeshCoreStreamDecoder::new(),
+            buf: [0u8; 512],
+            ch_idx,
+            beacon_ch_idx,
+            mode,
+            status: RadioLinkStatus::Starting,
+        })
+    }
+
+    pub fn into_inner(self) -> P {
+        self.serial
+    }
+
+    pub fn serial_mut(&mut self) -> &mut P {
+        &mut self.serial
+    }
+}
+
+impl<P: MeshSerialIo> RadioTransport for MeshCoreTransport<P> {
+    fn transport_name(&self) -> &'static str {
+        "meshcore"
+    }
+
+    fn poll_inbound(&mut self) -> Result<Vec<RadioInbound>, RadioError> {
+        let mut inbound = Vec::new();
+        match self.serial.read_chunk(&mut self.buf) {
+            Ok(n) if n > 0 => {
+                self.status = RadioLinkStatus::Up;
+                for ev in self
+                    .decoder
+                    .push_bytes(&self.buf[..n])
+                    .into_iter()
+                    .flatten()
+                {
+                    match ev {
+                        MeshCoreEvent::MsgWaiting => {
+                            if let Ok(f) = MeshCoreCommand::SyncNextMessage.to_serial_frame()
+                                && self.serial.write_all(&f).is_err()
+                            {
+                                self.status = RadioLinkStatus::Down;
+                                return Err(RadioError::Disconnected);
+                            }
+                        }
+                        MeshCoreEvent::ChannelMsgRecv {
+                            channel_idx, text, ..
+                        } => {
+                            if self.mode == MeshCoreBridgeMode::Bridge && channel_idx == self.ch_idx
+                            {
+                                let (handle, origin_key, body) = match text.split_once(": ") {
+                                    Some((sender, rest))
+                                        if !sender.trim().is_empty()
+                                            && !sender.contains('\n')
+                                            && parse_stock_radio_ops_proxy(rest).is_some() =>
+                                    {
+                                        let name = sender.trim().to_string();
+                                        let identity = format!("ch{channel_idx}:{name}");
+                                        (name, Some(identity), rest.to_string())
+                                    }
+                                    _ => (format!("mc-ch{channel_idx}"), None, text),
+                                };
+                                inbound.push(RadioInbound::HumanText {
+                                    handle,
+                                    origin_key,
+                                    text: body,
+                                    monotonic_only_on_help: true,
+                                });
+                            }
+                        }
+                        MeshCoreEvent::ContactMsgRecv {
+                            pubkey_prefix,
+                            text,
+                            ..
+                        } => {
+                            if self.mode == MeshCoreBridgeMode::Bridge {
+                                let handle = format!("mc-{}", hex::encode(&pubkey_prefix[..3]));
+                                let identity = format!("pk:{}", hex::encode(pubkey_prefix));
+                                inbound.push(RadioInbound::HumanText {
+                                    handle,
+                                    origin_key: Some(identity),
+                                    text,
+                                    monotonic_only_on_help: false,
+                                });
+                            }
+                        }
+                        MeshCoreEvent::RawDataPush { payload, .. } => {
+                            inbound.push(RadioInbound::RawSyncFrame { payload });
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(inbound)
+            }
+            Ok(_) => {
+                if !self.serial.is_healthy() {
+                    self.status = RadioLinkStatus::Down;
+                    return Err(RadioError::Disconnected);
+                }
+                Ok(inbound)
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                if !self.serial.is_healthy() {
+                    self.status = RadioLinkStatus::Down;
+                    return Err(RadioError::Disconnected);
+                }
+                Ok(inbound)
+            }
+            Err(_) => {
+                self.status = RadioLinkStatus::Down;
+                Err(RadioError::Disconnected)
+            }
+        }
+    }
+
+    fn send_raw_sync(&mut self, payload: &[u8]) -> Result<(), RadioError> {
+        if payload.len() > RADIO_SYNC_MTU {
+            return Err(RadioError::FrameTooLarge {
+                len: payload.len(),
+                max: RADIO_SYNC_MTU,
+            });
+        }
+        let frame = (MeshCoreCommand::SendRawData {
+            path: Vec::new(),
+            payload: payload.to_vec(),
+        })
+        .to_serial_frame()
+        .map_err(|e| RadioError::Protocol(e.to_string()))?;
+        self.serial.write_all(&frame).map_err(|_| {
+            self.status = RadioLinkStatus::Down;
+            RadioError::Disconnected
+        })
+    }
+
+    fn send_public_beacon(&mut self, text: &str) -> Result<(), RadioError> {
+        let frame = (MeshCoreCommand::SendChannelTxtMsg {
+            txt_type: 0,
+            channel_idx: self.beacon_ch_idx,
+            timestamp: 0,
+            text: text.to_string(),
+        })
+        .to_serial_frame()
+        .map_err(|e| RadioError::Protocol(e.to_string()))?;
+        self.serial.write_all(&frame).map_err(|_| {
+            self.status = RadioLinkStatus::Down;
+            RadioError::Disconnected
+        })
+    }
+
+    fn transport_status(&self) -> RadioLinkStatus {
+        self.status
+    }
+}
+
+// =============================================================================
+// 2. Stock Meshtastic USB Serial Transport (`D12`)
+// =============================================================================
+
+/// Minimal serial I/O trait for stock Meshtastic USB radios so DST tests inject deterministic
+/// simulated serial streams with boot noise, chunking, and packet loss.
+pub trait MeshtasticSerialIo {
+    fn read_chunk(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()>;
+    fn is_healthy(&self) -> bool;
+}
+
+impl MeshtasticSerialIo for MeshtasticSerialPort {
+    fn read_chunk(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        MeshtasticSerialPort::read_chunk(self, buf)
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        MeshtasticSerialPort::write_all(self, data)
+    }
+
+    fn is_healthy(&self) -> bool {
+        MeshtasticSerialPort::is_healthy(self)
+    }
+}
+
+/// Stock Meshtastic USB serial transport (`0x94 0xC3` + minimal proto3) implementing
+/// [`RadioTransport`].
+pub struct MeshtasticTransport<P: MeshtasticSerialIo> {
+    serial: P,
+    decoder: MeshtasticStreamDecoder,
+    buf: [u8; 512],
+    channel_idx: u8,
+    mode: MeshCoreBridgeMode,
+    provision_channel: bool,
+    status: RadioLinkStatus,
+    my_node_num: Option<u32>,
+    saw_lantern_channel: bool,
+    provisioned_sent: bool,
+    next_packet_id: u32,
+    node_handles: BTreeMap<u32, String>,
+}
+
+impl<P: MeshtasticSerialIo> MeshtasticTransport<P> {
+    /// Wake the Meshtastic USB serial API (`ToRadio.want_config_id`) and prepare secondary
+    /// `ch1 = "lantern"` auto-provisioning (`D12`).
+    pub fn connect_and_init(
+        mut serial: P,
+        channel_idx: u8,
+        mode: MeshCoreBridgeMode,
+        provision_channel: bool,
+    ) -> Result<Self, RadioError> {
+        let want_cfg = ToRadio::WantConfigId(0x4C4E_5452)
+            .to_serial_frame()
+            .map_err(|e| RadioError::Protocol(e.to_string()))?;
+        serial.write_all(&want_cfg)?;
+        Ok(Self {
+            serial,
+            decoder: MeshtasticStreamDecoder::new(),
+            buf: [0u8; 512],
+            channel_idx,
+            mode,
+            provision_channel,
+            status: RadioLinkStatus::Starting,
+            my_node_num: None,
+            saw_lantern_channel: false,
+            provisioned_sent: false,
+            next_packet_id: 1,
+            node_handles: BTreeMap::new(),
+        })
+    }
+
+    /// Learned `MyNodeInfo.my_node_num` once the initial config stream arrives.
+    pub fn my_node_num(&self) -> Option<u32> {
+        self.my_node_num
+    }
+
+    /// Whether `AdminMessage.set_channel` was emitted to provision the secondary `"lantern"` slot.
+    pub fn provisioned_channel(&self) -> bool {
+        self.provisioned_sent
+    }
+
+    pub fn cached_handle(&self, node_num: u32) -> Option<&str> {
+        self.node_handles.get(&node_num).map(String::as_str)
+    }
+
+    pub fn serial_mut(&mut self) -> &mut P {
+        &mut self.serial
+    }
+
+    fn alloc_packet_id(&mut self) -> u32 {
+        let id = self.next_packet_id;
+        self.next_packet_id = self.next_packet_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn cache_node_handle(&mut self, node_num: u32, handle: String) {
+        if node_num == 0 || handle.trim().is_empty() {
+            return;
+        }
+        if self.node_handles.len() >= MAX_MESHTASTIC_NODE_CACHE
+            && !self.node_handles.contains_key(&node_num)
+            && let Some(&first_k) = self.node_handles.keys().next()
+        {
+            self.node_handles.remove(&first_k);
+        }
+        self.node_handles.insert(node_num, handle);
+    }
+
+    fn maybe_provision_lantern_channel(&mut self) -> Result<(), RadioError> {
+        if !self.provision_channel
+            || self.saw_lantern_channel
+            || self.provisioned_sent
+            || self.channel_idx == 0
+        {
+            return Ok(());
+        }
+        let Some(my_node) = self.my_node_num else {
+            return Ok(());
+        };
+        let ch = MeshtasticChannel::lantern_secondary(self.channel_idx);
+        let pkt_id = self.alloc_packet_id();
+        let pkt = MeshPacket::admin_set_channel(my_node, pkt_id, &ch);
+        let frame = ToRadio::Packet(pkt)
+            .to_serial_frame()
+            .map_err(|e| RadioError::Protocol(e.to_string()))?;
+        self.serial.write_all(&frame).map_err(|_| {
+            self.status = RadioLinkStatus::Down;
+            RadioError::Disconnected
+        })?;
+        self.provisioned_sent = true;
+        Ok(())
+    }
+}
+
+impl<P: MeshtasticSerialIo> RadioTransport for MeshtasticTransport<P> {
+    fn transport_name(&self) -> &'static str {
+        "meshtastic"
+    }
+
+    fn poll_inbound(&mut self) -> Result<Vec<RadioInbound>, RadioError> {
+        let mut inbound = Vec::new();
+        match self.serial.read_chunk(&mut self.buf) {
+            Ok(n) if n > 0 => {
+                self.status = RadioLinkStatus::Up;
+                for frame in self
+                    .decoder
+                    .push_bytes(&self.buf[..n])
+                    .into_iter()
+                    .flatten()
+                {
+                    match frame.payload {
+                        FromRadioPayload::MyInfo { my_node_num } => {
+                            if my_node_num != 0 {
+                                self.my_node_num = Some(my_node_num);
+                            }
+                        }
+                        FromRadioPayload::NodeInfo(ni) => {
+                            if let Some(user) = ni.user {
+                                let handle = user.best_handle(ni.num);
+                                self.cache_node_handle(ni.num, handle);
+                            }
+                        }
+                        FromRadioPayload::Channel(ch) => {
+                            if ch.index == self.channel_idx as u32 && ch.is_lantern_channel() {
+                                self.saw_lantern_channel = true;
+                            }
+                        }
+                        FromRadioPayload::ConfigCompleteId(_) => {
+                            self.maybe_provision_lantern_channel()?;
+                        }
+                        FromRadioPayload::Packet(pkt) => {
+                            // Ignore self-echoed packets from our own radio node.
+                            if pkt.from != 0 && self.my_node_num == Some(pkt.from) {
+                                continue;
+                            }
+                            if let Some(user) = pkt.try_extract_user() {
+                                let handle = user.best_handle(pkt.from);
+                                self.cache_node_handle(pkt.from, handle);
+                            }
+                            if pkt.channel != self.channel_idx as u32 {
+                                continue;
+                            }
+                            if let Some(payload) = pkt.try_extract_private_app() {
+                                if payload.len() <= RADIO_SYNC_MTU {
+                                    inbound.push(RadioInbound::RawSyncFrame {
+                                        payload: payload.to_vec(),
+                                    });
+                                }
+                            } else if self.mode == MeshCoreBridgeMode::Bridge
+                                && let Some(text) = pkt.try_extract_text()
+                            {
+                                let handle = self
+                                    .node_handles
+                                    .get(&pkt.from)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("mt-{:04x}", pkt.from & 0xFFFF));
+                                let origin_key = if pkt.from != 0 {
+                                    Some(format!("mt:{:08x}", pkt.from))
+                                } else {
+                                    None
+                                };
+                                inbound.push(RadioInbound::HumanText {
+                                    handle,
+                                    origin_key,
+                                    text: text.to_string(),
+                                    monotonic_only_on_help: true,
+                                });
+                            }
+                        }
+                        FromRadioPayload::Other { .. } => {}
+                    }
+                }
+                Ok(inbound)
+            }
+            Ok(_) => {
+                if !self.serial.is_healthy() {
+                    self.status = RadioLinkStatus::Down;
+                    return Err(RadioError::Disconnected);
+                }
+                Ok(inbound)
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                if !self.serial.is_healthy() {
+                    self.status = RadioLinkStatus::Down;
+                    return Err(RadioError::Disconnected);
+                }
+                Ok(inbound)
+            }
+            Err(_) => {
+                self.status = RadioLinkStatus::Down;
+                Err(RadioError::Disconnected)
+            }
+        }
+    }
+
+    fn send_raw_sync(&mut self, payload: &[u8]) -> Result<(), RadioError> {
+        if payload.len() > RADIO_SYNC_MTU {
+            return Err(RadioError::FrameTooLarge {
+                len: payload.len(),
+                max: RADIO_SYNC_MTU,
+            });
+        }
+        let pkt_id = self.alloc_packet_id();
+        let pkt = MeshPacket::private_app_broadcast(
+            self.channel_idx as u32,
+            pkt_id,
+            3,
+            payload.to_vec(),
+        );
+        let frame = ToRadio::Packet(pkt)
+            .to_serial_frame()
+            .map_err(|e| RadioError::Protocol(e.to_string()))?;
+        self.serial.write_all(&frame).map_err(|_| {
+            self.status = RadioLinkStatus::Down;
+            RadioError::Disconnected
+        })
+    }
+
+    fn send_public_beacon(&mut self, text: &str) -> Result<(), RadioError> {
+        let pkt_id = self.alloc_packet_id();
+        let pkt = MeshPacket::native_text(BROADCAST_NODE_NUM, 0, pkt_id, 3, text);
+        let frame = ToRadio::Packet(pkt)
+            .to_serial_frame()
+            .map_err(|e| RadioError::Protocol(e.to_string()))?;
+        self.serial.write_all(&frame).map_err(|_| {
+            self.status = RadioLinkStatus::Down;
+            RadioError::Disconnected
+        })
+    }
+
+    fn transport_status(&self) -> RadioLinkStatus {
+        self.status
+    }
+}
+
+// =============================================================================
+// 3. Generic Transport Bridge Session Driver
+// =============================================================================
+
+/// Static parameters for a [`RadioBridgeSession`] driving any [`RadioTransport`].
+#[derive(Debug, Clone)]
+pub struct RadioBridgeParams {
+    pub transport_id: usize,
+    pub self_id: PeerId,
+    pub mode: MeshCoreBridgeMode,
+    pub ssid: String,
+    pub beacon_secs: u64,
+    pub sync_secs: u64,
+    pub tx_pace: Duration,
+}
+
+impl RadioBridgeParams {
+    pub fn meshcore_default(
+        transport_id: usize,
+        self_id: PeerId,
+        mode: MeshCoreBridgeMode,
+        ssid: String,
+        beacon_secs: u64,
+        sync_secs: u64,
+    ) -> Self {
+        Self {
+            transport_id,
+            self_id,
+            mode,
+            ssid,
+            beacon_secs,
+            sync_secs: sync_secs.max(15),
+            tx_pace: MESHCORE_UART_PACE,
+        }
+    }
+
+    pub fn meshtastic_default(
+        transport_id: usize,
+        self_id: PeerId,
+        mode: MeshCoreBridgeMode,
+        ssid: String,
+        beacon_secs: u64,
+        sync_secs: u64,
+    ) -> Self {
+        Self {
+            transport_id,
+            self_id,
+            mode,
+            ssid,
+            beacon_secs,
+            sync_secs: sync_secs.max(15),
+            tx_pace: MESHTASTIC_UART_PACE,
+        }
+    }
+}
+
+/// Transport-agnostic bridge session driving any [`RadioTransport`] against shared
+/// [`HubServerState`], supporting `0..N` simultaneous radios with cross-radio fanout.
+pub struct RadioBridgeSession {
+    transport_id: usize,
+    self_id: PeerId,
+    mode: MeshCoreBridgeMode,
+    ssid: String,
+    beacon_secs: u64,
+    sync_secs: u64,
+    tx_pace: Duration,
+    salt: u32,
+    next_sync_due: Instant,
+    next_hub_beacon_due: Instant,
+    last_beacon: Instant,
+}
+
+impl RadioBridgeSession {
+    pub fn new(params: RadioBridgeParams, initial_salt: u32, now: Instant) -> Self {
+        Self {
+            transport_id: params.transport_id,
+            self_id: params.self_id,
+            mode: params.mode,
+            ssid: params.ssid,
+            beacon_secs: params.beacon_secs,
+            sync_secs: params.sync_secs.max(15),
+            tx_pace: params.tx_pace,
+            salt: initial_salt,
+            next_sync_due: now + Duration::from_millis(250),
+            next_hub_beacon_due: now
+                + trickle_jittered_interval(HUB_BEACON_INTERVAL_SECS, params.self_id, initial_salt),
+            last_beacon: now,
+        }
+    }
+
+    pub fn current_salt(&self) -> u32 {
+        self.salt
+    }
+
+    pub fn transport_id(&self) -> usize {
+        self.transport_id
+    }
+
+    /// Execute one non-blocking poll/TX/anti-entropy step over `transport`.
+    pub fn poll_once<T: RadioTransport>(
+        &mut self,
+        transport: &mut T,
+        st: &Arc<Mutex<HubServerState>>,
+        pace_sleep: impl Fn(Duration),
+        now: Instant,
+    ) -> SerialPollOutcome {
+        let inbound = match transport.poll_inbound() {
+            Ok(ev) => {
+                let status = RadioLink::from(transport.transport_status());
+                if let Ok(mut guard) = st.lock() {
+                    guard.set_transport_link(self.transport_id, status);
+                }
+                ev
+            }
+            Err(_) => {
+                if let Ok(mut guard) = st.lock() {
+                    guard.set_transport_link(self.transport_id, RadioLink::Down);
+                }
+                return SerialPollOutcome::Disconnected;
+            }
+        };
+
+        let outcome = if inbound.is_empty() {
+            SerialPollOutcome::IdleHealthy
+        } else {
+            let mut guard = match st.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            for ev in inbound {
+                let _ = guard.ingest_radio_inbound(self.transport_id, ev, true, now);
+            }
+            SerialPollOutcome::ReadActive
+        };
+
+        // Drain control frames, eager ops, and due Trickle repairs for THIS transport slot.
+        let rf_frames = {
+            let mut guard = match st.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let mut frames = guard.drain_rf_control_frames_for(self.transport_id);
+            frames.extend(guard.drain_eager_rf_frames_for(self.transport_id, RADIO_SYNC_MTU));
+            frames.extend(guard.flush_due_rf_repairs_for(
+                self.transport_id,
+                now,
+                RADIO_SYNC_MTU,
+                MAX_RADIO_REPAIR_TXS_PER_STEP,
+            ));
+            frames
+        };
+
+        for (idx, raw) in rf_frames.iter().enumerate() {
+            if idx > 0 {
+                pace_sleep(self.tx_pace);
+            }
+            if transport.send_raw_sync(raw).is_err() {
+                let mut guard = match st.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                guard.requeue_unsent_rf_frames_for(self.transport_id, &rf_frames[idx..]);
+                guard.set_transport_link(self.transport_id, RadioLink::Down);
+                return SerialPollOutcome::Disconnected;
+            }
+        }
+
+        if now >= self.next_sync_due {
+            self.salt = self.salt.wrapping_add(1);
+            self.next_sync_due =
+                now + trickle_jittered_interval(self.sync_secs, self.self_id, self.salt);
+            let digest_raw = {
+                let guard = match st.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                compute_sync_digest(&guard.runtime.state, self.salt)
+                    .encode()
+                    .to_vec()
+            };
+            if transport.send_raw_sync(&digest_raw).is_err() {
+                if let Ok(mut guard) = st.lock() {
+                    guard.set_transport_link(self.transport_id, RadioLink::Down);
+                }
+                return SerialPollOutcome::Disconnected;
+            }
+        }
+
+        if now >= self.next_hub_beacon_due {
+            self.salt = self.salt.wrapping_add(1);
+            self.next_hub_beacon_due =
+                now + trickle_jittered_interval(HUB_BEACON_INTERVAL_SECS, self.self_id, self.salt);
+            let beacon_raw = {
+                let mut guard = match st.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                guard.build_hub_beacon().ok().and_then(|b| b.encode().ok())
+            };
+            if let Some(payload) = beacon_raw
+                && transport.send_raw_sync(&payload).is_err()
+            {
+                if let Ok(mut guard) = st.lock() {
+                    guard.set_transport_link(self.transport_id, RadioLink::Down);
+                }
+                return SerialPollOutcome::Disconnected;
+            }
+        }
+
+        if self.mode == MeshCoreBridgeMode::Bridge
+            && self.beacon_secs > 0
+            && now.saturating_duration_since(self.last_beacon)
+                >= Duration::from_secs(self.beacon_secs)
+        {
+            self.last_beacon = now;
+            let msg = {
+                let guard = match st.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                format_civic_beacon(&guard, &self.ssid)
+            };
+            if transport.send_public_beacon(&msg).is_err() {
+                if let Ok(mut guard) = st.lock() {
+                    guard.set_transport_link(self.transport_id, RadioLink::Down);
+                }
+                return SerialPollOutcome::Disconnected;
+            }
+        }
+
+        outcome
+    }
+}
+
+/// Default secondary Meshtastic channel index (`1` = `"lantern"`).
+pub const DEFAULT_MESHTASTIC_CHANNEL_IDX: u8 = LANTERN_MESHTASTIC_CHANNEL_IDX;

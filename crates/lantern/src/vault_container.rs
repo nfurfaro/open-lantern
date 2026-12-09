@@ -31,6 +31,15 @@ use crate::kdf::{
     Argon2Params, KDF_ID_ARGON2ID_V13, KdfError, argon2id_256, argon2id_256_allow_test,
 };
 
+/// KDF algorithm identifier for raw 32-byte keyfile appliance boot (`0x02`, zero Argon2id RAM spike).
+pub const KDF_ID_RAW_KEYFILE_V1: u8 = 0x02;
+/// Maximum Argon2id memory cost (`256 MiB`) accepted from an untrusted vault header before allocation (`H-1`).
+pub const MAX_HEADER_ARGON2_M_KIB: u32 = 262_144;
+/// Maximum Argon2id time cost accepted from an untrusted vault header (`H-1`).
+pub const MAX_HEADER_ARGON2_T_COST: u32 = 16;
+/// Maximum Argon2id parallelism accepted from an untrusted vault header (`H-1`).
+pub const MAX_HEADER_ARGON2_P_COST: u32 = 8;
+
 /// Total authenticated vault container header byte length (`46B`).
 pub const VAULT_CONTAINER_HEADER_LEN: usize = 46;
 /// Length of the per-vault Argon2id salt in bytes (`16B`).
@@ -38,17 +47,31 @@ pub const VAULT_SALT_LEN: usize = 16;
 /// Length of the per-save CSPRNG SIV nonce seed in bytes (`12B`).
 pub const VAULT_NONCE_LEN: usize = 12;
 
-/// Cached vault session key derived once per session via Argon2id + a domain-separated BLAKE3 KDF
+/// Cached vault session key derived once per session (via Argon2id `0x01` or raw 32B keyfile `0x02`)
 /// and reused with a fresh CSPRNG `12B` `per_save_nonce_seed` on every atomic save (`< 1 ms`).
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct VaultSessionKey {
+    #[zeroize(skip)]
+    kdf_id: u8,
     #[zeroize(skip)]
     params: Argon2Params,
     salt: [u8; VAULT_SALT_LEN],
     aead_key: [u8; 32],
 }
 
+impl std::fmt::Debug for VaultSessionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultSessionKey")
+            .field("kdf_id", &self.kdf_id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl VaultSessionKey {
+    pub const fn kdf_id(&self) -> u8 {
+        self.kdf_id
+    }
+
     pub const fn params(&self) -> Argon2Params {
         self.params
     }
@@ -228,14 +251,37 @@ pub fn derive_vault_session_key_with_domain<R: RngCore + CryptoRng>(
     let aead_key = derive_key(kdf_domain, &[&raw_key]);
     raw_key.zeroize();
     Ok(VaultSessionKey {
+        kdf_id: KDF_ID_ARGON2ID_V13,
         params,
         salt,
         aead_key,
     })
 }
 
+/// Derive a reusable [`VaultSessionKey`] from a raw 32-byte keyfile secret (`KDF_ID_RAW_KEYFILE_V1 = 0x02`,
+/// zero Argon2id delay/RAM spike for unattended appliance boot, `D10`).
+pub fn derive_vault_session_key_from_raw_keyfile<R: RngCore + CryptoRng>(
+    raw_key: &[u8; 32],
+    kdf_domain: &str,
+    rng: &mut R,
+) -> VaultSessionKey {
+    let mut salt = [0u8; VAULT_SALT_LEN];
+    rng.fill_bytes(&mut salt);
+    let aead_key = derive_key(kdf_domain, &[raw_key, &salt]);
+    VaultSessionKey {
+        kdf_id: KDF_ID_RAW_KEYFILE_V1,
+        params: Argon2Params {
+            m_kib: 0,
+            t_cost: 0,
+            p_cost: 0,
+        },
+        salt,
+        aead_key,
+    }
+}
+
 /// Seal raw `plaintext` bytes with a fresh CSPRNG `12B` nonce seed under the 46-byte authenticated
-/// header (`magic` + Argon2id params + salt + nonce seed) and atomically write to `path` (`0o600`).
+/// header (`magic` + KDF id/params + salt + nonce seed) and atomically write to `path` (`0o600`).
 pub fn seal_and_write_vault_bytes<R: RngCore + CryptoRng>(
     path: &Path,
     magic: &[u8; 5],
@@ -248,7 +294,7 @@ pub fn seal_and_write_vault_bytes<R: RngCore + CryptoRng>(
 
     let mut header = [0u8; VAULT_CONTAINER_HEADER_LEN];
     header[0..5].copy_from_slice(magic);
-    header[5] = KDF_ID_ARGON2ID_V13;
+    header[5] = session_key.kdf_id;
     header[6..10].copy_from_slice(&session_key.params.m_kib.to_le_bytes());
     header[10..14].copy_from_slice(&session_key.params.t_cost.to_le_bytes());
     header[14..18].copy_from_slice(&session_key.params.p_cost.to_le_bytes());
@@ -290,12 +336,7 @@ pub fn open_vault_raw(
             "invalid encrypted vault header magic",
         ));
     }
-    if bytes[5] != KDF_ID_ARGON2ID_V13 {
-        return Err(VaultContainerError::Format(
-            "unsupported vault KDF algorithm",
-        ));
-    }
-
+    let kdf_id = bytes[5];
     let params = Argon2Params {
         m_kib: u32::from_le_bytes(bytes[6..10].try_into().unwrap()),
         t_cost: u32::from_le_bytes(bytes[10..14].try_into().unwrap()),
@@ -306,13 +347,47 @@ pub fn open_vault_raw(
     let mut nonce_seed = [0u8; VAULT_NONCE_LEN];
     nonce_seed.copy_from_slice(&bytes[34..46]);
 
-    let mut raw_argon2 = if allow_test_params {
-        argon2id_256_allow_test(passphrase.as_bytes(), &salt, params)?
-    } else {
-        argon2id_256(passphrase.as_bytes(), &salt, params)?
+    let aead_key = match kdf_id {
+        KDF_ID_ARGON2ID_V13 => {
+            // H-1: Cap Argon2id parameters BEFORE allocating any memory so a crafted vault header
+            // cannot OOM-kill a Raspberry Pi or laptop.
+            if params.m_kib > MAX_HEADER_ARGON2_M_KIB
+                || params.t_cost > MAX_HEADER_ARGON2_T_COST
+                || params.p_cost > MAX_HEADER_ARGON2_P_COST
+            {
+                return Err(VaultContainerError::Kdf(KdfError::InvalidParams(
+                    "vault header Argon2id parameters exceed safety ceiling",
+                )));
+            }
+            let mut raw_argon2 = if allow_test_params {
+                argon2id_256_allow_test(passphrase.as_bytes(), &salt, params)?
+            } else {
+                argon2id_256(passphrase.as_bytes(), &salt, params)?
+            };
+            let k = derive_key(kdf_domain, &[&raw_argon2]);
+            raw_argon2.zeroize();
+            k
+        }
+        KDF_ID_RAW_KEYFILE_V1 => {
+            let mut decoded = hex::decode(passphrase.trim())
+                .map_err(|_| VaultContainerError::DecryptFailed)?;
+            if decoded.len() != 32 {
+                decoded.zeroize();
+                return Err(VaultContainerError::DecryptFailed);
+            }
+            let mut raw_key = [0u8; 32];
+            raw_key.copy_from_slice(&decoded);
+            decoded.zeroize();
+            let k = derive_key(kdf_domain, &[&raw_key, &salt]);
+            raw_key.zeroize();
+            k
+        }
+        _ => {
+            return Err(VaultContainerError::Format(
+                "unsupported vault KDF algorithm",
+            ));
+        }
     };
-    let aead_key = derive_key(kdf_domain, &[&raw_argon2]);
-    raw_argon2.zeroize();
 
     let tag_offset = bytes.len() - AEAD_TAG_LEN;
     let mut buf = bytes[VAULT_CONTAINER_HEADER_LEN..tag_offset].to_vec();
@@ -329,6 +404,7 @@ pub fn open_vault_raw(
     .is_err()
     {
         let mut sk = VaultSessionKey {
+            kdf_id,
             params,
             salt,
             aead_key,
@@ -341,6 +417,7 @@ pub fn open_vault_raw(
     Ok((
         buf,
         VaultSessionKey {
+            kdf_id,
             params,
             salt,
             aead_key,
@@ -382,4 +459,62 @@ pub fn load_encrypted_json_with_session_key<T: DeserializeOwned>(
     let parsed_res = serde_json::from_slice::<T>(&plain);
     plain.zeroize();
     Ok((parsed_res?, sk))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+
+    #[test]
+    fn wp1_4_h1_rejects_1gib_argon2_header_without_allocating() {
+        let dir = std::env::temp_dir().join(format!("lantern-vc-oom-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("oom.enc");
+
+        let mut header = [0u8; VAULT_CONTAINER_HEADER_LEN + AEAD_TAG_LEN];
+        header[0..5].copy_from_slice(b"LNVT1");
+        header[5] = KDF_ID_ARGON2ID_V13;
+        // 1 GiB (`1_048_576 KiB`) exceeds MAX_HEADER_ARGON2_M_KIB (256 MiB).
+        header[6..10].copy_from_slice(&1_048_576u32.to_le_bytes());
+        header[10..14].copy_from_slice(&3u32.to_le_bytes());
+        header[14..18].copy_from_slice(&1u32.to_le_bytes());
+        fs::write(&path, header).unwrap();
+
+        let err = open_vault_raw(&path, b"LNVT1", "test-domain", "pass", true).unwrap_err();
+        assert!(
+            matches!(err, VaultContainerError::Kdf(KdfError::InvalidParams(_))),
+            "expected fast Kdf(InvalidParams) rejection, got {err:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wp1_4_raw_keyfile_v1_roundtrip_and_wrong_key_rejected() {
+        let dir = std::env::temp_dir().join(format!("lantern-vc-keyfile-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("appliance.enc");
+        let mut rng = ChaCha20Rng::seed_from_u64(0x14_02);
+        let raw_key = [0x5Au8; 32];
+        let sk = derive_vault_session_key_from_raw_keyfile(&raw_key, "test-domain", &mut rng);
+        assert_eq!(sk.kdf_id(), KDF_ID_RAW_KEYFILE_V1);
+
+        seal_and_write_vault_bytes(&path, b"LNVT1", &sk, b"{\"ok\":true}", &mut rng).unwrap();
+
+        let (plain, reopened_sk) =
+            open_vault_raw(&path, b"LNVT1", "test-domain", &hex::encode(raw_key), false).unwrap();
+        assert_eq!(plain, b"{\"ok\":true}");
+        assert_eq!(reopened_sk.kdf_id(), KDF_ID_RAW_KEYFILE_V1);
+
+        let wrong = open_vault_raw(
+            &path,
+            b"LNVT1",
+            "test-domain",
+            &hex::encode([0x11u8; 32]),
+            false,
+        );
+        assert!(matches!(wrong, Err(VaultContainerError::DecryptFailed)));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

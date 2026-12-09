@@ -75,6 +75,30 @@ impl OpsPersistence for CountingPersistence {
         *self.sync_writes.lock().unwrap() += 1;
         self.inner.sync_runtime(runtime)
     }
+
+    fn load_ownership(&self, flock_id_hex: &str) -> Result<(String, String), OpsRuntimeError> {
+        self.inner.load_ownership(flock_id_hex)
+    }
+
+    fn stage_ownership(
+        &mut self,
+        flock_id_hex: &str,
+        guest_rows_text: Option<&str>,
+        post_closers_text: Option<&str>,
+    ) {
+        self.inner
+            .stage_ownership(flock_id_hex, guest_rows_text, post_closers_text);
+    }
+
+    fn flush_ownership(
+        &mut self,
+        flock_id_hex: &str,
+        guest_rows_text: &str,
+        post_closers_text: &str,
+    ) -> Result<(), OpsRuntimeError> {
+        self.inner
+            .flush_ownership(flock_id_hex, guest_rows_text, post_closers_text)
+    }
 }
 
 fn temp_test_dir(tag: &str) -> PathBuf {
@@ -112,7 +136,7 @@ fn boot_hub_from_disk(
         .expect("load runtime");
     let petnames = vault.build_petname_map();
     let mut cfg = HubConfig::new("127.0.0.1:0".into(), None, rng);
-    cfg.csrf_nonce = vault.derive_hub_csrf_nonce(channel).expect("derive csrf");
+    cfg.set_csrf_secret(vault.derive_hub_csrf_secret(channel).expect("derive csrf"));
     cfg.desk_pin = desk_pin;
     let ferry_secret = vault.channel_ferry_secret(channel).expect("ferry secret");
     let pending_writes = Arc::new(Mutex::new(0usize));
@@ -363,8 +387,10 @@ fn dst_r2_s1_shared_single_radio_neighbor_walkups() {
         );
     }
 
-    // Cold-reboot Hub from `.guests` on disk, then Maria walks back to BobCabin's radio to
-    // report she got insulin -> must update Maria's row in-place (`8` rows total, `Elena` + `Grandpa` still HELP)!
+    // Cold-reboot Hub from `.guests` on disk:
+    // 1. Under D9 monotonic HELP protection, an unauthenticated `ChannelMsgRecv` `SAFE` for Maria
+    //    MUST NOT overwrite Maria's active `HELP` row (it allocates a separate non-HELP row).
+    // 2. A pubkey-authenticated `ContactMsgRecv` DM for Grandpa DOES resolve Grandpa `HELP -> SAFE`!
     let (hub_rebooted, _, _) =
         boot_hub_from_disk(&vpath, pass, "valley", DAY_ACTIVE, None, &mut rng);
     {
@@ -384,22 +410,43 @@ fn dst_r2_s1_shared_single_radio_neighbor_walkups() {
             t0 + Duration::from_secs(600),
         )
         .unwrap();
+        ingest_meshcore_event_with_mode(
+            &mut g,
+            &MeshCoreEvent::ContactMsgRecv {
+                pubkey_prefix: [0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33],
+                path_len: 1,
+                txt_type: 0,
+                timestamp: 1_700_000_510,
+                text: "SAFE [Grandpa] spare O2 battery hooked up".to_string(),
+            },
+            Some(0),
+            MeshCoreBridgeMode::Bridge,
+            true,
+            t0 + Duration::from_secs(610),
+        )
+        .unwrap();
     }
     let after_view = hub_rebooted.lock().unwrap().project_deduped_view();
-    assert_eq!(after_view.roll_call_sorted.len(), 8);
-    let maria = after_view
+    assert_eq!(after_view.roll_call_sorted.len(), 9);
+    let maria_help = after_view
         .roll_call_sorted
         .iter()
-        .find(|r| r.handle == "Maria")
+        .find(|r| r.handle == "Maria" && r.status == WelfareStatus::Help)
+        .expect("Maria HELP must remain protected against unauthenticated channel SAFE");
+    assert_eq!(maria_help.note, "insulin running out tonight");
+    let grandpa = after_view
+        .roll_call_sorted
+        .iter()
+        .find(|r| r.handle == "Grandpa")
         .unwrap();
-    assert_eq!(maria.status, WelfareStatus::Safe);
-    assert_eq!(maria.note, "insulin delivered");
+    assert_eq!(grandpa.status, WelfareStatus::Safe);
+    assert_eq!(grandpa.note, "spare O2 battery hooked up");
     let remaining_help = after_view
         .roll_call_sorted
         .iter()
         .filter(|r| r.status == WelfareStatus::Help)
         .count();
-    assert_eq!(remaining_help, 2, "Elena and Grandpa HELP rows stay intact");
+    assert_eq!(remaining_help, 2, "Elena and Maria HELP rows stay intact");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1122,6 +1169,8 @@ async fn dst_r2_s7_usb_ferry_sneakernet_live_desk_http_and_vault_lock() {
     .await;
     assert_eq!(login_a, 303);
     let desk_cookie_a = extract_cookie_pair(&hdr_a, "bf_desk").expect("desk cookie A");
+    let (_, _, desk_authed_a) = send_http(&hub_a, 51, "GET", "/desk", Some(&desk_cookie_a), "").await;
+    let desk_csrf_a = extract_csrf_from_html(&desk_authed_a);
 
     let (_, _, desk_html_b) = send_http(&hub_b, 52, "GET", "/desk", None, "").await;
     let csrf_b = extract_csrf_from_html(&desk_html_b);
@@ -1136,6 +1185,8 @@ async fn dst_r2_s7_usb_ferry_sneakernet_live_desk_http_and_vault_lock() {
     .await;
     assert_eq!(login_b, 303);
     let desk_cookie_b = extract_cookie_pair(&hdr_b, "bf_desk").expect("desk cookie B");
+    let (_, _, desk_authed_b) = send_http(&hub_b, 52, "GET", "/desk", Some(&desk_cookie_b), "").await;
+    let desk_csrf_b = extract_csrf_from_html(&desk_authed_b);
 
     // 2. Volunteer downloads `.bfferry` bundle from CreekHub (A) over HTTP:
     let (dl_code, _dl_hdr, ferry_ab_bytes) = send_http_raw(
@@ -1156,7 +1207,7 @@ async fn dst_r2_s7_usb_ferry_sneakernet_live_desk_http_and_vault_lock() {
     let mut multipart = Vec::new();
     multipart.extend_from_slice(
         format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n{csrf_b}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"bundle\"; filename=\"creek.bfferry\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n{desk_csrf_b}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"bundle\"; filename=\"creek.bfferry\"\r\nContent-Type: application/octet-stream\r\n\r\n"
         )
         .as_bytes(),
     );
@@ -1210,7 +1261,7 @@ async fn dst_r2_s7_usb_ferry_sneakernet_live_desk_http_and_vault_lock() {
         &hub_a,
         51,
         "POST",
-        &format!("/desk/ferry?csrf={csrf_a}"),
+        &format!("/desk/ferry?csrf={desk_csrf_a}"),
         Some("application/octet-stream"),
         Some(&desk_cookie_a),
         &ferry_ba_bytes,
@@ -1332,6 +1383,12 @@ async fn dst_r2_s8_guest_slot_saturation_help_protection() {
     save_lantern_vault_with_session_key(&vpath, &sk, &vault, &mut rng).unwrap();
 
     let (hub, _, _) = boot_hub_from_disk(&vpath, pass, "surge", DAY_ACTIVE, None, &mut rng);
+    hub.lock()
+        .unwrap()
+        .runtime
+        .state
+        .config
+        .max_guests_per_hub = 32;
     let (_, _, html) = send_http(&hub, 60, "GET", "/", None, "").await;
     let csrf = extract_csrf_from_html(&html);
 

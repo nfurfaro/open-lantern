@@ -774,10 +774,6 @@
         <h3>Verified Offline App &amp; Firmware Shelf</h3>
         <p>Citizens download Android <code>.apk</code> apps, radio <code>.uf2</code> firmware, and offline emergency guides over Wi-Fi—each verified live against its 32-byte BLAKE3 hash.</p>
       </div>
-      <div class="card" style="--ac:var(--surplus-text)">
-        <h3>3-Second USB Radio Flash Port</h3>
-        <p>Plug a blank Wio L1 Pro or T-Echo into the box's front USB-C port and double-tap reset—Lantern verifies bootloader safety and flashes it automatically.</p>
-      </div>
     </div>
   </section>
 
@@ -833,17 +829,19 @@
   <!-- STANDALONE LANTERN SETUP -->
   <section id="setup" class="setup-box">
     <h2>Set up a Lantern</h2>
-    <p class="sec-sub" style="margin-bottom:4px">Pick your hall's channel name and radio setup to generate a single Raspberry Pi / Linux launch command.</p>
+    <p class="sec-sub" style="margin-bottom:4px">Pick your hall name and deployment mode to generate a turnkey Raspberry Pi / Linux captive-portal install or a local non-root dev command.</p>
     <div class="setup-controls">
       <div class="setup-field">
         <label for="setupChannel">Community / Hall Name</label>
-        <input id="setupChannel" type="text" value="oak-ridge" maxlength="28" />
+        <input id="setupChannel" type="text" value="Pine Ridge" maxlength="28" />
       </div>
       <div class="setup-field">
-        <label>Radio Mode</label>
-        <div class="seg" role="group" aria-label="Radio mode">
-          <button type="button" class="active" data-radio-mode="meshcore">Pi + Stock MeshCore USB</button>
-          <button type="button" data-radio-mode="wifi">Wi-Fi Only (No Radio)</button>
+        <label>Setup Mode</label>
+        <div class="seg" role="group" aria-label="Setup mode">
+          <button type="button" class="active" data-radio-mode="meshcore">Pi Appliance + MeshCore</button>
+          <button type="button" data-radio-mode="meshtastic">Pi Appliance + Meshtastic</button>
+          <button type="button" data-radio-mode="wifi">Pi Appliance (Wi-Fi Only)</button>
+          <button type="button" data-radio-mode="dev">Local Dev (:8080)</button>
         </div>
       </div>
     </div>
@@ -856,7 +854,7 @@
 
   <footer>
     <span><strong>Lantern</strong> (<a href="https://openlantern.ca">openlantern.ca</a>) — Open civic emergency software. Zero cloud. Zero tracking.</span>
-    <span>Powered by <a href="https://github.com/nfurfaro/open-lantern" target="_blank" rel="noopener">lantern-ops</a> · Works with stock MeshCore</span>
+    <span>Powered by <a href="https://github.com/nfurfaro/open-lantern" target="_blank" rel="noopener">lantern-ops</a> · Works with stock MeshCore &amp; Meshtastic</span>
   </footer>
 
 </div>
@@ -1035,18 +1033,33 @@
   // Standalone Lantern Setup generator
   let radioMode = 'meshcore';
   function renderSetup() {
-    const raw = (document.getElementById('setupChannel').value || 'oak-ridge').trim();
-    const ch = raw.toLowerCase().replace(/[^a-z0-9_-]/g, '-') || 'oak-ridge';
-    const cmd = radioMode === 'meshcore'
-      ? `# First run auto-creates your encrypted vault & 0600 key file:
-lantern --init \\
-  --channel ${ch} --listen 0.0.0.0:80 \\
-  --blob-dir /srv/lantern/pack \\
-  --meshcore-port /dev/ttyACM0`
-      : `# First run auto-creates your encrypted vault & 0600 key file:
-lantern --init \\
-  --channel ${ch} --listen 0.0.0.0:80 \\
-  --blob-dir /srv/lantern/pack`;
+    const raw = (document.getElementById('setupChannel').value || 'Pine Ridge').trim();
+    const hall = raw.replace(/"/g, '') || 'Pine Ridge';
+    const ch = raw.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'pine-ridge';
+    let cmd = '';
+    if (radioMode === 'meshcore') {
+      cmd = `# 1. Download prebuilt Linux/Pi release from GitHub Releases & extract
+# 2. Run the turnkey captive-portal installer (port 80 + hostapd + dnsmasq + udev):
+sudo ./appliance/install-appliance.sh \\
+  --hall-name "${hall}" \\
+  --meshcore-port /dev/ttyLANTERN_RADIO`;
+    } else if (radioMode === 'meshtastic') {
+      cmd = `# 1. Download prebuilt Linux/Pi release from GitHub Releases & extract
+# 2. Run the turnkey captive-portal installer (auto-provisions secondary ch1 "lantern"):
+sudo ./appliance/install-appliance.sh \\
+  --hall-name "${hall}" \\
+  --meshtastic-port /dev/ttyLANTERN_RADIO`;
+    } else if (radioMode === 'wifi') {
+      cmd = `# 1. Download prebuilt Linux/Pi release from GitHub Releases & extract
+# 2. Run the turnkey captive-portal installer (Wi-Fi hotspot "Lantern", port 80):
+sudo ./appliance/install-appliance.sh --hall-name "${hall}"`;
+    } else {
+      cmd = `# Build from source & run locally as a non-root user on port 8080:
+cargo build --release -p lantern
+./target/release/lantern --init \\
+  --channel ${ch} --hall-name "${hall}" \\
+  --listen 0.0.0.0:8080 --blob-dir ./pack`;
+    }
     document.getElementById('setupCmd').textContent = cmd;
   }
   document.getElementById('setupChannel').addEventListener('input', renderSetup);

@@ -540,7 +540,7 @@ fn dst_r5_s2_ten_hub_mixed_transport_hidden_terminal_and_eager_bridge() {
     let lora_edges = [(0usize, 1usize), (1, 2), (2, 3), (8, 9)];
     let udp_edges = [(3usize, 4usize), (4, 5), (4, 6), (4, 7)];
 
-    for round in 0..18u32 {
+    for round in 0..22u32 {
         let step_now = now + Duration::from_secs(u64::from(round) * 65);
 
         // 1. Hidden-terminal LoRa digest + `<= 172B` repair exchange (`25%` packet loss)
@@ -608,6 +608,7 @@ fn dst_r5_s2_ten_hub_mixed_transport_hidden_terminal_and_eager_bridge() {
                     IpAddr::V4(Ipv4Addr::new(192, 168, 4, 10 + sender as u8)),
                     4242,
                 );
+                pt.add_static(src_sa);
                 let out = ingest_udp_datagram(
                     &mut hubs[receiver],
                     &mut pt,
@@ -626,6 +627,7 @@ fn dst_r5_s2_ten_hub_mixed_transport_hidden_terminal_and_eager_bridge() {
                         IpAddr::V4(Ipv4Addr::new(192, 168, 4, 10 + receiver as u8)),
                         4242,
                     );
+                    pt_back.add_static(rx_sa);
                     let _ = ingest_udp_datagram(
                         &mut hubs[sender],
                         &mut pt_back,

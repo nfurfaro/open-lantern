@@ -465,9 +465,9 @@
 
   <header>
     <div class="kicker">Lantern Neighborhood Emergency Hub &middot; Deterministic Simulation &amp; Formal Hardening</div>
-    <h1>Five Rounds of Hostile Simulation: Every Bug Found, Quantified &amp; Hardened</h1>
+    <h1>Six Rounds of Hostile Simulation: Every Bug Found, Quantified &amp; Hardened</h1>
     <p class="lead">
-      Before trusting an off-grid emergency triage hub to run on <strong>depleted USB battery packs, dead-RTC Raspberry Pis, unjournaled FAT32 SD cards, shared rural LoRa radios, `10-Hub` hidden-terminal `LoRa &harr; HaLow UDP &harr; .bfferry` networks, noisy USB-UART lines, and half-dead captive-portal Wi-Fi sockets</strong>, we subjected Lantern to five escalating rounds of <strong>Deterministic Simulation Testing (DST)</strong>, formal Quint model checking, stream/storage fuzzing, and multi-thread concurrency barrier races. Across <strong>880+ simulation seeds</strong>, <strong>10,300+ fuzz inputs</strong>, and <strong>36 disaster, attack &amp; concurrency harnesses</strong>, we uncovered and permanently fixed <strong>32 failure modes</strong>—while proving <strong>10 core safety invariants</strong> held without regression.
+      Before trusting an off-grid emergency triage hub to run on <strong>depleted USB battery packs, dead-RTC Raspberry Pis, unjournaled FAT32 SD cards, shared rural MeshCore &amp; Meshtastic LoRa radios, `10-Hub` hidden-terminal `LoRa &harr; HaLow UDP &harr; .lantern-sync` networks, noisy USB-UART lines, and half-dead captive-portal Wi-Fi sockets</strong>, we subjected Lantern to six escalating rounds of <strong>Deterministic Simulation Testing (DST)</strong>, formal Quint model checking, stream/storage fuzzing, and multi-thread concurrency barrier races. Across <strong>905+ simulation seeds</strong>, <strong>10,300+ fuzz inputs</strong>, and <strong>43 disaster, attack, multi-radio &amp; concurrency harnesses</strong>, we uncovered and permanently fixed <strong>32 failure modes</strong>—while proving <strong>15 core safety &amp; multi-radio sync invariants</strong> held without regression.
     </p>
   </header>
 
@@ -480,8 +480,8 @@
     </div>
     <div class="kpi" style="--ac: var(--glacier);">
       <div class="kpi-label">DST Seeds &amp; Fuzz Inputs</div>
-      <div class="kpi-num">11,200+</div>
-      <div class="kpi-note"><strong>880+</strong> multi-Hub &amp; `P1` seeds + <strong>10,000</strong> noisy UART chunks + <strong>300</strong> `LNVT1`/`BFOPS1` bit-rot blobs + <strong>120</strong> multipart fuzz bodies + <strong>29</strong> scenario harnesses.</div>
+      <div class="kpi-num">11,300+</div>
+      <div class="kpi-note"><strong>905+</strong> multi-Hub &amp; `P1` seeds + <strong>10,000</strong> noisy UART chunks + <strong>300</strong> `LNVT1`/`BFOPS1` bit-rot blobs + <strong>120</strong> multipart fuzz bodies + <strong>43</strong> scenario harnesses (Rounds 1&ndash;6 + Meshtastic).</div>
     </div>
     <div class="kpi" style="--ac: var(--violet);">
       <div class="kpi-label">Formal Spine 5 Model</div>
@@ -578,14 +578,14 @@
     </svg>
     <div class="caption">
       <span>Every external edge—stock MeshCore LoRa radios, USB-UART cables, flash filesystems, wall clocks, phone browsers, UDP sockets, and `.bfferry` sneakernet files—is deterministically fault-injected in offline Rust simulation harnesses.</span>
-      <span>Architecture: <code>lantern-crypto</code> &middot; <code>lantern-ops</code> &middot; <code>lantern-meshcore</code> &middot; <code>lantern</code></span>
+      <span>Architecture: <code>lantern-crypto</code> &middot; <code>lantern-ops</code> &middot; <code>lantern-meshcore</code> &middot; <code>lantern-meshtastic</code> &middot; <code>lantern</code></span>
     </div>
   </div>
 
   <!-- SUMMARY MATRIX ACROSS ROUNDS -->
-  <h2>Campaign Progression Across Five DST Rounds</h2>
+  <h2>Campaign Progression Across Six DST Rounds</h2>
   <p class="sec-sub">
-    Each simulation round targeted a distinct failure plane. Fixing protocol convergence in Round 1 allowed Round 2 to expose physical field-deployment hazards, Round 3 to probe adversarial state-machine edge cases, Round 4 to stress intra-Hub thread/task races, and Round 5 to test FAT32 bit-rot, 10-Hub hidden-terminal mixed-transport bridges, noisy UART framing, and phone captive-portal detection.
+    Each simulation round targeted a distinct failure plane. Fixing protocol convergence in Round 1 allowed Round 2 to expose physical field-deployment hazards, Round 3 to probe adversarial state-machine edge cases, Round 4 to stress intra-Hub thread/task races, Round 5 to test FAT32 bit-rot, 10-Hub hidden-terminal mixed-transport bridges, noisy UART framing, and phone captive-portal detection, and Round 6 to verify multi-radio `MeshCore &harr; Meshtastic` bridging (`D12`), 1-tap `HubBeaconV1` linking (`D13`), 25-permutation dead-RTC `1970` + restore CRDT convergence, 32B salted XOR repeater sync under 35% loss, RFC 6206 Trickle storm suppression, 64-saboteur `0x22` half-framing, and 4-island `UDP &harr; LoRa &harr; .lantern-sync` convergence.
   </p>
 
   <div class="table-wrap">
@@ -634,6 +634,13 @@
           <td><code>crates/lantern/tests/dst_round5_storage_topology_fuzz.rs</code><br/>10-Hub regional mesh + 300 storage corruptions + 10,000-chunk UART fuzzer + 11 OS CNA probes.</td>
           <td><strong>6 fixed</strong> + <strong>2 invariants proved solid</strong><br/>(2 Critical, 3 High, 1 Medium)</td>
           <td><span class="pill pill-sky">DST/fuzzed</span></td>
+        </tr>
+        <tr>
+          <td><strong>Round 6</strong><br/><code>R6-S1</code>&ndash;<code>R6-S5</code> + <code>D12</code></td>
+          <td>Clockless dead-RTC `1970` + restore permutations, 32B salted XOR repeater sync under 35% drop, RFC 6206 Trickle storm suppression, 64-saboteur `0x22` 2-half `239B` framing, 4-island `UDP &harr; LoRa &harr; .lantern-sync` white-noise convergence, and 3-Hub heterogeneous `MeshCore &harr; Meshtastic` bridging (`D12`/`D13`).</td>
+          <td><code>crates/lantern/tests/dst_round6_crdt_multiradio_sync.rs</code><br/><code>crates/lantern/tests/dst_meshtastic_bridge.rs</code><br/>7 multi-radio &amp; sync harnesses + 25 random CRDT permutations + 2,000-sample Quint run.</td>
+          <td><strong>0 regressions</strong> + <strong>5 invariants proved solid</strong><br/>(all Stage 1&ndash;3 defenses verified)</td>
+          <td><span class="pill pill-vio">model-checked</span> <span class="pill pill-sky">DST/fuzzed</span></td>
         </tr>
       </tbody>
     </table>
@@ -1721,6 +1728,24 @@
       <h3>`300`-Blob `LNVT1`/`BFOPS1` Bit-Rot, `4 TiB` KDF Header &amp; Symlink Escape</h3>
       <p>All `300` bit-flipped, truncated, and `m_kib = u32::MAX` (`4 TiB` DoS) vault/WAL blobs failed closed with `0` panics or OOMs (`MAX_VAULT_M_KIB = 1 GiB`); symlinking `../lantern.pass` inside `--blob-dir` rejected `100%` with `HTTP 403`.</p>
     </div>
+
+    <div class="card">
+      <span class="pill pill-ok">Held Firm &middot; R6-S1 &amp; R6-S2</span>
+      <h3>Dead-RTC `1970` + Restore `25`-Permutation CRDT &amp; `32B` Salted Repeater Sync</h3>
+      <p>Across `5` Hubs with `epoch=0`, `-10d`, `+100d` quarantined spikes (`C7`), mid-storm `RecoverIncarnation` (`C4`), and `BlockPeer` (`C9`), all `25` random permutations converged byte-identically; `4` partitioned halls reconciled strictly via rotating-salt `32B` XOR digests under `35%` repeater drop.</p>
+    </div>
+
+    <div class="card">
+      <span class="pill pill-ok">Held Firm &middot; R6-S3 &amp; R6-S4</span>
+      <h3>RFC 6206 Trickle Storm Control &amp; `64`-Saboteur `0x22` `239B` Reassembly</h3>
+      <p>In a `5`-Hub RF domain missing `14` ops, overheard neighbor repairs suppressed &gt;`50%` of duplicate repair broadcasts (`&le;26` vs naive `56`); `20` max-size `239B` `OpenPostV2` posts (`contact` + `place` + `geo`) reassembled `100%` intact despite out-of-order halves, `30%` loss, and `64` forged `half_1` saboteurs.</p>
+    </div>
+
+    <div class="card">
+      <span class="pill pill-ok">Held Firm &middot; R6-S5 &amp; D12</span>
+      <h3>`4`-Island `UDP &harr; LoRa &harr; .lantern-sync` &amp; `MeshCore &harr; Meshtastic` Bridge</h3>
+      <p>Live async eager UDP (`&lt;200ms`), `<=172B` MeshCore LoRa, and air-gapped `.lantern-sync` white-noise bundles (zero cleartext leakage, 1-bit tamper &amp; wrong-key rejection) converged all `4` islands identically—alongside `3`-Hub `MeshCore &harr; Dual-Bridge &harr; Meshtastic` (`ch1` + `Port 256` + 1-tap `HubBeaconV1`) convergence under `30%` loss.</p>
+    </div>
   </div>
 
   <!-- HONEST EVIDENCE LEDGER -->
@@ -1795,9 +1820,21 @@
           <td><span class="pill pill-sky">DST/fuzzed</span></td>
         </tr>
         <tr>
+          <td><code>crates/lantern/tests/dst_meshtastic_bridge.rs</code></td>
+          <td>Round 6 / `D12` stock Meshtastic `0x94 0xC3` boot-noise + chunked framing recovery, auto `ch1 = "lantern"` `AdminMessage.set_channel`, `D9` monotonic `HELP` guard, and `3`-Hub heterogeneous `MeshCore &harr; Dual Bridge &harr; Meshtastic` bridging + 1-tap `HubBeaconV1` linking under `30%` drop.</td>
+          <td>2 multi-radio heterogeneous bridge harnesses (`D10`/`D12`/`D13`)</td>
+          <td><span class="pill pill-sky">DST/fuzzed</span></td>
+        </tr>
+        <tr>
+          <td><code>crates/lantern/tests/dst_round6_crdt_multiradio_sync.rs</code></td>
+          <td>Round 6 `25`-permutation dead-RTC `1970` + `RecoverIncarnation` CRDT convergence, `32B` salted XOR stock-repeater sync under `35%` loss, RFC 6206 Trickle storm suppression, `64`-saboteur `0x22` `239B` half-framing, and `4`-island `UDP &harr; LoRa &harr; .lantern-sync` white-noise convergence.</td>
+          <td>5 CRDT, repeater, Trickle, `0x22` &amp; 4-island harnesses (`R6-S1`&ndash;`R6-S5`)</td>
+          <td><span class="pill pill-sky">DST/fuzzed</span></td>
+        </tr>
+        <tr>
           <td>Pure Core Determinism &amp; Boundary Audit</td>
-          <td>Zero `HashMap`/`HashSet`, zero `SystemTime`/`Instant`, and zero ambient `OsRng` in pure core crates (`lantern-crypto`, `lantern-ops`, `lantern-meshcore`); strict 8-gate public export check.</td>
-          <td>0 violations across workspace; 103/103 `lantern` tests green</td>
+          <td>Zero `HashMap`/`HashSet`, zero `SystemTime`/`Instant`, and zero ambient `OsRng` in pure core crates (`lantern-crypto`, `lantern-ops`); zero workspace deps in `lantern-meshcore` &amp; `lantern-meshtastic`.</td>
+          <td>0 violations across workspace; all workspace + Quint checks green</td>
           <td><span class="pill pill-ok">unit-tested</span></td>
         </tr>
       </tbody>
@@ -1805,7 +1842,7 @@
   </div>
 
   <footer>
-    <span>Lantern Emergency Hub &middot; Deterministic Simulation &amp; Hardening Report (Rounds 1&ndash;5)</span>
+    <span>Lantern Emergency Hub &middot; Deterministic Simulation &amp; Hardening Report (Rounds 1&ndash;6)</span>
     <span>Self-contained offline HTML &middot; Zero external assets or trackers</span>
   </footer>
 

@@ -1,0 +1,12 @@
+[package]
+name = "lantern-meshtastic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust Meshtastic USB serial (0x94 0xC3) minimal proto3 codec and POSIX serial driver"
+
+[dependencies]
+libc.workspace = true
+thiserror.workspace = true

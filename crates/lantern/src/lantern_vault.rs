@@ -14,13 +14,15 @@ use rand::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
+use crate::hub_access::DeskPin;
 use crate::kdf::Argon2Params;
 use crate::ops_runtime::{
     DOMAIN_V2_OPS_FERRY_CHANNEL_SECRET, OpsPersistence, OpsRuntime, OpsRuntimeError,
 };
 use crate::vault_container::{
-    VaultContainerError, VaultSessionKey, derive_vault_session_key_with_domain,
-    load_encrypted_json_with_session_key, save_encrypted_json_with_session_key,
+    VaultContainerError, VaultSessionKey, derive_vault_session_key_from_raw_keyfile,
+    derive_vault_session_key_with_domain, load_encrypted_json_with_session_key,
+    save_encrypted_json_with_session_key, write_atomic_0600,
 };
 
 /// 5-byte magic header for standalone Lantern encrypted vaults (`LNVT1`).
@@ -31,8 +33,10 @@ pub const DOMAIN_LANTERN_V1_VAULT_SESSION: &str = "lantern-v1-vault-session";
 pub const DOMAIN_V2_LANTERN_INVITE_SIG: &str = "blackfeather-v2-lantern-invite";
 /// Human-readable prefix on signed Lantern peer invite tokens.
 pub const LANTERN_INVITE_PREFIX: &str = "lantern1:";
-/// 5-byte binary magic inside signed Lantern peer invite payloads.
-const LANTERN_INVITE_MAGIC: &[u8; 5] = b"LNTI\x01";
+/// 5-byte binary magic inside signed Lantern peer invite payloads (v1 without inviter petname).
+const LANTERN_INVITE_MAGIC_V1: &[u8; 5] = b"LNTI\x01";
+/// 5-byte binary magic inside signed Lantern peer invite payloads (v2 carrying `inviter_petname`, `D13`).
+const LANTERN_INVITE_MAGIC_V2: &[u8; 5] = b"LNTI\x02";
 
 /// Persisted state for one Lantern community channel inside a [`LanternVault`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +56,15 @@ pub struct LanternChannel {
     pub hub_relays_hex: BTreeSet<String>,
     /// Optional explicit 32-byte (64-hex) `.bfferry` encryption secret.
     pub ferry_secret_hex: Option<String>,
+    /// Encrypted in-vault guest-row ownership table (replaces plaintext `.guests` sidecar, `D10`).
+    #[serde(default)]
+    pub guest_rows_text: String,
+    /// Encrypted in-vault post-closer ownership table (replaces plaintext `.posts` sidecar, `D10`).
+    #[serde(default)]
+    pub post_closers_text: String,
+    /// Human-readable hall names (`pubkey_hex -> petname`) learned from fleet init, invites, or beacons (`D13`).
+    #[serde(default)]
+    pub peer_petnames: BTreeMap<String, String>,
 }
 
 /// Slim encrypted-at-rest Lantern Hub vault (`LNVT1`).
@@ -61,6 +74,17 @@ pub struct LanternVault {
     pub petname: String,
     pub local_mask_seed_hex: String,
     pub channels: BTreeMap<String, LanternChannel>,
+}
+
+impl Drop for LanternVault {
+    fn drop(&mut self) {
+        self.local_mask_seed_hex.zeroize();
+        for ch in self.channels.values_mut() {
+            if let Some(ref mut s) = ch.ferry_secret_hex {
+                s.zeroize();
+            }
+        }
+    }
 }
 
 fn decode_16(hex_str: &str) -> Result<[u8; 16], OpsRuntimeError> {
@@ -104,20 +128,27 @@ impl LanternVault {
         decode_32(&self.local_mask_seed_hex)
     }
 
-    /// Derive a vault-bound 128-bit hex CSRF token (`32` hex chars) for `channel_query`.
+    /// Derive the private 32-byte vault-bound CSRF root secret for `channel_query`.
     ///
-    /// Cryptographically unguessable to any external attacker (keyed by the private vault seed),
-    /// yet stable across Hub battery swaps / cold restarts so open resident phone tabs never hit
-    /// `403 Forbidden` after a battery change.
-    pub fn derive_hub_csrf_nonce(&self, channel_query: &str) -> Result<String, OpsRuntimeError> {
+    /// Used to derive session-bound CSRF tokens for Desk sessions, `bf_id` guest browsers, and
+    /// cookieless bootstrap forms while remaining deterministic across Hub battery swaps.
+    pub fn derive_hub_csrf_secret(&self, channel_query: &str) -> Result<[u8; 32], OpsRuntimeError> {
         let ch = self.resolve_channel(channel_query)?;
         let mut secret = self.ops_wal_secret()?;
         let derived = derive_key(
-            "lantern-v1-hub-csrf-nonce",
+            "lantern-v2-hub-csrf-secret",
             &[&secret, ch.flock_id_hex.as_bytes()],
         );
         secret.zeroize();
-        Ok(hex::encode(&derived[..16]))
+        Ok(derived)
+    }
+
+    /// Derive a vault-bound 128-bit hex cookieless bootstrap CSRF token (`32` hex chars) for
+    /// `channel_query`.
+    pub fn derive_hub_csrf_nonce(&self, channel_query: &str) -> Result<String, OpsRuntimeError> {
+        let root = self.derive_hub_csrf_secret(channel_query)?;
+        let anon = derive_key("lantern-v2-csrf-anon", &[&root]);
+        Ok(hex::encode(&anon[..16]))
     }
 
     /// Derive the 32-byte `.bfferry` AEAD secret for `channel_query`.
@@ -163,6 +194,9 @@ impl LanternVault {
                 coordinators_hex: BTreeSet::from([self_pk_hex.clone()]),
                 hub_relays_hex: BTreeSet::from([self_pk_hex]),
                 ferry_secret_hex: None,
+                guest_rows_text: String::new(),
+                post_closers_text: String::new(),
+                peer_petnames: BTreeMap::new(),
             },
         );
         Ok(cid_hex)
@@ -323,6 +357,9 @@ impl LanternVault {
                     coordinators_hex,
                     hub_relays_hex,
                     ferry_secret_hex: None,
+                    guest_rows_text: String::new(),
+                    post_closers_text: String::new(),
+                    peer_petnames: BTreeMap::new(),
                 },
             );
         }
@@ -365,8 +402,14 @@ impl LanternVault {
                 peer_pks.insert(pid);
             }
         }
-        let token =
-            LanternPeerInvite::sign_with_peers(&kp, &ch.name, cid, ferry_secret, &peer_pks)?;
+        let token = LanternPeerInvite::sign_with_peers_and_petname(
+            &kp,
+            &ch.name,
+            &self.petname,
+            cid,
+            ferry_secret,
+            &peer_pks,
+        )?;
         Ok((self_id, token))
     }
 
@@ -402,6 +445,24 @@ impl LanternVault {
             }
         }
 
+        let mut existing_peers: BTreeSet<PeerId> = self
+            .channels
+            .get(&cid_hex)
+            .map(|c| {
+                c.members_hex
+                    .iter()
+                    .filter_map(|h| PeerId::from_hex(h).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        existing_peers.insert(self_id);
+        let mut incoming_peers = invite.peer_pks.clone();
+        incoming_peers.insert(invite.inviter_pk);
+        for &p in &incoming_peers {
+            validate_peer_key_and_prefix8(p, &existing_peers)?;
+            existing_peers.insert(p);
+        }
+
         let ch = self
             .channels
             .entry(cid_hex.clone())
@@ -413,9 +474,16 @@ impl LanternVault {
                 coordinators_hex: BTreeSet::new(),
                 hub_relays_hex: BTreeSet::new(),
                 ferry_secret_hex: None,
+                guest_rows_text: String::new(),
+                post_closers_text: String::new(),
+                peer_petnames: BTreeMap::new(),
             });
         ch.name = invite.channel_name.clone();
         ch.ferry_secret_hex = Some(hex::encode(invite.ferry_secret));
+        if !invite.inviter_petname.trim().is_empty() {
+            ch.peer_petnames
+                .insert(inviter_hex.clone(), invite.inviter_petname.clone());
+        }
         let mut all_hex: BTreeSet<String> = invite.peer_pks.iter().map(PeerId::to_hex).collect();
         all_hex.insert(self_hex);
         all_hex.insert(inviter_hex);
@@ -443,20 +511,278 @@ impl LanternVault {
             .channels
             .get_mut(&fid_hex)
             .ok_or_else(|| OpsRuntimeError::ChannelNotFound(channel_query.to_string()))?;
+        let existing: BTreeSet<PeerId> = ch
+            .members_hex
+            .iter()
+            .filter_map(|h| PeerId::from_hex(h).ok())
+            .collect();
+        validate_peer_key_and_prefix8(peer, &existing)?;
         ch.members_hex.insert(p_hex.clone());
         ch.coordinators_hex.insert(p_hex.clone());
         ch.hub_relays_hex.insert(p_hex);
         Ok(peer)
     }
 
-    /// Build a `PeerId -> petname` display map containing this Hub's own identity.
+    /// Record a peer Hub's human-readable petname on `channel_query`.
+    pub fn set_peer_petname(&mut self, channel_query: &str, peer: PeerId, petname: &str) {
+        let trimmed = truncate_petname(petname);
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(fid_hex) = self.resolve_channel(channel_query).map(|c| c.flock_id_hex.clone())
+            && let Some(ch) = self.channels.get_mut(&fid_hex)
+        {
+            ch.peer_petnames.insert(peer.to_hex(), trimmed);
+        }
+    }
+
+    /// Build a `PeerId -> petname` display map containing this Hub's own identity plus all known
+    /// peer hall names across configured channels (`D13`).
     pub fn build_petname_map(&self) -> BTreeMap<PeerId, String> {
         let mut map = BTreeMap::new();
+        for ch in self.channels.values() {
+            for (hex_pk, name) in &ch.peer_petnames {
+                if !name.trim().is_empty()
+                    && let Ok(pid) = PeerId::from_hex(hex_pk)
+                {
+                    map.insert(pid, name.clone());
+                }
+            }
+        }
         if let Ok(kp) = self.active_mask() {
             map.insert(PeerId::from(kp.public_key()), self.petname.clone());
         }
         map
     }
+}
+
+/// Truncate a hall petname cleanly on UTF-8 boundaries to `<= MAX_HUB_PETNAME_LEN` (`20`) bytes.
+pub fn truncate_petname(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() <= lantern_ops::MAX_HUB_PETNAME_LEN {
+        return s.to_string();
+    }
+    let mut end = lantern_ops::MAX_HUB_PETNAME_LEN;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].trim_end().to_string()
+}
+
+/// Convert a CLI channel slug into a friendly human hall name (`D13`).
+/// `"emergency"` -> `"Community Hall"`, `"pine-ridge"` -> `"Pine Ridge"`.
+pub fn humanize_channel_name(slug: &str) -> String {
+    let trimmed = slug.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("emergency") {
+        return "Community Hall".to_string();
+    }
+    let mut out = String::new();
+    for word in trimmed.split(['-', '_', ' ']).filter(|w| !w.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            for c in first.to_uppercase() {
+                out.push(c);
+            }
+            out.push_str(chars.as_str());
+        }
+    }
+    let res = truncate_petname(&out);
+    if res.is_empty() {
+        "Community Hall".to_string()
+    } else {
+        res
+    }
+}
+
+fn slugify_hall(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let s = out.trim_matches('-').to_string();
+    if s.is_empty() { "hall".to_string() } else { s }
+}
+
+/// Metadata for one pre-paired hall kit generated by [`generate_fleet_kits`] (`--init-fleet`, `D13`).
+#[derive(Debug, Clone)]
+pub struct FleetKitInfo {
+    pub hall_name: String,
+    pub dir: PathBuf,
+    pub hub_id: PeerId,
+    pub desk_pin_display: String,
+}
+
+/// Pre-storm fleet generator (`lantern --init-fleet`, `D13`): creates one pre-paired directory per
+/// hall (`01-<slug>/`, `02-<slug>/`, ...) sharing the same `channel_id` and `ferry_secret`, with
+/// all hall `PeerId`s pre-authorized and named so sync starts automatically with zero user steps.
+pub fn generate_fleet_kits<R: RngCore + CryptoRng>(
+    out_dir: &Path,
+    channel_slug: &str,
+    halls: &[String],
+    rng: &mut R,
+) -> Result<Vec<FleetKitInfo>, OpsRuntimeError> {
+    let channel = channel_slug.trim();
+    if channel.is_empty() || channel.len() > 32 {
+        return Err(OpsRuntimeError::Operation(
+            "channel name for --init-fleet must be 1..=32 UTF-8 bytes".into(),
+        ));
+    }
+    let clean_halls: Vec<String> = halls
+        .iter()
+        .map(|h| truncate_petname(h))
+        .filter(|h| !h.is_empty())
+        .collect();
+    if clean_halls.is_empty() {
+        return Err(OpsRuntimeError::Operation(
+            "--init-fleet requires at least one hall name via --halls".into(),
+        ));
+    }
+    if clean_halls.len() > 32 {
+        return Err(OpsRuntimeError::Operation(
+            "--init-fleet supports at most 32 halls per fleet".into(),
+        ));
+    }
+    std::fs::create_dir_all(out_dir)?;
+
+    let mut channel_id = [0u8; 16];
+    let mut ferry_secret = [0u8; 32];
+    rng.fill_bytes(&mut channel_id);
+    rng.fill_bytes(&mut ferry_secret);
+    let cid_hex = hex::encode(channel_id);
+    let ferry_hex = hex::encode(ferry_secret);
+
+    let mut vaults: Vec<(String, LanternVault, PeerId)> = Vec::with_capacity(clean_halls.len());
+    let mut all_members = BTreeSet::new();
+    let mut all_petnames = BTreeMap::new();
+    for hall in &clean_halls {
+        let v = LanternVault::initialize(hall.clone(), rng);
+        let pid = PeerId::from(v.active_mask()?.public_key());
+        let phex = pid.to_hex();
+        all_members.insert(phex.clone());
+        all_petnames.insert(phex, hall.clone());
+        vaults.push((hall.clone(), v, pid));
+    }
+
+    let mut kits = Vec::with_capacity(vaults.len());
+    for (idx, (hall_name, mut vault, hub_id)) in vaults.into_iter().enumerate() {
+        let dir_name = format!("{:02}-{}", idx + 1, slugify_hall(&hall_name));
+        let kit_dir = out_dir.join(dir_name);
+        std::fs::create_dir_all(&kit_dir)?;
+
+        vault.channels.insert(
+            cid_hex.clone(),
+            LanternChannel {
+                flock_id_hex: cid_hex.clone(),
+                name: channel.to_string(),
+                snapshot_hex: String::new(),
+                members_hex: all_members.clone(),
+                coordinators_hex: all_members.clone(),
+                hub_relays_hex: all_members.clone(),
+                ferry_secret_hex: Some(ferry_hex.clone()),
+                guest_rows_text: String::new(),
+                post_closers_text: String::new(),
+                peer_petnames: all_petnames.clone(),
+            },
+        );
+
+        let vault_path = kit_dir.join("lantern.enc");
+        let key_path = kit_dir.join("lantern.enc.key");
+        let desk_path = kit_dir.join("lantern.enc.desk");
+        let card_path = kit_dir.join("KIT-CARD.txt");
+
+        let mut raw_key = [0u8; 32];
+        rng.fill_bytes(&mut raw_key);
+        let key_hex = hex::encode(raw_key);
+        let sk = derive_lantern_keyfile_session_key(&raw_key, rng);
+        raw_key.zeroize();
+
+        write_atomic_0600(&key_path, format!("{key_hex}\n").as_bytes(), rng)
+            .map_err(|e| OpsRuntimeError::Persistence(e.to_string()))?;
+        save_lantern_vault_with_session_key(&vault_path, &sk, &vault, rng)
+            .map_err(|e| OpsRuntimeError::Persistence(e.to_string()))?;
+
+        let desk_pin = DeskPin::generate(rng);
+        let pin_disp = desk_pin.display();
+        write_atomic_0600(&desk_path, format!("{pin_disp}\n").as_bytes(), rng)
+            .map_err(|e| OpsRuntimeError::Persistence(e.to_string()))?;
+
+        let peer_list: Vec<&str> = clean_halls
+            .iter()
+            .filter(|h| *h != &hall_name)
+            .map(String::as_str)
+            .collect();
+        let peers_line = if peer_list.is_empty() {
+            "(single hall)".to_string()
+        } else {
+            peer_list.join(", ")
+        };
+        let card = format!(
+            "============================================================\n\
+             OPEN LANTERN SHELTER KIT CARD\n\
+             ============================================================\n\
+             Hall Name:     {hall_name}\n\
+             Network:       {channel}\n\
+             Desk PIN:      {pin_disp}\n\
+             Linked Halls:  {peers_line}\n\
+             Hub Key ID:    {}\n\
+             ------------------------------------------------------------\n\
+             HOW TO START:\n\
+               1. Copy this folder's lantern.enc, lantern.enc.key, and\n\
+                  lantern.enc.desk onto this hall's Hub device.\n\
+               2. Power on the Hub and plug in its USB LoRa radio (or\n\
+                  connect halls on local Wi-Fi/HaLow).\n\
+               3. Sync with {peers_line} starts automatically.\n\
+               4. Volunteers open http://lantern.local (or Hub IP) and\n\
+                  tap 'Desk PIN' in the top-right to sign in.\n\
+             ============================================================\n",
+            &hub_id.to_hex()[..16]
+        );
+        std::fs::write(&card_path, card)?;
+
+        kits.push(FleetKitInfo {
+            hall_name,
+            dir: kit_dir,
+            hub_id,
+            desk_pin_display: pin_disp,
+        });
+    }
+    ferry_secret.zeroize();
+    Ok(kits)
+}
+
+/// Validate that `peer` is a canonical Ed25519 public key and does not collide on its 8-byte
+/// `prefix8()` with any distinct member already in `existing` (`C-2` / WP-1.3).
+pub(crate) fn validate_peer_key_and_prefix8(
+    peer: PeerId,
+    existing: &BTreeSet<PeerId>,
+) -> Result<(), OpsRuntimeError> {
+    MaskPublicKey::from_bytes(peer.0).map_err(|_| {
+        OpsRuntimeError::Operation(format!(
+            "invalid Ed25519 public key for peer {}",
+            peer.to_hex()
+        ))
+    })?;
+    if let Some(other) = existing
+        .iter()
+        .find(|&&e| e != peer && e.prefix8() == peer.prefix8())
+    {
+        return Err(OpsRuntimeError::Operation(format!(
+            "peer {} collides on 8-byte prefix with existing member {}",
+            peer.to_hex(),
+            other.to_hex()
+        )));
+    }
+    Ok(())
 }
 
 /// Maximum additional peer Hub public keys embedded inside a `lantern1:` team invite.
@@ -468,6 +794,7 @@ pub const MAX_INVITE_PEERS: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanternPeerInvite {
     pub channel_name: String,
+    pub inviter_petname: String,
     pub channel_id: [u8; 16],
     pub inviter_pk: PeerId,
     pub ferry_secret: [u8; 32],
@@ -500,12 +827,33 @@ impl LanternPeerInvite {
         ferry_secret: [u8; 32],
         peer_pks: &BTreeSet<PeerId>,
     ) -> Result<String, OpsRuntimeError> {
+        Self::sign_with_peers_and_petname(
+            inviter_kp,
+            channel_name,
+            "",
+            channel_id,
+            ferry_secret,
+            peer_pks,
+        )
+    }
+
+    /// Sign a `lantern1:<hex>` team invite carrying `inviter_petname` (`D13`, `LNTI\x02` when
+    /// non-empty, `LNTI\x01` when empty) plus up to [`MAX_INVITE_PEERS`] additional peer `PeerId`s.
+    pub fn sign_with_peers_and_petname(
+        inviter_kp: &MaskKeypair,
+        channel_name: &str,
+        inviter_petname: &str,
+        channel_id: [u8; 16],
+        ferry_secret: [u8; 32],
+        peer_pks: &BTreeSet<PeerId>,
+    ) -> Result<String, OpsRuntimeError> {
         let name = channel_name.trim();
         if name.is_empty() || name.len() > 32 {
             return Err(OpsRuntimeError::Operation(
                 "channel name in invite must be 1..=32 UTF-8 bytes".into(),
             ));
         }
+        let pet = truncate_petname(inviter_petname);
         let inviter_id = PeerId::from(inviter_kp.public_key());
         let extra: Vec<PeerId> = peer_pks
             .iter()
@@ -514,20 +862,31 @@ impl LanternPeerInvite {
             .take(MAX_INVITE_PEERS)
             .collect();
         let pk_bytes = *inviter_kp.public_key().as_bytes();
-        // Layout: magic(5) | pk(32) | channel_id(16) | ferry_secret(32) | name_len(1) | name
-        //         [optional: peer_count(1) | peer_pk(32) * peer_count] | sig(64)
-        let extra_bytes_len = if extra.is_empty() {
-            0
+        let use_v2 = !pet.is_empty();
+        let mut msg = Vec::with_capacity(
+            5 + 32
+                + 16
+                + 32
+                + 1
+                + name.len()
+                + usize::from(use_v2) * (1 + pet.len())
+                + if extra.is_empty() { 0 } else { 1 + extra.len() * 32 }
+                + 64,
+        );
+        msg.extend_from_slice(if use_v2 {
+            LANTERN_INVITE_MAGIC_V2
         } else {
-            1 + extra.len() * 32
-        };
-        let mut msg = Vec::with_capacity(5 + 32 + 16 + 32 + 1 + name.len() + extra_bytes_len + 64);
-        msg.extend_from_slice(LANTERN_INVITE_MAGIC);
+            LANTERN_INVITE_MAGIC_V1
+        });
         msg.extend_from_slice(&pk_bytes);
         msg.extend_from_slice(&channel_id);
         msg.extend_from_slice(&ferry_secret);
         msg.push(name.len() as u8);
         msg.extend_from_slice(name.as_bytes());
+        if use_v2 {
+            msg.push(pet.len() as u8);
+            msg.extend_from_slice(pet.as_bytes());
+        }
         if !extra.is_empty() {
             msg.push(extra.len() as u8);
             for p in &extra {
@@ -560,11 +919,20 @@ impl LanternPeerInvite {
             .map_err(|e| OpsRuntimeError::Operation(format!("invalid invite hex: {e}")))?;
         // 5 (magic) + 32 (pk) + 16 (channel_id) + 32 (ferry_secret) + 1 (name_len) + 1 (min name) + 64 (sig)
         let min_len = 5 + 32 + 16 + 32 + 1 + 1 + 64;
-        if raw.len() < min_len || &raw[..5] != LANTERN_INVITE_MAGIC {
+        if raw.len() < min_len {
             return Err(OpsRuntimeError::Operation(
                 "malformed or unsupported peer invite".into(),
             ));
         }
+        let is_v2 = if &raw[..5] == LANTERN_INVITE_MAGIC_V2 {
+            true
+        } else if &raw[..5] == LANTERN_INVITE_MAGIC_V1 {
+            false
+        } else {
+            return Err(OpsRuntimeError::Operation(
+                "malformed or unsupported peer invite".into(),
+            ));
+        };
         let sig_off = raw.len() - 64;
         let mut pk_bytes = [0u8; 32];
         pk_bytes.copy_from_slice(&raw[5..37]);
@@ -597,10 +965,33 @@ impl LanternPeerInvite {
             .map_err(|_| OpsRuntimeError::Operation("invite channel name is not UTF-8".into()))?
             .to_string();
 
+        let (inviter_petname, cursor) = if is_v2 {
+            if name_end >= sig_off {
+                return Err(OpsRuntimeError::Operation(
+                    "truncated v2 invite petname".into(),
+                ));
+            }
+            let plen = raw[name_end] as usize;
+            let pend = name_end + 1 + plen;
+            if plen == 0 || plen > lantern_ops::MAX_HUB_PETNAME_LEN || pend > sig_off {
+                return Err(OpsRuntimeError::Operation(
+                    "invalid invite inviter petname length".into(),
+                ));
+            }
+            let pet = std::str::from_utf8(&raw[name_end + 1..pend])
+                .map_err(|_| {
+                    OpsRuntimeError::Operation("invite inviter petname is not UTF-8".into())
+                })?
+                .to_string();
+            (pet, pend)
+        } else {
+            (String::new(), name_end)
+        };
+
         let mut peer_pks = BTreeSet::new();
-        if name_end < sig_off {
-            let count = raw[name_end] as usize;
-            let expected_end = name_end
+        if cursor < sig_off {
+            let count = raw[cursor] as usize;
+            let expected_end = cursor
                 .checked_add(1)
                 .and_then(|v| v.checked_add(count * 32))
                 .ok_or_else(|| OpsRuntimeError::Operation("invite peer count overflow".into()))?;
@@ -610,7 +1001,7 @@ impl LanternPeerInvite {
                 ));
             }
             for idx in 0..count {
-                let off = name_end + 1 + idx * 32;
+                let off = cursor + 1 + idx * 32;
                 let mut p_bytes = [0u8; 32];
                 p_bytes.copy_from_slice(&raw[off..off + 32]);
                 let _ = MaskPublicKey::from_bytes(p_bytes).map_err(|_| {
@@ -622,6 +1013,7 @@ impl LanternPeerInvite {
 
         Ok(Self {
             channel_name,
+            inviter_petname,
             channel_id,
             inviter_pk: PeerId::from_bytes(pk_bytes),
             ferry_secret,
@@ -669,6 +1061,106 @@ impl OpsPersistence for LanternVaultPersistence {
         .map_err(|e| OpsRuntimeError::Persistence(e.to_string()))?;
         Ok(())
     }
+
+    fn load_ownership(&self, flock_id_hex: &str) -> Result<(String, String), OpsRuntimeError> {
+        if let Some(ch) = self.vault.channels.get(flock_id_hex) {
+            Ok((ch.guest_rows_text.clone(), ch.post_closers_text.clone()))
+        } else {
+            Ok((String::new(), String::new()))
+        }
+    }
+
+    fn stage_ownership(
+        &mut self,
+        flock_id_hex: &str,
+        guest_rows_text: Option<&str>,
+        post_closers_text: Option<&str>,
+    ) {
+        if let Some(ch) = self.vault.channels.get_mut(flock_id_hex) {
+            if let Some(g) = guest_rows_text {
+                ch.guest_rows_text = g.to_string();
+            }
+            if let Some(p) = post_closers_text {
+                ch.post_closers_text = p.to_string();
+            }
+        }
+    }
+
+    fn flush_ownership(
+        &mut self,
+        flock_id_hex: &str,
+        guest_rows_text: &str,
+        post_closers_text: &str,
+    ) -> Result<(), OpsRuntimeError> {
+        self.stage_ownership(
+            flock_id_hex,
+            Some(guest_rows_text),
+            Some(post_closers_text),
+        );
+        let mut rng = OsRng;
+        save_lantern_vault_with_session_key(
+            &self.vault_path,
+            &self.session_key,
+            &self.vault,
+            &mut rng,
+        )
+        .map_err(|e| OpsRuntimeError::Persistence(e.to_string()))?;
+        Ok(())
+    }
+
+    fn record_peer_petname(&mut self, flock_id_hex: &str, peer: PeerId, petname: &str) {
+        let clean = truncate_petname(petname);
+        if !clean.is_empty()
+            && let Some(ch) = self.vault.channels.get_mut(flock_id_hex)
+        {
+            ch.peer_petnames.insert(peer.to_hex(), clean);
+        }
+    }
+
+    fn adopt_channel_and_drop_old(
+        &mut self,
+        old_flock_id_hex: &str,
+        new_runtime: &OpsRuntime,
+        ferry_secret: [u8; 32],
+        peer_petnames: &BTreeMap<PeerId, String>,
+        guest_rows_text: &str,
+        post_closers_text: &str,
+    ) -> Result<(), OpsRuntimeError> {
+        let new_fid = &new_runtime.flock_id_hex;
+        if old_flock_id_hex != new_fid {
+            self.vault.channels.remove(old_flock_id_hex);
+        }
+        self.vault.save_pending_ops(new_fid, &new_runtime.state)?;
+        if let Some(ch) = self.vault.channels.get_mut(new_fid) {
+            ch.name = new_runtime.channel_name.clone();
+            ch.ferry_secret_hex = Some(hex::encode(ferry_secret));
+            ch.guest_rows_text = guest_rows_text.to_string();
+            ch.post_closers_text = post_closers_text.to_string();
+            for (&pid, name) in peer_petnames {
+                let clean = truncate_petname(name);
+                if !clean.is_empty() {
+                    ch.peer_petnames.insert(pid.to_hex(), clean);
+                }
+            }
+        }
+        let mut rng = OsRng;
+        save_lantern_vault_with_session_key(
+            &self.vault_path,
+            &self.session_key,
+            &self.vault,
+            &mut rng,
+        )
+        .map_err(|e| OpsRuntimeError::Persistence(e.to_string()))?;
+        Ok(())
+    }
+}
+
+/// Derive a raw 32-byte keyfile [`VaultSessionKey`] for `LNVT1` appliance mode (`KDF_ID = 0x02`).
+pub fn derive_lantern_keyfile_session_key<R: RngCore + CryptoRng>(
+    raw_key: &[u8; 32],
+    rng: &mut R,
+) -> VaultSessionKey {
+    derive_vault_session_key_from_raw_keyfile(raw_key, DOMAIN_LANTERN_V1_VAULT_SESSION, rng)
 }
 
 /// Derive a production [`VaultSessionKey`] for `LNVT1` (`"lantern-v1-vault-session"`).

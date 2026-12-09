@@ -188,6 +188,7 @@ fn post(
         urgency: Default::default(),
         confirmed: false,
         place: String::new(),
+        contact: String::new(),
         geo: None,
         task_state: Default::default(),
         assigned_unit: String::new(),
@@ -285,7 +286,7 @@ fn guest_rows_match_only_same_origin_at_same_version() {
         },
     );
 
-    let current = |slot: u8| match slot {
+    let current = |slot: u16| match slot {
         4 => Some((7, 70)),
         5 => Some((7, 71)),
         _ => None,
@@ -315,7 +316,7 @@ fn guest_rows_match_only_same_origin_at_same_version() {
         Some(5)
     );
     // Slot 4 was overwritten by someone else since: no longer Ana's.
-    let evicted = |slot: u8| (slot == 4).then_some((7, 99));
+    let evicted = |slot: u16| (slot == 4).then_some((7, 99));
     assert_eq!(rows.reusable_slot(&ana(phone), evicted), None);
 }
 
@@ -380,7 +381,7 @@ fn guest_rows_file_rejects_anything_the_hub_did_not_write() {
         "a posts file is not a guests file"
     );
     for (line, why) in [
-        (format!("256 1 2 r {ana}"), "slot range"),
+        (format!("65536 1 2 r {ana}"), "slot range"),
         (format!("x 1 2 r {ana}"), "slot nan"),
         (format!("3 4294967296 2 r {ana}"), "inc range"),
         (format!("3 1 -2 r {ana}"), "seq negative"),
@@ -494,5 +495,62 @@ fn wp2_theme_cookie_coordinator_name_and_telemetry_freshness() {
     assert_eq!(
         tel.team_last_heard_secs[&TeamKey { hub: h1, slot: 0 }],
         2000
+    );
+}
+
+#[test]
+fn wp1_1_pin_lockout_eviction_preserves_locked_out_attacker_ip() {
+    let mut rng = ChaCha8Rng::seed_from_u64(1101);
+    let pin = DeskPin::parse("2345-6789").unwrap();
+    let mut desk = DeskAccess::new(Some(pin.clone()));
+    let t0 = Instant::now();
+    let attacker: IpAddr = "10.0.0.1".parse().unwrap();
+
+    // Lock out attacker IP (5 wrong PINs).
+    for i in 0..5 {
+        let res = desk.login(
+            attacker,
+            "9999-9999",
+            t0 + std::time::Duration::from_secs(i),
+            &mut rng,
+        );
+        if i < 4 {
+            assert_eq!(res, DeskLogin::WrongPin);
+        } else {
+            assert_eq!(res, DeskLogin::LockedOut);
+        }
+    }
+    assert!(desk.locked_out(attacker, t0 + std::time::Duration::from_secs(10)));
+
+    // Rotate 1,200 single-attempt IPs to attempt evicting the locked-out attacker.
+    for n in 2..1202u32 {
+        let spoof = IpAddr::V4(std::net::Ipv4Addr::new(
+            10,
+            ((n >> 16) & 0xff) as u8,
+            ((n >> 8) & 0xff) as u8,
+            (n & 0xff) as u8,
+        ));
+        let res = desk.login(
+            spoof,
+            "8888-8888",
+            t0 + std::time::Duration::from_secs(20),
+            &mut rng,
+        );
+        assert_eq!(res, DeskLogin::WrongPin);
+    }
+
+    // Attacker MUST STILL be locked out even with the correct PIN!
+    assert!(
+        desk.locked_out(attacker, t0 + std::time::Duration::from_secs(25)),
+        "single-attempt IP rotation must never evict an actively locked-out IP"
+    );
+    assert_eq!(
+        desk.login(
+            attacker,
+            &pin.display(),
+            t0 + std::time::Duration::from_secs(25),
+            &mut rng
+        ),
+        DeskLogin::LockedOut
     );
 }

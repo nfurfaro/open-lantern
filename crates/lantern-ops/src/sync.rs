@@ -95,9 +95,9 @@ pub(crate) fn resolve_prefix8(set: &BTreeSet<PeerId>, prefix: &[u8; 8]) -> Optio
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum SupportFactKey {
     MemberCheckIn(PeerId),
-    GuestCheckIn(PeerId, u8),
-    QuarantineClear(PeerId, u8, PeerId),
-    QuarantineDismiss(PeerId, u8, PeerId),
+    GuestCheckIn(PeerId, u16),
+    QuarantineClear(PeerId, u16, PeerId),
+    QuarantineDismiss(PeerId, u16, PeerId),
     BoardOpen(PeerId, u8),
     BoardAnswered(PeerId, u8, PeerId),
     BoardClosed(PeerId, u8, PeerId),

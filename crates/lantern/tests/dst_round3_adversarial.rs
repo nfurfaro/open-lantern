@@ -132,7 +132,8 @@ fn dst_r3_s1_dismissed_guest_slot_reuse_on_live_hub() {
     let members = BTreeSet::from([hub_id, coord_id]);
     let coords = BTreeSet::from([coord_id]);
     let relays = BTreeSet::from([hub_id]);
-    let cfg = OpsConfig::production(hub_id, cid, members, coords, relays);
+    let mut cfg = OpsConfig::production(hub_id, cid, members, coords, relays);
+    cfg.max_guests_per_hub = 32;
     let mut rt = OpsRuntime::from_parts(
         hex::encode(cid),
         "shelter".into(),
@@ -154,7 +155,7 @@ fn dst_r3_s1_dismissed_guest_slot_reuse_on_live_hub() {
     assert_eq!(rt.project_view().roll_call_sorted.len(), 32);
 
     // 2. Coordinator dismisses all 32 spam slots via `ClearQuarantine::Dismiss`:
-    for slot in 0..32u8 {
+    for slot in 0..32u16 {
         let atom = OpsAtomWire::from(&OpsAtom::ClearQuarantine {
             action: ClearQuarantineAction::Dismiss,
             hub: hub_id,
@@ -237,7 +238,7 @@ async fn dst_r3_s2_triangle_star_invite_storm_dampening_and_desk_team_pairing() 
             let names = v.build_petname_map();
             let mut cfg = HubConfig::new("127.0.0.1:0".into(), None, &mut rng);
             cfg.desk_pin = Some(pin.clone());
-            cfg.csrf_nonce = v.derive_hub_csrf_nonce("town").unwrap();
+            cfg.set_csrf_secret(v.derive_hub_csrf_secret("town").unwrap());
             let secret = v.channel_ferry_secret("town").unwrap();
             let mut h = HubServerState::new(rt, names, cfg, DAY0, None);
             h.set_ferry_secret(secret);
@@ -345,7 +346,20 @@ async fn dst_r3_s2_triangle_star_invite_storm_dampening_and_desk_team_pairing() 
         );
         let (code, hdr, _) = raw_http_exchange(&hub, ip, req.as_bytes()).await;
         assert_eq!(code, 303);
-        (csrf, extract_cookie(&hdr, "bf_desk").unwrap())
+        let cookie = extract_cookie(&hdr, "bf_desk").unwrap();
+        let desk_get = format!(
+            "GET /desk HTTP/1.1\r\nHost: lantern.local\r\nCookie: {cookie}\r\n\r\n"
+        );
+        let (gcode, _, gbody) = raw_http_exchange(&hub, ip, desk_get.as_bytes()).await;
+        assert_eq!(gcode, 200);
+        let html = String::from_utf8_lossy(&gbody);
+        let desk_csrf = html
+            .split("name=csrf value=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .expect("desk csrf token")
+            .to_string();
+        (desk_csrf, cookie)
     };
 
     let (_csrf_n, cookie_n) = sign_in_desk(Arc::clone(&hubs[0])).await;
@@ -437,7 +451,7 @@ async fn dst_r3_s3_multipart_ferry_fuzzer_short_boundary_and_zipbomb_dos() {
     let mut cfg = HubConfig::new("127.0.0.1:0".into(), None, &mut rng);
     cfg.rate_limit_burst = 10_000.0;
     cfg.rate_limit_refill_per_sec = 10_000.0;
-    cfg.csrf_nonce = vault.derive_hub_csrf_nonce("fuzz").unwrap();
+    cfg.set_csrf_secret(vault.derive_hub_csrf_secret("fuzz").unwrap());
     cfg.desk_pin = Some(pin);
     let csrf = cfg.csrf_nonce.clone();
     let mut hub_inner = HubServerState::new(rt, names, cfg, DAY0, None);
@@ -468,6 +482,15 @@ async fn dst_r3_s3_multipart_ferry_fuzzer_short_boundary_and_zipbomb_dos() {
     let (c_login, login_hdr, _) = raw_http_exchange(&hub, ip, login_req.as_bytes()).await;
     assert_eq!(c_login, 303);
     let desk_cookie = extract_cookie(&login_hdr, "bf_desk").unwrap();
+    let desk_get = format!("GET /desk HTTP/1.1\r\nHost: lantern.local\r\nCookie: {desk_cookie}\r\n\r\n");
+    let (_, _, desk_html_bytes) = raw_http_exchange(&hub, ip, desk_get.as_bytes()).await;
+    let desk_html = String::from_utf8_lossy(&desk_html_bytes);
+    let csrf = desk_html
+        .split("name=csrf value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("desk csrf")
+        .to_string();
 
     // 2. Authenticated Desk >256 KB upload MUST still fail 413!
     let huge_desk = vec![b'Y'; 260 * 1024];
@@ -1163,7 +1186,10 @@ async fn dst_r3_s7_seven_day_rolling_blackout_soak_600_ops_and_wire_budget() {
     let hubs: Vec<Arc<Mutex<HubServerState>>> = vaults
         .into_iter()
         .map(|v| {
-            let rt = v.load_ops_runtime("county", DAY0).unwrap();
+            let mut rt = v.load_ops_runtime("county", DAY0).unwrap();
+            // Cap to 32/32 per Hub in this soak test so 1,200 ops saturate and exercise `compact_op_log` <= 516.
+            rt.state.config.max_guests_per_hub = 32;
+            rt.state.config.max_post_slots = 32;
             let names = v.build_petname_map();
             let mut cfg = HubConfig::new("127.0.0.1:0".into(), None, &mut rng);
             cfg.rate_limit_burst = 10_000.0;

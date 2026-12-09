@@ -62,7 +62,7 @@ pub struct OpsConfig {
     pub members: BTreeSet<PeerId>,
     pub coordinators: BTreeSet<PeerId>,
     pub hub_relays: BTreeSet<PeerId>,
-    pub max_guests_per_hub: u8,
+    pub max_guests_per_hub: u16,
     pub max_post_slots: u8,
     #[serde(default = "default_max_blobs_per_member")]
     pub max_blobs_per_member: u8,
@@ -193,7 +193,7 @@ impl OpsState {
     }
 
     /// Select the next bounded guest slot for `hub`, protecting active non-dismissed `Help` rows (`C2`).
-    pub fn select_guest_slot(&self, hub: PeerId) -> u8 {
+    pub fn select_guest_slot(&self, hub: PeerId) -> u16 {
         select_hub_guest_slot_live(
             &self.committed,
             &self.blocked_latch,
@@ -317,7 +317,7 @@ pub const fn project_clock(epoch_day: u32, epoch_floor: u32) -> ClockBadge {
 
 /// C2: Pick a guest slot in `0..max_guests_per_hub` for `hub`, choosing unused first, then
 /// lowest-`(inc, seq)` non-`Help` (`Safe`/`Away` or dismissed) before EVER overwriting an active `Help` slot.
-pub fn select_hub_guest_slot(store: &CommittedOpsStore, hub: PeerId, max_guests_per_hub: u8) -> u8 {
+pub fn select_hub_guest_slot(store: &CommittedOpsStore, hub: PeerId, max_guests_per_hub: u16) -> u16 {
     let empty_blocked = BTreeSet::new();
     select_hub_guest_slot_live(store, &empty_blocked, hub, max_guests_per_hub)
 }
@@ -327,8 +327,8 @@ pub fn select_hub_guest_slot_live(
     store: &CommittedOpsStore,
     blocked: &BTreeSet<PeerId>,
     hub: PeerId,
-    max_guests_per_hub: u8,
-) -> u8 {
+    max_guests_per_hub: u16,
+) -> u16 {
     let cap = max_guests_per_hub.max(1);
     for slot in 0..cap {
         if store
@@ -340,7 +340,7 @@ pub fn select_hub_guest_slot_live(
         }
     }
 
-    let mut best_slot = 0u8;
+    let mut best_slot = 0u16;
     let mut best_is_help = true;
     let mut best_ver = (u32::MAX, u64::MAX);
 
@@ -364,7 +364,9 @@ pub fn select_hub_guest_slot_live(
     best_slot
 }
 
-/// Reuse priority for board slots (`C5`): `Unused(0) < Closed(1) < Answered(2) < Open Offer(3) < Open Need(4)`.
+/// Reuse priority for board slots (`C5`, `D8`):
+/// `Unused(0) < Closed(1) < Answered(2) < Open Offer(3) < Unconfirmed Standard Need(4)
+///  < Unconfirmed Urgent Need(5) < Unconfirmed Emergency Need(6) < Confirmed Need(7)`.
 pub fn slot_reuse_priority(rec: &PostSlotRecord, blocked: &BTreeSet<PeerId>) -> u8 {
     if !rec.has_open_body {
         return 0;
@@ -377,8 +379,14 @@ pub fn slot_reuse_priority(rec: &PostSlotRecord, blocked: &BTreeSet<PeerId>) -> 
         2
     } else if rec.post_kind == PostKind::Offer {
         3
+    } else if rec.is_confirmed_live(blocked) {
+        7
     } else {
-        4
+        match rec.urgency {
+            Urgency::Standard => 4,
+            Urgency::Urgent => 5,
+            Urgency::Emergency => 6,
+        }
     }
 }
 
@@ -582,6 +590,7 @@ fn resolve_and_authorize_atom(
             geo,
             place,
             body,
+            contact,
         } => {
             if !config.members.contains(&signer)
                 || *slot >= config.max_post_slots
@@ -602,6 +611,7 @@ fn resolve_and_authorize_atom(
                 geo: *geo,
                 place: place.clone(),
                 body: body.clone(),
+                contact: contact.clone(),
             })
         }
         OpsAtomWire::AssignPost {
@@ -846,6 +856,7 @@ fn apply_atom(
                         urgency: Urgency::Standard,
                         confirmed: false,
                         place: String::new(),
+                        contact: String::new(),
                         geo: None,
                         assignments: BTreeMap::new(),
                     },
@@ -888,6 +899,7 @@ fn apply_atom(
                         urgency: cur.urgency,
                         confirmed: cur.confirmed,
                         place: cur.place,
+                        contact: cur.contact,
                         geo: cur.geo,
                         assignments: cur.assignments,
                     },
@@ -1086,6 +1098,7 @@ fn apply_atom(
             geo,
             place,
             body,
+            contact,
         } => {
             let bkey = BoardKey {
                 author: tx.signer,
@@ -1116,6 +1129,7 @@ fn apply_atom(
                         urgency: *urgency,
                         confirmed: *confirmed,
                         place: place.clone(),
+                        contact: contact.clone(),
                         geo: *geo,
                         assignments: BTreeMap::new(),
                     },
@@ -1152,6 +1166,11 @@ fn apply_atom(
                 } else {
                     place.clone()
                 };
+                let merged_contact = if cur.has_open_body && cur.contact >= *contact {
+                    cur.contact
+                } else {
+                    contact.clone()
+                };
                 let merged_geo = match (cur.geo, *geo) {
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (Some(a), None) => Some(a),
@@ -1174,6 +1193,7 @@ fn apply_atom(
                         urgency: merged_urgency,
                         confirmed: merged_confirmed,
                         place: merged_place,
+                        contact: merged_contact,
                         geo: merged_geo,
                         assignments: cur.assignments,
                     },
@@ -1419,17 +1439,7 @@ pub fn project_view(state: &OpsState) -> ProjectedView {
             && lifecycle == PostLifecycleView::Open
             && trust == TrustBadge::Verified;
         // Winning unblocked coordinator assignment (`0x0A AssignPost`), ordered by `(lamport, state.rank(), coord)`.
-        let winning_assignment = rec
-            .assignments
-            .iter()
-            .filter(|(coord, _)| !blk.contains(coord))
-            .max_by(|(c1, a1), (c2, a2)| {
-                a1.lamport
-                    .cmp(&a2.lamport)
-                    .then_with(|| a1.state.rank().cmp(&a2.state.rank()))
-                    .then_with(|| c1.cmp(c2))
-            })
-            .map(|(_, a)| a);
+        let winning_assignment = rec.winning_assignment_live(blk);
         let (task_state, assigned_unit, assignment_confirmed) = match winning_assignment {
             Some(a) => (a.state, a.unit.clone(), a.confirmed),
             None => (TaskState::Unassigned, String::new(), false),
@@ -1451,6 +1461,7 @@ pub fn project_view(state: &OpsState) -> ProjectedView {
                 urgency: rec.urgency,
                 confirmed,
                 place: rec.place.clone(),
+                contact: rec.contact.clone(),
                 geo: rec.geo,
                 task_state,
                 assigned_unit,
@@ -1605,7 +1616,8 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
         }
 
         // P6 + C2 + C6 + F2: BlockPeer preempts immediately into `blocked_latch`, survives
-        // `DiskCommitFail`, and cancels any staged delta signed/carried by `peer`.
+        // `DiskCommitFail`, cancels any staged delta signed/carried by `peer`, and emits
+        // `PersistOpsDelta` so the shell flushes `blocked_latch` durably before any power loss.
         OpsEvent::BlockPeer { peer } => {
             let mut next = state.clone();
             next.blocked_latch.insert(peer);
@@ -1617,7 +1629,7 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
             if next.config.compact_op_log {
                 next.committed.op_log.retain(|_, tx| tx.signer != peer);
             }
-            (next, Vec::new())
+            (next, vec![OpsEffect::PersistOpsDelta])
         }
 
         // C4: Spare-device backup recovery bumps `local_inc + 1`, resets `local_seq = 0`.
@@ -1765,6 +1777,11 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
             }
             if state.config.compact_op_log {
                 compact_op_log(&mut next_store, &state.blocked_latch, &state.config);
+            }
+            // H-5: Do not stage a WAL commit / fsync when replaying stale or already-applied ops
+            // produces an identical committed store.
+            if next_store == state.committed && !auto_bumped {
+                return (state.clone(), Vec::new());
             }
 
             let mut commit_effects = Vec::new();

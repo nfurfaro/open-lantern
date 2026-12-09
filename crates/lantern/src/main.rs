@@ -4,7 +4,6 @@
 //!
 //! Powered by Spine 5 (`lantern-ops`) + `lantern-meshcore` with zero forked logic.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
@@ -12,8 +11,9 @@ use lantern::current_utc_day_epoch;
 use lantern::hub_access::DeskPin;
 use lantern::kdf::Argon2Params;
 use lantern::lantern_vault::{
-    LanternVault, derive_lantern_session_key, load_lantern_vault_with_session_key,
-    save_lantern_vault_with_session_key,
+    LanternVault, derive_lantern_keyfile_session_key, derive_lantern_session_key,
+    generate_fleet_kits, humanize_channel_name, load_lantern_vault_with_session_key,
+    save_lantern_vault_with_session_key, truncate_petname,
 };
 use lantern::ops_hub::{
     MeshCoreBridgeMode, MeshCoreCivicConfig, allow_peer_in_vault, export_peer_invite_from_vault,
@@ -22,6 +22,7 @@ use lantern::ops_hub::{
 use lantern::vault_container::{VaultFileLock, VaultSessionKey, write_atomic_0600};
 use rand::RngCore;
 use rand::rngs::OsRng;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -50,9 +51,25 @@ struct Cli {
     #[arg(long)]
     init: bool,
 
-    /// Community / hall channel name (e.g. "oak-ridge" or "emergency").
+    /// Community / hall channel name (e.g. "pine-ridge" or "emergency").
     #[arg(long, default_value = "emergency")]
     channel: String,
+
+    /// Human-readable display name for this hall (<= 20 UTF-8 bytes, e.g. "Pine Ridge Arena").
+    #[arg(long)]
+    hall_name: Option<String>,
+
+    /// Pre-storm fleet generator: create one pre-paired kit folder per hall under <OUT_DIR> and exit.
+    #[arg(long)]
+    init_fleet: Option<PathBuf>,
+
+    /// Comma-separated list of hall names for --init-fleet (e.g. "Pine Ridge Arena,Oak School,Firehall 2").
+    #[arg(long)]
+    halls: Option<String>,
+
+    /// Maximum isolated guest check-in slots retained per Hub (`1..=4096`, default `1024`).
+    #[arg(long, default_value_t = lantern_ops::DEFAULT_MAX_GUESTS_PER_HUB)]
+    max_guests: u16,
 
     /// HTTP bind address for the zero-JS Lantern Hub web portal.
     #[arg(long, default_value = "127.0.0.1:8080")]
@@ -73,6 +90,22 @@ struct Cli {
     /// MeshCore radio role: `bridge` (ingest chN text + sync raw ops) or `sync-only` (raw sync only).
     #[arg(long, default_value = "bridge")]
     meshcore_mode: MeshCoreBridgeMode,
+
+    /// Optional USB serial port of a stock Meshtastic radio (e.g. /dev/ttyUSB0, D12).
+    #[arg(long)]
+    meshtastic_port: Option<PathBuf>,
+
+    /// Meshtastic radio role: `bridge` (ingest chN text + PRIVATE_APP sync) or `sync-only`.
+    #[arg(long, default_value = "bridge")]
+    meshtastic_mode: MeshCoreBridgeMode,
+
+    /// Meshtastic secondary channel index for Lantern text & PRIVATE_APP sync (default 1 = "lantern").
+    #[arg(long, default_value_t = lantern_meshtastic::LANTERN_MESHTASTIC_CHANNEL_IDX)]
+    meshtastic_channel_idx: u8,
+
+    /// Auto-provision Meshtastic secondary channel "lantern" if absent during config handshake.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    meshtastic_provision_channel: bool,
 
     /// MeshCore channel index for structured radio ops (default 1 = auto-provisioned `#lantern`; use 0 for Public).
     #[arg(long, default_value_t = 1)]
@@ -114,6 +147,18 @@ struct Cli {
     #[arg(long = "allow-peer")]
     allow_peers: Vec<String>,
 
+    /// Permanently revoke a compromised peer Hub or member's 64-hex public key and exit (repeatable).
+    #[arg(long = "block-peer")]
+    block_peers: Vec<String>,
+
+    /// Pin an Official Coordinator Notice (<= 112 UTF-8 bytes) for this channel and exit.
+    #[arg(long)]
+    set_bulletin: Option<String>,
+
+    /// Clear the active Official Coordinator Notice for this channel and exit.
+    #[arg(long)]
+    clear_bulletin: bool,
+
     /// Export encrypted `.bfferry` sync bundle for USB/phone sneakernet transport and exit.
     #[arg(long)]
     export_ferry: Option<PathBuf>,
@@ -123,42 +168,20 @@ struct Cli {
     import_ferry: Option<PathBuf>,
 }
 
-fn default_passphrase_path(vault: &Path) -> PathBuf {
+fn append_extension(vault: &Path, suffix: &str) -> PathBuf {
+    let mut os = vault.as_os_str().to_owned();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn legacy_sidecar_path(vault: &Path, ext: &str) -> PathBuf {
     let mut p = vault.to_path_buf();
-    p.set_extension("pass");
+    p.set_extension(ext);
     p
 }
 
-fn write_passphrase_file_0600(
-    path: &Path,
-    passphrase: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    #[cfg(unix)]
-    let mut file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?
-    };
-    #[cfg(not(unix))]
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    writeln!(file, "{passphrase}")?;
-    file.sync_all()?;
-    Ok(())
-}
-
-fn read_passphrase_file(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
-    let raw = std::fs::read_to_string(path)?;
+fn read_secret_line(path: &Path) -> Result<Zeroizing<String>, Box<dyn std::error::Error>> {
+    let raw = Zeroizing::new(std::fs::read_to_string(path)?);
     let line = raw
         .trim_end_matches('\0')
         .lines()
@@ -168,23 +191,67 @@ fn read_passphrase_file(path: &Path) -> Result<String, Box<dyn std::error::Error
         .trim()
         .to_string();
     if line.is_empty() {
-        return Err(format!("passphrase file '{}' is empty", path.display()).into());
+        return Err(format!("secret file '{}' is empty", path.display()).into());
     }
-    Ok(line)
+    Ok(Zeroizing::new(line))
 }
 
-fn resolve_passphrase(cli: &Cli, rng: &mut OsRng) -> Result<String, Box<dyn std::error::Error>> {
+enum VaultCredential {
+    /// Explicit passphrase mode (`KDF_ID_ARGON2ID_V13 = 0x01`): never writes a sidecar keyfile.
+    Passphrase(Zeroizing<String>),
+    /// Appliance keyfile mode (`KDF_ID_RAW_KEYFILE_V1 = 0x02`): 32-byte raw secret in `<vault>.key`.
+    RawKeyfile {
+        raw_key: [u8; 32],
+        hex_str: Zeroizing<String>,
+    },
+}
+
+impl Drop for VaultCredential {
+    fn drop(&mut self) {
+        if let Self::RawKeyfile { raw_key, .. } = self {
+            raw_key.zeroize();
+        }
+    }
+}
+
+impl VaultCredential {
+    fn as_open_secret(&self) -> &str {
+        match self {
+            Self::Passphrase(p) => p.as_str(),
+            Self::RawKeyfile { hex_str, .. } => hex_str.as_str(),
+        }
+    }
+
+    fn derive_new_session_key(
+        &self,
+        rng: &mut OsRng,
+    ) -> Result<VaultSessionKey, Box<dyn std::error::Error>> {
+        match self {
+            Self::Passphrase(p) => {
+                Ok(derive_lantern_session_key(p.as_str(), Argon2Params::DESKTOP, rng)?)
+            }
+            Self::RawKeyfile { raw_key, .. } => Ok(derive_lantern_keyfile_session_key(raw_key, rng)),
+        }
+    }
+}
+
+fn resolve_vault_credential(
+    cli: &Cli,
+    rng: &mut OsRng,
+) -> Result<VaultCredential, Box<dyn std::error::Error>> {
     if let Some(ref p) = cli.passphrase_file {
         if p.exists() {
-            return read_passphrase_file(p);
+            return Ok(VaultCredential::Passphrase(read_secret_line(p)?));
         }
         if cli.init {
             let mut secret = [0u8; 24];
             rng.fill_bytes(&mut secret);
-            let pass = hex::encode(secret);
-            write_passphrase_file_0600(p, &pass)?;
+            let pass = Zeroizing::new(hex::encode(secret));
+            secret.zeroize();
+            let content = Zeroizing::new(format!("{}\n", pass.as_str()));
+            write_atomic_0600(p, content.as_bytes(), rng)?;
             eprintln!("Created 0600 passphrase file at {}", p.display());
-            return Ok(pass);
+            return Ok(VaultCredential::Passphrase(pass));
         }
         return Err(format!(
             "passphrase file '{}' does not exist (pass --init to auto-create it)",
@@ -195,75 +262,111 @@ fn resolve_passphrase(cli: &Cli, rng: &mut OsRng) -> Result<String, Box<dyn std:
     if let Ok(env_p) = std::env::var("LANTERN_PASSPHRASE")
         && !env_p.is_empty()
     {
-        return Ok(env_p);
+        return Ok(VaultCredential::Passphrase(Zeroizing::new(env_p)));
     }
     if let Ok(env_p) = std::env::var("BLACKFEATHER_PASSPHRASE")
         && !env_p.is_empty()
     {
-        return Ok(env_p);
+        return Ok(VaultCredential::Passphrase(Zeroizing::new(env_p)));
     }
     if cli.insecure_dev_pass {
         eprintln!(
             "WARNING: using insecure dev passphrase (--insecure-dev-pass). Do NOT use in production!"
         );
-        return Ok("blackfeather-dev-pass".to_string());
+        return Ok(VaultCredential::Passphrase(Zeroizing::new(
+            "blackfeather-dev-pass".to_string(),
+        )));
     }
-    let default_pass = default_passphrase_path(&cli.vault);
-    if default_pass.exists() {
-        return read_passphrase_file(&default_pass);
+
+    // Default appliance mode (`D10`): `<vault>.key` raw 32-byte keyfile, falling back on read to
+    // legacy `<vault-stem>.pass` if an older vault already exists on disk.
+    let keyfile_path = append_extension(&cli.vault, ".key");
+    if keyfile_path.exists() {
+        let hex_str = read_secret_line(&keyfile_path)?;
+        let mut decoded = hex::decode(hex_str.as_str())
+            .map_err(|_| format!("keyfile '{}' is not valid 64-hex", keyfile_path.display()))?;
+        if decoded.len() != 32 {
+            decoded.zeroize();
+            return Err(format!(
+                "keyfile '{}' must contain 32 bytes (64 hex chars)",
+                keyfile_path.display()
+            )
+            .into());
+        }
+        let mut raw_key = [0u8; 32];
+        raw_key.copy_from_slice(&decoded);
+        decoded.zeroize();
+        return Ok(VaultCredential::RawKeyfile { raw_key, hex_str });
+    }
+    let legacy_pass = legacy_sidecar_path(&cli.vault, "pass");
+    if legacy_pass.exists() {
+        return Ok(VaultCredential::Passphrase(read_secret_line(&legacy_pass)?));
     }
     if cli.init {
-        let mut secret = [0u8; 24];
-        rng.fill_bytes(&mut secret);
-        let pass = hex::encode(secret);
-        write_passphrase_file_0600(&default_pass, &pass)?;
-        eprintln!("Created 0600 passphrase file at {}", default_pass.display());
-        return Ok(pass);
+        let mut raw_key = [0u8; 32];
+        rng.fill_bytes(&mut raw_key);
+        let hex_str = Zeroizing::new(hex::encode(raw_key));
+        let content = Zeroizing::new(format!("{}\n", hex_str.as_str()));
+        write_atomic_0600(&keyfile_path, content.as_bytes(), rng)?;
+        eprintln!(
+            "Created 0600 appliance keyfile at {} (zero-Argon2id fast boot; see SECURITY.md)",
+            keyfile_path.display()
+        );
+        return Ok(VaultCredential::RawKeyfile { raw_key, hex_str });
     }
     Err(format!(
-        "passphrase file '{}' not found (pass --init on first run, or --passphrase-file <0600-path>)",
-        default_pass.display()
+        "vault keyfile '{}' not found (pass --init on first run, or set LANTERN_PASSPHRASE / --passphrase-file)",
+        keyfile_path.display()
     )
     .into())
 }
 
-/// Load the desk PIN, creating it on `--init`. A missing file without `--init` disables desk
-/// mode; an unreadable or malformed file is a hard error (never silently run without it).
+/// Load the desk PIN, creating it atomically (`0600`) on `--init`. Prefers appended `<vault>.desk`
+/// and falls back on read to legacy `<vault-stem>.desk`.
 fn resolve_desk_pin(
     cli: &Cli,
     rng: &mut OsRng,
 ) -> Result<Option<DeskPin>, Box<dyn std::error::Error>> {
-    let path = cli.desk_pin_file.clone().unwrap_or_else(|| {
-        let mut p = cli.vault.clone();
-        p.set_extension("desk");
-        p
-    });
-    if path.exists() {
-        let raw = std::fs::read_to_string(&path)?;
-        let first_line = raw
-            .trim_end_matches('\0')
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim_end_matches('\0')
-            .trim();
-        let pin = DeskPin::parse(first_line)
+    let preferred = cli
+        .desk_pin_file
+        .clone()
+        .unwrap_or_else(|| append_extension(&cli.vault, ".desk"));
+    let legacy = legacy_sidecar_path(&cli.vault, "desk");
+    let existing = if preferred.exists() {
+        Some(preferred.clone())
+    } else if cli.desk_pin_file.is_none() && legacy.exists() {
+        Some(legacy)
+    } else {
+        None
+    };
+    if let Some(path) = existing {
+        let first_line = read_secret_line(&path)?;
+        let pin = DeskPin::parse(first_line.as_str())
             .map_err(|e| format!("desk PIN file '{}': {e}", path.display()))?;
         eprintln!("Desk mode on (PIN in {})", path.display());
         return Ok(Some(pin));
     }
     if cli.init {
         let pin = DeskPin::generate(rng);
-        write_passphrase_file_0600(&path, &pin.display())?;
+        let shown = pin.display();
+        let content = Zeroizing::new(format!("{shown}\n"));
+        write_atomic_0600(&preferred, content.as_bytes(), rng)?;
         eprintln!(
-            "Created 0600 desk PIN file at {} (shelter staff sign in at /desk with it)",
-            path.display()
+            "\n+------------------------------------------------------------+\n\
+             |  LANTERN DESK PIN (write this on a card inside the kit)   |\n\
+             |                                                            |\n\
+             |                    {shown}                         |\n\
+             |                                                            |\n\
+             |  Saved (0600): {}                                          \n\
+             |  Staff sign in at /desk · Never post this PIN publicly.   |\n\
+             +------------------------------------------------------------+\n",
+            preferred.display()
         );
         return Ok(Some(pin));
     }
     eprintln!(
         "Desk mode off: no desk PIN file at {} (run once with --init to create one)",
-        path.display()
+        preferred.display()
     );
     Ok(None)
 }
@@ -271,11 +374,42 @@ fn resolve_desk_pin(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let mut rng = OsRng;
-    let pass = resolve_passphrase(&cli, &mut rng)?;
+
+    if let Some(ref fleet_dir) = cli.init_fleet {
+        let raw_halls = cli.halls.as_deref().unwrap_or("");
+        let halls: Vec<String> = raw_halls
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let kits = generate_fleet_kits(fleet_dir, &cli.channel, &halls, &mut rng)?;
+        println!(
+            "Generated {} pre-paired Lantern hall kit(s) in {} (network '{}'):",
+            kits.len(),
+            fleet_dir.display(),
+            cli.channel
+        );
+        for kit in &kits {
+            println!(
+                "  - {} -> {} (Desk PIN: {}, Hub ID: {}..)",
+                kit.hall_name,
+                kit.dir.display(),
+                kit.desk_pin_display,
+                &kit.hub_id.to_hex()[..12]
+            );
+        }
+        return Ok(());
+    }
+    let cred = resolve_vault_credential(&cli, &mut rng)?;
     let desk_pin = resolve_desk_pin(&cli, &mut rng)?;
 
-    let will_mutate_offline =
-        cli.init || cli.join.is_some() || !cli.allow_peers.is_empty() || cli.import_ferry.is_some();
+    let will_mutate_offline = cli.init
+        || cli.join.is_some()
+        || !cli.allow_peers.is_empty()
+        || !cli.block_peers.is_empty()
+        || cli.set_bulletin.is_some()
+        || cli.clear_bulletin
+        || cli.import_ferry.is_some();
     let mut offline_lock = if will_mutate_offline {
         Some(VaultFileLock::try_acquire(&cli.vault)?)
     } else {
@@ -283,16 +417,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let (mut vault, session_key): (LanternVault, VaultSessionKey) = if cli.vault.exists() {
-        load_lantern_vault_with_session_key(&cli.vault, &pass)?
+        load_lantern_vault_with_session_key(&cli.vault, cred.as_open_secret())?
     } else if cli.init {
         if let Some(parent) = cli.vault.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        let mut v = LanternVault::initialize("lantern-hub", &mut rng);
+        let petname = cli
+            .hall_name
+            .as_deref()
+            .map(truncate_petname)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| humanize_channel_name(&cli.channel));
+        let mut v = LanternVault::initialize(petname, &mut rng);
         v.ensure_channel(&cli.channel, &mut rng)?;
-        let sk = derive_lantern_session_key(&pass, Argon2Params::DESKTOP, &mut rng)?;
+        let sk = cred.derive_new_session_key(&mut rng)?;
         save_lantern_vault_with_session_key(&cli.vault, &sk, &v, &mut rng)?;
         (v, sk)
     } else {
@@ -302,6 +442,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     };
+    drop(cred);
 
     let mut active_channel = cli.channel.clone();
     let mut vault_dirty = false;
@@ -340,6 +481,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let mut exit_after_offline_op = false;
+    if !cli.block_peers.is_empty() || cli.set_bulletin.is_some() || cli.clear_bulletin {
+        let observed = current_utc_day_epoch();
+        let mut rt = vault.load_ops_runtime(&active_channel, observed)?;
+        let fid = rt.flock_id_hex.clone();
+        for peer_hex in &cli.block_peers {
+            let peer = lantern_ops::PeerId::from_hex(peer_hex.trim())
+                .map_err(|e| format!("invalid --block-peer hex '{peer_hex}': {e}"))?;
+            if peer == rt.state.config.self_id {
+                return Err("cannot block this Hub's own key".into());
+            }
+            rt.drive_event_with_persist(lantern_ops::OpsEvent::BlockPeer { peer }, |pending| {
+                vault.save_pending_ops(&fid, pending)
+            })?;
+            vault_dirty = true;
+            eprintln!(
+                "Revoked peer {} on channel '{}'",
+                peer.to_hex(),
+                active_channel
+            );
+        }
+        if cli.clear_bulletin || cli.set_bulletin.is_some() {
+            let body = if cli.clear_bulletin {
+                String::new()
+            } else {
+                cli.set_bulletin.clone().unwrap_or_default()
+            };
+            let tx = rt
+                .state
+                .build_local_bulletin_tx(&rt.local_kp, observed, body.clone())?;
+            rt.drive_event_with_persist(lantern_ops::OpsEvent::LocalPublishTx { tx }, |pending| {
+                vault.save_pending_ops(&fid, pending)
+            })?;
+            vault_dirty = true;
+            if body.is_empty() {
+                eprintln!("Cleared Official Notice on channel '{active_channel}'");
+            } else {
+                eprintln!("Pinned Official Notice on channel '{active_channel}': {body}");
+            }
+        }
+        exit_after_offline_op = true;
+    }
+
     if let Some(ref ferry_in_path) = cli.import_ferry {
         let bundle_bytes = std::fs::read(ferry_in_path)?;
         let ferry_secret = vault.channel_ferry_secret(&active_channel)?;
@@ -367,6 +551,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let _ = offline_lock.take();
 
+    if exit_after_offline_op && cli.export_ferry.is_none() && !cli.export_peer_invite {
+        return Ok(());
+    }
+
     if let Some(ref ferry_out_path) = cli.export_ferry {
         let ferry_secret = vault.channel_ferry_secret(&active_channel)?;
         let rt = vault.load_ops_runtime(&active_channel, current_utc_day_epoch())?;
@@ -390,6 +578,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    let max_guests_per_hub = if cli.max_guests == 0 || cli.max_guests > 4096 {
+        return Err("--max-guests must be between 1 and 4096".into());
+    } else {
+        cli.max_guests
+    };
+
     let cfg = MeshCoreCivicConfig {
         meshcore_port: cli.meshcore_port,
         meshcore_mode: cli.meshcore_mode,
@@ -402,6 +596,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sync_interval_secs: cli.sync_interval_secs,
         desk_pin,
         map_tiles_dir: cli.map_tiles,
+        max_guests_per_hub,
+        meshtastic_port: cli.meshtastic_port,
+        meshtastic_mode: cli.meshtastic_mode,
+        meshtastic_channel_idx: cli.meshtastic_channel_idx,
+        meshtastic_provision_channel: cli.meshtastic_provision_channel,
     };
 
     run_meshcore_civic_hub(

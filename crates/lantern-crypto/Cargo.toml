@@ -5,14 +5,12 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Core cryptographic primitives (identity, AEAD, KDF, Shamir) for Open Lantern"
+description = "Minimal civic cryptographic core (Ed25519 identity, BLAKE3 KDF, BLAKE3-SIV-ChaCha20 AEAD) for Open Lantern"
 
 [dependencies]
 blake3.workspace = true
-chacha20poly1305.workspace = true
 curve25519-dalek.workspace = true
 ed25519-dalek.workspace = true
-x25519-dalek.workspace = true
 rand_core.workspace = true
 subtle.workspace = true
 thiserror.workspace = true

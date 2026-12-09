@@ -259,7 +259,7 @@ impl CanonicalAtom {
                 note: String::new(),
             },
             Self::GuestCheckIn { slot, status } => OpsAtomWire::GuestCheckIn {
-                slot: *slot,
+                slot: u16::from(*slot),
                 status: *status,
                 handle: format!("g{slot}"),
                 note: String::new(),
@@ -309,7 +309,7 @@ impl CanonicalAtom {
             Self::ClearGuestQuarantine { hub, slot } => OpsAtomWire::ClearQuarantine {
                 action: ClearQuarantineAction::Keep,
                 hub_prefix: hub.prefix8(),
-                slot: *slot,
+                slot: u16::from(*slot),
             },
             Self::SetBulletin { lamport, msg } => OpsAtomWire::SetBulletin {
                 lamport: *lamport,
@@ -329,7 +329,7 @@ impl CanonicalAtom {
         match atom {
             OpsAtomWire::MemberCheckIn { status, .. } => Self::MemberCheckIn { status: *status },
             OpsAtomWire::GuestCheckIn { slot, status, .. } => Self::GuestCheckIn {
-                slot: *slot,
+                slot: u8::try_from(*slot).expect("Quint Spine 5 guest slot fits u8"),
                 status: *status,
             },
             OpsAtomWire::OpenPost {
@@ -380,7 +380,7 @@ impl CanonicalAtom {
                 hub_prefix, slot, ..
             } => Self::ClearGuestQuarantine {
                 hub: resolve(hub_prefix),
-                slot: *slot,
+                slot: u8::try_from(*slot).expect("Quint Spine 5 guest slot fits u8"),
             },
             OpsAtomWire::SetBulletin { lamport, body } => Self::SetBulletin {
                 lamport: *lamport,
@@ -823,7 +823,7 @@ fn decode_subject_key(v: &Value, bank: &QuintOpsKeyBank) -> SubjectKey {
         "SubjMember" => SubjectKey::Member(bank.peer(val.as_str().expect("member name"))),
         "SubjGuest" => SubjectKey::Guest {
             hub: bank.peer(val["hub"].as_str().expect("hub name")),
-            slot: itf_bigint_u8(&val["slot"]),
+            slot: u16::from(itf_bigint_u8(&val["slot"])),
         },
         other => panic!("unknown Quint SubjectKey tag `{other}`"),
     }
@@ -1093,7 +1093,7 @@ fn replay_single_node_step(
             "{label} step {step_idx}: expected 1 newly blocked peer"
         );
         let (post, effs) = step_ops(cur_rust, OpsEvent::BlockPeer { peer: added[0] });
-        assert!(effs.is_empty());
+        assert_eq!(effs, vec![OpsEffect::PersistOpsDelta]);
         assert_eq!(
             CanonicalNode::from_rust(&post, bank),
             *next_q,

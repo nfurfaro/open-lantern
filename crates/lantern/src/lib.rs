@@ -9,6 +9,7 @@ pub mod lantern_vault;
 pub mod ops_hub;
 pub mod ops_runtime;
 pub mod pack;
+pub mod radio_transport;
 pub mod vault_container;
 
 use std::time::{SystemTime, UNIX_EPOCH};

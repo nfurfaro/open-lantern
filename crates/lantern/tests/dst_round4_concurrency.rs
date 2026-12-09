@@ -347,6 +347,30 @@ impl OpsPersistence for SlowSdCardPersistence {
     fn sync_runtime(&mut self, runtime: &OpsRuntime) -> Result<(), OpsRuntimeError> {
         self.inner.sync_runtime(runtime)
     }
+
+    fn load_ownership(&self, flock_id_hex: &str) -> Result<(String, String), OpsRuntimeError> {
+        self.inner.load_ownership(flock_id_hex)
+    }
+
+    fn stage_ownership(
+        &mut self,
+        flock_id_hex: &str,
+        guest_rows_text: Option<&str>,
+        post_closers_text: Option<&str>,
+    ) {
+        self.inner
+            .stage_ownership(flock_id_hex, guest_rows_text, post_closers_text);
+    }
+
+    fn flush_ownership(
+        &mut self,
+        flock_id_hex: &str,
+        guest_rows_text: &str,
+        post_closers_text: &str,
+    ) -> Result<(), OpsRuntimeError> {
+        self.inner
+            .flush_ownership(flock_id_hex, guest_rows_text, post_closers_text)
+    }
 }
 
 struct SharedMockSerial {
@@ -407,7 +431,7 @@ async fn dst_r4_s2_four_actor_slow_sd_fsync_contention() {
     let rt = vault.load_ops_runtime("pine-ridge", DAY0).unwrap();
     let self_id = rt.state.config.self_id;
     let cid = rt.state.config.channel_id;
-    let csrf = vault.derive_hub_csrf_nonce("pine-ridge").unwrap();
+    let csrf_secret = vault.derive_hub_csrf_secret("pine-ridge").unwrap();
     let ferry_secret = vault.channel_ferry_secret("pine-ridge").unwrap();
 
     let commits = Arc::new(AtomicUsize::new(0));
@@ -422,7 +446,8 @@ async fn dst_r4_s2_four_actor_slow_sd_fsync_contention() {
     }));
 
     let mut hub_cfg = HubConfig::new("127.0.0.1:0".to_string(), None, &mut rng);
-    hub_cfg.csrf_nonce = csrf.clone();
+    hub_cfg.set_csrf_secret(csrf_secret);
+    let csrf = hub_cfg.csrf_nonce.clone();
     let mut st = HubServerState::new(rt, Default::default(), hub_cfg, DAY0, persistence);
     st.set_ferry_secret(ferry_secret);
     st.persist_ownership_next_to(&vault_path).unwrap();
@@ -1061,9 +1086,25 @@ async fn dst_r4_s5_panicked_double_tap_and_dual_tab_race() {
     // Verify the LAST response's `bf_id` cookie (which mobile browsers actually keep!) owns the
     // row and is authorized to close the coalesced post!
     let kept_post_cookie = post_cookies.last().unwrap();
+    let board_req = format!(
+        "GET /board HTTP/1.1\r\nHost: 192.168.4.1:8080\r\nCookie: {kept_post_cookie}\r\n\r\n"
+    );
+    let (_, _, board_body) = raw_http_exchange(
+        &hub,
+        IpAddr::V4(Ipv4Addr::new(192, 168, 4, 42)),
+        board_req.as_bytes(),
+    )
+    .await;
+    let board_html = String::from_utf8_lossy(&board_body);
+    let guest_csrf = board_html
+        .split("name=csrf value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("guest csrf token")
+        .to_string();
     let p = insulin_posts[0];
     let close_body = format!(
-        "csrf={csrf}&k={}:{}:{}:{}",
+        "csrf={guest_csrf}&k={}:{}:{}:{}",
         p.key.author.to_hex(),
         p.key.slot,
         p.slot_inc,
@@ -1120,7 +1161,7 @@ async fn dst_r4_s6_live_desk_pair_ferry_blockpeer_racing_half_frames() {
 
     let rt = vault.load_ops_runtime("pine-ridge", DAY0).unwrap();
     let cid = rt.state.config.channel_id;
-    let csrf = vault.derive_hub_csrf_nonce("pine-ridge").unwrap();
+    let csrf_secret = vault.derive_hub_csrf_secret("pine-ridge").unwrap();
     let ferry_secret = vault.channel_ferry_secret("pine-ridge").unwrap();
 
     let persistence: Option<Box<dyn OpsPersistence>> = Some(Box::new(LanternVaultPersistence {
@@ -1129,7 +1170,8 @@ async fn dst_r4_s6_live_desk_pair_ferry_blockpeer_racing_half_frames() {
         session_key: sk,
     }));
     let mut hub_cfg = HubConfig::new("127.0.0.1:0".to_string(), None, &mut rng);
-    hub_cfg.csrf_nonce = csrf.clone();
+    hub_cfg.set_csrf_secret(csrf_secret);
+    let csrf = hub_cfg.csrf_nonce.clone();
     hub_cfg.desk_pin = Some(DeskPin::parse("K7M9P2W4").unwrap());
     let mut st = HubServerState::new(rt, Default::default(), hub_cfg, DAY0, persistence);
     st.set_ferry_secret(ferry_secret);
@@ -1141,6 +1183,19 @@ async fn dst_r4_s6_live_desk_pair_ferry_blockpeer_racing_half_frames() {
         raw_http_exchange(&hub, IpAddr::V4(Ipv4Addr::new(192, 168, 4, 2)), &login_req).await;
     assert_eq!(lcode, 303);
     let desk_cookie = extract_cookie_kv(&lhdr, "bf_desk=").expect("desk cookie");
+    let desk_get = format!(
+        "GET /desk HTTP/1.1\r\nHost: 192.168.4.1:8080\r\nCookie: {desk_cookie}\r\n\r\n"
+    );
+    let (_, _, desk_body) =
+        raw_http_exchange(&hub, IpAddr::V4(Ipv4Addr::new(192, 168, 4, 2)), desk_get.as_bytes())
+            .await;
+    let desk_html = String::from_utf8_lossy(&desk_body);
+    let csrf = desk_html
+        .split("name=csrf value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("desk csrf")
+        .to_string();
 
     // Prepare EvilCoord's 2-half `0x22` fake "ALL CLEAR" bulletin (`lamport = 999`).
     let eset = BTreeSet::from([evil_id]);
@@ -1181,6 +1236,21 @@ async fn dst_r4_s6_live_desk_pair_ferry_blockpeer_racing_half_frames() {
     // Prepare a `.bfferry` bundle with 25 check-ins from `ferry_peer_kp` AND a brand-new `hub3` key to `/desk/pair`!
     let hub3_kp = MaskKeypair::generate(&mut rng);
     let hub3_id = PeerId::from(hub3_kp.public_key());
+    {
+        // D13 guard: raw 64-hex `/desk/pair` requires a verified same-flock `HubBeaconV1`.
+        let beacon = lantern_ops::HubBeaconV1::sign(
+            &hub3_kp,
+            lantern_ops::FlockTag::derive(&cid),
+            false,
+            "Hub Three".into(),
+            1,
+        )
+        .unwrap();
+        hub.lock()
+            .unwrap()
+            .ingest_hub_beacon(beacon, None, Instant::now())
+            .unwrap();
+    }
 
     let fpset = BTreeSet::from([ferry_peer_id]);
     let fp_cfg = OpsConfig::production(ferry_peer_id, cid, fpset.clone(), fpset.clone(), fpset);
@@ -1479,12 +1549,13 @@ async fn dst_r4_s8_cross_process_vault_flock_and_atomic_rename_storm() {
     let (vault, sk) =
         load_lantern_vault_with_session_key(&vault_path, "storm-passphrase-2026").unwrap();
     let rt = vault.load_ops_runtime("pine-ridge", DAY0).unwrap();
-    let csrf = vault.derive_hub_csrf_nonce("pine-ridge").unwrap();
+    let csrf_secret = vault.derive_hub_csrf_secret("pine-ridge").unwrap();
     let ferry_secret = vault.channel_ferry_secret("pine-ridge").unwrap();
 
     let mut rng = ChaCha20Rng::seed_from_u64(4808);
     let mut hub_cfg = HubConfig::new("127.0.0.1:0".to_string(), None, &mut rng);
-    hub_cfg.csrf_nonce = csrf.clone();
+    hub_cfg.set_csrf_secret(csrf_secret);
+    let csrf = hub_cfg.csrf_nonce.clone();
     let persistence: Option<Box<dyn OpsPersistence>> = Some(Box::new(LanternVaultPersistence {
         vault,
         vault_path: vault_path.clone(),

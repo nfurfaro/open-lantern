@@ -59,6 +59,12 @@ pub struct CookieSecret([u8; 16]);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Fingerprint([u8; 32]);
 
+impl Fingerprint {
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
 impl CookieSecret {
     pub fn generate(rng: &mut impl RngCore) -> Self {
         let mut b = [0u8; 16];
@@ -417,9 +423,12 @@ impl DeskAccess {
         }
         if self.failures.len() >= MAX_TRACKED_FAILURE_IPS
             && !self.failures.contains_key(&ip)
-            && let Some((&stalest, _)) = self.failures.iter().min_by_key(|(_, f)| f.last)
+            && let Some((&evict_ip, _)) = self
+                .failures
+                .iter()
+                .min_by_key(|(_, f)| (f.count >= DESK_MAX_FAILURES, f.count, f.last))
         {
-            self.failures.remove(&stalest);
+            self.failures.remove(&evict_ip);
         }
         let f = self.failures.entry(ip).or_insert(Failures {
             count: 0,
@@ -469,6 +478,13 @@ impl PostOwners {
         self.by_slot
             .get(&slot)
             .is_some_and(|&(i, s, _)| i == slot_inc && s == slot_seq)
+    }
+
+    /// Return the browser fingerprint that authored `(slot, slot_inc, slot_seq)`, if any.
+    pub fn owner_of(&self, slot: u8, slot_inc: u32, slot_seq: u32) -> Option<Fingerprint> {
+        self.by_slot
+            .get(&slot)
+            .and_then(|&(i, s, o)| (i == slot_inc && s == slot_seq).then_some(o))
     }
 }
 
@@ -534,9 +550,14 @@ pub enum GuestOrigin {
     /// Web check-in from this browser under this [`handle_key`]. One phone checking in a
     /// relative under another name keeps both rows.
     Browser { browser: Fingerprint, name: String },
-    /// Stock-radio check-in from this sender identity (MeshCore contact key or channel
-    /// sender name, normalized).
+    /// Legacy stock-radio sender identity (retained for `.guests` backward compatibility).
     Radio { sender: String },
+    /// Unauthenticated public/hashtag channel radio text (`ChannelMsgRecv`): subject to `D9`
+    /// monotonic `HELP` protection so spoofers cannot overwrite an active `HELP` with `SAFE`.
+    RadioChannel { channel_idx: u8, sender: String },
+    /// Pubkey-authenticated direct radio message (`ContactMsgRecv`): retains full `HELP -> SAFE`
+    /// authority for its own sender key.
+    RadioContact { pubkey_prefix: String },
 }
 
 /// Which origin wrote each of this Hub's guest rows, pinned to the row version it wrote, so a
@@ -546,11 +567,11 @@ pub enum GuestOrigin {
 /// to its vault ([`GuestRows::to_text`] / [`GuestRows::parse`]).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct GuestRows {
-    by_slot: BTreeMap<u8, (u32, u64, GuestOrigin)>,
+    by_slot: BTreeMap<u16, (u32, u64, GuestOrigin)>,
 }
 
 impl GuestRows {
-    pub fn record(&mut self, slot: u8, inc: u32, seq: u64, origin: GuestOrigin) {
+    pub fn record(&mut self, slot: u16, inc: u32, seq: u64, origin: GuestOrigin) {
         self.by_slot.insert(slot, (inc, seq, origin));
     }
 
@@ -559,14 +580,29 @@ impl GuestRows {
     pub fn reusable_slot(
         &self,
         origin: &GuestOrigin,
-        current_version: impl Fn(u8) -> Option<(u32, u64)>,
-    ) -> Option<u8> {
+        current_version: impl Fn(u16) -> Option<(u32, u64)>,
+    ) -> Option<u16> {
         self.by_slot
             .iter()
             .find(|(slot, (inc, seq, o))| {
                 o == origin && current_version(**slot) == Some((*inc, *seq))
             })
             .map(|(slot, _)| *slot)
+    }
+
+    /// Return the recorded origin for `(slot, inc, seq)` if the row has not been overwritten.
+    pub fn origin_of(&self, slot: u16, inc: u32, seq: u64) -> Option<GuestOrigin> {
+        self.by_slot
+            .get(&slot)
+            .and_then(|(i, s, o)| (*i == inc && *s == seq).then(|| o.clone()))
+    }
+
+    /// True if `(slot, inc, seq)` was recorded from a local Wi-Fi browser (`GuestOrigin::Browser`).
+    pub fn is_browser_origin(&self, slot: u16, inc: u32, seq: u64) -> bool {
+        matches!(
+            self.by_slot.get(&slot),
+            Some((i, s, GuestOrigin::Browser { .. })) if *i == inc && *s == seq
+        )
     }
 }
 
@@ -584,7 +620,7 @@ pub enum OwnerFileError {
     /// Line `line` (1-based) is malformed: `why`.
     BadLine { line: usize, why: &'static str },
     /// Two entries for the same slot.
-    DuplicateSlot { line: usize, slot: u8 },
+    DuplicateSlot { line: usize, slot: u16 },
 }
 
 impl fmt::Display for OwnerFileError {
@@ -621,14 +657,23 @@ fn body_lines<'a>(
 }
 
 /// The `<slot> <inc> <seq>` prefix shared by both tables.
-fn slot_version(f: &[&str], line: usize) -> Result<(u8, u32, u64), OwnerFileError> {
+fn slot_version_u16(f: &[&str], line: usize) -> Result<(u16, u32, u64), OwnerFileError> {
     let bad = |why| OwnerFileError::BadLine { line, why };
     let num = |s: &str, why| s.parse::<u64>().map_err(|_| bad(why));
     let slot =
-        u8::try_from(num(f[0], "slot is not a number")?).map_err(|_| bad("slot out of range"))?;
+        u16::try_from(num(f[0], "slot is not a number")?).map_err(|_| bad("slot out of range"))?;
     let inc =
         u32::try_from(num(f[1], "inc is not a number")?).map_err(|_| bad("inc out of range"))?;
     Ok((slot, inc, num(f[2], "seq is not a number")?))
+}
+
+fn slot_version_u8(f: &[&str], line: usize) -> Result<(u8, u32, u64), OwnerFileError> {
+    let (slot, inc, seq) = slot_version_u16(f, line)?;
+    let slot = u8::try_from(slot).map_err(|_| OwnerFileError::BadLine {
+        line,
+        why: "slot out of range",
+    })?;
+    Ok((slot, inc, seq))
 }
 
 fn parse_fingerprint(h: &str, line: usize) -> Result<Fingerprint, OwnerFileError> {
@@ -666,6 +711,13 @@ impl GuestRows {
                     format!("b {} {}", hex::encode(browser.0), text_hex(name))
                 }
                 GuestOrigin::Radio { sender } => format!("r {}", text_hex(sender)),
+                GuestOrigin::RadioChannel {
+                    channel_idx,
+                    sender,
+                } => format!("c {channel_idx} {}", text_hex(sender)),
+                GuestOrigin::RadioContact { pubkey_prefix } => {
+                    format!("k {}", text_hex(pubkey_prefix))
+                }
             };
             out.push_str(&format!("{slot} {inc} {seq} {tail}\n"));
         }
@@ -681,7 +733,7 @@ impl GuestRows {
             if f.len() < 5 {
                 return Err(bad("too few fields"));
             }
-            let (slot, inc, seq) = slot_version(&f, line)?;
+            let (slot, inc, seq) = slot_version_u16(&f, line)?;
             let origin = match (f[3], f.len()) {
                 ("b", 6) => GuestOrigin::Browser {
                     browser: parse_fingerprint(f[4], line)?,
@@ -690,8 +742,17 @@ impl GuestRows {
                 ("r", 5) => GuestOrigin::Radio {
                     sender: parse_key_hex(f[4], line)?,
                 },
-                ("b" | "r", _) => return Err(bad("wrong number of fields")),
-                _ => return Err(bad("origin is neither 'b' nor 'r'")),
+                ("c", 6) => GuestOrigin::RadioChannel {
+                    channel_idx: f[4]
+                        .parse::<u8>()
+                        .map_err(|_| bad("channel_idx is not a u8"))?,
+                    sender: parse_key_hex(f[5], line)?,
+                },
+                ("k", 5) => GuestOrigin::RadioContact {
+                    pubkey_prefix: parse_key_hex(f[4], line)?,
+                },
+                ("b" | "r" | "c" | "k", _) => return Err(bad("wrong number of fields")),
+                _ => return Err(bad("origin is neither 'b', 'r', 'c', nor 'k'")),
             };
             if rows.by_slot.insert(slot, (inc, seq, origin)).is_some() {
                 return Err(OwnerFileError::DuplicateSlot { line, slot });
@@ -721,11 +782,14 @@ impl PostOwners {
             if f.len() != 4 {
                 return Err(bad("expected 4 fields"));
             }
-            let (slot, inc, seq) = slot_version(&f, line)?;
+            let (slot, inc, seq) = slot_version_u8(&f, line)?;
             let seq = u32::try_from(seq).map_err(|_| bad("seq out of range"))?;
             let owner = parse_fingerprint(f[3], line)?;
             if owners.by_slot.insert(slot, (inc, seq, owner)).is_some() {
-                return Err(OwnerFileError::DuplicateSlot { line, slot });
+                return Err(OwnerFileError::DuplicateSlot {
+                    line,
+                    slot: u16::from(slot),
+                });
             }
         }
         Ok(owners)

@@ -69,6 +69,9 @@ fn guest_ctx<'a>(
         outbox_queued: 0,
         now_epoch_secs: 0,
         has_map_tiles: false,
+        coordinator_name: None,
+        remote_peers: &[],
+        discovered_hubs: &[],
     }
 }
 
@@ -93,7 +96,7 @@ fn check_in(rng: &mut ChaCha8Rng, i: usize) -> CheckInView {
     CheckInView {
         subject: SubjectKey::Guest {
             hub: PeerId::from_label(&format!("hub-{}", i / 32)),
-            slot: (i % 32) as u8,
+            slot: (i % 32) as u16,
         },
         status,
         q_code: QCode::NONE,
@@ -150,6 +153,7 @@ fn post(rng: &mut ChaCha8Rng, i: usize) -> PostView {
         urgency: Default::default(),
         confirmed: false,
         place: String::new(),
+        contact: String::new(),
         geo: None,
         task_state: Default::default(),
         assigned_unit: String::new(),
@@ -236,9 +240,9 @@ fn overview_caps_each_list_and_links_to_the_rest() {
     assert!(html.contains("href=/board>See all 600 posts →"), "{html}");
     assert!(html.contains("href=/info>All files →"), "{html}");
     let shown_files = html
-        .matches("<div class=l>Verified</div><div><a href=\"/blob/")
+        .matches("<div class=l>✓ Verified file</div><div><a href=\"/blob/")
         .count()
-        + html.matches("<div class=l>Quarantined</div>").count();
+        + html.matches("<div class=l>Unverified</div>").count();
     assert_eq!(shown_files, OVERVIEW_MAX_FILES);
     // HELP sorts first, so every visible tile is HELP while more HELP rows exist than fit.
     let helps = view
@@ -269,28 +273,31 @@ fn roll_tile_marks_notes_quarantine_and_escapes() {
         inc: 1,
         seq: 1,
     };
-    let t = render_roll_tile(&row, &BTreeMap::new());
+    let hub_peer = PeerId::from_label("hub");
+    let mut petnames = BTreeMap::new();
+    petnames.insert(hub_peer, "Pine Ridge".to_string());
+    let t = render_roll_tile(&row, &petnames);
     // Everything is visible at once: no <details>, nothing to tap open.
     assert_eq!(
         t,
-        "<div class=\"t h\"><i>Need help</i><b>&lt;b&gt;Ana&lt;/b&gt;</b><p>insulin &quot;low&quot;</p><small>Yesterday · at a Hub</small></div>"
+        "<div class=\"t h\"><i>Need help</i><b>&lt;b&gt;Ana&lt;/b&gt;</b><p>insulin &quot;low&quot;</p><small>Yesterday · at Pine Ridge</small></div>"
     );
 
     row.note.clear();
     row.status = WelfareStatus::Safe;
-    let safe = render_roll_tile(&row, &BTreeMap::new());
+    let safe = render_roll_tile(&row, &petnames);
     assert!(
         safe.starts_with("<div class=\"t s\">") && !safe.contains("<p>"),
         "no empty note: {safe}"
     );
 
     row.trust = TrustBadge::Quarantined;
-    let q = render_roll_tile(&row, &BTreeMap::new());
+    let q = render_roll_tile(&row, &petnames);
     assert!(
         q.starts_with("<div class=\"t q\">") && q.contains("<i>Unverified</i>"),
         "{q}"
     );
-    assert!(q.contains("sender not verified"), "{q}");
+    assert!(q.contains("Yesterday · Unverified"), "{q}");
 }
 
 #[test]
@@ -362,7 +369,7 @@ fn roll_filter_parses_strictly() {
     }
 }
 
-fn simple_row(name: &str, note: &str, status: WelfareStatus, slot: u8) -> CheckInView {
+fn simple_row(name: &str, note: &str, status: WelfareStatus, slot: u16) -> CheckInView {
     CheckInView {
         subject: SubjectKey::Guest {
             hub: PeerId::from_label("hub"),
@@ -462,6 +469,7 @@ fn fixed_post(slot: u8, kind: PostKind, q: QCode, life: PostLifecycleView) -> Po
         urgency: Default::default(),
         confirmed: false,
         place: String::new(),
+        contact: String::new(),
         geo: None,
         task_state: Default::default(),
         assigned_unit: String::new(),
@@ -509,11 +517,11 @@ fn rose_page_table_matches_chart_and_explains_codes() {
     let ctx = guest_ctx("oak", &names, &owners, "n");
     let page = render_rose_page_html(&ctx, &view);
     for row in [
-        "<tr><td>Medical<small class=cd>Medicine, first aid, a nurse or doctor, prescriptions</small></td><td>3</td><td>1</td><td><span class=kr>2 short</span></td><td><code>MED</code></td></tr>",
-        "<tr><td>Water<small class=cd>Drinking water, filters, containers</small></td><td>1</td><td>1</td><td><span class=ok2>Covered</span></td><td><code>H2O</code></td></tr>",
-        "<tr><td>Power<small class=cd>Charging, batteries, generators, fuel</small></td><td>0</td><td>2</td><td><span class=kk>2 spare</span></td><td><code>PWR</code></td></tr>",
-        "<tr><td>Hazard<small class=cd>Danger to report or fix: gas leak, downed power line, fire, flooding</small></td><td>0</td><td>0</td><td><span class=z>None posted</span></td><td><code>HAZ</code></td></tr>",
-        "<tr><td>Search &amp; rescue<small class=cd>Someone missing or trapped</small></td>",
+        "<tr><td><a href=\"/board?c=med\">Medical</a><small class=cd>Medicine, first aid, a nurse or doctor, prescriptions</small></td><td>3</td><td>1</td><td><span class=kr>2 short</span></td><td><code>MED</code></td></tr>",
+        "<tr><td><a href=\"/board?c=h2o\">Water</a><small class=cd>Drinking water, filters, containers</small></td><td>1</td><td>1</td><td><span class=ok2>Covered</span></td><td><code>H2O</code></td></tr>",
+        "<tr><td><a href=\"/board?c=pwr\">Power</a><small class=cd>Charging, batteries, generators, fuel</small></td><td>0</td><td>2</td><td><span class=kk>2 spare</span></td><td><code>PWR</code></td></tr>",
+        "<tr><td><a href=\"/board?c=haz\">Hazard</a><small class=cd>Danger to report or fix: gas leak, downed power line, fire, flooding</small></td><td>0</td><td>0</td><td><span class=z>None posted</span></td><td><code>HAZ</code></td></tr>",
+        "<tr><td><a href=\"/board?c=sar\">Search &amp; rescue</a><small class=cd>Someone missing or trapped</small></td>",
     ] {
         assert!(page.contains(row), "missing {row}: {page}");
     }
@@ -706,7 +714,7 @@ fn header_shows_most_needed_tile_and_board_filters_by_category() {
 
     let nothing = render_hub_index_html(&ctx, &board_view(Vec::new()));
     assert!(
-        nothing.contains("<span>Open Needs</span><b>00</b>"),
+        nothing.contains("<span>Open Needs</span><b>0</b>"),
         "{nothing}"
     );
 }
@@ -934,10 +942,10 @@ fn wp3_lantern_warm_light_mode_and_shift_summary_are_zero_js() {
     assert!(
         dark_home.contains("Check In")
             && dark_home.contains("Post Need or Offer")
-            && !dark_home.contains("<option value=away>")
+            && dark_home.contains("<option value=away>Away / Evacuated</option>")
     );
     assert!(dark_home.contains("Emergency") && dark_home.contains("Engine 1"));
-    assert!(dark_home.contains("SAR Team 2 · 4 PAX"));
+    assert!(dark_home.contains("SAR Team 2 · 4 people"));
     assert!(!dark_home.to_ascii_lowercase().contains("<script"));
     assert_no_bare_amp(&dark_home);
 
