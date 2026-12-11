@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::codebook::QCode;
-use crate::wire::{SignedOpsTxV1, SyncDigestV1};
+use crate::wire::{PqBurnRevocationV1, SignedOpsTxV1, SyncDigestV1};
 
 /// Domain-separation context for `FlockTag([u8; 4])`.
 pub const DOMAIN_V2_OPS_FLOCK: &str = "blackfeather-v2-ops-flock";
@@ -1084,6 +1084,21 @@ pub enum OpsAtom {
     },
 }
 
+/// Channel-level symmetric PQ-PSK wire authentication policy (`D14`).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelAuthMode {
+    /// Reject any unauthenticated bare `0x20`/`0x21`/`0x22`/`0x25` frame (only `0x23`/`0x24`
+    /// stranger-hub discovery remains un-MAC'd). Default for `--init-fleet` town kits (`PQ-2`).
+    StrictPqMac,
+    /// Transmit `0x26` when a symmetric channel MAC key is available, while accepting both `0x26`
+    /// and legacy bare frames during rolling upgrades of existing single-hub vaults.
+    #[default]
+    HybridOptional,
+}
+
 /// Alarm reasons emitted by the pure `lantern-ops` state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1091,6 +1106,8 @@ pub enum OpsAlarmReason {
     DiskCommitFailed,
     EpochSpikeQuarantined,
     IncarnationAutoBumped,
+    /// A principal was permanently revoked via a verified 32-byte PQ hash-preimage burn (`D14`).
+    PeerRevokedPq,
 }
 
 /// Input events to the pure `lantern-ops` state machine (`step`).
@@ -1102,10 +1119,14 @@ pub enum OpsEvent {
         coordinators: BTreeSet<PeerId>,
         hub_relays: BTreeSet<PeerId>,
     },
+    /// Register a public 32-byte PQ burn commitment for `peer` (write-once per `PeerId`, `D14`).
+    RegisterPqBurnCommit { peer: PeerId, commit: [u8; 32] },
     /// Bump local incarnation `+ 1` and reset `local_seq = 0` on backup restore (`C4`).
     RecoverIncarnation,
     /// Immediately latch `peer` into `blocked_latch`, surviving `DiskCommitFail` (`P6`, `C2`, `C6`).
     BlockPeer { peer: PeerId },
+    /// Inbound 32-byte hash-preimage PQ revocation (`0x25 PqBurnRevocationV1`, `D14`).
+    ReceivePqBurn { target: PeerId, preimage: [u8; 32] },
     /// Advance advisory coarse UTC-day floor (quarantining jumps `> max_epoch_step_days`, `C7`).
     AdvanceEpoch { observed_epoch: u32 },
     /// Explicitly confirm an epoch jump larger than `max_epoch_step_days` (`C7`).
@@ -1133,6 +1154,8 @@ pub enum OpsEffect {
     PersistOpsDelta,
     /// Broadcast a committed self-signed transaction over `ModeChannel` (`PayloadType::Ops = 0xB`).
     BroadcastOpsFrame(SignedOpsTxV1),
+    /// Broadcast a verified 70-byte `0x25 PqBurnRevocationV1` frame after WAL commit (`D14`, `P4`).
+    BroadcastPqBurn(PqBurnRevocationV1),
     /// Re-seal missing unblocked ops into fresh forward-secret envelopes for `to_peer` (`P7`).
     SendRepairBatch {
         to_peer: PeerId,

@@ -117,6 +117,35 @@ impl MeshPacket {
         }
     }
 
+    /// Construct a `PORTNUM_NODEINFO_APP = 4` unicast request (`want_response = true`) to prompt
+    /// an unknown Meshtastic sender `to` to reply with its `User { long_name, short_name }`.
+    pub fn nodeinfo_request(
+        to: u32,
+        channel: u32,
+        packet_id: u32,
+        hop_limit: u32,
+        self_user: &MeshtasticUser,
+    ) -> Self {
+        Self {
+            from: 0,
+            to,
+            channel,
+            decoded: Some(MeshtasticData {
+                portnum: PORTNUM_NODEINFO_APP,
+                payload: encode_user(self_user),
+                want_response: true,
+                dest: 0,
+                source: 0,
+                request_id: 0,
+            }),
+            encrypted: None,
+            id: packet_id,
+            rx_time: 0,
+            hop_limit,
+            want_ack: false,
+        }
+    }
+
     /// Construct a local USB-serial `PORTNUM_ADMIN_APP = 6` `AdminMessage.set_channel` packet
     /// addressed to the attached radio's own `my_node_num` (`D12`).
     pub fn admin_set_channel(

@@ -253,11 +253,19 @@ async fn dst_r4_s1_udp_notify_lost_wakeup_race() {
         60,
     ));
 
+    let mac_key = hub.lock().unwrap().pq_channel_mac_key();
     let win_a = tokio::time::timeout(Duration::from_millis(250), async {
         loop {
             let (pkt, dst) = out_rx.recv().await.unwrap();
             assert_eq!(dst, peer_addr);
-            if matches!(OpsWireFrame::decode(&pkt), Ok(OpsWireFrame::SignedTx(_))) {
+            if matches!(
+                lantern_ops::decode_wire_frame_with_auth(
+                    &pkt,
+                    lantern_ops::ChannelAuthMode::HybridOptional,
+                    mac_key.as_ref(),
+                ),
+                Ok((OpsWireFrame::SignedTx(_), _))
+            ) {
                 return;
             }
         }
@@ -305,11 +313,13 @@ async fn dst_r4_s1_udp_notify_lost_wakeup_race() {
     let win_b = tokio::time::timeout(Duration::from_millis(250), async {
         loop {
             let (pkt, _dst) = out_rx.recv().await.unwrap();
-            if let Ok(OpsWireFrame::SignedTx(tx)) = OpsWireFrame::decode(&pkt)
-                && tx.atoms.iter().any(|a| {
-                    matches!(a, OpsAtomWire::GuestCheckIn { handle, .. } if handle == "MidSendVictim")
-                })
-            {
+            if let Ok((OpsWireFrame::SignedTx(tx), _)) = lantern_ops::decode_wire_frame_with_auth(
+                &pkt,
+                lantern_ops::ChannelAuthMode::HybridOptional,
+                mac_key.as_ref(),
+            ) && tx.atoms.iter().any(|a| {
+                matches!(a, OpsAtomWire::GuestCheckIn { handle, .. } if handle == "MidSendVictim")
+            }) {
                 return;
             }
         }

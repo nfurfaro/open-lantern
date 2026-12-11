@@ -280,7 +280,9 @@ impl DstCluster {
                         }
                     }
                 }
-                OpsEffect::PersistOpsDelta | OpsEffect::EmitOpsAlarm(_) => {}
+                OpsEffect::PersistOpsDelta
+                | OpsEffect::EmitOpsAlarm(_)
+                | OpsEffect::BroadcastPqBurn(_) => {}
             }
         }
     }

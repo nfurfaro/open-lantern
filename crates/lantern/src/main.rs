@@ -166,6 +166,14 @@ struct Cli {
     /// Import an encrypted `.bfferry` sync bundle into the Hub vault (when Hub is stopped) and exit.
     #[arg(long)]
     import_ferry: Option<PathBuf>,
+
+    /// Enforce strict 16-byte PQ-PSK channel MAC (`0x26`) on all sync frames (no bare downgrade, D14).
+    #[arg(long)]
+    strict_pq_mac: bool,
+
+    /// Apply a 32-byte post-quantum emergency burn revocation (`<target_pk_64hex>:<preimage_64hex>`, D14) and exit.
+    #[arg(long = "pq-burn")]
+    pq_burns: Vec<String>,
 }
 
 fn append_extension(vault: &Path, suffix: &str) -> PathBuf {
@@ -398,6 +406,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &kit.hub_id.to_hex()[..12]
             );
         }
+        println!(
+            "Offline PQ emergency burn sheet written (0600): {} (KEEP OFFLINE!)",
+            fleet_dir.join("BURN-CODES.txt").display()
+        );
         return Ok(());
     }
     let cred = resolve_vault_credential(&cli, &mut rng)?;
@@ -407,6 +419,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         || cli.join.is_some()
         || !cli.allow_peers.is_empty()
         || !cli.block_peers.is_empty()
+        || !cli.pq_burns.is_empty()
+        || cli.strict_pq_mac
         || cli.set_bulletin.is_some()
         || cli.clear_bulletin
         || cli.import_ferry.is_some();
@@ -481,8 +495,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    if cli.strict_pq_mac {
+        let fid_hex = vault.resolve_channel(&active_channel)?.flock_id_hex.clone();
+        if let Some(ch) = vault.channels.get_mut(&fid_hex)
+            && ch.channel_auth_mode != lantern_ops::ChannelAuthMode::StrictPqMac
+        {
+            ch.channel_auth_mode = lantern_ops::ChannelAuthMode::StrictPqMac;
+            vault_dirty = true;
+            eprintln!("Enabled StrictPqMac (0x26 16B PQ-PSK channel MAC) on channel '{active_channel}'");
+        }
+    }
+
     let mut exit_after_offline_op = false;
-    if !cli.block_peers.is_empty() || cli.set_bulletin.is_some() || cli.clear_bulletin {
+    if !cli.block_peers.is_empty()
+        || !cli.pq_burns.is_empty()
+        || cli.set_bulletin.is_some()
+        || cli.clear_bulletin
+    {
         let observed = current_utc_day_epoch();
         let mut rt = vault.load_ops_runtime(&active_channel, observed)?;
         let fid = rt.flock_id_hex.clone();
@@ -499,6 +528,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!(
                 "Revoked peer {} on channel '{}'",
                 peer.to_hex(),
+                active_channel
+            );
+        }
+        for spec in &cli.pq_burns {
+            let (pk_hex, pre_hex) = spec.trim().split_once(':').ok_or_else(|| {
+                format!("invalid --pq-burn '{spec}' (expected <target_pk_64hex>:<preimage_64hex>)")
+            })?;
+            let target = lantern_ops::PeerId::from_hex(pk_hex.trim())
+                .map_err(|e| format!("invalid --pq-burn target pubkey: {e}"))?;
+            let pre_raw = hex::decode(pre_hex.trim())
+                .map_err(|e| format!("invalid --pq-burn preimage hex: {e}"))?;
+            let preimage: [u8; 32] = pre_raw
+                .try_into()
+                .map_err(|_| "invalid --pq-burn preimage (must be exactly 32 bytes / 64 hex)")?;
+            rt.drive_event_with_persist(
+                lantern_ops::OpsEvent::ReceivePqBurn { target, preimage },
+                |pending| vault.save_pending_ops(&fid, pending),
+            )?;
+            if !rt.state.blocked_latch.contains(&target) {
+                return Err(format!(
+                    "PQ burn preimage did not match registered commitment for {}",
+                    target.to_hex()
+                )
+                .into());
+            }
+            vault_dirty = true;
+            eprintln!(
+                "PQ-burned peer {} on channel '{}' (latched & queued for sync)",
+                target.to_hex(),
                 active_channel
             );
         }

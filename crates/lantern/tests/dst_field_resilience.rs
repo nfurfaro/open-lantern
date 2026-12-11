@@ -1053,14 +1053,19 @@ fn dst_r2_s6_usb_radio_hot_unplug_and_auto_reconnect_state_machine() {
             .any(|r| r.handle == "Ranger" && r.status == WelfareStatus::Help),
         "first packet after radio battery swap must decode cleanly without being swallowed"
     );
-    // Verify catch-up SyncDigestV1 was transmitted at +300ms (>= 250ms):
+    // Verify catch-up SyncDigestV1 (bare or 0x26 PQ-MAC wrapped) was transmitted at +300ms:
+    let mac_key = hub.lock().unwrap().pq_channel_mac_key();
     let sent_catchup_digest = radio2.tx_frames.iter().any(|frame| {
         frame.len() > 5
             && frame[0] == 0x3C
             && frame[3] == 0x19
             && matches!(
-                OpsWireFrame::decode(&frame[5..]),
-                Ok(OpsWireFrame::SyncDigest(_))
+                lantern_ops::decode_wire_frame_with_auth(
+                    &frame[5..],
+                    lantern_ops::ChannelAuthMode::HybridOptional,
+                    mac_key.as_ref(),
+                ),
+                Ok((OpsWireFrame::SyncDigest(_), _))
             )
     });
     assert!(

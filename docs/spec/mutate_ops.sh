@@ -66,7 +66,7 @@ open('$mut_file', 'w').write(s.replace(old, new, 1))
   fi
 }
 
-echo "=== Open Lantern Spine 5 (lantern-ops) Mutation Suite (21 Mutants) ==="
+echo "=== Open Lantern Spine 5 (lantern-ops) Mutation Suite (25 Mutants) ==="
 
 run_mutant "OM01_broadcast_before_wal_commit" \
   "P4: Emit BroadcastOpsFrame immediately on LocalPublishTx before DiskCommitOk" \
@@ -158,6 +158,27 @@ run_mutant "OM20_ooo_clear_quarantine_dropped" \
 run_mutant "OM21_blocked_coord_clear_keeps_counting" \
   "C10 / C6: Keep counting a blocked Coordinator's ClearGuestQuarantine vouch" \
   '("if (blk.contains(g.hub) and (rec.cleared_by.exclude(blk).size() == 0)) TrustQuarantined", "if (blk.contains(g.hub) and (rec.cleared_by.size() == 0)) TrustQuarantined")' \
+  inv 1500:45
+
+# D14 Post-Quantum Burn (`0x25`) & Strict PQ-PSK Channel MAC (`0x26`) safety mutants.
+run_mutant "OM22_pq_burn_wrong_preimage_blocks" \
+  "D14 / PQ-1: Accept invalid 32-byte PQ burn preimage (DoS revocation bug)" \
+  '("if (not(verify_pq_burn(target, preimage)))", "if (false)")' \
+  inv 1000:45
+
+run_mutant "OM23_pq_burn_skips_wal_persist" \
+  "D14 / P4: Emit BroadcastPqBurn immediately on ReceivePqBurn before DiskCommitOk" \
+  '("({ ...node, blocked_latch: next_blk, staged: next_pq_staged }, Set(PersistOpsDelta))", "({ ...node, blocked_latch: next_blk, staged: next_pq_staged }, Set(PersistOpsDelta, BroadcastPqBurn(target)))")' \
+  inv 1000:45
+
+run_mutant "OM24_strict_pq_mac_downgrades_to_bare" \
+  "D14 / PQ-2: Allow bare 0x21 frame under StrictPqMac when Quantum Forger holds valid Ed25519 sig" \
+  '("if (node.strict_pq_mac and not(pq_mac_valid))", "if (false)")' \
+  inv 1000:45
+
+run_mutant "OM25_pq_burn_not_replicated_to_island" \
+  "D14 / P1+P7: Fail to replicate committed pq_burn_proofs across island anti-entropy sync" \
+  '("sender.committed.pq_burn_proofs.keys().exclude(peer_known_burns)", "Set()")' \
   inv 1500:45
 
 echo "=== Summary: $killed / $total killed ($survived survived) ==="

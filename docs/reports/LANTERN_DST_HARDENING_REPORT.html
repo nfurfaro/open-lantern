@@ -481,12 +481,12 @@
     <div class="kpi" style="--ac: var(--glacier);">
       <div class="kpi-label">DST Seeds &amp; Fuzz Inputs</div>
       <div class="kpi-num">11,300+</div>
-      <div class="kpi-note"><strong>905+</strong> multi-Hub &amp; `P1` seeds + <strong>10,000</strong> noisy UART chunks + <strong>300</strong> `LNVT1`/`BFOPS1` bit-rot blobs + <strong>120</strong> multipart fuzz bodies + <strong>43</strong> scenario harnesses (Rounds 1&ndash;6 + Meshtastic).</div>
+      <div class="kpi-note"><strong>905+</strong> multi-Hub &amp; `P1` seeds + <strong>10,000</strong> noisy UART chunks + <strong>300</strong> `LNVT1`/`BFOPS1` bit-rot blobs + <strong>120</strong> multipart fuzz bodies + <strong>48</strong> scenario harnesses (Rounds 1&ndash;7 + Meshtastic + D14 PQ).</div>
     </div>
     <div class="kpi" style="--ac: var(--violet);">
       <div class="kpi-label">Formal Spine 5 Model</div>
-      <div class="kpi-num">21 / 21</div>
-      <div class="kpi-note"><strong>100%</strong> Quint semantic mutants killed (`mutate_ops.sh`), <strong>3,000</strong> Quint state traces (`0` violations), and Rust&harr;Quint ITF trace conformance (`ops_spine_itf`).</div>
+      <div class="kpi-num">25 / 25</div>
+      <div class="kpi-note"><strong>100%</strong> Quint semantic mutants killed (`OM01`&ndash;`OM25`, `mutate_ops.sh`), <strong>4,000+</strong> Quint state traces (`0` violations), D14 non-vacuity witness confirmed, and Rust&harr;Quint ITF trace conformance (`ops_spine_itf`).</div>
     </div>
     <div class="kpi" style="--ac: var(--emerald);">
       <div class="kpi-label">7-Day Chaos Soak Ceiling</div>
@@ -638,8 +638,15 @@
         <tr>
           <td><strong>Round 6</strong><br/><code>R6-S1</code>&ndash;<code>R6-S5</code> + <code>D12</code></td>
           <td>Clockless dead-RTC `1970` + restore permutations, 32B salted XOR repeater sync under 35% drop, RFC 6206 Trickle storm suppression, 64-saboteur `0x22` 2-half `239B` framing, 4-island `UDP &harr; LoRa &harr; .lantern-sync` white-noise convergence, and 3-Hub heterogeneous `MeshCore &harr; Meshtastic` bridging (`D12`/`D13`).</td>
-          <td><code>crates/lantern/tests/dst_round6_crdt_multiradio_sync.rs</code><br/><code>crates/lantern/tests/dst_meshtastic_bridge.rs</code><br/>7 multi-radio &amp; sync harnesses + 25 random CRDT permutations + 2,000-sample Quint run.</td>
+          <td><code>crates/lantern/tests/dst_round6_crdt_multiradio_sync.rs</code><br/><code>crates/lantern/tests/dst_meshtastic_bridge.rs</code><br/>8 multi-radio &amp; sync harnesses + 25 random CRDT permutations + 2,000-sample Quint run.</td>
           <td><strong>0 regressions</strong> + <strong>5 invariants proved solid</strong><br/>(all Stage 1&ndash;3 defenses verified)</td>
+          <td><span class="pill pill-vio">model-checked</span> <span class="pill pill-sky">DST/fuzzed</span></td>
+        </tr>
+        <tr>
+          <td><strong>Round 7</strong><br/><code>R7-S1</code>&ndash;<code>R7-S4</code> (`D14` PQ)</td>
+          <td>External Quantum Ed25519 Forger vs `0x26` 16B PQ-PSK MAC (`StrictPqMac` anti-downgrade, `2 &times; 147B &le; 172B` wrapped halves), stolen-Hub containment via single `87B` `0x26(0x25)` 32B PQ burn across MeshCore + Meshtastic + UDP + `.lantern-sync`, authenticated `49B` UDP DHCP IP change with zero reflection, `DiskCommitFail` WAL crash (`P4`/`P6`), and `0600` offline `BURN-CODES.txt`.</td>
+          <td><code>crates/lantern/tests/dst_round7_d14_pq_burn_and_mac.rs</code><br/><code>docs/spec/ops_spine.qnt</code> (`OM22`&ndash;`OM25`)<br/>4 D14 end-to-end harnesses + Quint non-vacuity witness + `25 / 25` mutants killed.</td>
+          <td><strong>1 winner `ferry_secret` asymmetry caught &amp; fixed</strong> + <strong>4 PQ invariants proved solid</strong></td>
           <td><span class="pill pill-vio">model-checked</span> <span class="pill pill-sky">DST/fuzzed</span></td>
         </tr>
       </tbody>
@@ -1774,7 +1781,7 @@
         <tr>
           <td><code>docs/spec/mutate_ops.sh</code></td>
           <td>Semantic mutation testing across Spine 5 Quint transitions and safety predicates to prove invariants cannot pass vacuously.</td>
-          <td>21 / 21 semantic mutants killed (100%)</td>
+          <td>25 / 25 semantic mutants killed (100%, incl. D14 `OM22`&ndash;`OM25`)</td>
           <td><span class="pill pill-vio">mutant-tested</span></td>
         </tr>
         <tr>
@@ -1832,6 +1839,12 @@
           <td><span class="pill pill-sky">DST/fuzzed</span></td>
         </tr>
         <tr>
+          <td><code>crates/lantern/tests/dst_round7_d14_pq_burn_and_mac.rs</code></td>
+          <td>Round 7 / `D14` external Quantum Ed25519 Forger rejection under `StrictPqMac` (`0x26`), `87B &le; 172B` single-frame `0x25` PQ burn containment across MeshCore + Meshtastic + UDP + `.lantern-sync`, `49B` authenticated UDP DHCP IP change with zero reflection, `DiskCommitFail` WAL crash (`P4`/`P6`), and `0600` offline `BURN-CODES.txt`.</td>
+          <td>4 post-quantum security &amp; multi-transport harnesses (`R7-S1`&ndash;`R7-S4`)</td>
+          <td><span class="pill pill-vio">model-checked</span> <span class="pill pill-sky">DST/fuzzed</span></td>
+        </tr>
+        <tr>
           <td>Pure Core Determinism &amp; Boundary Audit</td>
           <td>Zero `HashMap`/`HashSet`, zero `SystemTime`/`Instant`, and zero ambient `OsRng` in pure core crates (`lantern-crypto`, `lantern-ops`); zero workspace deps in `lantern-meshcore` &amp; `lantern-meshtastic`.</td>
           <td>0 violations across workspace; all workspace + Quint checks green</td>
@@ -1842,7 +1855,7 @@
   </div>
 
   <footer>
-    <span>Lantern Emergency Hub &middot; Deterministic Simulation &amp; Hardening Report (Rounds 1&ndash;6)</span>
+    <span>Lantern Emergency Hub &middot; Deterministic Simulation &amp; Hardening Report (Rounds 1&ndash;7)</span>
     <span>Self-contained offline HTML &middot; Zero external assets or trackers</span>
   </footer>
 

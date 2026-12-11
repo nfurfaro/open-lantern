@@ -10,7 +10,14 @@ use crate::types::{
     BlobHash, BoardKey, ClearQuarantineAction, DOMAIN_V2_OPS_SYNC_BUCKET, FlockTag, OpHash, PeerId,
     SubjectKey, TeamKey,
 };
-use crate::wire::{OpsAtomWire, SignedOpsTxV1, SyncDigestV1};
+use crate::wire::{OpsAtomWire, PqBurnRevocationV1, SignedOpsTxV1, SyncDigestV1};
+
+/// Deterministic content-addressed [`OpHash`] for a `0x25 PqBurnRevocationV1` proof so
+/// 32-byte `SyncDigestV1` beacons automatically detect missing PQ revocations across islands (`D14`).
+pub fn pq_burn_op_hash(channel_id: &[u8; 16], target: PeerId, preimage: [u8; 32]) -> OpHash {
+    let frame = PqBurnRevocationV1::new(channel_id, target, preimage);
+    OpHash::compute(&frame.encode())
+}
 
 /// Partition an [`OpHash`] into one of 8 sync buckets (`op_hash[0] & 0x07`).
 #[inline]
@@ -37,6 +44,11 @@ pub fn compute_sync_digest(state: &OpsState, salt_nonce: u32) -> SyncDigestV1 {
         }
         let idx = bucket_index(op_hash);
         bucket_digests[idx] ^= bucket_contribution(salt_nonce, op_hash);
+    }
+    for (&target, &preimage) in &state.committed.pq_burn_proofs {
+        let burn_hash = pq_burn_op_hash(&state.config.channel_id, target, preimage);
+        let idx = bucket_index(&burn_hash);
+        bucket_digests[idx] ^= bucket_contribution(salt_nonce, &burn_hash);
     }
     SyncDigestV1 {
         flock_tag: FlockTag::derive(&state.config.channel_id),
@@ -73,6 +85,45 @@ pub fn compute_repair_ops(state: &OpsState, peer_digest: &SyncDigestV1) -> Vec<S
         }
         if diff_bucket[bucket_index(op_hash)] {
             out.push(tx.clone());
+        }
+    }
+    out
+}
+
+/// Compare a peer's [`SyncDigestV1`] against `state` and return any committed `0x25`
+/// [`PqBurnRevocationV1`] proofs in differing buckets so partitioned islands converge on
+/// post-quantum revocations (`D14`, `P1`, `P7`).
+pub fn compute_repair_pq_burns(
+    state: &OpsState,
+    peer_digest: &SyncDigestV1,
+) -> Vec<PqBurnRevocationV1> {
+    if state.committed.pq_burn_proofs.is_empty()
+        || peer_digest.flock_tag != FlockTag::derive(&state.config.channel_id)
+    {
+        return Vec::new();
+    }
+    let local = compute_sync_digest(state, peer_digest.salt_nonce);
+    let mut diff_bucket = [false; 8];
+    let mut any_diff = false;
+    for (i, slot) in diff_bucket.iter_mut().enumerate() {
+        if local.bucket_digests[i] != peer_digest.bucket_digests[i] {
+            *slot = true;
+            any_diff = true;
+        }
+    }
+    if !any_diff {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for (&target, &preimage) in &state.committed.pq_burn_proofs {
+        let burn_hash = pq_burn_op_hash(&state.config.channel_id, target, preimage);
+        if diff_bucket[bucket_index(&burn_hash)] {
+            out.push(PqBurnRevocationV1::new(
+                &state.config.channel_id,
+                target,
+                preimage,
+            ));
         }
     }
     out

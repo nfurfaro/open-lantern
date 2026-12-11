@@ -1335,6 +1335,7 @@ fn normalize_rust_effects(effs: &[OpsEffect], bank: &QuintOpsKeyBank) -> Vec<Can
                 // `ops_spine.qnt` models the state bump without an extra alarm variant.
             }
             OpsEffect::EmitOpsAlarm(reason) => out.push(CanonicalEffect::EmitOpsAlarm(*reason)),
+            OpsEffect::BroadcastPqBurn(_) => {}
         }
     }
     out

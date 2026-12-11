@@ -1,6 +1,6 @@
 # Design: 32-Byte PQ Burn Commitment & 16-Byte PQ-PSK Channel MAC (`D14`)
 
-**Status:** Proposed Design (Post-Stage 3 Hardening)
+**Status:** Implemented & Verified (Round 7 DST `R7-S1`–`R7-S4` + Quint Spine 5 `OM22`–`OM25`, `25/25` mutants killed)
 **Applies to:** `lantern-crypto`, `lantern-ops`, `lantern`, `docs/spec/ops_spine.qnt` (and compatible with `blackfeather-crypto` / `blackfeather-ops`)
 **Constraints preserved:** `AGENTS.md` pure deterministic core (zero `HashMap`/`HashSet`, zero wall clock, zero ambient RNG), single-frame LoRa MTU `<= 172 B`, Spine 5 properties `P1`–`P7`, constraints `C1`–`C11`.
 
@@ -80,16 +80,16 @@ A burn preimage **MUST NOT** be stored inside a field Hub's online `lantern.enc`
 
 ### 3.3 Wire Layout — `0x25 PqBurnRevocationV1`
 
-Fixed **`74 B`** bare payload (`91 B` inside `0x26 PqChannelAuthV1` — fits easily inside a single `172 B` MeshCore or Meshtastic frame):
+Fixed **`70 B`** bare payload (`87 B` inside `0x26 PqChannelAuthV1` — using the existing 4-byte `FlockTag`, matching `SyncDigestV1`, and fitting easily inside a single `172 B` MeshCore or Meshtastic frame):
 
 | Offset | Length | Field | Description |
 | ---: | ---: | --- | --- |
 | `0` | `1 B` | `ver_kind` | `OPS_TAG_PQ_BURN_V1 = 0x25` |
 | `1` | `1 B` | `version` | `0x01` |
-| `2` | `8 B` | `flock_tag` | `FlockTag::derive(&channel_id)` (fast O(1) drop for other channels) |
-| `10` | `32 B` | `target_pk` | Ed25519 `PeerId` being permanently revoked |
-| `42` | `32 B` | `burn_preimage` | Cold 32-byte secret preimage `s` |
-| **Total** | **`74 B`** | | **Single-frame LoRa (`74 B <= 172 B`)** |
+| `2` | `4 B` | `flock_tag` | `FlockTag::derive(&channel_id)` (fast O(1) drop for other channels) |
+| `6` | `32 B` | `target_pk` | Ed25519 `PeerId` being permanently revoked |
+| `38` | `32 B` | `burn_preimage` | Cold 32-byte secret preimage `s` |
+| **Total** | **`70 B`** | | **Single-frame LoRa (`70 B` bare / `87 B` wrapped `<= 172 B`)** |
 
 ### 3.4 Pure Core State Transition (`lantern-ops`)
 
@@ -148,7 +148,7 @@ Wait—notice how cleanly this interacts with **`0x22` 2-half splitting**:
 | Inner Frame | Bare Size | Wrapped `0x26` Size | LoRa Frames (`<= 172 B`) | Notes |
 | --- | ---: | ---: | ---: | --- |
 | `0x20 SyncDigestV1` | `32 B` | **`49 B`** | `1` frame | Also closes unauth UDP digest spoofing! |
-| `0x25 PqBurnRevocationV1` | `74 B` | **`91 B`** | `1` frame | Quantum-proof revocation in 1 LoRa hop |
+| `0x25 PqBurnRevocationV1` | `70 B` | **`87 B`** | `1` frame | Quantum-proof revocation in 1 LoRa hop |
 | Typical `GuestCheckIn` (`<= 35 B` name+note) | `<= 155 B` | **`<= 172 B`** | `1` frame | Zero extra hops for 95%+ of Roll Call |
 | Max `GuestCheckIn` (`20 B` name + `32 B` note) | `172 B` | `2 × 113 B` | `2` halves (`<= 172 B`) | Auto-split via `0x22`, each half MAC'd |
 | Max `OpenPostV2` (`239 B`: geo+place+contact+body) | `239 B` | `2 × 147 B` | `2` halves (`<= 172 B`) | Well under `172 B` (`25 B` headroom!) |
@@ -158,7 +158,7 @@ Compile-time assertions in `crates/lantern-ops/src/wire.rs`:
 ```rust
 pub const OPS_TAG_PQ_BURN_V1: u8 = 0x25;
 pub const OPS_TAG_PQ_AUTH_V1: u8 = 0x26;
-pub const PQ_BURN_V1_LEN: usize = 1 + 1 + 8 + 32 + 32; // 74B
+pub const PQ_BURN_V1_LEN: usize = 1 + 1 + 4 + 32 + 32; // 70B
 pub const PQ_AUTH_OVERHEAD_LEN: usize = 1 + 16;        // 17B
 
 const _: () = assert!(PQ_BURN_V1_LEN + PQ_AUTH_OVERHEAD_LEN <= 172);

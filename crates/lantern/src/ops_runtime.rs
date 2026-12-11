@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 use lantern_crypto::MaskKeypair;
 use lantern_ops::{
     MAX_BULLETIN_LEN, OpsAlarmReason, OpsAtom, OpsEffect, OpsEvent, OpsHalfReassembler, OpsState,
-    PeerId, ProjectedView, QCode, SignedOpsTxV1, SnapshotError, TaskState, TeamKey, Urgency,
-    ValidationError, WelfareStatus, WireError, open_ferry_bundle, project_view, seal_ferry_bundle,
-    step,
+    PeerId, PqBurnRevocationV1, ProjectedView, QCode, SignedOpsTxV1, SnapshotError, TaskState,
+    TeamKey, Urgency, ValidationError, WelfareStatus, WireError, open_ferry_bundle_with_burns,
+    project_view, seal_ferry_bundle_with_burns, step,
 };
 use rand::{CryptoRng, RngCore};
 use thiserror::Error;
@@ -104,6 +104,9 @@ pub struct OpsRuntime {
     pub state: OpsState,
     pub half_reassembler: OpsHalfReassembler,
     pub alarms: Vec<OpsAlarmReason>,
+    /// Verified `0x25 PqBurnRevocationV1` frames released after WAL commit (`D14`, `P4`) ready
+    /// for RF/UDP fanout via [`Self::drain_outbound_pq_burns`].
+    pub outbound_pq_burns: Vec<PqBurnRevocationV1>,
     /// Test hook: when `true`, the next `PersistOpsDelta` fails and feeds `DiskCommitFail` (`P4`).
     pub inject_disk_fail_next: bool,
 }
@@ -123,8 +126,14 @@ impl OpsRuntime {
             state,
             half_reassembler: OpsHalfReassembler::default(),
             alarms: Vec::new(),
+            outbound_pq_burns: Vec::new(),
             inject_disk_fail_next: false,
         }
+    }
+
+    /// Drain any WAL-committed `0x25 PqBurnRevocationV1` frames queued for RF/UDP fanout (`D14`).
+    pub fn drain_outbound_pq_burns(&mut self) -> Vec<PqBurnRevocationV1> {
+        std::mem::take(&mut self.outbound_pq_burns)
     }
 
     /// Drive one [`OpsEvent`] through `lantern_ops::step` enforcing the strict `P4` WAL
@@ -148,6 +157,7 @@ impl OpsRuntime {
             match eff {
                 OpsEffect::PersistOpsDelta => need_persist = true,
                 OpsEffect::BroadcastOpsFrame(tx) => tx_to_broadcast.push(tx),
+                OpsEffect::BroadcastPqBurn(burn) => self.outbound_pq_burns.push(burn),
                 OpsEffect::SendRepairBatch { missing_ops, .. } => {
                     tx_to_broadcast.extend(missing_ops);
                 }
@@ -177,6 +187,7 @@ impl OpsRuntime {
                 for eff in post_effects {
                     match eff {
                         OpsEffect::BroadcastOpsFrame(tx) => tx_to_broadcast.push(tx),
+                        OpsEffect::BroadcastPqBurn(burn) => self.outbound_pq_burns.push(burn),
                         OpsEffect::SendRepairBatch { missing_ops, .. } => {
                             tx_to_broadcast.extend(missing_ops);
                         }
@@ -248,23 +259,34 @@ impl OpsRuntime {
             .filter(|tx| !self.state.blocked_latch.contains(&tx.signer))
             .cloned()
             .collect();
-        Ok(seal_ferry_bundle(&txs, ferry_secret, rng)?)
+        Ok(seal_ferry_bundle_with_burns(
+            &txs,
+            &self.state.committed.pq_burn_proofs,
+            ferry_secret,
+            rng,
+        )?)
     }
 
     /// Decrypt and merge an encrypted `.bfferry` bundle into this runtime through the `P4` WAL gate.
     ///
-    /// Returns the number of transactions decoded from the bundle (each is verified against its
-    /// inner Ed25519 author signature and `channel_id` inside `lantern_ops::step` per `C3`).
+    /// Applies any carried `0x25` PQ burn preimage proofs FIRST so a revoked hub is latched into
+    /// `blocked_latch` before inner ops are evaluated, then merges every Ed25519-verified op (`C3`).
     pub fn import_ferry_bundle<F>(
         &mut self,
         bundle_bytes: &[u8],
         ferry_secret: &[u8; 32],
-        persist_fn: F,
+        mut persist_fn: F,
     ) -> Result<usize, OpsRuntimeError>
     where
         F: FnMut(&OpsState) -> Result<(), OpsRuntimeError>,
     {
-        let ops = open_ferry_bundle(bundle_bytes, ferry_secret)?;
+        let (ops, burns) = open_ferry_bundle_with_burns(bundle_bytes, ferry_secret)?;
+        for (target, preimage) in burns {
+            let _ = self.drive_event_with_persist(
+                OpsEvent::ReceivePqBurn { target, preimage },
+                &mut persist_fn,
+            )?;
+        }
         let count = ops.len();
         if count > 0 {
             let carrier = self.state.config.self_id;
@@ -274,7 +296,7 @@ impl OpsRuntime {
                     carrier_sig_valid: true,
                     ops,
                 },
-                persist_fn,
+                &mut persist_fn,
             )?;
         }
         Ok(count)

@@ -575,6 +575,29 @@ impl GuestRows {
         self.by_slot.insert(slot, (inc, seq, origin));
     }
 
+    /// Return live `(slot, origin)` entries whose `GuestOrigin::RadioChannel.sender` matches
+    /// `sender_key` exactly (excluding `/proxy` sub-keys so neighbor walk-up names stay intact).
+    pub fn live_slots_for_radio_channel_sender(
+        &self,
+        sender_key: &str,
+        current_version: impl Fn(u16) -> Option<(u32, u64)>,
+    ) -> Vec<(u16, GuestOrigin)> {
+        self.by_slot
+            .iter()
+            .filter_map(|(&slot, (inc, seq, origin))| {
+                let matches = matches!(
+                    origin,
+                    GuestOrigin::RadioChannel { sender, .. } if sender == sender_key
+                );
+                if matches && current_version(slot) == Some((*inc, *seq)) {
+                    Some((slot, origin.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// The slot `origin` last wrote, if its row there is still exactly the one it wrote.
     /// `current_version(slot)` returns the committed row's `(inc, seq)` for that slot.
     pub fn reusable_slot(

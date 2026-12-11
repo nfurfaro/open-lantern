@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use lantern_crypto::derive_key;
+use lantern_crypto::{derive_key, derive_pq_channel_mac_key};
 use lantern_meshcore::meshcore::{
     LANTERN_HASHTAG_CHANNEL, LANTERN_HASHTAG_SECRET, MAX_RAW_PAYLOAD_LEN, MeshCoreCommand,
     MeshCoreEvent, MeshCoreStreamDecoder,
@@ -35,9 +35,10 @@ use lantern_ops::{
     MAX_GUEST_HANDLE_LEN, MAX_GUEST_NOTE_LEN, MAX_POST_BODY_LEN, MAX_POST_CONTACT_LEN,
     MAX_POST_PLACE_LEN, MAX_TEAM_CALLSIGN_LEN, MAX_TEAM_SECTOR_LEN, OpHash, OpsAtom, OpsConfig,
     OpsEvent, OpsHalfReassembler, OpsState, OpsWireFrame, PeerId, PostKind, PostLifecycleView,
-    PostView, ProjectedView, QCode, SignedOpsTxV1, SubjectKey, TaskState, TeamKey, TrustBadge,
-    Urgency, WelfareStatus, compute_repair_ops, compute_sync_digest, deterministic_link_winner,
-    encode_tx_for_mtu, hub_sas_words,
+    PostView, PqBurnRevocationV1, ProjectedView, QCode, SignedOpsTxV1, SubjectKey, TaskState,
+    TeamKey, TrustBadge, Urgency, WelfareStatus, compute_repair_ops, compute_repair_pq_burns,
+    compute_sync_digest, decode_wire_frame_with_auth, deterministic_link_winner,
+    encode_tx_for_mtu_pq, hub_sas_words, seal_pq_auth_frame,
 };
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -784,16 +785,19 @@ impl HubServerState {
     pub fn drain_eager_rf_frames_for(&mut self, slot: usize, max_mtu: usize) -> Vec<Vec<u8>> {
         if slot == 0 {
             self.drain_eager_rf_frames(max_mtu)
-        } else if let Some(q) = self.extra_rf_slots.get_mut(&slot) {
-            let mut out: Vec<Vec<u8>> = q.unsent_rf_wire_queue.drain(..).collect();
-            for tx in std::mem::take(&mut q.eager_rf_queue) {
-                if let Ok(chunks) = encode_tx_for_mtu(&tx, max_mtu) {
-                    out.extend(chunks);
-                }
-            }
-            out
         } else {
-            Vec::new()
+            let mac_key = self.pq_channel_mac_key();
+            if let Some(q) = self.extra_rf_slots.get_mut(&slot) {
+                let mut out: Vec<Vec<u8>> = q.unsent_rf_wire_queue.drain(..).collect();
+                for tx in std::mem::take(&mut q.eager_rf_queue) {
+                    if let Ok(chunks) = encode_tx_for_mtu_pq(&tx, max_mtu, mac_key.as_ref()) {
+                        out.extend(chunks);
+                    }
+                }
+                out
+            } else {
+                Vec::new()
+            }
         }
     }
 
@@ -822,6 +826,7 @@ impl HubServerState {
         if slot == 0 {
             return self.flush_due_rf_repairs(now, max_mtu, max_txs);
         }
+        let mac_key = self.pq_channel_mac_key();
         let Some(q) = self.extra_rf_slots.get_mut(&slot) else {
             return Vec::new();
         };
@@ -843,7 +848,7 @@ impl HubServerState {
         let mut out = Vec::new();
         for h in due_hashes {
             if let Some((_, tx)) = q.trickle_repairs.remove(&h)
-                && let Ok(chunks) = encode_tx_for_mtu(&tx, max_mtu)
+                && let Ok(chunks) = encode_tx_for_mtu_pq(&tx, max_mtu, mac_key.as_ref())
             {
                 if q.rf_repair_backoff.len() >= 256
                     && !q.rf_repair_backoff.contains_key(&h)
@@ -943,10 +948,58 @@ impl HubServerState {
                 };
                 let _ = ingest_stock_radio_ops_text_with_origin(self, &handle, origin, &text, now)?;
             }
+            crate::radio_transport::RadioInbound::NodeHandleLearned { origin_key, handle } => {
+                let new_handle = truncate_utf8(handle.trim(), MAX_GUEST_HANDLE_LEN);
+                if let (Some(sender_key), false) = (handle_key(&origin_key), new_handle.is_empty())
+                {
+                    let self_id = self.runtime.state.config.self_id;
+                    let matching = self
+                        .guest_rows
+                        .live_slots_for_radio_channel_sender(&sender_key, |slot| {
+                            guest_row_version(self, slot)
+                        });
+                    for (slot, origin) in matching {
+                        let subj = SubjectKey::Guest { hub: self_id, slot };
+                        let Some(cur) = self.runtime.state.committed.roll_call.get(&subj).cloned()
+                        else {
+                            continue;
+                        };
+                        let is_placeholder =
+                            cur.handle.starts_with("mt-") || cur.handle.starts_with("mc-");
+                        if !is_placeholder || cur.handle == new_handle {
+                            continue;
+                        }
+                        let epoch = self.observed_epoch;
+                        let tx = self.runtime.state.build_local_tx(
+                            &self.runtime.local_kp,
+                            epoch,
+                            &[OpsAtom::GuestCheckIn {
+                                slot,
+                                status: cur.status,
+                                handle: new_handle.clone(),
+                                note: cur.note.clone(),
+                            }],
+                        )?;
+                        stage_guest_origin_for_commit(self, slot, tx.inc, tx.seq, Some(&origin));
+                        if let Err(e) = commit_hub_local_tx(self, tx) {
+                            rollback_staged_guest_origin(self);
+                            return Err(e);
+                        }
+                        remember_guest_origin(self, slot, Some(origin));
+                    }
+                }
+            }
             crate::radio_transport::RadioInbound::RawSyncFrame { payload } => {
-                if let Ok(frame) = OpsWireFrame::decode(&payload) {
+                let auth_mode = self.runtime.state.config.channel_auth_mode;
+                let mac_key = self.pq_channel_mac_key();
+                if let Ok((frame, _pq_auth)) =
+                    decode_wire_frame_with_auth(&payload, auth_mode, mac_key.as_ref())
+                {
                     match frame {
                         OpsWireFrame::SyncDigest(digest) => {
+                            for burn in compute_repair_pq_burns(&self.runtime.state, &digest) {
+                                outbound_raw.push(self.wrap_wire_frame(burn.encode().to_vec()));
+                            }
                             let mut repairs = compute_repair_ops(&self.runtime.state, &digest);
                             if !repairs.is_empty() {
                                 let rot = (digest.salt_nonce as usize) % repairs.len();
@@ -987,8 +1040,11 @@ impl HubServerState {
                                         if outbound_raw.len() >= MAX_RF_REPAIR_TXS_PER_STEP * 2 {
                                             break;
                                         }
-                                        if let Ok(chunks) = encode_tx_for_mtu(&tx, MAX_RAW_PAYLOAD_LEN)
-                                        {
+                                        if let Ok(chunks) = encode_tx_for_mtu_pq(
+                                            &tx,
+                                            MAX_RAW_PAYLOAD_LEN,
+                                            mac_key.as_ref(),
+                                        ) {
                                             outbound_raw.extend(chunks);
                                         }
                                     }
@@ -1029,8 +1085,11 @@ impl HubServerState {
                                         if outbound_raw.len() >= MAX_RF_REPAIR_TXS_PER_STEP * 2 {
                                             break;
                                         }
-                                        if let Ok(chunks) = encode_tx_for_mtu(&tx, MAX_RAW_PAYLOAD_LEN)
-                                        {
+                                        if let Ok(chunks) = encode_tx_for_mtu_pq(
+                                            &tx,
+                                            MAX_RAW_PAYLOAD_LEN,
+                                            mac_key.as_ref(),
+                                        ) {
                                             outbound_raw.extend(chunks);
                                         }
                                     }
@@ -1084,6 +1143,15 @@ impl HubServerState {
                             outbound_raw.extend(replies);
                             if for_other {
                                 self.push_rf_control_for_other_transports(transport_id, payload);
+                            }
+                        }
+                        OpsWireFrame::PqBurn(burn) => {
+                            if let Some(wrapped) = self.ingest_pq_burn(burn, now)? {
+                                self.push_rf_control_for_other_transports(
+                                    transport_id,
+                                    wrapped.clone(),
+                                );
+                                self.push_udp_control(None, wrapped);
                             }
                         }
                     }
@@ -1262,6 +1330,7 @@ impl HubServerState {
                 );
                 let cid = self.runtime.state.config.channel_id;
                 let ferry = self.effective_ferry_secret();
+                self.ferry_secret = Some(ferry);
                 let nonce = self.make_link_grant_nonce(beacon.hub_pk);
                 if let Ok(grant) = HubLinkGrantV1::seal(
                     &self.runtime.local_kp,
@@ -1272,7 +1341,7 @@ impl HubServerState {
                 ) {
                     replies.push(grant.encode().to_vec());
                     let salt = self.beacon_nonce.wrapping_add(1).max(1);
-                    replies.push(compute_sync_digest(&self.runtime.state, salt).encode().to_vec());
+                    replies.push(self.encode_sync_digest(salt));
                 }
             }
         }
@@ -1316,11 +1385,12 @@ impl HubServerState {
             self.discovered_hubs.remove(&peer);
             let cid = self.runtime.state.config.channel_id;
             let ferry = self.effective_ferry_secret();
+            self.ferry_secret = Some(ferry);
             let nonce = self.make_link_grant_nonce(peer);
             let grant = HubLinkGrantV1::seal(&self.runtime.local_kp, peer, cid, ferry, nonce)?;
             let grant_bytes = grant.encode().to_vec();
             let salt = self.beacon_nonce.wrapping_add(1).max(1);
-            let digest_bytes = compute_sync_digest(&self.runtime.state, salt).encode().to_vec();
+            let digest_bytes = self.encode_sync_digest(salt);
             self.push_rf_control(grant_bytes.clone());
             self.push_rf_control(digest_bytes.clone());
             self.push_udp_control(disc.udp_addr, grant_bytes);
@@ -1407,9 +1477,10 @@ impl HubServerState {
             now,
         )?;
         let salt = self.beacon_nonce.wrapping_add(1).max(1);
-        let mut replies = vec![compute_sync_digest(&self.runtime.state, salt).encode().to_vec()];
+        let mac_key = self.pq_channel_mac_key();
+        let mut replies = vec![self.encode_sync_digest(salt)];
         for tx in self.runtime.state.committed.op_log.values() {
-            if let Ok(chunks) = encode_tx_for_mtu(tx, MAX_RAW_PAYLOAD_LEN) {
+            if let Ok(chunks) = encode_tx_for_mtu_pq(tx, MAX_RAW_PAYLOAD_LEN, mac_key.as_ref()) {
                 replies.extend(chunks);
             }
         }
@@ -1731,7 +1802,7 @@ impl HubServerState {
             enqueue_eager_tx(self, tx);
         }
         let salt = self.beacon_nonce.wrapping_add(1).max(1);
-        let digest = compute_sync_digest(&self.runtime.state, salt).encode().to_vec();
+        let digest = self.encode_sync_digest(salt);
         self.push_rf_control(digest.clone());
         self.push_udp_control(peer_udp, digest);
         Ok(())
@@ -2002,12 +2073,101 @@ impl HubServerState {
             .unwrap_or(0)
     }
 
+    /// Derive the 256-bit symmetric PQ-PSK channel MAC key (`D14`) when a channel `ferry_secret`
+    /// is configured on this Hub.
+    pub fn pq_channel_mac_key(&self) -> Option<[u8; 32]> {
+        self.ferry_secret
+            .map(|s| derive_pq_channel_mac_key(&self.runtime.state.config.channel_id, &s))
+    }
+
+    /// Wrap an inner ops wire frame in `0x26 PqChannelAuthV1` whenever a symmetric PQ-PSK channel
+    /// MAC key is configured (`D14`).
+    pub fn wrap_wire_frame(&self, inner: Vec<u8>) -> Vec<u8> {
+        if let Some(key) = self.pq_channel_mac_key() {
+            seal_pq_auth_frame(&key, &inner).unwrap_or(inner)
+        } else {
+            inner
+        }
+    }
+
+    /// Encode this Hub's salted `SyncDigestV1` (`32B` bare or `49B` wrapped in `0x26`).
+    pub fn encode_sync_digest(&self, salt: u32) -> Vec<u8> {
+        self.wrap_wire_frame(
+            compute_sync_digest(&self.runtime.state, salt)
+                .encode()
+                .to_vec(),
+        )
+    }
+
+    /// Verify and apply an inbound or operator-issued `0x25 PqBurnRevocationV1` through the
+    /// `P4` WAL gate (`D14`, `PQ-1`). Returns the `0x26`-wrapped (or bare) `0x25` frame if this
+    /// Hub newly committed the revocation and should relay it across transports.
+    pub fn ingest_pq_burn(
+        &mut self,
+        burn: PqBurnRevocationV1,
+        now: Instant,
+    ) -> Result<Option<Vec<u8>>, OpsRuntimeError> {
+        if burn.flock_tag != FlockTag::derive(&self.runtime.state.config.channel_id) {
+            return Ok(None);
+        }
+        let fid = self.runtime.flock_id_hex.clone();
+        let persistence = &mut self.persistence;
+        let _ = self.runtime.drive_event_with_persist(
+            OpsEvent::ReceivePqBurn {
+                target: burn.target,
+                preimage: burn.preimage,
+            },
+            |pending| {
+                if let Some(p) = persistence.as_mut() {
+                    p.save_pending_ops(&fid, pending)?;
+                }
+                Ok(())
+            },
+        )?;
+        let burns = self.runtime.drain_outbound_pq_burns();
+        if burns.is_empty() {
+            return Ok(None);
+        }
+        if let Some(p) = self.persistence.as_mut() {
+            p.sync_runtime(&self.runtime)?;
+        }
+        self.link.note_heard(now);
+        let wrapped = self.wrap_wire_frame(burns[0].encode().to_vec());
+        Ok(Some(wrapped))
+    }
+
+    /// Apply a local operator-initiated PQ emergency burn (`--pq-burn` or `/desk`) and enqueue
+    /// immediate `0x25` broadcast across all attached radios + UDP peers (`D14`, `P4`).
+    pub fn trigger_local_pq_burn(
+        &mut self,
+        target: PeerId,
+        preimage: [u8; 32],
+        now: Instant,
+    ) -> Result<bool, OpsRuntimeError> {
+        let burn = PqBurnRevocationV1::new(&self.runtime.state.config.channel_id, target, preimage);
+        if let Some(wrapped) = self.ingest_pq_burn(burn, now)? {
+            self.push_rf_control(wrapped.clone());
+            for (&slot, q) in &mut self.extra_rf_slots {
+                if slot != 0 {
+                    if q.outbound_rf_control.len() >= 32 {
+                        q.outbound_rf_control.pop_front();
+                    }
+                    q.outbound_rf_control.push_back(wrapped.clone());
+                }
+            }
+            self.push_udp_control(None, wrapped);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Drain newly committed local transactions (plus any salvaged frames from an interrupted USB
     /// write burst) queued for eager MeshCore RF push, encoded into `<= max_mtu` frames.
     pub fn drain_eager_rf_frames(&mut self, max_mtu: usize) -> Vec<Vec<u8>> {
+        let mac_key = self.pq_channel_mac_key();
         let mut out: Vec<Vec<u8>> = self.unsent_rf_wire_queue.drain(..).collect();
         for tx in std::mem::take(&mut self.eager_rf_queue) {
-            if let Ok(chunks) = encode_tx_for_mtu(&tx, max_mtu) {
+            if let Ok(chunks) = encode_tx_for_mtu_pq(&tx, max_mtu, mac_key.as_ref()) {
                 out.extend(chunks);
             }
         }
@@ -2049,10 +2209,11 @@ impl HubServerState {
         for h in overheard_keys {
             self.trickle_repairs.remove(&h);
         }
+        let mac_key = self.pq_channel_mac_key();
         let mut out = Vec::new();
         for h in due_hashes {
             if let Some((_, tx)) = self.trickle_repairs.remove(&h)
-                && let Ok(chunks) = encode_tx_for_mtu(&tx, max_mtu)
+                && let Ok(chunks) = encode_tx_for_mtu_pq(&tx, max_mtu, mac_key.as_ref())
             {
                 if self.rf_repair_backoff.len() >= 256
                     && !self.rf_repair_backoff.contains_key(&h)
@@ -9301,9 +9462,16 @@ pub fn ingest_meshcore_event_with_mode(
             )?;
         }
         MeshCoreEvent::RawDataPush { payload, .. } => {
-            if let Ok(frame) = OpsWireFrame::decode(payload) {
+            let auth_mode = state.runtime.state.config.channel_auth_mode;
+            let mac_key = state.pq_channel_mac_key();
+            if let Ok((frame, _pq_auth)) =
+                decode_wire_frame_with_auth(payload, auth_mode, mac_key.as_ref())
+            {
                 match frame {
                     OpsWireFrame::SyncDigest(digest) => {
+                        for burn in compute_repair_pq_burns(&state.runtime.state, &digest) {
+                            outbound_raw.push(state.wrap_wire_frame(burn.encode().to_vec()));
+                        }
                         let mut repairs = compute_repair_ops(&state.runtime.state, &digest);
                         if !repairs.is_empty() {
                             let rot = (digest.salt_nonce as usize) % repairs.len();
@@ -9352,7 +9520,11 @@ pub fn ingest_meshcore_event_with_mode(
                                 }) {
                                     continue;
                                 }
-                                if let Ok(chunks) = encode_tx_for_mtu(&tx, MAX_RAW_PAYLOAD_LEN) {
+                                if let Ok(chunks) = encode_tx_for_mtu_pq(
+                                    &tx,
+                                    MAX_RAW_PAYLOAD_LEN,
+                                    mac_key.as_ref(),
+                                ) {
                                     if state.rf_repair_backoff.len() >= 256
                                         && !state.rf_repair_backoff.contains_key(&h)
                                         && let Some((&oldest_h, _)) = state
@@ -9404,6 +9576,12 @@ pub fn ingest_meshcore_event_with_mode(
                         let replies = state.ingest_hub_link_grant(grant, None, now)?;
                         outbound_raw.extend(replies);
                     }
+                    OpsWireFrame::PqBurn(burn) => {
+                        if let Some(wrapped) = state.ingest_pq_burn(burn, now)? {
+                            state.push_udp_control(None, wrapped.clone());
+                            outbound_raw.push(wrapped);
+                        }
+                    }
                 }
             }
         }
@@ -9441,7 +9619,11 @@ pub fn ingest_udp_datagram(
     reply_salt: u32,
     now: Instant,
 ) -> Result<Vec<(SocketAddr, Vec<u8>)>, OpsRuntimeError> {
-    let Ok(frame) = OpsWireFrame::decode(payload) else {
+    let auth_mode = state.runtime.state.config.channel_auth_mode;
+    let mac_key = state.pq_channel_mac_key();
+    let Ok((frame, pq_authenticated)) =
+        decode_wire_frame_with_auth(payload, auth_mode, mac_key.as_ref())
+    else {
         return Ok(Vec::new());
     };
     let mut outbound = Vec::new();
@@ -9451,11 +9633,17 @@ pub fn ingest_udp_datagram(
             if digest.flock_tag != local_matching.flock_tag {
                 return Ok(Vec::new());
             }
-            // H-5: Unauthenticated `SyncDigestV1` frames MUST NOT poison `UdpPeerTable` or trigger
-            // reflection/amplification to arbitrary unknown source IPs. Only reply to static
-            // `--udp-peer` addresses or peers previously authenticated via a valid signed frame.
-            if !peer_table.is_known(src, now) {
+            // H-5 + D14 §4.5: Unauthenticated bare `SyncDigestV1` frames MUST NOT poison
+            // `UdpPeerTable` or trigger reflection to unknown source IPs. A `0x26`-authenticated
+            // digest proves possession of the 256-bit channel `ferry_secret`, so a spoke Hub
+            // whose DHCP IP changed can safely be learned and repaired immediately.
+            if pq_authenticated {
+                peer_table.touch(src, now);
+            } else if !peer_table.is_known(src, now) {
                 return Ok(Vec::new());
+            }
+            for burn in compute_repair_pq_burns(&state.runtime.state, &digest) {
+                outbound.push((src, state.wrap_wire_frame(burn.encode().to_vec())));
             }
             state
                 .udp_repair_cooldown
@@ -9472,7 +9660,8 @@ pub fn ingest_udp_datagram(
                 {
                     continue;
                 }
-                if let Ok(raw) = tx.encode() {
+                if let Ok(raw_inner) = tx.encode() {
+                    let raw = state.wrap_wire_frame(raw_inner);
                     if state.udp_repair_cooldown.len() >= 512
                         && !state.udp_repair_cooldown.contains_key(&(src, h))
                         && let Some((oldest_k, _)) = state
@@ -9537,6 +9726,25 @@ pub fn ingest_udp_datagram(
                 }
             }
         }
+        OpsWireFrame::PqBurn(burn) => {
+            if let Some(wrapped) = state.ingest_pq_burn(burn, now)? {
+                peer_table.touch(src, now);
+                state.push_rf_control(wrapped.clone());
+                for (&slot, q) in &mut state.extra_rf_slots {
+                    if slot != 0 {
+                        if q.outbound_rf_control.len() >= 32 {
+                            q.outbound_rf_control.pop_front();
+                        }
+                        q.outbound_rf_control.push_back(wrapped.clone());
+                    }
+                }
+                for peer_addr in peer_table.active_addrs(now) {
+                    if peer_addr != src {
+                        outbound.push((peer_addr, wrapped.clone()));
+                    }
+                }
+            }
+        }
     }
     Ok(outbound)
 }
@@ -9563,14 +9771,14 @@ fn absorb_and_relay_udp_tx(
     if !is_verified_roster_tx {
         return Ok(());
     }
-    let raw_relay = tx.encode().ok();
+    let raw_relay = tx.encode().ok().map(|r| state.wrap_wire_frame(r));
     let rf_bridge_copy = tx.clone();
     let newly_committed = state.ingest_signed_tx(tx, now)?;
     let now_committed = state.runtime.state.committed.op_log.contains_key(&op_hash);
     let newly_learned = peer_table.touch(src, now);
     if newly_learned {
-        let our_digest = compute_sync_digest(&state.runtime.state, reply_salt).encode();
-        outbound.push((src, our_digest.to_vec()));
+        let our_digest = state.encode_sync_digest(reply_salt);
+        outbound.push((src, our_digest));
     }
     if now_committed && newly_committed {
         enqueue_eager_rf_only(state, rf_bridge_copy);
@@ -9830,9 +10038,7 @@ impl MeshCoreSerialSession {
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
                 };
-                compute_sync_digest(&guard.runtime.state, self.salt)
-                    .encode()
-                    .to_vec()
+                guard.encode_sync_digest(self.salt)
             };
             let cmd = MeshCoreCommand::SendRawData {
                 path: Vec::new(),
@@ -9974,7 +10180,7 @@ pub async fn run_udp_sync_loop<U: UdpDatagramIo>(
             }
             _ = udp_notify.notified() => {
                 let now = Instant::now();
-                let (ctrl_frames, txs, targets) = {
+                let (ctrl_frames, txs, mac_key, targets) = {
                     let mut guard = match st_udp.lock() {
                         Ok(g) => g,
                         Err(p) => p.into_inner(),
@@ -9982,6 +10188,7 @@ pub async fn run_udp_sync_loop<U: UdpDatagramIo>(
                     (
                         guard.drain_udp_control_frames(),
                         guard.drain_eager_udp_txs(),
+                        guard.pq_channel_mac_key(),
                         peer_table.active_addrs(now),
                     )
                 };
@@ -9995,7 +10202,12 @@ pub async fn run_udp_sync_loop<U: UdpDatagramIo>(
                     }
                 }
                 for tx in txs {
-                    if let Ok(raw) = tx.encode() {
+                    if let Ok(raw_inner) = tx.encode() {
+                        let raw = if let Some(ref k) = mac_key {
+                            seal_pq_auth_frame(k, &raw_inner).unwrap_or(raw_inner)
+                        } else {
+                            raw_inner
+                        };
                         for dst in &targets {
                             let _ = sock.send_to(&raw, *dst).await;
                         }
@@ -10013,7 +10225,7 @@ pub async fn run_udp_sync_loop<U: UdpDatagramIo>(
                         Err(p) => p.into_inner(),
                     };
                     (
-                        compute_sync_digest(&guard.runtime.state, salt).encode(),
+                        guard.encode_sync_digest(salt),
                         peer_table.active_addrs(now),
                     )
                 };

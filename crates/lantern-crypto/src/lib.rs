@@ -32,4 +32,9 @@ pub enum CryptoError {
 
 pub use identity::{MaskId, MaskKeypair, MaskPublicKey};
 pub use kdf::derive_key;
-pub use v2::{open_siv_v2_in_place, seal_siv_v2_in_place, sign_domain_v2, verify_domain_v2};
+pub use v2::{
+    DOMAIN_V1_LANTERN_PQ_BURN, DOMAIN_V1_PQ_CHANNEL_MAC_KEY, DOMAIN_V1_PQ_CHANNEL_MAC_MSG,
+    compute_pq_channel_tag16, derive_pq_burn_commit, derive_pq_channel_mac_key,
+    open_siv_v2_in_place, seal_siv_v2_in_place, sign_domain_v2, verify_domain_v2,
+    verify_pq_burn_preimage, verify_pq_channel_tag16,
+};

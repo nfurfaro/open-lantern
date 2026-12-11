@@ -11,6 +11,12 @@ use crate::{AEAD_TAG_LEN, CryptoError};
 pub const DOMAIN_V2_SIV_MAC: &str = "blackfeather-v2-siv-mac";
 pub const DOMAIN_V2_SIV_ENC: &str = "blackfeather-v2-siv-enc";
 pub const DOMAIN_V2_SIV_NONCE: &str = "blackfeather-v2-siv-nonce";
+/// Domain-separation context for 32-byte post-quantum hash-preimage burn commitments (`D14`).
+pub const DOMAIN_V1_LANTERN_PQ_BURN: &str = "lantern-v1-pq-burn";
+/// Domain-separation context for deriving a 256-bit symmetric PQ-PSK channel MAC key (`D14`).
+pub const DOMAIN_V1_PQ_CHANNEL_MAC_KEY: &str = "lantern-v1-pq-channel-mac-key";
+/// Message domain prefix authenticated by [`compute_pq_channel_tag16`] (`D14`).
+pub const DOMAIN_V1_PQ_CHANNEL_MAC_MSG: &[u8] = b"lantern-v1-pq-channel-mac-v1";
 
 fn compute_siv_v2_tag(
     mac_key: &[u8; 32],
@@ -211,9 +217,90 @@ pub fn verify_domain_v2(
         .map_err(|_| CryptoError::InvalidSignature)
 }
 
+/// Compute the public 32-byte post-quantum hash-preimage burn commitment bound to `target_pk` (`D14`).
+///
+/// Binding `target_pk` prevents cross-key preimage reuse. Verification consults zero asymmetric
+/// operations, retaining 128-bit post-quantum security against Grover's algorithm.
+pub fn derive_pq_burn_commit(target_pk: &[u8; 32], preimage: &[u8; 32]) -> [u8; 32] {
+    derive_key(DOMAIN_V1_LANTERN_PQ_BURN, &[target_pk, preimage])
+}
+
+/// Constant-time verification of a revealed 32-byte PQ burn preimage (`D14`).
+pub fn verify_pq_burn_preimage(
+    target_pk: &[u8; 32],
+    preimage: &[u8; 32],
+    expected_commit: &[u8; 32],
+) -> bool {
+    let derived = derive_pq_burn_commit(target_pk, preimage);
+    bool::from(derived.ct_eq(expected_commit))
+}
+
+/// Derive a 256-bit symmetric PQ-PSK channel MAC key from `(channel_id, ferry_secret)` (`D14`).
+pub fn derive_pq_channel_mac_key(channel_id: &[u8; 16], ferry_secret: &[u8; 32]) -> [u8; 32] {
+    derive_key(DOMAIN_V1_PQ_CHANNEL_MAC_KEY, &[channel_id, ferry_secret])
+}
+
+/// Compute the truncated 128-bit BLAKE3 keyed channel MAC over `inner_frame` (`D14`).
+///
+/// Authenticates `DOMAIN_V1_PQ_CHANNEL_MAC_MSG || (inner_frame.len() as u16 LE) || inner_frame`.
+pub fn compute_pq_channel_tag16(mac_key: &[u8; 32], inner_frame: &[u8]) -> [u8; AEAD_TAG_LEN] {
+    let len_u16 = u16::try_from(inner_frame.len()).unwrap_or(u16::MAX);
+    let mut hasher = blake3::Hasher::new_keyed(mac_key);
+    hasher.update(DOMAIN_V1_PQ_CHANNEL_MAC_MSG);
+    hasher.update(&len_u16.to_le_bytes());
+    hasher.update(inner_frame);
+    let digest = hasher.finalize();
+    let mut out = [0u8; AEAD_TAG_LEN];
+    out.copy_from_slice(&digest.as_bytes()[..AEAD_TAG_LEN]);
+    out
+}
+
+/// Constant-time verification of a 16-byte PQ-PSK channel MAC (`D14`).
+pub fn verify_pq_channel_tag16(
+    mac_key: &[u8; 32],
+    inner_frame: &[u8],
+    rx_tag: &[u8; AEAD_TAG_LEN],
+) -> bool {
+    let expected = compute_pq_channel_tag16(mac_key, inner_frame);
+    bool::from(expected.ct_eq(rx_tag))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn d14_pq_burn_commit_and_channel_mac_roundtrip_and_tamper_rejection() {
+        let target_a = [0x11u8; 32];
+        let target_b = [0x22u8; 32];
+        let preimage = [0x99u8; 32];
+        let commit = derive_pq_burn_commit(&target_a, &preimage);
+
+        assert!(verify_pq_burn_preimage(&target_a, &preimage, &commit));
+        // Cross-key preimage reuse MUST fail.
+        assert!(!verify_pq_burn_preimage(&target_b, &preimage, &commit));
+        let mut bad_preimage = preimage;
+        bad_preimage[0] ^= 0x01;
+        assert!(!verify_pq_burn_preimage(&target_a, &bad_preimage, &commit));
+
+        let ch_a = [0xAAu8; 16];
+        let ch_b = [0xBBu8; 16];
+        let secret = [0x55u8; 32];
+        let key_a = derive_pq_channel_mac_key(&ch_a, &secret);
+        let key_b = derive_pq_channel_mac_key(&ch_b, &secret);
+        assert_ne!(key_a, key_b);
+
+        let frame = b"\x20sync-digest-payload";
+        let tag = compute_pq_channel_tag16(&key_a, frame);
+        assert!(verify_pq_channel_tag16(&key_a, frame, &tag));
+        assert!(!verify_pq_channel_tag16(&key_b, frame, &tag));
+        let mut tampered = frame.to_vec();
+        tampered[4] ^= 0x80;
+        assert!(!verify_pq_channel_tag16(&key_a, &tampered, &tag));
+        let mut bad_tag = tag;
+        bad_tag[15] ^= 0x01;
+        assert!(!verify_pq_channel_tag16(&key_a, frame, &bad_tag));
+    }
 
     #[test]
     fn rfc8439_chacha20_block_and_siv_v2_roundtrip() {

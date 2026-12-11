@@ -134,6 +134,7 @@ module ops_spine {
   type OpsEffect =
     | PersistOpsDelta
     | BroadcastOpsFrame(SignedCanonicalOp)
+    | BroadcastPqBurn(str)
     | SendRepairBatch(Set[SignedCanonicalOp])
     | EmitOpsAlarm(str)
 
@@ -145,6 +146,7 @@ module ops_spine {
     board: BoardKey -> PostSlotRecord,
     blob_pins: str -> Set[str],
     bulletins: str -> BulletinRecord,
+    pq_burn_proofs: str -> str,
     op_log: Set[SignedCanonicalOp],
   }
 
@@ -158,10 +160,35 @@ module ops_spine {
 
   type NodeState = {
     self_id: str,
+    strict_pq_mac: bool,
     committed: CommittedOpsStore,
     blocked_latch: Set[str],
     staged: StagedOps,
   }
+
+  type D14Observers = {
+    pq_burn_wrong_preimage_bug_seen: bool,
+    quantum_forger_accepted_bug_seen: bool,
+    pq_burn_sync_missed_bug_seen: bool,
+    seen_pq_burn_replicated: bool,
+    seen_quantum_forger_blocked: bool,
+  }
+
+  // D14: Public registered 32-byte PQ burn commitments (write-once per principal)
+  // and their matching offline cold preimages (never stored in online field vaults).
+  pure val PQ_BURN_COMMITS: str -> str = Map(
+    "hub1" -> "commit_hub1",
+    "hub2" -> "commit_hub2",
+  )
+
+  pure def derive_pq_burn_commit(target: str, preimage: str): str =
+    if (target == "hub1" and preimage == "preimage_hub1") "commit_hub1"
+    else if (target == "hub2" and preimage == "preimage_hub2") "commit_hub2"
+    else "mismatch"
+
+  pure def verify_pq_burn(target: str, preimage: str): bool =
+    PQ_BURN_COMMITS.keys().contains(target) and
+    (derive_pq_burn_commit(target, preimage) == PQ_BURN_COMMITS.get(target))
 
   type ProjectedView = {
     roll_call_view: SubjectKey -> CheckInView,
@@ -640,6 +667,7 @@ module ops_spine {
 
   pure def make_empty_node(self_id: str): NodeState = {
     self_id: self_id,
+    strict_pq_mac: true,
     committed: {
       epoch_floor: 100,
       local_inc: 1,
@@ -648,11 +676,64 @@ module ops_spine {
       board: Map(),
       blob_pins: Map(),
       bulletins: Map(),
+      pq_burn_proofs: Map(),
       op_log: Set(),
     },
     blocked_latch: Set(),
     staged: StagedOpsNone,
   }
+
+  // [ext] D14 ReceivePqBurn (`0x25`): pure hash-preimage revocation consulting zero Ed25519
+  // signatures. Latches `blocked_latch` immediately (`P6`), stages `pq_burn_proofs`, and gates
+  // `BroadcastPqBurn` strictly behind `PersistOpsDelta -> DiskCommitOk` (`P4`).
+  pure def node_receive_pq_burn(node: NodeState, target: str, preimage: str): (NodeState, Set[OpsEffect]) =
+    if (not(verify_pq_burn(target, preimage))) {
+      (node, Set())
+    } else if (node.blocked_latch.contains(target) and node.committed.pq_burn_proofs.keys().contains(target)) {
+      (node, Set())
+    } else {
+      val next_blk = node.blocked_latch.union(Set(target))
+      val base_staged = match node.staged {
+        | StagedOpsNone => StagedOpsNone
+        | StagedOpsDelta(sd) =>
+            if (sd.signers_used.contains(target)) StagedOpsNone else StagedOpsDelta(sd)
+      }
+      val next_pq_staged = match base_staged {
+        | StagedOpsNone => StagedOpsDelta({
+            next_store: {
+              ...node.committed,
+              pq_burn_proofs: node.committed.pq_burn_proofs.put(target, preimage),
+            },
+            signers_used: Set(),
+            commit_effects: Set(BroadcastPqBurn(target), EmitOpsAlarm("PeerRevokedPq")),
+          })
+        | StagedOpsDelta(sd) => StagedOpsDelta({
+            ...sd,
+            next_store: {
+              ...sd.next_store,
+              pq_burn_proofs: sd.next_store.pq_burn_proofs.put(target, preimage),
+            },
+            commit_effects: sd.commit_effects.union(Set(BroadcastPqBurn(target), EmitOpsAlarm("PeerRevokedPq"))),
+          })
+      }
+      ({ ...node, blocked_latch: next_blk, staged: next_pq_staged }, Set(PersistOpsDelta))
+    }
+
+  // [ext] D14 PQ-PSK Channel MAC Gate (`0x26`): under `strict_pq_mac == true`, rejects any frame
+  // lacking a valid 16-byte symmetric channel MAC BEFORE inner processing — even if an external
+  // quantum adversary forges a valid Ed25519 signature (`author_sig_valid == true`, `PQ-2`).
+  pure def node_receive_batch_pq(
+    node: NodeState,
+    carrier: str,
+    carrier_sig_valid: bool,
+    pq_mac_valid: bool,
+    ops: List[SignedCanonicalOp]
+  ): (NodeState, Set[OpsEffect]) =
+    if (node.strict_pq_mac and not(pq_mac_valid)) {
+      (node, Set())
+    } else {
+      node_receive_batch(node, carrier, carrier_sig_valid, ops)
+    }
 
   // [owner] BlockPeer: latches permanently across DiskCommitFail (`P6`), cancels
   // in-flight staged delta if signed/carried by `peer`, and purges `peer`'s raw ops from `op_log`
@@ -787,6 +868,11 @@ module ops_spine {
       .filter(op => not(sender.blocked_latch.contains(op.signer)))
   }
 
+  // [ext] D14 Anti-entropy PQ burn repair (`P1`, `P7`): returns targets whose verified
+  // `pq_burn_proofs` are committed on `sender` and missing on `peer_known_burns`.
+  pure def compute_repair_pq_burns(sender: NodeState, peer_known_burns: Set[str]): Set[str] =
+    sender.committed.pq_burn_proofs.keys().exclude(peer_known_burns)
+
   // ===========================================================================
   // 6. Two-Island Simulation Harness & Ghost Observers (`east` <-> `west`)
   // ===========================================================================
@@ -815,6 +901,7 @@ module ops_spine {
   var seen_c5_slot_reuse_and_anti_zombie: bool
   var seen_c6_member_block_strips_vouches: bool
   var seen_c7_dead_clock_sos_and_age: bool
+  var d14_obs: D14Observers
 
   action init = all {
     east' = make_empty_node("ana"),
@@ -837,11 +924,19 @@ module ops_spine {
     seen_c5_slot_reuse_and_anti_zombie' = false,
     seen_c6_member_block_strips_vouches' = false,
     seen_c7_dead_clock_sos_and_age' = false,
+    d14_obs' = {
+      pq_burn_wrong_preimage_bug_seen: false,
+      quantum_forger_accepted_bug_seen: false,
+      pq_burn_sync_missed_bug_seen: false,
+      seen_pq_burn_replicated: false,
+      seen_quantum_forger_blocked: false,
+    },
   }
 
   pure def has_tx_effect(effs: Set[OpsEffect]): bool =
     effs.exists(e => match e {
       | BroadcastOpsFrame(_) => true
+      | BroadcastPqBurn(_) => true
       | SendRepairBatch(_) => true
       | _ => false
     })
@@ -1143,6 +1238,7 @@ module ops_spine {
               v.roll_call_view.get(SubjMember("ana")).clock == ClockUnverified and
               v.roll_call_view.get(SubjMember("ana")).help_pinned_top
             )),
+            d14_obs' = d14_obs,
           }
         },
         {
@@ -1168,6 +1264,7 @@ module ops_spine {
             seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
             seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
             seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+            d14_obs' = d14_obs,
           }
         }
       }
@@ -1203,6 +1300,7 @@ module ops_spine {
         seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
         seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
         seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+            d14_obs' = d14_obs,
       }
     } else {
       any {
@@ -1265,6 +1363,7 @@ module ops_spine {
             )),
             seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
             seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+            d14_obs' = d14_obs,
           }
         },
 
@@ -1294,6 +1393,7 @@ module ops_spine {
                 seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
                 seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                 seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+            d14_obs' = d14_obs,
               }
             },
             {
@@ -1320,6 +1420,7 @@ module ops_spine {
                 seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
                 seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                 seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+            d14_obs' = d14_obs,
               }
             },
             // Out-of-order GuestCheckIn vs ClearGuestQuarantine across East (causal) and West (reverse) (`C10`, `C2`, `P1`)
@@ -1352,6 +1453,7 @@ module ops_spine {
                 seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
                 seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                 seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+            d14_obs' = d14_obs,
               }
             }
           }
@@ -1404,6 +1506,7 @@ module ops_spine {
                 seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
                 seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                 seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+            d14_obs' = d14_obs,
               }
             },
 
@@ -1457,6 +1560,7 @@ module ops_spine {
                 seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
                 seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                 seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+            d14_obs' = d14_obs,
               }
             }
           }
@@ -1488,6 +1592,7 @@ module ops_spine {
                 seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
                 seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                 seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+            d14_obs' = d14_obs,
               }
             },
             {
@@ -1535,6 +1640,7 @@ module ops_spine {
                 seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
                 seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                 seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+            d14_obs' = d14_obs,
               }
             },
             {
@@ -1564,6 +1670,7 @@ module ops_spine {
                 seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
                 seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                 seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+            d14_obs' = d14_obs,
               }
             },
             {
@@ -1595,6 +1702,7 @@ module ops_spine {
                 seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
                 seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                 seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+            d14_obs' = d14_obs,
               }
             }
           }
@@ -1657,19 +1765,33 @@ module ops_spine {
             seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
             seen_c6_member_block_strips_vouches' = (seen_c6_member_block_strips_vouches or hit_c6),
             seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+            d14_obs' = d14_obs,
           }
         },
 
-        // Arm 6: Anti-entropy digest sync (`P7` + `P1`) — East repairs West or West repairs East
+        // Arm 6: Anti-entropy digest sync (`P7` + `P1` + `D14`) — East repairs West or West repairs East
         {
           nondet east_to_west = oneOf(Set(true, false))
           val src = if (east_to_west) east else west
           val dst = if (east_to_west) west else east
           val missing_set = compute_repair_ops(src, dst.committed.op_log)
           val repair_list = missing_set.fold([], (acc, op) => acc.append(op))
-          val res =
+          val res_ops =
             if (repair_list.length() == 0) (dst, Set())
             else node_receive_batch(dst, src.self_id, true, repair_list)
+          val missing_burns = compute_repair_pq_burns(src, dst.committed.pq_burn_proofs.keys())
+          val res =
+            missing_burns.fold(res_ops, (acc, t) => {
+              val br = node_receive_pq_burn(acc._1, t, src.committed.pq_burn_proofs.get(t))
+              (br._1, acc._2.union(br._2))
+            })
+          val true_missing_burns = src.committed.pq_burn_proofs.keys().exclude(dst.committed.pq_burn_proofs.keys())
+          val sync_missed_burn =
+            (true_missing_burns.size() > 0) and
+            true_missing_burns.exists(t => not(res._1.blocked_latch.contains(t)))
+          val burn_replicated_now =
+            (true_missing_burns.size() > 0) and
+            true_missing_burns.forall(t => res._1.blocked_latch.contains(t))
           all {
             east' = if (east_to_west) east else res._1,
             west' = if (east_to_west) res._1 else west,
@@ -1691,6 +1813,94 @@ module ops_spine {
             seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
             seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
             seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+            d14_obs' = {
+              ...d14_obs,
+              pq_burn_sync_missed_bug_seen: (d14_obs.pq_burn_sync_missed_bug_seen or sync_missed_burn),
+              seen_pq_burn_replicated: (d14_obs.seen_pq_burn_replicated or burn_replicated_now),
+            },
+          }
+        },
+
+        // Arm 7: D14 Post-Quantum Burn (`0x25`) & Strict PQ-PSK Channel MAC (`0x26`) vs Quantum Forger
+        {
+          any {
+            // Sub-arm 7a: External Quantum Ed25519 Forger sends bare op (`author_sig_valid=true`, `pq_mac_valid=false`)
+            {
+              val quantum_op: SignedCanonicalOp = {
+                op_id: "quantum_forged_ana_safe",
+                signer: "ana",
+                inc: 99,
+                seq: 99,
+                epoch_day: 105,
+                atoms: [AtomMemberCheckIn({ status: StatusSafe })],
+                author_sig_valid: true,
+              }
+              val res = node_receive_batch_pq(east, "ana", true, false, [quantum_op])
+              val accepted_bug = (res._1 != east) or (res._2 != Set())
+              val blocked_now = (east.staged == StagedOpsNone) and not(east.blocked_latch.contains("ana")) and not(accepted_bug)
+              all {
+                east' = res._1,
+                west' = west,
+                east_effects' = res._2,
+                west_effects' = Set(),
+                wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
+                partial_tx_bug_seen' = partial_tx_bug_seen,
+                unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
+                guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
+                help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
+                need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
+                zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
+                forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
+                unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
+                seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
+                seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
+                seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
+                seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
+                seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
+                seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
+                seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+                d14_obs' = {
+                  ...d14_obs,
+                  quantum_forger_accepted_bug_seen: (d14_obs.quantum_forger_accepted_bug_seen or accepted_bug),
+                  seen_quantum_forger_blocked: (d14_obs.seen_quantum_forger_blocked or blocked_now),
+                },
+              }
+            },
+
+            // Sub-arm 7b: Valid or invalid 32-byte PQ burn preimage (`0x25`) on East
+            {
+              nondet target = oneOf(Set("hub1", "hub2"))
+              nondet preimage = oneOf(Set("preimage_hub1", "preimage_hub2", "wrong_preimage"))
+              val was_valid = verify_pq_burn(target, preimage)
+              val res = node_receive_pq_burn(east, target, preimage)
+              val wrong_preimage_bug = not(was_valid) and ((res._1 != east) or (res._2 != Set()))
+              all {
+                east' = res._1,
+                west' = west,
+                east_effects' = res._2,
+                west_effects' = Set(),
+                wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
+                partial_tx_bug_seen' = partial_tx_bug_seen,
+                unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
+                guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
+                help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
+                need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
+                zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
+                forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
+                unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
+                seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
+                seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
+                seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
+                seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
+                seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
+                seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
+                seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+                d14_obs' = {
+                  ...d14_obs,
+                  pq_burn_wrong_preimage_bug_seen: (d14_obs.pq_burn_wrong_preimage_bug_seen or wrong_preimage_bug),
+                },
+              }
+            }
           }
         }
       }
@@ -1813,7 +2023,23 @@ module ops_spine {
     }
   }
 
+  // D14 (PQ-1 + PQ-2 + P1 + P4 + P6): 32-byte PQ burn commitment soundness, island burn
+  // replication, and StrictPqMac blocking external Quantum Ed25519 forgers.
+  val inv_d14_pq_burn_and_mac: bool =
+    not(d14_obs.pq_burn_wrong_preimage_bug_seen) and
+    not(d14_obs.quantum_forger_accepted_bug_seen) and
+    not(d14_obs.pq_burn_sync_missed_bug_seen) and
+    east.committed.pq_burn_proofs.keys().forall(t =>
+      verify_pq_burn(t, east.committed.pq_burn_proofs.get(t)) and
+      east.blocked_latch.contains(t)
+    ) and
+    west.committed.pq_burn_proofs.keys().forall(t =>
+      verify_pq_burn(t, west.committed.pq_burn_proofs.get(t)) and
+      west.blocked_latch.contains(t)
+    )
+
   val inv: bool =
+    inv_d14_pq_burn_and_mac and
     inv_c8_bulletin_authority and
     inv_p1_convergence and
     inv_p2_provenance and
@@ -1822,6 +2048,12 @@ module ops_spine {
     inv_p5_bounded_anti_zombie and
     inv_p6_revoked_containment and
     inv_c7_epoch_safety
+
+  // D14 non-vacuity witness: both a verified PQ burn replicated across islands AND a Quantum
+  // Ed25519 Forger rejected under StrictPqMac!
+  val wit_d14_pq_burn_and_mac_verified: bool =
+    d14_obs.seen_pq_burn_replicated and
+    d14_obs.seen_quantum_forger_blocked
 
   // Non-vacuity witness predicates (`quint run --invariant=not(wit_c*)` MUST find violation!)
   val wit_c1_ooo_answer_and_close: bool = seen_c1_ooo_answer_and_close

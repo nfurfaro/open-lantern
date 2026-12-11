@@ -16,9 +16,10 @@ use lantern_meshcore::meshcore::{
 };
 use lantern_meshtastic::{
     BROADCAST_NODE_NUM, FromRadioPayload, LANTERN_MESHTASTIC_CHANNEL_IDX, MeshPacket,
-    MeshtasticChannel, MeshtasticStreamDecoder, SerialPort as MeshtasticSerialPort, ToRadio,
+    MeshtasticChannel, MeshtasticStreamDecoder, MeshtasticUser,
+    SerialPort as MeshtasticSerialPort, ToRadio,
 };
-use lantern_ops::{PeerId, compute_sync_digest};
+use lantern_ops::PeerId;
 use thiserror::Error;
 
 use crate::ops_hub::{
@@ -41,6 +42,11 @@ const MAX_RADIO_REPAIR_TXS_PER_STEP: usize = 4;
 
 /// Maximum cached Meshtastic NodeDB `(NodeNum -> handle)` entries per transport.
 const MAX_MESHTASTIC_NODE_CACHE: usize = 256;
+
+/// Cooldown in `poll_inbound` ticks between active `PORTNUM_NODEINFO_APP` requests for the same
+/// unknown `NodeNum` (at ~25ms idle sleep + 100ms serial timeout, ~2,400 ticks ≈ 5 minutes).
+const NODEINFO_REQ_COOLDOWN_TICKS: u64 = 2_400;
+const MAX_NODEINFO_REQ_TRACKED: usize = 64;
 
 /// Explicit radio link status reported by any [`RadioTransport`] implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +93,9 @@ pub enum RadioInbound {
     },
     /// Raw binary Lantern sync or discovery control frame (`0x20`–`0x24`, `<= 172B`).
     RawSyncFrame { payload: Vec<u8> },
+    /// Transport resolved a real human display name for a radio sender origin (e.g., Meshtastic
+    /// `PORTNUM_NODEINFO_APP` resolving `mt:XXXX9df7` -> `"Nick"`), allowing live tile upgrade.
+    NodeHandleLearned { origin_key: String, handle: String },
 }
 
 /// Synchronous shell-boundary radio transport port (`D10` / `D12`).
@@ -348,6 +357,9 @@ pub struct MeshtasticTransport<P: MeshtasticSerialIo> {
     provisioned_sent: bool,
     next_packet_id: u32,
     node_handles: BTreeMap<u32, String>,
+    self_user: Option<MeshtasticUser>,
+    poll_tick: u64,
+    nodeinfo_requested_at: BTreeMap<u32, u64>,
 }
 
 impl<P: MeshtasticSerialIo> MeshtasticTransport<P> {
@@ -376,6 +388,9 @@ impl<P: MeshtasticSerialIo> MeshtasticTransport<P> {
             provisioned_sent: false,
             next_packet_id: 1,
             node_handles: BTreeMap::new(),
+            self_user: None,
+            poll_tick: 0,
+            nodeinfo_requested_at: BTreeMap::new(),
         })
     }
 
@@ -416,6 +431,50 @@ impl<P: MeshtasticSerialIo> MeshtasticTransport<P> {
         self.node_handles.insert(node_num, handle);
     }
 
+    fn maybe_request_nodeinfo(&mut self, target_node: u32) {
+        if target_node == 0 || self.my_node_num == Some(target_node) {
+            return;
+        }
+        if let Some(&last_tick) = self.nodeinfo_requested_at.get(&target_node)
+            && self.poll_tick.saturating_sub(last_tick) < NODEINFO_REQ_COOLDOWN_TICKS
+        {
+            return;
+        }
+        if self.nodeinfo_requested_at.len() >= MAX_NODEINFO_REQ_TRACKED
+            && !self.nodeinfo_requested_at.contains_key(&target_node)
+            && let Some((&oldest_k, _)) = self
+                .nodeinfo_requested_at
+                .iter()
+                .min_by_key(|(_, tick)| *tick)
+        {
+            self.nodeinfo_requested_at.remove(&oldest_k);
+        }
+        self.nodeinfo_requested_at
+            .insert(target_node, self.poll_tick);
+        let self_user = self.self_user.clone().unwrap_or_else(|| {
+            let my_id = self
+                .my_node_num
+                .map(|n| format!("!{n:08x}"))
+                .unwrap_or_default();
+            MeshtasticUser {
+                id: my_id,
+                long_name: "Lantern Hub".to_string(),
+                short_name: "LNTR".to_string(),
+            }
+        });
+        let pkt_id = self.alloc_packet_id();
+        let pkt = MeshPacket::nodeinfo_request(
+            target_node,
+            self.channel_idx as u32,
+            pkt_id,
+            3,
+            &self_user,
+        );
+        if let Ok(frame) = ToRadio::Packet(pkt).to_serial_frame() {
+            let _ = self.serial.write_all(&frame);
+        }
+    }
+
     fn maybe_provision_lantern_channel(&mut self) -> Result<(), RadioError> {
         if !self.provision_channel
             || self.saw_lantern_channel
@@ -448,6 +507,7 @@ impl<P: MeshtasticSerialIo> RadioTransport for MeshtasticTransport<P> {
     }
 
     fn poll_inbound(&mut self) -> Result<Vec<RadioInbound>, RadioError> {
+        self.poll_tick = self.poll_tick.saturating_add(1);
         let mut inbound = Vec::new();
         match self.serial.read_chunk(&mut self.buf) {
             Ok(n) if n > 0 => {
@@ -466,8 +526,20 @@ impl<P: MeshtasticSerialIo> RadioTransport for MeshtasticTransport<P> {
                         }
                         FromRadioPayload::NodeInfo(ni) => {
                             if let Some(user) = ni.user {
+                                if self.my_node_num == Some(ni.num) {
+                                    self.self_user = Some(user.clone());
+                                }
+                                let has_real_name = !user.long_name.trim().is_empty()
+                                    || !user.short_name.trim().is_empty();
                                 let handle = user.best_handle(ni.num);
-                                self.cache_node_handle(ni.num, handle);
+                                self.cache_node_handle(ni.num, handle.clone());
+                                if has_real_name && ni.num != 0 && self.my_node_num != Some(ni.num)
+                                {
+                                    inbound.push(RadioInbound::NodeHandleLearned {
+                                        origin_key: format!("mt:{:08x}", ni.num),
+                                        handle,
+                                    });
+                                }
                             }
                         }
                         FromRadioPayload::Channel(ch) => {
@@ -484,8 +556,16 @@ impl<P: MeshtasticSerialIo> RadioTransport for MeshtasticTransport<P> {
                                 continue;
                             }
                             if let Some(user) = pkt.try_extract_user() {
+                                let has_real_name = !user.long_name.trim().is_empty()
+                                    || !user.short_name.trim().is_empty();
                                 let handle = user.best_handle(pkt.from);
-                                self.cache_node_handle(pkt.from, handle);
+                                self.cache_node_handle(pkt.from, handle.clone());
+                                if has_real_name && pkt.from != 0 {
+                                    inbound.push(RadioInbound::NodeHandleLearned {
+                                        origin_key: format!("mt:{:08x}", pkt.from),
+                                        handle,
+                                    });
+                                }
                             }
                             if pkt.channel != self.channel_idx as u32 {
                                 continue;
@@ -499,10 +579,11 @@ impl<P: MeshtasticSerialIo> RadioTransport for MeshtasticTransport<P> {
                             } else if self.mode == MeshCoreBridgeMode::Bridge
                                 && let Some(text) = pkt.try_extract_text()
                             {
-                                let handle = self
-                                    .node_handles
-                                    .get(&pkt.from)
-                                    .cloned()
+                                let known_handle = self.node_handles.get(&pkt.from).cloned();
+                                if known_handle.is_none() && pkt.from != 0 {
+                                    self.maybe_request_nodeinfo(pkt.from);
+                                }
+                                let handle = known_handle
                                     .unwrap_or_else(|| format!("mt-{:04x}", pkt.from & 0xFFFF));
                                 let origin_key = if pkt.from != 0 {
                                     Some(format!("mt:{:08x}", pkt.from))
@@ -764,9 +845,7 @@ impl RadioBridgeSession {
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
                 };
-                compute_sync_digest(&guard.runtime.state, self.salt)
-                    .encode()
-                    .to_vec()
+                guard.encode_sync_digest(self.salt)
             };
             if transport.send_raw_sync(&digest_raw).is_err() {
                 if let Ok(mut guard) = st.lock() {

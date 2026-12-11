@@ -2213,3 +2213,241 @@ fn wp2_1_slot_reuse_priority_protects_confirmed_emergency_urgent_over_200_standa
     assert!(bodies.contains("EMERGENCY-NEED"), "emergency need evicted!");
     assert!(bodies.contains("URGENT-NEED"), "urgent need evicted!");
 }
+
+#[test]
+fn d14_pq_burn_wal_gate_idempotency_sync_and_ferry_replication() {
+    use lantern_crypto::derive_pq_burn_commit;
+    use lantern_ops::{
+        OpsAlarmReason, PqBurnRevocationV1, compute_sync_digest, open_ferry_bundle_with_burns,
+        seal_ferry_bundle_with_burns_and_salt,
+    };
+
+    let r = TestRoster::new();
+    let preimage = [0x42u8; 32];
+    let commit = derive_pq_burn_commit(r.hub1.as_bytes(), &preimage);
+    let fake_commit = [0x99u8; 32];
+
+    // Two hubs: Ana (receives burn) and Bo (offline island).
+    let mut cfg_ana = r.config(r.ana);
+    cfg_ana.pq_burn_commits.insert(r.hub1, commit);
+    let mut cfg_bo = r.config(r.bo);
+    cfg_bo.pq_burn_commits.insert(r.hub1, commit);
+
+    let ana = OpsState::new(cfg_ana, 200);
+    let bo = OpsState::new(cfg_bo, 200);
+
+    // Write-once invariant: attempting to overwrite an existing burn commitment MUST be ignored.
+    let (ana, _) = step(
+        &ana,
+        OpsEvent::RegisterPqBurnCommit {
+            peer: r.hub1,
+            commit: fake_commit,
+        },
+    );
+    assert_eq!(ana.config.pq_burn_commits.get(&r.hub1), Some(&commit));
+
+    // Wrong preimage MUST be rejected silently (zero state change, zero PersistOpsDelta).
+    let mut bad_preimage = preimage;
+    bad_preimage[7] ^= 0x01;
+    let (ana_bad, bad_effs) = step(
+        &ana,
+        OpsEvent::ReceivePqBurn {
+            target: r.hub1,
+            preimage: bad_preimage,
+        },
+    );
+    assert!(bad_effs.is_empty());
+    assert!(!ana_bad.blocked_latch.contains(&r.hub1));
+
+    // Valid preimage enforces P4 WAL gate: PersistOpsDelta FIRST, zero BroadcastPqBurn before DiskCommitOk!
+    let (ana_staged, staged_effs) = step(
+        &ana,
+        OpsEvent::ReceivePqBurn {
+            target: r.hub1,
+            preimage,
+        },
+    );
+    assert_eq!(staged_effs, vec![OpsEffect::PersistOpsDelta]);
+    assert!(
+        ana_staged.blocked_latch.contains(&r.hub1),
+        "P6: blocked_latch must latch immediately even before DiskCommitOk"
+    );
+
+    // P6: Even if DiskCommitFail fires, blocked_latch persists!
+    let (ana_fail, fail_effs) = step(&ana_staged, OpsEvent::DiskCommitFail);
+    assert_eq!(
+        fail_effs,
+        vec![OpsEffect::EmitOpsAlarm(OpsAlarmReason::DiskCommitFailed)]
+    );
+    assert!(ana_fail.blocked_latch.contains(&r.hub1));
+    assert!(ana_fail.committed.pq_burn_proofs.is_empty());
+
+    // Re-applying after DiskCommitFail succeeds and emits BroadcastPqBurn ONLY on DiskCommitOk.
+    let (ana_staged2, effs2) = step(
+        &ana_fail,
+        OpsEvent::ReceivePqBurn {
+            target: r.hub1,
+            preimage,
+        },
+    );
+    assert_eq!(effs2, vec![OpsEffect::PersistOpsDelta]);
+    let (ana_done, commit_effs) = step(&ana_staged2, OpsEvent::DiskCommitOk);
+    assert_eq!(ana_done.committed.pq_burn_proofs.get(&r.hub1), Some(&preimage));
+    assert!(commit_effs.iter().any(|e| matches!(e, OpsEffect::BroadcastPqBurn(_))));
+    assert!(commit_effs.contains(&OpsEffect::EmitOpsAlarm(OpsAlarmReason::PeerRevokedPq)));
+
+    // Idempotent replay: already blocked + proof stored => zero PersistOpsDelta (zero fsyncs!).
+    let (ana_idem, idem_effs) = step(
+        &ana_done,
+        OpsEvent::ReceivePqBurn {
+            target: r.hub1,
+            preimage,
+        },
+    );
+    assert!(idem_effs.is_empty());
+    assert_eq!(ana_idem, ana_done);
+
+    // Anti-entropy SyncDigestV1 automatically detects missing PQ burn on offline island Bo!
+    let bo_digest = compute_sync_digest(&bo, 0x1234_5678);
+    let (_, repair_effs) = step(
+        &ana_done,
+        OpsEvent::ReceiveSyncDigest {
+            peer: r.bo,
+            digest: bo_digest,
+        },
+    );
+    let repaired_burn = repair_effs.iter().find_map(|e| match e {
+        OpsEffect::BroadcastPqBurn(b) => Some(*b),
+        _ => None,
+    });
+    let burn_frame = repaired_burn.expect("SyncDigestV1 must repair missing PQ burn proof");
+    assert_eq!(burn_frame.encode().len(), lantern_ops::PQ_BURN_V1_LEN);
+    assert_eq!(
+        PqBurnRevocationV1::decode(&burn_frame.encode()).unwrap(),
+        burn_frame
+    );
+
+    // Apply repaired burn on Bo + verify .lantern-sync ferry roundtrip carries pq_burn_proofs.
+    let (bo_burned, _) = commit_event(
+        &bo,
+        OpsEvent::ReceivePqBurn {
+            target: burn_frame.target,
+            preimage: burn_frame.preimage,
+        },
+    );
+    assert!(bo_burned.blocked_latch.contains(&r.hub1));
+    assert_eq!(bo_burned.committed.pq_burn_proofs, ana_done.committed.pq_burn_proofs);
+
+    let secret = [0x77u8; 32];
+    let salt = [0x55u8; 16];
+    let bundle = seal_ferry_bundle_with_burns_and_salt(
+        &[],
+        &ana_done.committed.pq_burn_proofs,
+        &secret,
+        salt,
+    )
+    .unwrap();
+    let (txs, burns) = open_ferry_bundle_with_burns(&bundle, &secret).unwrap();
+    assert!(txs.is_empty());
+    assert_eq!(burns.get(&r.hub1), Some(&preimage));
+}
+
+#[test]
+fn d14_pq_channel_mac_172b_budget_and_strict_anti_downgrade() {
+    use lantern_crypto::derive_pq_channel_mac_key;
+    use lantern_ops::{
+        ChannelAuthMode, OpsHalfReassembler, OpsWireFrame, PqBurnRevocationV1, Urgency, WireError,
+        decode_wire_frame_with_auth, encode_tx_for_mtu_pq, seal_pq_auth_frame,
+    };
+
+    let r = TestRoster::new();
+    let channel_id = r.config(r.ana).channel_id;
+    let secret = [0x33u8; 32];
+    let mac_key = derive_pq_channel_mac_key(&channel_id, &secret);
+
+    // 1. Max-size 239B OpenPostV2 splits into two 0x22 halves, EACH wrapped in 0x26 <= 172B!
+    let max_post = sign_tx(
+        &r.ana_kp,
+        1,
+        1,
+        200,
+        &[OpsAtom::OpenPostV2 {
+            slot: 127,
+            slot_inc: 1,
+            slot_seq: 1,
+            post_kind: PostKind::Need,
+            q_code: QCode::Med,
+            urgency: Urgency::Emergency,
+            confirmed: false,
+            geo: lantern_ops::GeoPoint::new(49_51234, -117_29456),
+            place: "P".repeat(20),
+            body: "B".repeat(64),
+            contact: "C".repeat(18),
+        }],
+    );
+    let lora_frames = encode_tx_for_mtu_pq(&max_post, 172, Some(&mac_key)).unwrap();
+    assert_eq!(lora_frames.len(), 2);
+    let mut reasm = OpsHalfReassembler::new(lantern_ops::DEFAULT_MAX_HALF_SLOTS);
+    let mut reassembled = None;
+    for raw in &lora_frames {
+        assert!(
+            raw.len() <= 172,
+            "wrapped 0x22 half exceeded 172B LoRa MTU: {}",
+            raw.len()
+        );
+        // Tampered tag MUST fail before decoding.
+        let mut tampered = raw.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert_eq!(
+            decode_wire_frame_with_auth(&tampered, ChannelAuthMode::StrictPqMac, Some(&mac_key)),
+            Err(WireError::PqChannelAuthFailed)
+        );
+        // Nested 0x26 MUST fail.
+        assert_eq!(
+            seal_pq_auth_frame(&mac_key, raw),
+            Err(WireError::PqChannelAuthFailed)
+        );
+
+        let (frame, pq_ok) =
+            decode_wire_frame_with_auth(raw, ChannelAuthMode::StrictPqMac, Some(&mac_key)).unwrap();
+        assert!(pq_ok);
+        if let OpsWireFrame::TxHalf(h) = frame {
+            if let Some(tx) = reasm.push_half(h).unwrap() {
+                reassembled = Some(tx);
+            }
+        } else {
+            panic!("expected TxHalf");
+        }
+    }
+    assert_eq!(reassembled, Some(max_post.clone()));
+
+    // 2. Anti-downgrade (PQ-2): under StrictPqMac, bare 0x21 / 0x20 / 0x25 are REJECTED!
+    let bare_tx = max_post.encode().unwrap();
+    assert_eq!(
+        decode_wire_frame_with_auth(&bare_tx, ChannelAuthMode::StrictPqMac, Some(&mac_key)),
+        Err(WireError::PqChannelAuthRequired)
+    );
+    let burn = PqBurnRevocationV1::new(&channel_id, r.hub1, [0x11u8; 32]);
+    let bare_burn = burn.encode();
+    assert_eq!(
+        decode_wire_frame_with_auth(&bare_burn, ChannelAuthMode::StrictPqMac, Some(&mac_key)),
+        Err(WireError::PqChannelAuthRequired)
+    );
+    // Wrapped 0x25 PQ burn is 87B <= 172B and decodes cleanly under StrictPqMac.
+    let wrapped_burn = seal_pq_auth_frame(&mac_key, &bare_burn).unwrap();
+    assert_eq!(wrapped_burn.len(), 87);
+    assert!(wrapped_burn.len() <= 172);
+    let (decoded_burn, pq_ok) =
+        decode_wire_frame_with_auth(&wrapped_burn, ChannelAuthMode::StrictPqMac, Some(&mac_key))
+            .unwrap();
+    assert!(pq_ok);
+    assert_eq!(decoded_burn, OpsWireFrame::PqBurn(burn));
+
+    // Under HybridOptional, legacy bare frames are accepted with pq_ok = false.
+    let (decoded_bare, pq_ok_bare) =
+        decode_wire_frame_with_auth(&bare_tx, ChannelAuthMode::HybridOptional, Some(&mac_key))
+            .unwrap();
+    assert!(!pq_ok_bare);
+    assert_eq!(decoded_bare, OpsWireFrame::SignedTx(max_post));
+}

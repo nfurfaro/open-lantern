@@ -1316,24 +1316,36 @@ fn wp2_2_init_fleet_pre_paired_zero_touch_convergence_and_petnames() {
                 .unwrap();
         let names = vault.build_petname_map();
         assert_eq!(names.len(), 3, "fleet must pre-populate all 3 hall petnames");
+        let ferry_secret = vault.channel_ferry_secret("pine-ridge").unwrap();
         let rt = vault.load_ops_runtime("pine-ridge", EPOCH_DAY).unwrap();
+        assert_eq!(
+            rt.state.config.channel_auth_mode,
+            lantern_ops::ChannelAuthMode::StrictPqMac,
+            "fleet kits must default to StrictPqMac (D14)"
+        );
+        assert_eq!(
+            rt.state.config.pq_burn_commits.len(),
+            3,
+            "every fleet kit must hold all 3 public PQ burn commitments"
+        );
         let cfg = HubConfig::new("127.0.0.1:0".into(), None, &mut rng);
         let p = LanternVaultPersistence {
             vault,
             vault_path: kit.dir.join("lantern.enc"),
             session_key: sk,
         };
-        states.push(HubServerState::new(
-            rt,
-            names,
-            cfg,
-            EPOCH_DAY,
-            Some(Box::new(p)),
-        ));
+        let mut hs = HubServerState::new(rt, names, cfg, EPOCH_DAY, Some(Box::new(p)));
+        hs.set_ferry_secret(ferry_secret);
+        states.push(hs);
     }
     assert_eq!(pins.len(), 3, "every hall kit must get a distinct Desk PIN");
+    assert!(
+        tmp.join("BURN-CODES.txt").exists(),
+        "offline BURN-CODES.txt must be emitted in fleet root (never inside kit folders)"
+    );
 
-    // Zero pairing actions needed: Hall 0 publishes a check-in, RF frame syncs to Hall 1 & Hall 2!
+    // Zero pairing actions needed: Hall 0 publishes a check-in.
+    // Under StrictPqMac, bare unauthenticated frames MUST be rejected while 0x26-wrapped syncs!
     let (tx, _) = states[0]
         .runtime
         .publish_guest_checkin(
@@ -1344,7 +1356,8 @@ fn wp2_2_init_fleet_pre_paired_zero_touch_convergence_and_petnames() {
             |_| Ok(()),
         )
         .unwrap();
-    let raw = tx.encode().unwrap();
+    let bare = tx.encode().unwrap();
+    let wrapped = states[0].wrap_wire_frame(bare.clone());
     let now = Instant::now();
     for h in states.iter_mut().skip(1) {
         ingest_meshcore_event(
@@ -1352,7 +1365,23 @@ fn wp2_2_init_fleet_pre_paired_zero_touch_convergence_and_petnames() {
             &MeshCoreEvent::RawDataPush {
                 last_snr_quarter_db: 20,
                 last_rssi_dbm: -70,
-                payload: raw.clone(),
+                payload: bare.clone(),
+            },
+            Some(1),
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            h.runtime.project_view().roll_call_sorted.len(),
+            0,
+            "StrictPqMac must reject bare unauthenticated frames"
+        );
+        ingest_meshcore_event(
+            h,
+            &MeshCoreEvent::RawDataPush {
+                last_snr_quarter_db: 20,
+                last_rssi_dbm: -70,
+                payload: wrapped.clone(),
             },
             Some(1),
             now,

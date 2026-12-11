@@ -6,20 +6,20 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use lantern_crypto::MaskKeypair;
+use lantern_crypto::{MaskKeypair, verify_pq_burn_preimage};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::sync::{compact_op_log, compute_repair_ops, resolve_prefix8};
+use crate::sync::{compact_op_log, compute_repair_ops, compute_repair_pq_burns, resolve_prefix8};
 use crate::types::{
     BlobHash, BlobPinEntry, BlobPinRecord, BlobPinView, BoardKey, BulletinRecord, BulletinView,
-    CheckInRecord, CheckInView, ClearQuarantineAction, ClockBadge, DEFAULT_MAX_BLOBS_PER_MEMBER,
-    DEFAULT_MAX_EPOCH_STEP_DAYS, DEFAULT_MAX_GUESTS_PER_HUB, DEFAULT_MAX_POST_SLOTS,
-    DEFAULT_MAX_TEAMS_PER_HUB, FlockTag, MAX_TX_ATOMS, OpHash, OpsAlarmReason, OpsAtom, OpsEffect,
-    OpsEvent, PeerId, PostAssignmentRecord, PostKind, PostLifecycleView, PostSlotRecord, PostView,
-    ProjectedView, SubjectKey, TaskState, TeamCheckInRecord, TeamKey, TeamView, TrustBadge,
-    Urgency, WelfareStatus,
+    ChannelAuthMode, CheckInRecord, CheckInView, ClearQuarantineAction, ClockBadge,
+    DEFAULT_MAX_BLOBS_PER_MEMBER, DEFAULT_MAX_EPOCH_STEP_DAYS, DEFAULT_MAX_GUESTS_PER_HUB,
+    DEFAULT_MAX_POST_SLOTS, DEFAULT_MAX_TEAMS_PER_HUB, FlockTag, MAX_TX_ATOMS, OpHash,
+    OpsAlarmReason, OpsAtom, OpsEffect, OpsEvent, PeerId, PostAssignmentRecord, PostKind,
+    PostLifecycleView, PostSlotRecord, PostView, ProjectedView, SubjectKey, TaskState,
+    TeamCheckInRecord, TeamKey, TeamView, TrustBadge, Urgency, WelfareStatus,
 };
-use crate::wire::{OpsAtomWire, SignedOpsTxV1, WireError};
+use crate::wire::{OpsAtomWire, PqBurnRevocationV1, SignedOpsTxV1, WireError};
 
 mod serde_entry_btree {
     use super::*;
@@ -71,6 +71,12 @@ pub struct OpsConfig {
     pub max_epoch_step_days: u32,
     /// When `true` (production default), superseded transactions are pruned from `op_log` on commit.
     pub compact_op_log: bool,
+    /// Public 32-byte post-quantum burn commitments per authorized principal (write-once per `PeerId`, `D14`).
+    #[serde(default)]
+    pub pq_burn_commits: BTreeMap<PeerId, [u8; 32]>,
+    /// Channel-level symmetric PQ-PSK wire authentication mode (`D14`).
+    #[serde(default)]
+    pub channel_auth_mode: ChannelAuthMode,
 }
 
 impl OpsConfig {
@@ -94,6 +100,8 @@ impl OpsConfig {
             max_teams_per_hub: DEFAULT_MAX_TEAMS_PER_HUB,
             max_epoch_step_days: DEFAULT_MAX_EPOCH_STEP_DAYS,
             compact_op_log: true,
+            pq_burn_commits: BTreeMap::new(),
+            channel_auth_mode: ChannelAuthMode::HybridOptional,
         }
     }
 
@@ -117,6 +125,8 @@ impl OpsConfig {
             max_teams_per_hub: 2,
             max_epoch_step_days: DEFAULT_MAX_EPOCH_STEP_DAYS,
             compact_op_log: false,
+            pq_burn_commits: BTreeMap::new(),
+            channel_auth_mode: ChannelAuthMode::HybridOptional,
         }
     }
 
@@ -144,6 +154,9 @@ pub struct CommittedOpsStore {
     /// Bounded field team check-ins per Hub (`0x0B TeamCheckIn`).
     #[serde(default, with = "serde_entry_btree")]
     pub teams: BTreeMap<TeamKey, TeamCheckInRecord>,
+    /// Verified public 32-byte PQ burn preimage proofs replicated across islands (`D14`).
+    #[serde(default)]
+    pub pq_burn_proofs: BTreeMap<PeerId, [u8; 32]>,
     pub op_log: BTreeMap<OpHash, SignedOpsTxV1>,
 }
 
@@ -159,6 +172,7 @@ impl CommittedOpsStore {
             blob_pins: BTreeMap::new(),
             bulletins: BTreeMap::new(),
             teams: BTreeMap::new(),
+            pq_burn_proofs: BTreeMap::new(),
             op_log: BTreeMap::new(),
         }
     }
@@ -1615,6 +1629,17 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
             (next, Vec::new())
         }
 
+        // D14: Write-once registration of a public 32-byte PQ burn commitment per PeerId.
+        // A compromised key cannot overwrite its own previously registered commitment.
+        OpsEvent::RegisterPqBurnCommit { peer, commit } => {
+            if state.staged.is_some() {
+                return (state.clone(), Vec::new());
+            }
+            let mut next = state.clone();
+            next.config.pq_burn_commits.entry(peer).or_insert(commit);
+            (next, Vec::new())
+        }
+
         // P6 + C2 + C6 + F2: BlockPeer preempts immediately into `blocked_latch`, survives
         // `DiskCommitFail`, cancels any staged delta signed/carried by `peer`, and emits
         // `PersistOpsDelta` so the shell flushes `blocked_latch` durably before any power loss.
@@ -1628,6 +1653,57 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
             }
             if next.config.compact_op_log {
                 next.committed.op_log.retain(|_, tx| tx.signer != peer);
+            }
+            (next, vec![OpsEffect::PersistOpsDelta])
+        }
+
+        // D14 (PQ-1 + P4 + P6): Hash-preimage PQ emergency revocation.
+        // Consults zero Ed25519 operations; latches `blocked_latch` immediately (surviving
+        // `DiskCommitFail`), stages `pq_burn_proofs` for island sync, and gates `BroadcastPqBurn`
+        // strictly behind `PersistOpsDelta` -> `DiskCommitOk` (`P4`).
+        OpsEvent::ReceivePqBurn { target, preimage } => {
+            let Some(expected) = state.config.pq_burn_commits.get(&target) else {
+                return (state.clone(), Vec::new());
+            };
+            if state.blocked_latch.contains(&target)
+                && state.committed.pq_burn_proofs.contains_key(&target)
+            {
+                return (state.clone(), Vec::new());
+            }
+            if !verify_pq_burn_preimage(target.as_bytes(), &preimage, expected) {
+                return (state.clone(), Vec::new());
+            }
+
+            let mut next = state.clone();
+            next.blocked_latch.insert(target);
+            if let Some(sd) = &next.staged
+                && sd.signers_used.contains(&target)
+            {
+                next.staged = None;
+            }
+            let burn_frame = PqBurnRevocationV1::new(&state.config.channel_id, target, preimage);
+            if let Some(sd) = &mut next.staged {
+                sd.next_store.pq_burn_proofs.insert(target, preimage);
+                if next.config.compact_op_log {
+                    sd.next_store.op_log.retain(|_, tx| tx.signer != target);
+                }
+                sd.commit_effects.push(OpsEffect::BroadcastPqBurn(burn_frame));
+                sd.commit_effects
+                    .push(OpsEffect::EmitOpsAlarm(OpsAlarmReason::PeerRevokedPq));
+            } else {
+                let mut next_store = next.committed.clone();
+                next_store.pq_burn_proofs.insert(target, preimage);
+                if next.config.compact_op_log {
+                    next_store.op_log.retain(|_, tx| tx.signer != target);
+                }
+                next.staged = Some(StagedOpsDelta {
+                    next_store,
+                    signers_used: BTreeSet::new(),
+                    commit_effects: vec![
+                        OpsEffect::BroadcastPqBurn(burn_frame),
+                        OpsEffect::EmitOpsAlarm(OpsAlarmReason::PeerRevokedPq),
+                    ],
+                });
             }
             (next, vec![OpsEffect::PersistOpsDelta])
         }
@@ -1810,6 +1886,7 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
             }
 
             let missing_ops = compute_repair_ops(state, &digest);
+            let missing_burns = compute_repair_pq_burns(state, &digest);
 
             let local_seq_lo24 = (state.committed.local_seq & 0x00FF_FFFF) as u32;
             let remote_ahead = peer == state.config.self_id
@@ -1835,6 +1912,9 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
                         missing_ops,
                     });
                 }
+                for burn in missing_burns {
+                    commit_effects.push(OpsEffect::BroadcastPqBurn(burn));
+                }
 
                 let mut next = state.clone();
                 next.staged = Some(StagedOpsDelta {
@@ -1843,14 +1923,18 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
                     commit_effects,
                 });
                 (next, vec![OpsEffect::PersistOpsDelta])
-            } else if !missing_ops.is_empty() {
-                (
-                    state.clone(),
-                    vec![OpsEffect::SendRepairBatch {
+            } else if !missing_ops.is_empty() || !missing_burns.is_empty() {
+                let mut effects = Vec::new();
+                if !missing_ops.is_empty() {
+                    effects.push(OpsEffect::SendRepairBatch {
                         to_peer: peer,
                         missing_ops,
-                    }],
-                )
+                    });
+                }
+                for burn in missing_burns {
+                    effects.push(OpsEffect::BroadcastPqBurn(burn));
+                }
+                (state.clone(), effects)
             } else {
                 (state.clone(), Vec::new())
             }

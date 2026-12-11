@@ -863,3 +863,223 @@ fn wp3_2_three_hub_heterogeneous_meshcore_meshtastic_bridge_30pct_drop_and_one_t
         "cross-radio Need + Offer match must appear on /matches: {matches_html}"
     );
 }
+
+#[test]
+fn wp3_2_meshtastic_auto_nodeinfo_request_and_live_tile_handle_upgrade() {
+    use lantern_meshtastic::{MeshtasticData, PORTNUM_NODEINFO_APP, meshtastic::encode_user};
+
+    let mut rng = ChaCha20Rng::from_seed([0x33; 32]);
+    let kp = MaskKeypair::generate(&mut rng);
+    let hub = make_isolated_hub("lantern", "Bunker", kp, [0xB1; 16], [0xF2; 32], &mut rng);
+    let slot_id = hub
+        .lock()
+        .unwrap()
+        .register_radio_transport(RadioLink::Starting);
+
+    let pipe = SimSerialPipe::new(256);
+    let mut transport = MeshtasticTransport::connect_and_init(
+        pipe,
+        LANTERN_MESHTASTIC_CHANNEL_IDX,
+        MeshCoreBridgeMode::Bridge,
+        true,
+    )
+    .unwrap();
+    let _ = transport.serial_mut().take_tx();
+
+    // Handshake with empty NodeDB (just like a freshly factory-erased T-Echo!).
+    let mut hs = Vec::new();
+    for f in [
+        FromRadio {
+            id: 1,
+            payload: FromRadioPayload::MyInfo {
+                my_node_num: 0xCE2E_8D03,
+            },
+        },
+        FromRadio {
+            id: 2,
+            payload: FromRadioPayload::NodeInfo(NodeInfo {
+                num: 0xCE2E_8D03,
+                user: Some(MeshtasticUser {
+                    id: "!ce2e8d03".into(),
+                    long_name: "Bunker Lantern".into(),
+                    short_name: "BNKR".into(),
+                }),
+            }),
+        },
+        FromRadio {
+            id: 3,
+            payload: FromRadioPayload::Channel(MeshtasticChannel::lantern_secondary(1)),
+        },
+        FromRadio {
+            id: 4,
+            payload: FromRadioPayload::ConfigCompleteId(0x4C4E_5452),
+        },
+    ] {
+        hs.extend_from_slice(&f.to_serial_frame().unwrap());
+    }
+    transport.serial_mut().push_rx(&hs);
+    let now = Instant::now();
+    for ev in transport.poll_inbound().unwrap() {
+        hub.lock()
+            .unwrap()
+            .ingest_radio_inbound(slot_id, ev, true, now)
+            .unwrap();
+    }
+    let _ = transport.serial_mut().take_tx();
+
+    // 1. Unknown handheld 0x1234_9DF7 sends "SAFE all is well" + neighbor proxy "FOR Mom: HELP insulin".
+    let sender_num = 0x1234_9DF7u32;
+    let mut p1 = MeshPacket::native_text(BROADCAST_NODE_NUM, 1, 20, 3, "SAFE all is well");
+    p1.from = sender_num;
+    let mut p2 = MeshPacket::native_text(BROADCAST_NODE_NUM, 1, 21, 3, "FOR Mom: HELP insulin");
+    p2.from = sender_num;
+    let mut rx_msgs = Vec::new();
+    rx_msgs.extend_from_slice(
+        &FromRadio {
+            id: 5,
+            payload: FromRadioPayload::Packet(p1),
+        }
+        .to_serial_frame()
+        .unwrap(),
+    );
+    rx_msgs.extend_from_slice(
+        &FromRadio {
+            id: 6,
+            payload: FromRadioPayload::Packet(p2),
+        }
+        .to_serial_frame()
+        .unwrap(),
+    );
+    transport.serial_mut().push_rx(&rx_msgs);
+    for ev in transport.poll_inbound().unwrap() {
+        hub.lock()
+            .unwrap()
+            .ingest_radio_inbound(slot_id, ev, true, now)
+            .unwrap();
+    }
+
+    // Initially shows mt-9df7 and Mom.
+    let v1 = hub.lock().unwrap().runtime.project_view();
+    assert!(
+        v1.roll_call_sorted
+            .iter()
+            .any(|r| r.handle == "mt-9df7" && r.status == WelfareStatus::Safe && r.note == "all is well"),
+        "expected placeholder mt-9df7 initially: {:?}",
+        v1.roll_call_sorted
+    );
+    assert!(
+        v1.roll_call_sorted
+            .iter()
+            .any(|r| r.handle == "Mom" && r.status == WelfareStatus::Help && r.note == "insulin"),
+        "expected neighbor proxy Mom: {:?}",
+        v1.roll_call_sorted
+    );
+
+    // Verify EXACTLY ONE unicast PORTNUM_NODEINFO_APP (want_response = true) request was sent to 0x1234_9DF7!
+    let tx_frames = parse_meshtastic_tx_frames(&transport.serial_mut().take_tx());
+    let nodeinfo_reqs: Vec<&MeshPacket> = tx_frames
+        .iter()
+        .filter_map(|f| match f {
+            ToRadio::Packet(p)
+                if p.to == sender_num
+                    && p.decoded
+                        .as_ref()
+                        .is_some_and(|d| d.portnum == PORTNUM_NODEINFO_APP && d.want_response) =>
+            {
+                Some(p)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        nodeinfo_reqs.len(),
+        1,
+        "must send exactly 1 rate-limited NodeInfo request to unknown sender: {tx_frames:?}"
+    );
+
+    // 2. Remote handheld replies with PORTNUM_NODEINFO_APP carrying "Nick F."!
+    let reply_user = MeshtasticUser {
+        id: "!12349df7".into(),
+        long_name: "Nick F.".into(),
+        short_name: "NF".into(),
+    };
+    let ni_pkt = MeshPacket {
+        from: sender_num,
+        to: 0xCE2E_8D03,
+        channel: 1,
+        decoded: Some(MeshtasticData {
+            portnum: PORTNUM_NODEINFO_APP,
+            payload: encode_user(&reply_user),
+            want_response: false,
+            dest: 0,
+            source: 0,
+            request_id: 0,
+        }),
+        encrypted: None,
+        id: 22,
+        rx_time: 0,
+        hop_limit: 3,
+        want_ack: false,
+    };
+    transport.serial_mut().push_rx(
+        &FromRadio {
+            id: 7,
+            payload: FromRadioPayload::Packet(ni_pkt),
+        }
+        .to_serial_frame()
+        .unwrap(),
+    );
+    for ev in transport.poll_inbound().unwrap() {
+        hub.lock()
+            .unwrap()
+            .ingest_radio_inbound(slot_id, ev, true, now)
+            .unwrap();
+    }
+
+    // Tile MUST upgrade in place from mt-9df7 -> "Nick F." while keeping Mom untouched!
+    let v2 = hub.lock().unwrap().runtime.project_view();
+    assert_eq!(v2.roll_call_sorted.len(), 2);
+    assert!(
+        !v2.roll_call_sorted.iter().any(|r| r.handle == "mt-9df7"),
+        "placeholder mt-9df7 should be upgraded in place: {:?}",
+        v2.roll_call_sorted
+    );
+    assert!(
+        v2.roll_call_sorted
+            .iter()
+            .any(|r| r.handle == "Nick F." && r.status == WelfareStatus::Safe && r.note == "all is well"),
+        "upgraded row must preserve status and note: {:?}",
+        v2.roll_call_sorted
+    );
+    assert!(
+        v2.roll_call_sorted
+            .iter()
+            .any(|r| r.handle == "Mom" && r.status == WelfareStatus::Help && r.note == "insulin"),
+        "neighbor proxy Mom must NOT be overwritten by sender NodeInfo: {:?}",
+        v2.roll_call_sorted
+    );
+
+    // 3. Subsequent update from same handheld reuses Nick F.'s exact slot (no duplicate tile!).
+    let mut p3 = MeshPacket::native_text(BROADCAST_NODE_NUM, 1, 23, 3, "SAFE heading to gym");
+    p3.from = sender_num;
+    transport.serial_mut().push_rx(
+        &FromRadio {
+            id: 8,
+            payload: FromRadioPayload::Packet(p3),
+        }
+        .to_serial_frame()
+        .unwrap(),
+    );
+    for ev in transport.poll_inbound().unwrap() {
+        hub.lock()
+            .unwrap()
+            .ingest_radio_inbound(slot_id, ev, true, now)
+            .unwrap();
+    }
+    let v3 = hub.lock().unwrap().runtime.project_view();
+    assert_eq!(v3.roll_call_sorted.len(), 2, "must reuse exact same slot");
+    assert!(v3
+        .roll_call_sorted
+        .iter()
+        .any(|r| r.handle == "Nick F." && r.note == "heading to gym"));
+}

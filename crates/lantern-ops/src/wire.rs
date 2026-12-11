@@ -13,8 +13,8 @@ use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use lantern_crypto::{
-    MaskKeypair, derive_key, open_siv_v2_in_place, seal_siv_v2_in_place, sign_domain_v2,
-    verify_domain_v2,
+    AEAD_TAG_LEN, MaskKeypair, compute_pq_channel_tag16, derive_key, open_siv_v2_in_place,
+    seal_siv_v2_in_place, sign_domain_v2, verify_domain_v2, verify_pq_channel_tag16,
 };
 use rand_core::{CryptoRng, RngCore};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -23,12 +23,12 @@ use zeroize::Zeroize;
 
 use crate::codebook::QCode;
 use crate::types::{
-    BlobHash, ClearQuarantineAction, DEFAULT_MAX_POST_SLOTS, DEFAULT_MAX_TEAMS_PER_HUB,
-    DOMAIN_V2_OPS_FERRY_KEY, DOMAIN_V2_OPS_TX_SIG, FlockTag, GeoPoint, MAX_ASSIGNED_UNIT_LEN,
-    MAX_BLOB_FILENAME_LEN, MAX_BULLETIN_LEN, MAX_GUEST_HANDLE_LEN, MAX_GUEST_NOTE_LEN,
-    MAX_MEMBER_NOTE_LEN, MAX_POST_BODY_LEN, MAX_POST_CONTACT_LEN, MAX_POST_PLACE_LEN,
-    MAX_TEAM_CALLSIGN_LEN, MAX_TEAM_SECTOR_LEN, MAX_TX_ATOMS, MAX_WIRE_GUEST_SLOT, OpHash,
-    OpsAtom, PeerId, PostKind, TaskState, Urgency, WelfareStatus,
+    BlobHash, ChannelAuthMode, ClearQuarantineAction, DEFAULT_MAX_POST_SLOTS,
+    DEFAULT_MAX_TEAMS_PER_HUB, DOMAIN_V2_OPS_FERRY_KEY, DOMAIN_V2_OPS_TX_SIG, FlockTag, GeoPoint,
+    MAX_ASSIGNED_UNIT_LEN, MAX_BLOB_FILENAME_LEN, MAX_BULLETIN_LEN, MAX_GUEST_HANDLE_LEN,
+    MAX_GUEST_NOTE_LEN, MAX_MEMBER_NOTE_LEN, MAX_POST_BODY_LEN, MAX_POST_CONTACT_LEN,
+    MAX_POST_PLACE_LEN, MAX_TEAM_CALLSIGN_LEN, MAX_TEAM_SECTOR_LEN, MAX_TX_ATOMS,
+    MAX_WIRE_GUEST_SLOT, OpHash, OpsAtom, PeerId, PostKind, TaskState, Urgency, WelfareStatus,
 };
 
 /// Highest board post slot index accepted on the wire (`C5`): `DEFAULT_MAX_POST_SLOTS - 1`.
@@ -51,6 +51,18 @@ pub const OPS_TAG_RAW_HALF_V1: u8 = 0x22;
 pub const OPS_TAG_HUB_BEACON_V1: u8 = 0x23;
 /// Wire `ver_kind` tag for mutual 1-tap encrypted channel link grant (`0x24`, exact `153B <= 168B`, `D13`).
 pub const OPS_TAG_HUB_LINK_GRANT_V1: u8 = 0x24;
+/// Wire `ver_kind` tag for 32-byte hash-preimage PQ emergency revocation (`0x25`, exact `70B`, `D14`).
+pub const OPS_TAG_PQ_BURN_V1: u8 = 0x25;
+/// Wire `ver_kind` tag for 16-byte symmetric PQ-PSK channel MAC envelope (`0x26`, `17B` overhead, `D14`).
+pub const OPS_TAG_PQ_AUTH_V1: u8 = 0x26;
+/// Version byte for [`PqBurnRevocationV1`].
+pub const PQ_BURN_V1_VERSION: u8 = 0x01;
+/// Exact bare wire length of [`PqBurnRevocationV1`] (`1B tag + 1B ver + 4B flock_tag + 32B target + 32B preimage = 70B`).
+pub const PQ_BURN_V1_LEN: usize = 1 + 1 + 4 + 32 + 32;
+/// Outer byte overhead of `0x26 PqChannelAuthV1` (`1B tag + 16B BLAKE3 keyed MAC = 17B`).
+pub const PQ_AUTH_OVERHEAD_LEN: usize = 1 + AEAD_TAG_LEN;
+/// Maximum number of PQ burn proofs carried in a `.lantern-sync` / `.bfferry` bundle trailer.
+pub const MAX_FERRY_BURN_COUNT: usize = 1024;
 /// Maximum UTF-8 byte length of a Hub petname advertised in [`HubBeaconV1`].
 pub const MAX_HUB_PETNAME_LEN: usize = 20;
 /// Exact wire byte length of [`HubLinkGrantV1`] (`1 + 8 + 8 + 8 + 48 + 16 + 64 = 153B <= 168B`).
@@ -69,6 +81,22 @@ const _: () = assert!(
 const _: () = assert!(
     HUB_LINK_GRANT_V1_LEN <= 168 && HUB_LINK_GRANT_V1_LEN <= 172,
     "HubLinkGrantV1 must fit a single 168B/172B LoRa frame"
+);
+const _: () = assert!(
+    PQ_BURN_V1_LEN + PQ_AUTH_OVERHEAD_LEN <= 172,
+    "0x26-wrapped PqBurnRevocationV1 must fit a single 172B LoRa frame"
+);
+const _: () = assert!(
+    SYNC_DIGEST_V1_LEN + PQ_AUTH_OVERHEAD_LEN <= 172,
+    "0x26-wrapped SyncDigestV1 must fit a single 172B LoRa frame"
+);
+const _: () = assert!(
+    RAW_HALF_HEADER_LEN + SIGNED_TX_MAX_LEN.div_ceil(2) + PQ_AUTH_OVERHEAD_LEN <= 172,
+    "0x26-wrapped max-size 0x22 tx half must fit a single 172B LoRa frame"
+);
+const _: () = assert!(
+    HUB_LINK_GRANT_V1_LEN + PQ_AUTH_OVERHEAD_LEN <= 172,
+    "0x26-wrapped HubLinkGrantV1 must fit a single 172B LoRa frame"
 );
 /// Fixed header length of [`OpsTxHalfV1`] (`1B tag + 1B half_idx + 6B op_tag6 + 2B total_len = 10B`).
 pub const RAW_HALF_HEADER_LEN: usize = 10;
@@ -220,6 +248,10 @@ pub enum WireError {
     HalfHashMismatch,
     #[error("0x22 half_0 header malformed or signer not authorized")]
     HalfHeaderInvalid,
+    #[error("channel requires 0x26 PQ-PSK MAC authentication (bare frame rejected)")]
+    PqChannelAuthRequired,
+    #[error("0x26 PQ-PSK channel MAC verification failed or nested wrapper rejected")]
+    PqChannelAuthFailed,
 }
 
 mod serde_sig64 {
@@ -2141,6 +2173,137 @@ impl HubLinkGrantV1 {
     }
 }
 
+/// 70-byte quantum-resistant emergency revocation frame (`0x25 PqBurnRevocationV1`, `D14`).
+///
+/// Layout (`70 B` bare, `87 B` wrapped in `0x26 PqChannelAuthV1 <= 172 B` LoRa MTU):
+/// `[0x25][0x01][flock_tag 4B][target_pk 32B][burn_preimage 32B]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PqBurnRevocationV1 {
+    pub flock_tag: FlockTag,
+    pub target: PeerId,
+    pub preimage: [u8; 32],
+}
+
+impl PqBurnRevocationV1 {
+    /// Construct a `0x25 PqBurnRevocationV1` bound to `channel_id`.
+    pub fn new(channel_id: &[u8; 16], target: PeerId, preimage: [u8; 32]) -> Self {
+        Self {
+            flock_tag: FlockTag::derive(channel_id),
+            target,
+            preimage,
+        }
+    }
+
+    /// Encode into exact `70`-byte wire frame.
+    pub fn encode(&self) -> [u8; PQ_BURN_V1_LEN] {
+        let mut out = [0u8; PQ_BURN_V1_LEN];
+        out[0] = OPS_TAG_PQ_BURN_V1;
+        out[1] = PQ_BURN_V1_VERSION;
+        out[2..6].copy_from_slice(self.flock_tag.as_bytes());
+        out[6..38].copy_from_slice(self.target.as_bytes());
+        out[38..70].copy_from_slice(&self.preimage);
+        out
+    }
+
+    /// Decode an exact `70`-byte `0x25 PqBurnRevocationV1` frame.
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        if bytes.is_empty() {
+            return Err(WireError::EmptyFrame);
+        }
+        if bytes[0] != OPS_TAG_PQ_BURN_V1 {
+            return Err(WireError::UnsupportedOpsVersion(bytes[0]));
+        }
+        if bytes.len() != PQ_BURN_V1_LEN {
+            return Err(WireError::InvalidLength {
+                expected: PQ_BURN_V1_LEN,
+                actual: bytes.len(),
+            });
+        }
+        if bytes[1] != PQ_BURN_V1_VERSION {
+            return Err(WireError::UnsupportedOpsVersion(bytes[1]));
+        }
+        let mut tag = [0u8; 4];
+        tag.copy_from_slice(&bytes[2..6]);
+        let mut target = [0u8; 32];
+        target.copy_from_slice(&bytes[6..38]);
+        let mut preimage = [0u8; 32];
+        preimage.copy_from_slice(&bytes[38..70]);
+        Ok(Self {
+            flock_tag: FlockTag(tag),
+            target: PeerId(target),
+            preimage,
+        })
+    }
+}
+
+/// Wrap an inner ops wire frame (`0x20`/`0x21`/`0x22`/`0x25`) in a 17-byte `0x26 PqChannelAuthV1`
+/// symmetric BLAKE3 keyed MAC envelope (`D14`). Refuses empty or already-wrapped `0x26` inputs.
+pub fn seal_pq_auth_frame(mac_key: &[u8; 32], inner_frame: &[u8]) -> Result<Vec<u8>, WireError> {
+    let &first = inner_frame.first().ok_or(WireError::EmptyFrame)?;
+    if first == OPS_TAG_PQ_AUTH_V1 {
+        return Err(WireError::PqChannelAuthFailed);
+    }
+    let tag16 = compute_pq_channel_tag16(mac_key, inner_frame);
+    let mut out = Vec::with_capacity(inner_frame.len() + PQ_AUTH_OVERHEAD_LEN);
+    out.push(OPS_TAG_PQ_AUTH_V1);
+    out.extend_from_slice(inner_frame);
+    out.extend_from_slice(&tag16);
+    Ok(out)
+}
+
+/// Constant-time verify and unwrap a `0x26 PqChannelAuthV1` frame BEFORE inner decoding (`PQ-2`).
+/// Refuses truncated frames, MAC mismatches, and nested `0x26` wrappers.
+pub fn open_pq_auth_frame<'a>(
+    mac_key: &[u8; 32],
+    wire: &'a [u8],
+) -> Result<&'a [u8], WireError> {
+    if wire.len() < PQ_AUTH_OVERHEAD_LEN + 1 {
+        return Err(WireError::PqChannelAuthFailed);
+    }
+    if wire[0] != OPS_TAG_PQ_AUTH_V1 {
+        return Err(WireError::UnsupportedOpsVersion(wire[0]));
+    }
+    let split = wire.len() - AEAD_TAG_LEN;
+    let inner = &wire[1..split];
+    if inner.first() == Some(&OPS_TAG_PQ_AUTH_V1) {
+        return Err(WireError::PqChannelAuthFailed);
+    }
+    let mut rx_tag = [0u8; AEAD_TAG_LEN];
+    rx_tag.copy_from_slice(&wire[split..]);
+    if !verify_pq_channel_tag16(mac_key, inner, &rx_tag) {
+        return Err(WireError::PqChannelAuthFailed);
+    }
+    Ok(inner)
+}
+
+/// Encode `SignedOpsTxV1` for a transport MTU, optionally wrapping each emitted frame in
+/// `0x26 PqChannelAuthV1` (`D14`).
+///
+/// When `mac_key` is `Some`:
+/// - `tx.len() + 17 <= max_payload_len`: emits 1 `0x26`-wrapped `0x21` frame.
+/// - Otherwise: splits into 2 `0x22` halves (`<= 130B` each) and wraps each half individually in
+///   `0x26` (`<= 147B <= 172B` LoRa MTU) so every half is PQ-authenticated before reassembly.
+pub fn encode_tx_for_mtu_pq(
+    tx: &SignedOpsTxV1,
+    max_payload_len: usize,
+    mac_key: Option<&[u8; 32]>,
+) -> Result<Vec<Vec<u8>>, WireError> {
+    let Some(key) = mac_key else {
+        return encode_tx_for_mtu(tx, max_payload_len);
+    };
+    let inner_mtu = max_payload_len
+        .checked_sub(PQ_AUTH_OVERHEAD_LEN)
+        .ok_or(WireError::TxTooLarge {
+            actual: PQ_AUTH_OVERHEAD_LEN,
+        })?;
+    let inner_frames = encode_tx_for_mtu(tx, inner_mtu)?;
+    let mut out = Vec::with_capacity(inner_frames.len());
+    for inner in inner_frames {
+        out.push(seal_pq_auth_frame(key, &inner)?);
+    }
+    Ok(out)
+}
+
 /// Top-level decoded `PayloadType::Ops (0xB)` wire frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpsWireFrame {
@@ -2149,10 +2312,11 @@ pub enum OpsWireFrame {
     TxHalf(OpsTxHalfV1),
     HubBeacon(HubBeaconV1),
     HubLinkGrant(HubLinkGrantV1),
+    PqBurn(PqBurnRevocationV1),
 }
 
 impl OpsWireFrame {
-    /// Decode any v1 ops wire frame (`0x20`, `0x21`, `0x22`, `0x23`, or `0x24`).
+    /// Decode any bare v1 ops wire frame (`0x20`, `0x21`, `0x22`, `0x23`, `0x24`, or `0x25`).
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         let &tag = bytes.first().ok_or(WireError::EmptyFrame)?;
         match tag {
@@ -2161,11 +2325,12 @@ impl OpsWireFrame {
             OPS_TAG_RAW_HALF_V1 => Ok(Self::TxHalf(OpsTxHalfV1::decode(bytes)?)),
             OPS_TAG_HUB_BEACON_V1 => Ok(Self::HubBeacon(HubBeaconV1::decode(bytes)?)),
             OPS_TAG_HUB_LINK_GRANT_V1 => Ok(Self::HubLinkGrant(HubLinkGrantV1::decode(bytes)?)),
+            OPS_TAG_PQ_BURN_V1 => Ok(Self::PqBurn(PqBurnRevocationV1::decode(bytes)?)),
             other => Err(WireError::UnsupportedOpsVersion(other)),
         }
     }
 
-    /// Encode this frame into its canonical wire byte representation.
+    /// Encode this frame into its canonical bare wire byte representation.
     pub fn encode(&self) -> Result<Vec<u8>, WireError> {
         match self {
             Self::SyncDigest(d) => Ok(d.encode().to_vec()),
@@ -2173,8 +2338,36 @@ impl OpsWireFrame {
             Self::TxHalf(h) => h.encode(),
             Self::HubBeacon(b) => b.encode(),
             Self::HubLinkGrant(g) => Ok(g.encode().to_vec()),
+            Self::PqBurn(b) => Ok(b.encode().to_vec()),
         }
     }
+}
+
+/// Decode an inbound ops wire frame enforcing `ChannelAuthMode` BEFORE inner decoding (`PQ-2`).
+///
+/// Returns `(decoded_frame, pq_authenticated)`:
+/// - `0x26 PqChannelAuthV1` frames MUST verify against `mac_key` in constant time before decoding.
+/// - Stranger-hub discovery frames (`0x23 HubBeaconV1`, `0x24 HubLinkGrantV1`) remain decodable
+///   when bare so live 1-tap linking still works even on `StrictPqMac` hubs.
+/// - Under [`ChannelAuthMode::StrictPqMac`], any bare `0x20`/`0x21`/`0x22`/`0x25` frame is
+///   rejected unconditionally (`WireError::PqChannelAuthRequired`) — no downgrade is possible.
+pub fn decode_wire_frame_with_auth(
+    bytes: &[u8],
+    auth_mode: ChannelAuthMode,
+    mac_key: Option<&[u8; 32]>,
+) -> Result<(OpsWireFrame, bool), WireError> {
+    let &tag = bytes.first().ok_or(WireError::EmptyFrame)?;
+    if tag == OPS_TAG_PQ_AUTH_V1 {
+        let key = mac_key.ok_or(WireError::PqChannelAuthFailed)?;
+        let inner = open_pq_auth_frame(key, bytes)?;
+        let frame = OpsWireFrame::decode(inner)?;
+        return Ok((frame, true));
+    }
+    let is_discovery = matches!(tag, OPS_TAG_HUB_BEACON_V1 | OPS_TAG_HUB_LINK_GRANT_V1);
+    if auth_mode == ChannelAuthMode::StrictPqMac && !is_discovery {
+        return Err(WireError::PqChannelAuthRequired);
+    }
+    Ok((OpsWireFrame::decode(bytes)?, false))
 }
 
 /// Seal a list of `SignedOpsTxV1` records into an encrypted white-noise `.bfferry` bundle
@@ -2198,24 +2391,64 @@ pub fn seal_ferry_bundle_with_salt(
     flock_channel_secret: &[u8; 32],
     bundle_salt: [u8; FERRY_SALT_LEN],
 ) -> Result<Vec<u8>, WireError> {
+    seal_ferry_bundle_with_burns_and_salt(txs, &BTreeMap::new(), flock_channel_secret, bundle_salt)
+}
+
+/// Seal transactions plus verified `pq_burn_proofs` into an encrypted white-noise `.lantern-sync`
+/// / `.bfferry` bundle using an explicit CSPRNG (`D14`).
+pub fn seal_ferry_bundle_with_burns<R: RngCore + CryptoRng>(
+    txs: &[SignedOpsTxV1],
+    pq_burn_proofs: &BTreeMap<PeerId, [u8; 32]>,
+    flock_channel_secret: &[u8; 32],
+    rng: &mut R,
+) -> Result<Vec<u8>, WireError> {
+    let mut salt = [0u8; FERRY_SALT_LEN];
+    rng.fill_bytes(&mut salt);
+    seal_ferry_bundle_with_burns_and_salt(txs, pq_burn_proofs, flock_channel_secret, salt)
+}
+
+/// Deterministically seal transactions and optional `pq_burn_proofs` with a caller-supplied salt.
+///
+/// When `pq_burn_proofs` is empty, the plaintext layout is bit-for-bit identical to v1 `.bfferry`.
+/// When non-empty, appends `[0x25][burn_count u16 LE]([target_pk 32B][preimage 32B])*`.
+pub fn seal_ferry_bundle_with_burns_and_salt(
+    txs: &[SignedOpsTxV1],
+    pq_burn_proofs: &BTreeMap<PeerId, [u8; 32]>,
+    flock_channel_secret: &[u8; 32],
+    bundle_salt: [u8; FERRY_SALT_LEN],
+) -> Result<Vec<u8>, WireError> {
     let mut canonical: BTreeMap<OpHash, Vec<u8>> = BTreeMap::new();
     for tx in txs {
         let encoded = tx.encode()?;
         let hash = OpHash::compute(&encoded);
         canonical.insert(hash, encoded);
     }
-    if canonical.len() > MAX_FERRY_TX_COUNT {
+    if canonical.len() > MAX_FERRY_TX_COUNT || pq_burn_proofs.len() > MAX_FERRY_BURN_COUNT {
         return Err(WireError::FerryTooLarge);
     }
 
     let count = u16::try_from(canonical.len()).map_err(|_| WireError::FerryTooLarge)?;
-    let mut plain = Vec::with_capacity(2 + canonical.len() * 140);
+    let extra = if pq_burn_proofs.is_empty() {
+        0
+    } else {
+        3 + pq_burn_proofs.len() * 64
+    };
+    let mut plain = Vec::with_capacity(2 + canonical.len() * 140 + extra);
     plain.extend_from_slice(&count.to_le_bytes());
     for raw in canonical.values() {
         let len_u8 =
             u8::try_from(raw.len()).map_err(|_| WireError::TxTooLarge { actual: raw.len() })?;
         plain.push(len_u8);
         plain.extend_from_slice(raw);
+    }
+    if !pq_burn_proofs.is_empty() {
+        let burn_count = u16::try_from(pq_burn_proofs.len()).map_err(|_| WireError::FerryTooLarge)?;
+        plain.push(OPS_TAG_PQ_BURN_V1);
+        plain.extend_from_slice(&burn_count.to_le_bytes());
+        for (target, preimage) in pq_burn_proofs {
+            plain.extend_from_slice(target.as_bytes());
+            plain.extend_from_slice(preimage);
+        }
     }
 
     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
@@ -2243,15 +2476,24 @@ pub fn seal_ferry_bundle_with_salt(
     Ok(out)
 }
 
-/// Authenticate, decrypt, inflate, and decode a white-noise `.bfferry` bundle.
-///
-/// Note: every returned `SignedOpsTxV1` is wire-valid, and callers MUST still verify each inner
-/// `author_sig` (`SignedOpsTxV1::verify` or via `engine::step(OpsEvent::ReceiveOpsBatch { .. })`)
-/// per `C3` so a compromised ferry carrier cannot inject forged records alongside authentic ones.
+/// Authenticate, decrypt, inflate, and decode a white-noise `.bfferry` bundle (transactions only).
 pub fn open_ferry_bundle(
     bytes: &[u8],
     flock_channel_secret: &[u8; 32],
 ) -> Result<Vec<SignedOpsTxV1>, WireError> {
+    open_ferry_bundle_with_burns(bytes, flock_channel_secret).map(|(txs, _)| txs)
+}
+
+/// Decoded contents of a `.lantern-sync` / `.bfferry` bundle: signed transactions plus any
+/// verified `0x25` PQ burn preimage proofs (`D14`).
+pub type FerryBundleContents = (Vec<SignedOpsTxV1>, BTreeMap<PeerId, [u8; 32]>);
+
+/// Authenticate, decrypt, inflate, and decode both transactions and optional `pq_burn_proofs`
+/// from a white-noise `.lantern-sync` / `.bfferry` bundle (`D14`).
+pub fn open_ferry_bundle_with_burns(
+    bytes: &[u8],
+    flock_channel_secret: &[u8; 32],
+) -> Result<FerryBundleContents, WireError> {
     if bytes.len() < FERRY_SALT_LEN + FERRY_TAG_LEN {
         return Err(WireError::FerryTruncated {
             actual: bytes.len(),
@@ -2316,8 +2558,37 @@ pub fn open_ferry_bundle(
         out.push(SignedOpsTxV1::decode(&plain[cursor..end])?);
         cursor = end;
     }
+
+    let mut burns = BTreeMap::new();
+    if cursor < plain.len() {
+        if plain[cursor] != OPS_TAG_PQ_BURN_V1 || cursor + 3 > plain.len() {
+            return Err(WireError::TrailingBytes);
+        }
+        let burn_count = u16::from_le_bytes([plain[cursor + 1], plain[cursor + 2]]) as usize;
+        if burn_count == 0 || burn_count > MAX_FERRY_BURN_COUNT {
+            return Err(WireError::FerryTooLarge);
+        }
+        cursor += 3;
+        let needed = burn_count
+            .checked_mul(64)
+            .and_then(|n| cursor.checked_add(n))
+            .ok_or(WireError::FerryTruncated {
+                actual: plain.len(),
+            })?;
+        if needed != plain.len() {
+            return Err(WireError::TrailingBytes);
+        }
+        for _ in 0..burn_count {
+            let mut target = [0u8; 32];
+            target.copy_from_slice(&plain[cursor..cursor + 32]);
+            let mut preimage = [0u8; 32];
+            preimage.copy_from_slice(&plain[cursor + 32..cursor + 64]);
+            burns.insert(PeerId(target), preimage);
+            cursor += 64;
+        }
+    }
     if cursor != plain.len() {
         return Err(WireError::TrailingBytes);
     }
-    Ok(out)
+    Ok((out, burns))
 }
