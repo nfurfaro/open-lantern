@@ -1,559 +1,819 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Lantern — Offline Community Check-In &amp; Mutual Aid</title>
-<meta name="description" content="Leave a light on when the grid goes dark. Offline community check-in board, mutual-aid triage, and verified emergency library over local Wi-Fi and LoRa." />
-<link rel="canonical" href="https://openlantern.ca/" />
-<meta property="og:type" content="website" />
-<meta property="og:url" content="https://openlantern.ca/" />
-<meta property="og:title" content="Lantern — Leave a light on when the grid goes dark." />
-<meta property="og:description" content="Zero-internet community check-in board, supply triage, and verified offline library on a Raspberry Pi or spare laptop. Works with ordinary phones and stock MeshCore radios." />
-<meta property="og:image" content="https://openlantern.ca/img/story-1-hall.jpg" />
-<meta name="twitter:card" content="summary_large_image" />
-<link rel="icon" type="image/png" href="img/lantern-logo.png" />
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lantern — Leave a light on when the grid goes dark.</title>
+<meta name="description" content="Offline, zero-JavaScript community check-in board, mutual-aid triage hub, and verified file shelf. Syncs across halls over stock MeshCore &amp; Meshtastic LoRa radios or Wi-Fi/HaLow.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Lantern — Leave a light on when the grid goes dark.">
+<meta property="og:description" content="Offline, zero-JS community check-in board and mutual-aid hub on a spare laptop or Raspberry Pi. Works with ordinary phones and stock MeshCore / Meshtastic radios.">
+<meta property="og:image" content="img/lantern-board.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/png" href="img/lantern-logo.png">
 <style>
-  /* =====================================================================
-     LANTERN · Warm Hearth + Lantern & Glacier (Colorblind-Safe)
-     ===================================================================== */
   :root {
-    --bg: #14110f;
-    --bg-grad: radial-gradient(920px 520px at 50% -12%, rgba(245,158,11,0.14), transparent 62%),
-               radial-gradient(640px 420px at 85% 24%, rgba(249,115,22,0.06), transparent 60%),
-               radial-gradient(560px 380px at 12% 72%, rgba(56,189,248,0.06), transparent 60%);
-    --surface: #1d1815;
-    --surface-2: #26201c;
-    --surface-3: #2f2823;
-    --border: rgba(255,235,210,0.09);
-    --border-hi: rgba(255,235,210,0.22);
-    --text: #f7f1e8;
-    --muted: #b0a394;
-    --muted-2: #85796c;
+    --bg: #070a12;
+    --bg-elev: #0e1424;
+    --bg-card: rgba(17, 24, 42, 0.74);
+    --ink: #f8fafc;
+    --ink-soft: #cbd5e1;
+    --ink-mute: #94a3b8;
+    --line: rgba(148, 163, 184, 0.16);
+    --line-bright: rgba(251, 191, 36, 0.38);
+
     --amber: #f59e0b;
-    --amber-soft: #fbbf24;
-    --amber-ink: #1a1207;
-    /* Lantern & Glacier (Colorblind-Safe Triage Grammar) */
-    --unmet: #f97316;
-    --unmet-hi: #fb923c;
-    --unmet-text: #fdba74;
-    --unmet-sub: #ffedd5;
-    --matched: #38322c;
-    --surplus: #1a4f66;
-    --surplus-hi: #38bdf8;
-    --surplus-text: #7dd3fc;
-    --balanced: #2c2926;
-    --radius: 18px;
-    --font-display: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
-    --font-body: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
-    --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+    --amber-hi: #fbbf24;
+    --coral: #fb7185;
+    --orange: #f97316;
+    --glacier: #38bdf8;
+    --emerald: #34d399;
+    --violet: #a78bfa;
+
+    --font-display: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+    --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+
+    --radius-lg: 24px;
+    --radius-md: 16px;
+    --radius-sm: 10px;
   }
 
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body {
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html {
     background: var(--bg);
-    background-image: var(--bg-grad);
-    background-attachment: fixed;
-    color: var(--text);
-    font-family: var(--font-body);
-    font-size: 15px;
-    line-height: 1.58;
+    color: var(--ink);
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
   }
 
-  .wrap { max-width: 1140px; margin: 0 auto; padding: 34px 24px 84px; }
-
-  /* Brand Header */
-  .brand-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 16px;
-    margin-bottom: 44px; flex-wrap: wrap;
+  body {
+    margin: 0;
+    line-height: 1.66;
+    background:
+      radial-gradient(900px 560px at 14% -4%, rgba(245, 158, 11, 0.20), transparent 62%),
+      radial-gradient(820px 520px at 88% 8%, rgba(56, 189, 248, 0.18), transparent 60%),
+      radial-gradient(740px 540px at 52% 52%, rgba(167, 139, 250, 0.10), transparent 65%),
+      radial-gradient(800px 520px at 18% 92%, rgba(52, 211, 153, 0.12), transparent 62%),
+      var(--bg);
+    overflow-x: hidden;
   }
-  .logo {
-    display: flex; align-items: center; gap: 13px;
-    font-family: var(--font-display); font-weight: 700;
-    font-size: 22px; letter-spacing: -0.01em; color: var(--text);
+
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background-image: radial-gradient(rgba(226, 232, 240, 0.06) 1px, transparent 1px);
+    background-size: 28px 28px;
+    mask-image: radial-gradient(ellipse 80% 70% at 50% 25%, #000 35%, transparent 100%);
+    z-index: -1;
+  }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.88em;
+    color: #fde68a;
+    background: rgba(15, 23, 42, 0.8);
+    padding: 1px 6px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.18);
+  }
+
+  .wrap {
+    max-width: 1120px;
+    margin: 0 auto;
+    padding: 0 24px;
+  }
+
+  /* Top Navigation */
+  .nav {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 22px 0;
+    border-bottom: 1px solid var(--line);
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
     text-decoration: none;
+    color: var(--ink);
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    font-size: 1.08rem;
   }
-  .logo-sub {
-    font-family: var(--font-mono); font-size: 10.5px; color: var(--muted);
-    letter-spacing: 0.12em; text-transform: uppercase; display: block; margin-top: 1px;
+
+  .brand-badge {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    background: radial-gradient(circle at 50% 55%, rgba(245, 158, 11, 0.16), transparent 70%), var(--bg-card);
+    border: 1px solid rgba(251, 191, 36, 0.28);
+    box-shadow: 0 0 24px rgba(245, 158, 11, 0.22);
   }
-  .logo-badge {
-    width: 44px; height: 44px; border-radius: 12px;
-    overflow: hidden; flex-shrink: 0;
-    box-shadow: 0 0 24px rgba(245,158,11,0.22);
+  .brand-badge img { width: 28px; height: 28px; display: block; filter: drop-shadow(0 0 6px rgba(251, 191, 36, 0.55)); }
+  .brand-text { display: flex; flex-direction: column; line-height: 1.15; }
+  .brand-name {
+    font-family: var(--font-display);
+    font-size: 1.4rem;
+    letter-spacing: -0.01em;
   }
-  .logo-badge img { width: 100%; height: 100%; object-fit: cover; display: block; }
-  .nav { display: flex; gap: 22px; font-size: 13.5px; color: var(--muted); }
-  .nav a { color: inherit; text-decoration: none; font-weight: 500; transition: color .15s; }
-  .nav a:hover { color: var(--text); }
+  .brand-sub {
+    font-family: var(--font-mono);
+    font-size: 0.66rem;
+    font-weight: 600;
+    color: var(--ink-mute);
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    margin-top: 2px;
+  }
+
+  .nav-pills {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .nav-pill {
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--ink-soft);
+    text-decoration: none;
+    padding: 7px 13px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(15, 23, 42, 0.55);
+    transition: border-color 0.2s, color 0.2s, transform 0.2s;
+  }
+  .nav-pill:hover {
+    color: var(--ink);
+    border-color: var(--line-bright);
+    transform: translateY(-1px);
+  }
+  .nav-pill.cta {
+    background: linear-gradient(135deg, #f59e0b, #ea580c);
+    color: #0b0f19;
+    border-color: transparent;
+    font-weight: 700;
+  }
 
   /* Hero */
   .hero {
-    display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 40px; align-items: center;
-    margin-bottom: 62px;
+    padding: 64px 0 32px;
+    text-align: center;
   }
-  @media (max-width: 900px) { .hero { grid-template-columns: 1fr; } }
 
-  .kicker {
-    display: inline-flex; align-items: center; gap: 9px;
-    font-family: var(--font-mono); font-size: 11px; font-weight: 700;
-    letter-spacing: 0.09em; text-transform: uppercase;
-    color: var(--amber-soft); margin-bottom: 16px;
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    padding: 6px 14px;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--amber-hi);
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(251, 191, 36, 0.32);
+    margin-bottom: 22px;
   }
-  .pulse {
-    width: 8px; height: 8px; border-radius: 50%; background: var(--amber);
-    box-shadow: 0 0 12px var(--amber);
+
+  .pulse-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--emerald);
+    box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.7);
+    animation: pulseDot 2.2s infinite;
   }
+
+  @keyframes pulseDot {
+    0% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.7); }
+    70% { box-shadow: 0 0 0 9px rgba(52, 211, 153, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
+  }
+
   h1 {
-    font-family: var(--font-display); font-weight: 700;
-    font-size: clamp(34px, 4.4vw, 52px); line-height: 1.08; letter-spacing: -0.02em;
-    margin-bottom: 18px; color: var(--text);
-  }
-  .lead { font-size: 16.5px; color: var(--muted); max-width: 540px; margin-bottom: 26px; }
-
-  .cta-row { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 24px; }
-  .btn {
-    padding: 12px 20px; border-radius: 12px;
-    font-size: 14px; font-weight: 700; text-decoration: none; cursor: pointer;
-    border: 1px solid var(--border-hi); background: var(--surface); color: var(--text);
-    display: inline-flex; align-items: center; gap: 8px; transition: all .15s;
-  }
-  .btn:hover { border-color: rgba(255,235,210,0.38); background: var(--surface-2); }
-  .btn-primary {
-    background: var(--amber); color: var(--amber-ink); border-color: var(--amber);
-    box-shadow: 0 6px 24px rgba(245,158,11,0.22);
-  }
-  .btn-primary:hover { background: var(--amber-soft); border-color: var(--amber-soft); }
-
-  .trust-strip {
-    display: flex; gap: 14px; flex-wrap: wrap;
-    font-family: var(--font-mono); font-size: 11.5px; color: var(--muted);
+    margin: 0 auto 20px;
+    max-width: 17ch;
+    font-family: var(--font-display);
+    font-size: clamp(2.55rem, 5.6vw, 4.55rem);
+    line-height: 1.04;
+    letter-spacing: -0.032em;
+    font-weight: 700;
   }
 
-  /* Live Portal + Nightingale Rose Preview Card */
-  .preview-card {
-    background: linear-gradient(180deg, #1f1a16 0%, #171310 100%);
-    border: 1px solid var(--border-hi);
-    border-radius: 22px; padding: 20px;
-    box-shadow: 0 28px 64px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,235,210,0.06);
+  .grad-text {
+    background: linear-gradient(110deg, #fde68a 0%, #fb923c 36%, #fb7185 64%, #38bdf8 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
   }
-  .pv-top {
-    display: flex; justify-content: space-between; align-items: center; gap: 10px;
-    font-family: var(--font-mono); font-size: 11px; color: var(--muted);
-    padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--border);
+
+  .lead {
+    margin: 0 auto 28px;
+    max-width: 62ch;
+    font-size: clamp(1.04rem, 1.45vw, 1.2rem);
+    color: var(--ink-soft);
+    line-height: 1.7;
+  }
+
+  .lead strong { color: var(--ink); font-weight: 600; }
+
+  .hero-actions {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
     flex-wrap: wrap;
-  }
-  .pv-status { color: var(--amber-soft); font-weight: 700; }
-
-  .chart-controls {
-    display: flex; justify-content: space-between; align-items: center; gap: 8px;
-    margin-bottom: 8px; flex-wrap: wrap;
-  }
-  .chart-caption {
-    font-family: var(--font-mono); font-size: 10.5px; color: var(--muted-2);
-    letter-spacing: 0.04em;
-  }
-  .seg {
-    display: inline-flex; background: var(--bg); border: 1px solid var(--border);
-    border-radius: 999px; padding: 2px; gap: 2px;
-  }
-  .seg button {
-    border: 0; background: transparent; color: var(--muted);
-    font-family: var(--font-mono); font-size: 10.5px; font-weight: 600;
-    padding: 4px 10px; border-radius: 999px; cursor: pointer; transition: all .15s;
-  }
-  .seg button.active {
-    background: var(--surface-3); color: var(--text);
+    margin-bottom: 36px;
   }
 
-  .rose-wrap {
-    display: flex; justify-content: center; align-items: center;
-    padding: 4px 0 6px;
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 22px;
+    border-radius: 999px;
+    font-size: 0.94rem;
+    font-weight: 700;
+    text-decoration: none;
+    transition: transform 0.18s, border-color 0.18s, box-shadow 0.18s;
   }
-  .rose-svg { width: 100%; max-width: 340px; height: auto; display: block; overflow: visible; }
-  .wedge-group { transition: opacity .15s; cursor: pointer; }
-  .wedge-group:hover { opacity: 0.92; }
+  .btn:hover { transform: translateY(-1px); }
 
-  .legend-row {
-    display: flex; justify-content: center; gap: 16px; flex-wrap: wrap;
-    font-family: var(--font-mono); font-size: 10.5px; color: var(--muted);
-    margin: 4px 0 12px;
+  .btn-primary {
+    background: linear-gradient(135deg, #f59e0b, #ea580c);
+    color: #0b0f19;
+    box-shadow: 0 10px 28px rgba(245, 158, 11, 0.25);
   }
-  .lg { display: inline-flex; align-items: center; gap: 6px; }
-  .lg-sw { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+  .btn-secondary {
+    background: rgba(15, 23, 42, 0.72);
+    color: var(--ink);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+  }
+  .btn-secondary:hover { border-color: var(--line-bright); }
 
-  .focus-bar {
-    background: rgba(249, 115, 22, 0.12);
-    border: 1px solid rgba(249, 115, 22, 0.36);
-    border-left: 4px solid var(--unmet);
-    border-radius: 10px;
-    padding: 9px 12px;
-    margin-bottom: 10px;
-    display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
-    font-size: 12px;
-  }
-  .focus-bar strong {
-    font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.06em;
-    text-transform: uppercase; color: var(--unmet-hi);
-  }
-  .focus-chips { display: flex; gap: 6px; flex-wrap: wrap; }
-  .f-chip {
-    font-family: var(--font-mono); font-size: 11px; font-weight: 700;
-    padding: 2px 8px; border-radius: 999px;
-    background: rgba(249, 115, 22, 0.22); color: var(--unmet-sub);
-  }
-  .f-chip.calm {
-    background: rgba(56, 189, 248, 0.16); color: var(--surplus-text);
+  /* Proof Metric Strip */
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+    max-width: 920px;
+    margin: 0 auto;
   }
 
-  .pv-mini-cards { display: flex; flex-direction: column; gap: 7px; }
-  .mini-c {
-    background: var(--surface-2); border: 1px solid var(--border);
-    border-left: 4px solid var(--ac);
-    border-radius: 10px; padding: 8px 11px;
-    display: flex; justify-content: space-between; align-items: center; gap: 10px;
-    font-size: 12.5px;
+  .metric {
+    padding: 16px 14px;
+    border-radius: var(--radius-md);
+    background: var(--bg-card);
+    border: 1px solid var(--line);
+    backdrop-filter: blur(12px);
+    text-align: center;
   }
-  .mini-tag { font-family: var(--font-mono); font-weight: 700; color: var(--ac); font-size: 11px; }
-  .mini-meta { font-size: 11px; color: var(--muted); white-space: nowrap; }
+  .metric b {
+    display: block;
+    font-size: 1.12rem;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    margin-bottom: 2px;
+  }
+  .metric span {
+    display: block;
+    font-size: 0.82rem;
+    color: var(--ink-soft);
+    letter-spacing: 0.01em;
+    margin-top: 4px;
+  }
+  .metric small {
+    display: block;
+    margin-top: 8px;
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    color: var(--ink-mute);
+    letter-spacing: 0.02em;
+  }
+  .c-amber { color: var(--amber-hi); }
+  .c-glacier { color: var(--glacier); }
+  .c-emerald { color: var(--emerald); }
+  .c-violet { color: var(--violet); }
+  .c-coral { color: var(--coral); }
 
   /* Sections */
-  h2 {
-    font-family: var(--font-display); font-weight: 700;
-    font-size: 26px; letter-spacing: -0.015em; margin-bottom: 8px;
+  section {
+    padding: 62px 0 12px;
   }
-  .sec-sub { color: var(--muted); font-size: 14.5px; margin-bottom: 22px; max-width: 660px; }
 
-  .story-grid {
-    display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-bottom: 58px;
-  }
-  @media (max-width: 860px) { .story-grid { grid-template-columns: 1fr; } }
-  .panel-card {
-    background: var(--surface); border: 1px solid var(--border);
-    border-radius: var(--radius); overflow: hidden;
-    display: flex; flex-direction: column;
-    box-shadow: 0 20px 44px rgba(0,0,0,0.34);
-  }
-  .panel-art {
-    width: 100%; aspect-ratio: 4 / 3; object-fit: cover; display: block;
-    background: #0f0d0b; border-bottom: 1px solid var(--border);
-  }
-  .panel-copy { padding: 16px 18px 18px; }
-  .panel-step {
-    font-family: var(--font-mono); font-size: 11px; font-weight: 700;
-    letter-spacing: 0.09em; color: var(--amber-soft); margin-bottom: 5px;
-  }
-  .panel-copy h3 { font-family: var(--font-display); font-size: 17px; margin-bottom: 6px; }
-  .panel-copy p { font-size: 13.5px; color: var(--muted); }
-
-  /* Animated Cutaway Architecture Diagram */
-  .arch-sec { margin-bottom: 58px; }
-  .diagram-frame {
-    background: linear-gradient(180deg, #1d1815 0%, #15110f 100%);
-    border: 1px solid var(--border-hi);
-    border-radius: 22px; padding: 20px;
-    box-shadow: 0 28px 64px rgba(0,0,0,0.42), inset 0 1px 0 rgba(255,235,210,0.06);
-  }
-  .diagram-head {
-    display: flex; justify-content: space-between; align-items: center; gap: 12px;
-    font-family: var(--font-mono); font-size: 11px; color: var(--muted);
-    letter-spacing: 0.08em; text-transform: uppercase;
-    padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--border);
+  .sec-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 20px;
+    margin-bottom: 28px;
     flex-wrap: wrap;
   }
-  .diagram-head strong { color: var(--amber-soft); }
-  .cutaway-svg { width: 100%; height: auto; display: block; }
-  @keyframes dashFlow { to { stroke-dashoffset: -28; } }
+
+  .kicker {
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    margin-bottom: 8px;
+    display: block;
+  }
+
+  h2 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: clamp(1.85rem, 3.4vw, 2.65rem);
+    line-height: 1.12;
+    letter-spacing: -0.025em;
+  }
+
+  .sec-sub {
+    margin: 0;
+    max-width: 52ch;
+    color: var(--ink-soft);
+    font-size: 0.99rem;
+  }
+
+  /* 60-Second Storyboard */
+  .story-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 18px;
+  }
+
+  .panel-card {
+    background: var(--bg-card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .panel-art {
+    width: 100%;
+    aspect-ratio: 16 / 10;
+    object-fit: cover;
+    display: block;
+    background: #0b1020;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .panel-copy {
+    padding: 18px 20px 22px;
+  }
+
+  .panel-step {
+    font-family: var(--font-mono);
+    font-size: 0.73rem;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    color: var(--amber-hi);
+    margin-bottom: 6px;
+  }
+
+  .panel-copy h3 {
+    margin: 0 0 8px;
+    font-family: var(--font-display);
+    font-size: 1.24rem;
+    line-height: 1.25;
+  }
+
+  .panel-copy p {
+    margin: 0;
+    font-size: 0.92rem;
+    color: var(--ink-soft);
+    line-height: 1.6;
+  }
+
+  /* Live Portal Screenshots */
+  .shot-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 18px;
+  }
+
+  .shot-card {
+    display: flex;
+    flex-direction: column;
+    text-decoration: none;
+    color: var(--ink);
+    background: var(--bg-card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+    transition: border-color 0.2s, transform 0.2s;
+  }
+
+  .shot-card:hover {
+    border-color: var(--line-bright);
+    transform: translateY(-2px);
+  }
+
+  .shot-card img {
+    width: 100%;
+    aspect-ratio: 16 / 10;
+    object-fit: cover;
+    object-position: top;
+    display: block;
+    background: #0b1020;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .shot-meta {
+    padding: 16px 18px 20px;
+  }
+
+  .shot-route {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: var(--glacier);
+    margin-bottom: 6px;
+  }
+
+  .shot-meta h3 {
+    margin: 0 0 6px;
+    font-family: var(--font-display);
+    font-size: 1.18rem;
+  }
+
+  .shot-meta p {
+    margin: 0;
+    font-size: 0.9rem;
+    color: var(--ink-soft);
+    line-height: 1.58;
+  }
+
+  /* Architecture Cutaway Diagram */
+  .diagram-frame {
+    background: linear-gradient(160deg, rgba(245, 158, 11, 0.08), rgba(15, 23, 42, 0.88) 38%, rgba(56, 189, 248, 0.09));
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: var(--radius-lg);
+    padding: 18px;
+    box-shadow: 0 28px 70px rgba(0, 0, 0, 0.5);
+  }
+
+  .diagram-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 4px 6px 14px;
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    letter-spacing: 0.07em;
+  }
+
+  .diagram-head strong { color: var(--amber-hi); }
+  .diagram-head span { color: var(--ink-mute); }
+
+  .cutaway-svg {
+    width: 100%;
+    height: auto;
+    display: block;
+    border-radius: 14px;
+  }
+
+  .flow-blue {
+    stroke-dasharray: 7 8;
+    animation: dashFlow 2.6s linear infinite;
+  }
+  .flow-orange {
+    stroke-dasharray: 8 9;
+    animation: dashFlow 3.1s linear infinite;
+  }
+  @keyframes dashFlow {
+    to { stroke-dashoffset: -60; }
+  }
+
+  .wifi-ring, .wifi-ring-2 {
+    animation: wifiPulse 2.8s ease-in-out infinite;
+  }
+  .wifi-ring-2 { animation-delay: 0.7s; }
   @keyframes wifiPulse {
-    0% { opacity: 0.85; transform: scale(0.96); }
-    50% { opacity: 0.25; transform: scale(1.03); }
-    100% { opacity: 0.85; transform: scale(0.96); }
+    0%, 100% { opacity: 0.22; }
+    50% { opacity: 0.78; }
   }
-  @keyframes ledBreath { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
-  .flow-orange { stroke-dasharray: 6 8; animation: dashFlow 2.2s linear infinite; }
-  .flow-blue { stroke-dasharray: 5 7; animation: dashFlow 2.6s linear infinite; }
-  .wifi-ring { transform-origin: 480px 190px; animation: wifiPulse 3.2s ease-in-out infinite; }
-  .wifi-ring-2 { transform-origin: 480px 190px; animation: wifiPulse 3.2s ease-in-out 0.9s infinite; }
-  .led-dot { animation: ledBreath 2s ease-in-out infinite; }
-  @media (prefers-reduced-motion: reduce) {
-    .flow-orange, .flow-blue, .wifi-ring, .wifi-ring-2, .led-dot { animation: none; }
+
+  .led-dot {
+    animation: ledBlink 2.4s ease-in-out infinite;
   }
+  @keyframes ledBlink {
+    0%, 100% { opacity: 0.45; }
+    50% { opacity: 1; }
+  }
+
   .legend-bar {
-    display: flex; justify-content: center; gap: 22px; flex-wrap: wrap;
-    margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);
-    font-family: var(--font-mono); font-size: 11.5px; color: var(--muted);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 18px 28px;
+    padding: 14px 8px 4px;
+    font-size: 0.82rem;
+    color: var(--ink-soft);
   }
-  .lg-dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+
+  .lg {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .lg-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    display: inline-block;
+  }
+
+  /* 3-Column Feature Pillars (CRDT Core) */
+  .pillars {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 18px;
+  }
 
   .card {
-    background: var(--surface); border: 1px solid var(--border);
-    border-left: 4px solid var(--ac, var(--amber));
-    border-radius: var(--radius); padding: 20px;
-  }
-  .step-num {
-    font-family: var(--font-mono); font-size: 11.5px; font-weight: 800;
-    color: var(--ac, var(--amber)); margin-bottom: 8px; letter-spacing: 0.08em;
-  }
-  .card h3 { font-size: 16.5px; margin-bottom: 6px; font-family: var(--font-display); }
-  .card p { font-size: 13.5px; color: var(--muted); }
-
-  .grid-2 {
-    display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 54px;
-  }
-  @media (max-width: 780px) { .grid-2 { grid-template-columns: 1fr; } }
-
-  /* Live Portal Screenshot Gallery */
-  .shots { margin-bottom: 58px; }
-  .shot-grid {
-    display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px;
-  }
-  @media (max-width: 860px) { .shot-grid { grid-template-columns: 1fr; } }
-  .shot-card {
-    background: var(--surface); border: 1px solid var(--border);
-    border-radius: var(--radius); overflow: hidden;
-    display: flex; flex-direction: column;
-    transition: border-color .15s, transform .15s;
-    text-decoration: none; color: inherit; cursor: zoom-in;
-  }
-  .shot-card:hover { border-color: var(--border-hi); transform: translateY(-2px); }
-  .shot-card img {
-    width: 100%; aspect-ratio: 4 / 3; object-fit: cover; object-position: top;
-    display: block; background: #0f0d0b; border-bottom: 1px solid var(--border);
-  }
-  .shot-meta { padding: 14px 16px; }
-  .shot-route {
-    font-family: var(--font-mono); font-size: 11px; font-weight: 700;
-    color: var(--amber-soft); letter-spacing: 0.06em; margin-bottom: 4px;
-  }
-  .shot-meta h3 { font-family: var(--font-display); font-size: 15.5px; margin-bottom: 4px; }
-  .shot-meta p { font-size: 13px; color: var(--muted); }
-
-  /* In-Page Lightbox Modal */
-  dialog.lightbox {
-    margin: auto; padding: 0; border: 1px solid var(--border-hi);
-    border-radius: 18px; background: var(--surface); color: var(--text);
-    max-width: min(94vw, 1080px); max-height: 92vh; overflow: hidden;
-    box-shadow: 0 32px 80px rgba(0,0,0,0.72);
-  }
-  dialog.lightbox::backdrop {
-    background: rgba(12, 10, 9, 0.84);
-    backdrop-filter: blur(8px);
-  }
-  .lb-bar {
-    display: flex; justify-content: space-between; align-items: center; gap: 12px;
-    padding: 12px 16px; border-bottom: 1px solid var(--border);
-    background: var(--surface-2);
-  }
-  .lb-title { font-family: var(--font-display); font-size: 15px; font-weight: 700; }
-  .lb-route {
-    font-family: var(--font-mono); font-size: 11px; color: var(--amber-soft);
-    margin-left: 10px;
-  }
-  .lb-close {
-    background: var(--bg); color: var(--muted); border: 1px solid var(--border-hi);
-    border-radius: 8px; padding: 5px 11px; font-family: var(--font-mono);
-    font-size: 11.5px; font-weight: 700; cursor: pointer;
-  }
-  .lb-close:hover { color: var(--text); border-color: var(--amber-soft); }
-  .lb-body { overflow: auto; max-height: calc(92vh - 54px); background: #0f0d0b; }
-  .lb-body img { display: block; width: 100%; height: auto; }
-
-  .bom {
-    background: var(--surface); border: 1px solid var(--border);
-    border-radius: var(--radius); padding: 22px; margin-bottom: 48px;
-  }
-  .build-opts {
-    display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px;
-    margin: 16px 0 22px;
-  }
-  @media (max-width: 780px) { .build-opts { grid-template-columns: 1fr; } }
-  .build-opt {
-    background: var(--surface-2); border: 1px solid var(--border);
-    border-left: 4px solid var(--ac, var(--amber));
-    border-radius: 12px; padding: 15px 16px;
-  }
-  .build-tag {
-    font-family: var(--font-mono); font-size: 11px; font-weight: 700;
-    color: var(--ac, var(--amber-soft)); letter-spacing: 0.06em; margin-bottom: 5px;
-  }
-  .build-opt h3 { font-family: var(--font-display); font-size: 16px; margin-bottom: 5px; }
-  .build-opt p { font-size: 13px; color: var(--muted); }
-  .bom-subhead {
-    font-family: var(--font-mono); font-size: 11px; font-weight: 700;
-    letter-spacing: 0.09em; text-transform: uppercase; color: var(--amber-soft);
-    margin: 6px 0 10px;
-  }
-  .bom-grid {
-    display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-top: 14px;
-  }
-  @media (max-width: 780px) { .bom-grid { grid-template-columns: 1fr 1fr; } }
-  .bom-item {
-    background: var(--surface-2); border: 1px solid var(--border);
-    border-radius: 12px; padding: 13px;
-  }
-  .bom-price { font-family: var(--font-mono); font-size: 12px; color: var(--amber-soft); font-weight: 700; }
-  .bom-name { font-weight: 700; font-size: 14px; margin: 3px 0; }
-  .bom-note { font-size: 12px; color: var(--muted); }
-
-  /* Standalone Warm Hearth Setup Builder */
-  .setup-box {
-    background: linear-gradient(180deg, #1f1a16 0%, #171310 100%);
-    border: 1px solid var(--border-hi);
-    border-radius: 22px; padding: 24px; margin-bottom: 52px;
-  }
-  .setup-controls {
-    display: flex; gap: 14px; flex-wrap: wrap; align-items: end;
-    margin: 16px 0 18px;
-  }
-  .setup-field { display: flex; flex-direction: column; gap: 6px; min-width: 210px; }
-  .setup-field label {
-    font-family: var(--font-mono); font-size: 11px; color: var(--muted);
-    letter-spacing: 0.08em; text-transform: uppercase;
-  }
-  .setup-field input {
-    background: var(--bg); color: var(--text); border: 1px solid var(--border-hi);
-    border-radius: 10px; padding: 9px 12px; font-family: var(--font-mono); font-size: 13px;
-  }
-  .setup-field input:focus { outline: none; border-color: var(--amber); }
-  .setup-cmd {
-    background: #0f0d0b; border: 1px solid var(--border);
-    border-left: 4px solid var(--amber);
-    border-radius: 12px; padding: 14px 16px;
-    font-family: var(--font-mono); font-size: 12.5px; line-height: 1.65;
-    color: var(--text); white-space: pre-wrap; overflow-x: auto;
-  }
-  .setup-actions {
-    display: flex; justify-content: space-between; align-items: center; gap: 12px;
-    flex-wrap: wrap; margin-top: 12px; font-size: 12.5px; color: var(--muted);
+    position: relative;
+    padding: 26px 24px;
+    border-radius: var(--radius-md);
+    background: var(--bg-card);
+    border: 1px solid var(--line);
+    backdrop-filter: blur(12px);
+    overflow: hidden;
   }
 
+  .card::after {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 3px;
+    background: var(--accent, linear-gradient(90deg, var(--amber), var(--coral)));
+    opacity: 0.92;
+  }
+
+  .icon-box {
+    width: 42px;
+    height: 42px;
+    border-radius: 12px;
+    display: grid;
+    place-items: center;
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid var(--line);
+    margin-bottom: 16px;
+    flex-shrink: 0;
+  }
+
+  .card h3 {
+    margin: 0 0 10px;
+    font-family: var(--font-display);
+    font-size: 1.28rem;
+    line-height: 1.22;
+  }
+
+  .card p {
+    margin: 0 0 16px;
+    color: var(--ink-soft);
+    font-size: 0.94rem;
+    line-height: 1.62;
+  }
+
+  .card p strong { color: var(--ink); }
+
+  .tag-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+  }
+
+  .tag {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--ink-soft);
+    background: rgba(15, 23, 42, 0.8);
+    border: 1px solid var(--line);
+    padding: 3px 9px;
+    border-radius: 999px;
+  }
+
+  /* Honest Security Callout */
+  .honest {
+    margin-top: 26px;
+    padding: 24px 26px;
+    border-radius: var(--radius-md);
+    background: linear-gradient(135deg, rgba(15, 23, 42, 0.88), rgba(14, 30, 52, 0.72));
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    display: flex;
+    align-items: flex-start;
+    gap: 18px;
+  }
+
+  .honest h3 {
+    margin: 0 0 6px;
+    font-family: var(--font-display);
+    font-size: 1.22rem;
+  }
+
+  .honest p {
+    margin: 0;
+    font-size: 0.94rem;
+    color: var(--ink-soft);
+    line-height: 1.64;
+  }
+
+  .honest strong { color: var(--ink); }
+
+  /* Closing Launch Banner */
+  .closing {
+    margin-top: 52px;
+    padding: 36px 34px;
+    border-radius: var(--radius-lg);
+    background:
+      radial-gradient(600px 320px at 90% 10%, rgba(245, 158, 11, 0.16), transparent 60%),
+      linear-gradient(145deg, rgba(15, 23, 42, 0.92), rgba(9, 14, 28, 0.96));
+    border: 1px solid rgba(251, 191, 36, 0.28);
+    display: grid;
+    grid-template-columns: 1.05fr 1fr;
+    gap: 28px;
+    align-items: center;
+  }
+
+  .closing h2 {
+    font-size: clamp(1.7rem, 3vw, 2.35rem);
+    margin-bottom: 12px;
+  }
+
+  .closing p {
+    margin: 0;
+    color: var(--ink-soft);
+    font-size: 0.96rem;
+    line-height: 1.65;
+  }
+
+  .cmd-box {
+    background: #080c17;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 14px;
+    padding: 18px 20px;
+    font-family: var(--font-mono);
+    font-size: 0.81rem;
+    line-height: 1.65;
+    color: #e2e8f0;
+    overflow-x: auto;
+  }
+
+  .cmd-box .dim { color: #64748b; }
+  .cmd-box .hl { color: #fbbf24; font-weight: 700; }
+  .cmd-box .hl2 { color: #7dd3fc; }
+
+  /* Footer */
   footer {
-    border-top: 1px solid var(--border); padding-top: 22px;
-    display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
-    font-size: 12.5px; color: var(--muted);
+    margin-top: 52px;
+    padding: 24px 0 44px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-size: 0.86rem;
+    color: var(--ink-mute);
   }
-  footer a { color: var(--amber-soft); text-decoration: none; font-weight: 600; }
+
+  footer strong { color: var(--ink-soft); }
+
+  footer a {
+    color: var(--amber-hi);
+    text-decoration: none;
+  }
+  footer a:hover { text-decoration: underline; }
+
+  /* Responsive */
+  @media (max-width: 900px) {
+    .metrics { grid-template-columns: repeat(2, 1fr); }
+    .story-grid, .shot-grid, .pillars, .closing { grid-template-columns: 1fr; }
+  }
+
+  @media (max-width: 600px) {
+    .hero { padding-top: 42px; }
+    .honest { flex-direction: column; }
+    .closing { padding: 26px 20px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .pulse-dot, .flow-blue, .flow-orange, .wifi-ring, .wifi-ring-2, .led-dot { animation: none; }
+  }
 </style>
 </head>
 <body>
 
 <div class="wrap">
-
-  <header class="brand-row">
-    <a class="logo" href="#">
-      <div class="logo-badge">
-        <img src="img/lantern-logo.png" alt="Lantern logo" />
-      </div>
-      <div>
-        <span>Lantern</span>
-        <span class="logo-sub">OFFLINE COMMUNITY HUB</span>
-      </div>
+  <header class="nav">
+    <a class="brand" href="#">
+      <span class="brand-badge"><img src="img/lantern-glyph.png" alt="" width="28" height="28"></span>
+      <span class="brand-text">
+        <span class="brand-name">Lantern</span>
+        <span class="brand-sub">Offline Community Hub</span>
+      </span>
     </a>
-    <nav class="nav">
-      <a href="#how">How It Works</a>
-      <a href="#screens">Live Portal</a>
-      <a href="#features">Unified Board</a>
-      <a href="#hardware">Hardware</a>
-      <a href="#setup">Setup</a>
-      <a href="https://github.com/nfurfaro/open-lantern" target="_blank" rel="noopener">GitHub ↗</a>
+    <nav class="nav-pills" aria-label="Page sections">
+      <a class="nav-pill" href="#how">60-Sec Flow</a>
+      <a class="nav-pill" href="#screens">Portal</a>
+      <a class="nav-pill" href="#architecture">Architecture</a>
+      <a class="nav-pill" href="#crdt">Sync Core</a>
+      <a class="nav-pill cta" href="#deploy">Deploy a Hub &rarr;</a>
     </nav>
   </header>
 
   <!-- HERO -->
   <section class="hero">
-    <div>
-      <div class="kicker"><span class="pulse"></span>Zero Internet · Zero App Required · Works With MeshCore</div>
-      <h1>Leave a light on when the grid goes dark.</h1>
-      <p class="lead">
-        One small box on a power bank turns any community hall, school gym, or front porch into an offline
-        check-in board, supply exchange, and verified emergency library for every neighbour.
-      </p>
-      <div class="cta-row">
-        <a class="btn btn-primary" href="#setup">Build a Lantern</a>
-        <a class="btn" href="#hardware">See the $115 Parts List</a>
-      </div>
-      <div class="trust-strip">
-        <span>Tiny Zero-JS Portal</span>
-        <span>·</span>
-        <span>Stock MeshCore Compatible</span>
-        <span>·</span>
-        <span>Verified .apk &amp; .uf2 Shelf</span>
-      </div>
+    <div class="eyebrow"><span class="pulse-dot"></span> Peer-to-Peer &middot; Off-Grid &middot; Zero Cloud</div>
+    <h1>Leave a light on when <span class="grad-text">the grid goes dark.</span></h1>
+    <p class="lead">
+      A single static binary on a <strong>spare laptop you already own</strong>&mdash;or a dedicated <strong>Raspberry Pi &amp; prebuilt LoRa radio kit (~$250&ndash;$300 CAD all-in)</strong>&mdash;turns any community hall into a self-healing, zero-JavaScript check-in board and mutual-aid hub, auto-syncing town-wide over narrow LoRa airtime with <strong>no internet, no leader, and no app install.</strong>
+    </p>
+
+    <div class="hero-actions">
+      <a class="btn btn-primary" href="https://github.com/nfurfaro/open-lantern" target="_blank" rel="noopener">View on GitHub &nearr;</a>
+      <a class="btn btn-secondary" href="#deploy">Quickstart Commands &darr;</a>
     </div>
 
-    <!-- LIVE PORTAL + NIGHTINGALE ROSE (DEMAND + MATCH · LANTERN & GLACIER) -->
-    <div class="preview-card">
-      <div class="pv-top">
-        <span class="pv-status">● WIFI: Lantern</span>
-        <span>TRIAGE ROSE · 1:1 SCALE</span>
+    <div class="metrics" role="list">
+      <div class="metric" role="listitem">
+        <b class="c-amber">No app to install</b>
+        <span>Opens instantly in any phone&rsquo;s browser&mdash;even old phones on weak Wi-Fi.</span>
+        <small>Pages under 16&nbsp;KB &middot; zero JavaScript</small>
       </div>
-
-      <div class="chart-controls">
-        <span class="chart-caption">Simulated board snapshot</span>
-        <div class="seg" role="group" aria-label="Scenario">
-          <button class="active" data-scene="storm">Ice Storm · 18h</button>
-          <button data-scene="recovery">Day 3 · Recovery</button>
-        </div>
+      <div class="metric" role="listitem">
+        <b class="c-emerald">Works with your radios</b>
+        <span>Talks to the mesh radios your neighbours already carry&mdash;no reflashing.</span>
+        <small>Stock MeshCore &amp; Meshtastic</small>
       </div>
-
-      <div class="rose-wrap">
-        <svg id="roseSvg" class="rose-svg" viewBox="-155 -148 310 296" role="img"
-             aria-label="Nightingale Rose chart showing matched pairs, unmet needs in lantern orange, and surplus offers in glacier blue across 8 community domains"></svg>
+      <div class="metric" role="listitem">
+        <b class="c-violet">Grows with your town</b>
+        <span>Each hall you add makes room for more neighbours.</span>
+        <small>Room for a thousand+ per hall</small>
       </div>
-
-      <div class="legend-row">
-        <span class="lg"><span class="lg-sw" style="background:var(--unmet)"></span>Unmet Need</span>
-        <span class="lg"><span class="lg-sw" style="background:var(--matched)"></span>Matched</span>
-        <span class="lg"><span class="lg-sw" style="background:var(--surplus);border:1px solid var(--surplus-hi)"></span>Surplus Offer</span>
-      </div>
-
-      <div class="focus-bar">
-        <strong>Focus Now</strong>
-        <div class="focus-chips" id="focusChips"></div>
-      </div>
-
-      <div class="pv-mini-cards">
-        <div class="mini-c" style="--ac:var(--unmet)">
-          <div><span class="mini-tag">NEED MED</span> · Insulin cooler at 42 Oak St</div>
-          <span class="mini-meta">MeshCore</span>
-        </div>
-        <div class="mini-c" style="--ac:var(--amber)">
-          <div><span class="mini-tag">SAFE</span> · Maya &amp; kids at rec centre</div>
-          <span class="mini-meta">Wi-Fi Guest</span>
-        </div>
-        <div class="mini-c" style="--ac:var(--surplus-hi)">
-          <div><span class="mini-tag">OFFER PWR</span> · Solar USB + CPAP battery</div>
-          <span class="mini-meta">Verified</span>
-        </div>
+      <div class="metric" role="listitem">
+        <b class="c-glacier">Halls stay in sync</b>
+        <span>One tiny radio message tells halls they match, keeping the airwaves free.</span>
+        <small>32-byte LoRa sync check</small>
       </div>
     </div>
   </section>
 
-  <!-- 60-SECOND VOLUNTEER FLOW (EDITORIAL STORYBOARD) -->
+  <!-- 01: 60-SECOND VOLUNTEER FLOW -->
   <section id="how">
-    <h2>60 seconds from closet to live</h2>
-    <p class="sec-sub">Built for community volunteers, not network engineers. Zero accounts, zero cloud, zero training.</p>
+    <div class="sec-head">
+      <div>
+        <span class="kicker c-amber">01 &middot; Field Storyboard</span>
+        <h2>60 seconds from closet to live</h2>
+      </div>
+      <p class="sec-sub">Built for community volunteers, not network engineers. Zero accounts, zero cloud, zero training.</p>
+    </div>
+
     <div class="story-grid">
       <article class="panel-card">
-        <img class="panel-art" src="img/story-1-hall.jpg" alt="Snowy Canadian neighbourhood at night during a blackout with a warm glowing amber community centre" loading="lazy" />
+        <img class="panel-art" src="img/story-1-hall.jpg" alt="Snowy neighbourhood at night during a blackout with a warm glowing amber community centre" loading="lazy">
         <div class="panel-copy">
-          <div class="panel-step">01 · THE GRID GOES DARK</div>
+          <div class="panel-step">01 &middot; THE GRID GOES DARK</div>
           <h3>One warm light on the street</h3>
           <p>Cell towers fade and home Wi-Fi drops, but the local community centre or rec hall becomes a steady gathering point.</p>
         </div>
       </article>
       <article class="panel-card">
-        <img class="panel-art" src="img/story-2-setup.jpg" alt="Volunteer hands plugging a compact Raspberry Pi box and LoRa radio into a USB-C power bank" loading="lazy" />
+        <img class="panel-art" src="img/story-2-setup.jpg" alt="Volunteer hands plugging a compact Raspberry Pi box and LoRa radio into a USB-C power bank" loading="lazy">
         <div class="panel-copy">
-          <div class="panel-step">02 · POWER UP &amp; SHARE WI-FI</div>
+          <div class="panel-step">02 &middot; POWER UP &amp; SHARE WI-FI</div>
           <h3>Power up + 1 USB radio</h3>
-          <p>Plug your Lantern into a USB-C power bank, 12V/solar battery, or generator—offline Wi-Fi comes up automatically, ready to share with everyone nearby.</p>
+          <p>Plug your Lantern into a USB-C power bank, 12V/solar battery, or generator&mdash;offline Wi-Fi comes up automatically, ready to share with everyone nearby.</p>
         </div>
       </article>
       <article class="panel-card">
-        <img class="panel-art" src="img/story-3-connected.jpg" alt="Neighbours in winter coats checking ordinary phones inside a warm amber hall while a radio arc connects to a second hall across snowy hills" loading="lazy" />
+        <img class="panel-art" src="img/story-3-connected.jpg" alt="Neighbours in winter coats checking ordinary phones inside a warm amber hall while a radio arc connects to a second hall across snowy hills" loading="lazy">
         <div class="panel-copy">
-          <div class="panel-step">03 · NEIGHBOURS &amp; HALLS UNITE</div>
+          <div class="panel-step">03 &middot; NEIGHBOURS &amp; HALLS UNITE</div>
           <h3>Ordinary phones + long-range sync</h3>
           <p>Neighbours join <code>Lantern</code> Wi-Fi with zero app install, while LoRa radios or Wi-Fi HaLow sync check-ins and supplies with the next hall over.</p>
         </div>
@@ -561,63 +821,62 @@
     </div>
   </section>
 
-  <!-- LIVE PORTAL SCREENSHOTS -->
-  <section id="screens" class="shots">
-    <h2>Inside the zero-JS portal</h2>
-    <p class="sec-sub">Real screenshots from a live Lantern hub—zero JavaScript, zero external fonts, instant load on any phone browser.</p>
+  <!-- 02: LIVE PORTAL SCREENSHOTS -->
+  <section id="screens">
+    <div class="sec-head">
+      <div>
+        <span class="kicker c-glacier">02 &middot; Live Hub Screenshots</span>
+        <h2>Inside the zero-JS portal</h2>
+      </div>
+      <p class="sec-sub">Real screenshots from a live Lantern hub&mdash;zero JavaScript, zero external fonts, instant load on any phone browser. Click any shot to view full size.</p>
+    </div>
+
     <div class="shot-grid">
-      <a class="shot-card" href="img/lantern-board.jpg" data-lb-title="Roll Call & Triage Rose" data-lb-route="HOME BOARD · INSTANT LOAD">
-        <img src="img/lantern-board.jpg" alt="Lantern main community board showing pinned coordinator bulletin, check-in form, Triage Rose chart, and Needs/Offers cards" loading="lazy" />
+      <a class="shot-card" href="img/lantern-board.jpg" target="_blank" rel="noopener">
+        <img src="img/lantern-board.jpg" alt="Lantern main community board showing pinned coordinator bulletin, check-in form, Triage Rose chart, and Needs/Offers cards" loading="lazy">
         <div class="shot-meta">
-          <div class="shot-route">HOME BOARD · INSTANT LOAD</div>
+          <div class="shot-route">HOME BOARD &middot; INSTANT LOAD</div>
           <h3>Roll Call &amp; Triage Rose</h3>
-          <p>Pinned coordinator notice, at-a-glance Needs vs. Offers chart that spotlights shortages immediately, and HELP-first check-ins.</p>
+          <p>Pinned coordinator notice, at-a-glance colorblind-safe Needs vs. Offers chart that spotlights shortages immediately, and HELP-first check-ins.</p>
         </div>
       </a>
-      <a class="shot-card" href="img/lantern-matches.jpg" data-lb-title="Instant Need ⇄ Offer Matches" data-lb-route="MUTUAL AID · AUTO-MATCHED">
-        <img src="img/lantern-matches.jpg" alt="Lantern Possible Matches view pairing open Needs in orange with local Offers in glacier blue" loading="lazy" />
+      <a class="shot-card" href="img/lantern-matches.jpg" target="_blank" rel="noopener">
+        <img src="img/lantern-matches.jpg" alt="Lantern Possible Matches view pairing open Needs in orange with local Offers in glacier blue" loading="lazy">
         <div class="shot-meta">
-          <div class="shot-route">MUTUAL AID · AUTO-MATCHED</div>
-          <h3>Instant Need ⇄ Offer Matches</h3>
+          <div class="shot-route">MUTUAL AID &middot; AUTO-MATCHED</div>
+          <h3>Instant Need &#8644; Offer Matches</h3>
           <p>Pairs open community requests alongside matching local offers by category so volunteers connect neighbours fast.</p>
         </div>
       </a>
-      <a class="shot-card" href="img/lantern-info.jpg" data-lb-title="Offline Info Pack & App Shelf" data-lb-route="INFO & FILES · TAMPER-CHECKED">
-        <img src="img/lantern-info.jpg" alt="Lantern Info and Files page showing BLAKE3-verified Android APK, UF2 radio firmware, offline map, and municipal guide downloads" loading="lazy" />
+      <a class="shot-card" href="img/lantern-info.jpg" target="_blank" rel="noopener">
+        <img src="img/lantern-info.jpg" alt="Lantern Info and Files page showing BLAKE3-verified Android APK, UF2 radio firmware, offline map, and municipal guide downloads" loading="lazy">
         <div class="shot-meta">
-          <div class="shot-route">INFO &amp; FILES · TAMPER-CHECKED</div>
+          <div class="shot-route">INFO &amp; FILES &middot; BLAKE3 VERIFIED</div>
           <h3>Offline Info Pack &amp; App Shelf</h3>
-          <p>Download trusted local maps, warming-centre notices, phone apps, and radio updates right over Wi-Fi—tamper-checked automatically so you know every file is authentic.</p>
+          <p>Download trusted local maps, warming-centre notices, phone apps, and radio updates right over Wi-Fi&mdash;tamper-checked live against each file's BLAKE3 hash.</p>
         </div>
       </a>
     </div>
   </section>
 
-  <dialog class="lightbox" id="lightbox" aria-label="Screenshot preview">
-    <div class="lb-bar">
+  <!-- 03: ARCHITECTURE CUTAWAY -->
+  <section id="architecture">
+    <div class="sec-head">
       <div>
-        <span class="lb-title" id="lbTitle"></span>
-        <span class="lb-route" id="lbRoute"></span>
+        <span class="kicker c-emerald">03 &middot; System Topology</span>
+        <h2>How the whole system fits together</h2>
       </div>
-      <button type="button" class="lb-close" id="lbClose">Close · Esc</button>
+      <p class="sec-sub">Ordinary phones inside the hall connect over offline Wi-Fi, while a single USB radio or Wi-Fi HaLow bridge links neighbouring halls kilometres away.</p>
     </div>
-    <div class="lb-body">
-      <img id="lbImg" src="" alt="" />
-    </div>
-  </dialog>
 
-  <!-- ANIMATED ARCHITECTURE CUTAWAY DIAGRAM -->
-  <section id="architecture" class="arch-sec">
-    <h2>How the whole system fits together</h2>
-    <p class="sec-sub">Ordinary phones inside the hall connect over offline Wi-Fi, while a single USB radio or Wi-Fi HaLow bridge links neighbouring halls kilometres away.</p>
     <div class="diagram-frame">
       <div class="diagram-head">
-        <strong>LANTERN ARCHITECTURE · ZERO INTERNET REQUIRED</strong>
+        <strong>LANTERN ARCHITECTURE &middot; ZERO INTERNET REQUIRED</strong>
         <span>LOCAL WI-FI (0-APP) + LORA / WI-FI HALOW BRIDGE</span>
       </div>
 
       <svg class="cutaway-svg" viewBox="0 0 980 410" role="img"
-           aria-label="Cutaway diagram showing ordinary smartphones joining the Lantern Raspberry Pi box over offline Wi-Fi, powered by a USB-C battery bank, and syncing over LoRa or Wi-Fi HaLow to field MeshCore radios and a second community hall">
+           aria-label="Cutaway diagram showing ordinary smartphones joining a Lantern hub over offline Wi-Fi, powered by a USB-C battery bank, and syncing over LoRa or Wi-Fi HaLow to field MeshCore or Meshtastic radios and a second community hall">
         <defs>
           <radialGradient id="hallGlow" cx="50%" cy="50%" r="50%">
             <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.22"/>
@@ -625,13 +884,13 @@
             <stop offset="100%" stop-color="#f59e0b" stop-opacity="0"/>
           </radialGradient>
           <radialGradient id="wifiDome" cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.16"/>
+            <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.18"/>
             <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
           </radialGradient>
         </defs>
 
-        <rect x="0" y="0" width="980" height="410" rx="14" fill="#120f0d"/>
-        <g stroke="rgba(255,235,210,0.035)" stroke-width="1">
+        <rect x="0" y="0" width="980" height="410" rx="14" fill="#090e1b"/>
+        <g stroke="rgba(148,163,184,0.06)" stroke-width="1">
           <line x1="0" y1="82" x2="980" y2="82"/>
           <line x1="0" y1="164" x2="980" y2="164"/>
           <line x1="0" y1="246" x2="980" y2="246"/>
@@ -641,10 +900,10 @@
           <line x1="735" y1="0" x2="735" y2="410"/>
         </g>
 
-        <g font-family="ui-monospace,monospace" font-size="10.5" font-weight="700" letter-spacing="1.4" fill="#85796c">
-          <text x="32" y="34">INSIDE THE HALL · OFFLINE WI-FI</text>
-          <text x="342" y="34" fill="#fbbf24">LANTERN ($115 KIT)</text>
-          <text x="726" y="34" fill="#fb923c">KILOMETRES AWAY · RADIO SYNC</text>
+        <g font-family="ui-monospace,monospace" font-size="10.5" font-weight="700" letter-spacing="1.4" fill="#64748b">
+          <text x="32" y="34">INSIDE THE HALL &middot; OFFLINE WI-FI</text>
+          <text x="342" y="34" fill="#fbbf24">LANTERN (PI / SPARE LAPTOP)</text>
+          <text x="720" y="34" fill="#fb923c">KILOMETRES AWAY &middot; RADIO SYNC</text>
         </g>
 
         <circle cx="480" cy="195" r="155" fill="url(#hallGlow)"/>
@@ -653,432 +912,208 @@
         <path class="wifi-ring" d="M 358 142 A 76 76 0 0 0 358 248" fill="none" stroke="#38bdf8" stroke-width="1.8" stroke-opacity="0.55" stroke-linecap="round"/>
         <path class="wifi-ring-2" d="M 326 118 A 110 110 0 0 0 326 272" fill="none" stroke="#38bdf8" stroke-width="1.4" stroke-opacity="0.35" stroke-linecap="round"/>
 
-        <!-- LEFT ZONE: ORDINARY NEIGHBOUR PHONES (widened to 184px) -->
+        <!-- LEFT ZONE: ORDINARY NEIGHBOUR PHONES -->
         <g transform="translate(32, 84)">
-          <rect x="0" y="0" width="184" height="94" rx="14" fill="#1d1815" stroke="rgba(56,189,248,0.45)" stroke-width="1.4"/>
-          <rect x="12" y="14" width="38" height="66" rx="7" fill="#120f0d" stroke="#38bdf8" stroke-width="1.3"/>
+          <rect x="0" y="0" width="184" height="94" rx="14" fill="#0f172a" stroke="rgba(56,189,248,0.48)" stroke-width="1.4"/>
+          <rect x="12" y="14" width="38" height="66" rx="7" fill="#070a12" stroke="#38bdf8" stroke-width="1.3"/>
           <rect x="18" y="24" width="26" height="6" rx="2" fill="#f59e0b"/>
           <rect x="18" y="34" width="26" height="8" rx="2" fill="#f97316"/>
-          <rect x="18" y="46" width="20" height="6" rx="2" fill="#38bdf8" opacity="0.7"/>
-          <circle cx="31" cy="72" r="2.2" fill="#85796c"/>
-          <text x="62" y="32" fill="#f7f1e8" font-family="Georgia,serif" font-size="14" font-weight="700">Any Phone</text>
-          <text x="62" y="50" fill="#7dd3fc" font-family="ui-monospace,monospace" font-size="10" font-weight="700">Lantern</text>
-          <text x="62" y="67" fill="#b0a394" font-family="-apple-system,sans-serif" font-size="11">Auto-pops a tiny</text>
-          <text x="62" y="81" fill="#b0a394" font-family="-apple-system,sans-serif" font-size="11">board · zero app</text>
+          <rect x="18" y="46" width="20" height="6" rx="2" fill="#38bdf8" opacity="0.75"/>
+          <circle cx="31" cy="72" r="2.2" fill="#64748b"/>
+          <text x="62" y="32" fill="#f8fafc" font-family="Georgia,serif" font-size="14" font-weight="700">Any Phone</text>
+          <text x="62" y="50" fill="#7dd3fc" font-family="ui-monospace,monospace" font-size="10" font-weight="700">Lantern Wi-Fi</text>
+          <text x="62" y="67" fill="#cbd5e1" font-family="-apple-system,sans-serif" font-size="11">Auto-pops a tiny</text>
+          <text x="62" y="81" fill="#cbd5e1" font-family="-apple-system,sans-serif" font-size="11">board &middot; zero app</text>
         </g>
 
         <g transform="translate(32, 206)">
-          <rect x="0" y="0" width="184" height="94" rx="14" fill="#1d1815" stroke="rgba(255,235,210,0.16)" stroke-width="1.2"/>
-          <rect x="12" y="16" width="38" height="62" rx="7" fill="#120f0d" stroke="rgba(255,235,210,0.28)" stroke-width="1.2"/>
+          <rect x="0" y="0" width="184" height="94" rx="14" fill="#0f172a" stroke="rgba(148,163,184,0.26)" stroke-width="1.2"/>
+          <rect x="12" y="16" width="38" height="62" rx="7" fill="#070a12" stroke="rgba(148,163,184,0.35)" stroke-width="1.2"/>
           <path d="M23 42 L31 50 L39 42 M31 32 V49" stroke="#38bdf8" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
           <line x1="22" y1="56" x2="40" y2="56" stroke="#f59e0b" stroke-width="2" stroke-linecap="round"/>
-          <text x="62" y="32" fill="#f7f1e8" font-family="Georgia,serif" font-size="14" font-weight="700">Offline Shelf</text>
+          <text x="62" y="32" fill="#f8fafc" font-family="Georgia,serif" font-size="14" font-weight="700">Offline Shelf</text>
           <text x="62" y="50" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">INFO &amp; FILES</text>
-          <text x="62" y="67" fill="#b0a394" font-family="-apple-system,sans-serif" font-size="11">Verified .apk, .uf2,</text>
-          <text x="62" y="81" fill="#b0a394" font-family="-apple-system,sans-serif" font-size="11">maps &amp; local guides</text>
+          <text x="62" y="67" fill="#cbd5e1" font-family="-apple-system,sans-serif" font-size="11">Verified .apk, .uf2,</text>
+          <text x="62" y="81" fill="#cbd5e1" font-family="-apple-system,sans-serif" font-size="11">maps &amp; local guides</text>
         </g>
 
         <path class="flow-blue" d="M 216 131 C 272 131, 290 176, 342 176" fill="none" stroke="#38bdf8" stroke-width="2"/>
         <path class="flow-blue" d="M 216 253 C 272 253, 290 208, 342 208" fill="none" stroke="#38bdf8" stroke-width="2"/>
 
-        <!-- CENTER ZONE: LANTERN HUB (widened to 276px for crisp internal spacing) -->
+        <!-- CENTER ZONE: LANTERN HUB -->
         <g transform="translate(342, 114)">
-          <rect x="0" y="0" width="276" height="158" rx="18" fill="#1e1916" stroke="#f59e0b" stroke-width="2"/>
-          <rect x="14" y="14" width="248" height="34" rx="9" fill="#14110f" stroke="rgba(245,158,11,0.32)"/>
+          <rect x="0" y="0" width="276" height="158" rx="18" fill="#11192e" stroke="#f59e0b" stroke-width="2"/>
+          <rect x="14" y="14" width="248" height="34" rx="9" fill="#090e1b" stroke="rgba(245,158,11,0.34)"/>
           <circle class="led-dot" cx="30" cy="31" r="4.5" fill="#f59e0b"/>
-          <text x="44" y="35" fill="#f7f1e8" font-family="Georgia,serif" font-size="15" font-weight="700">Lantern Hub</text>
-          <text x="250" y="35" text-anchor="end" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="10" font-weight="700">PI 4B / 2W</text>
+          <text x="44" y="35" fill="#f8fafc" font-family="Georgia,serif" font-size="15" font-weight="700">Lantern Hub</text>
+          <text x="250" y="35" text-anchor="end" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="10" font-weight="700">PI / LAPTOP</text>
 
-          <rect x="14" y="58" width="118" height="44" rx="8" fill="#26201c" stroke="rgba(255,235,210,0.12)"/>
+          <rect x="14" y="58" width="118" height="44" rx="8" fill="#17223b" stroke="rgba(148,163,184,0.18)"/>
           <text x="24" y="76" fill="#fdba74" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">ZERO-JS BOARD</text>
-          <text x="24" y="92" fill="#b0a394" font-family="-apple-system,sans-serif" font-size="10.5">Tiny + Triage Rose</text>
+          <text x="24" y="92" fill="#cbd5e1" font-family="-apple-system,sans-serif" font-size="10.5">Tiny + Triage Rose</text>
 
-          <rect x="144" y="58" width="118" height="44" rx="8" fill="#26201c" stroke="rgba(255,235,210,0.12)"/>
+          <rect x="144" y="58" width="118" height="44" rx="8" fill="#17223b" stroke="rgba(148,163,184,0.18)"/>
           <text x="154" y="76" fill="#7dd3fc" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">VERIFIED PACK</text>
-          <text x="154" y="92" fill="#b0a394" font-family="-apple-system,sans-serif" font-size="10.5">Signed .apk / .uf2</text>
+          <text x="154" y="92" fill="#cbd5e1" font-family="-apple-system,sans-serif" font-size="10.5">BLAKE3 .apk / .uf2</text>
 
-          <rect x="14" y="110" width="248" height="34" rx="8" fill="#14110f" stroke="rgba(249,115,22,0.4)"/>
-          <text x="138" y="131" text-anchor="middle" fill="#fb923c" font-family="ui-monospace,monospace" font-size="10" font-weight="700">USB RADIO · MESHCORE / LORA SYNC</text>
+          <rect x="14" y="110" width="248" height="34" rx="8" fill="#090e1b" stroke="rgba(249,115,22,0.45)"/>
+          <text x="138" y="131" text-anchor="middle" fill="#fb923c" font-family="ui-monospace,monospace" font-size="9.6" font-weight="700">USB RADIO &middot; MESHCORE / MESHTASTIC</text>
         </g>
 
         <line x1="596" y1="114" x2="596" y2="72" stroke="#fb923c" stroke-width="3" stroke-linecap="round"/>
         <circle class="led-dot" cx="596" cy="70" r="4" fill="#f97316"/>
 
         <g transform="translate(396, 306)">
-          <rect x="0" y="0" width="168" height="62" rx="12" fill="#1d1815" stroke="rgba(245,158,11,0.45)" stroke-width="1.3"/>
-          <rect x="14" y="18" width="24" height="26" rx="4" fill="#14110f" stroke="#f59e0b" stroke-width="1.3"/>
-          <rect x="18" y="23" width="16" height="16" rx="2" fill="#f59e0b" opacity="0.8"/>
-          <text x="48" y="28" fill="#f7f1e8" font-family="Georgia,serif" font-size="13.5" font-weight="700">Power Bank</text>
-          <text x="48" y="45" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="10" font-weight="700">20,000 mAh · ~20h</text>
+          <rect x="0" y="0" width="168" height="62" rx="12" fill="#0f172a" stroke="rgba(245,158,11,0.45)" stroke-width="1.3"/>
+          <rect x="14" y="18" width="24" height="26" rx="4" fill="#070a12" stroke="#f59e0b" stroke-width="1.3"/>
+          <rect x="18" y="23" width="16" height="16" rx="2" fill="#f59e0b" opacity="0.82"/>
+          <text x="48" y="28" fill="#f8fafc" font-family="Georgia,serif" font-size="13.5" font-weight="700">Power Bank</text>
+          <text x="48" y="45" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="10" font-weight="700">20,000 mAh &middot; ~20h</text>
         </g>
         <line x1="480" y1="306" x2="480" y2="272" stroke="#f59e0b" stroke-width="2.4"/>
         <text x="492" y="293" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">USB-C 5V</text>
 
-        <!-- RIGHT ZONE: FIELD MESHCORE (LoRa) + SECOND COMMUNITY HALL (Wi-Fi HaLow + LoRa fallback) -->
+        <!-- RIGHT ZONE: FIELD RADIO + SECOND COMMUNITY HALL -->
         <path class="flow-orange" d="M 600 72 Q 678 40, 756 114" fill="none" stroke="#f97316" stroke-width="2.2"/>
         <path class="flow-orange" d="M 600 72 C 668 124, 694 198, 756 238" fill="none" stroke="#f97316" stroke-width="1.8" stroke-opacity="0.82"/>
         <path class="flow-blue" d="M 618 228 Q 686 254, 756 276" fill="none" stroke="#f59e0b" stroke-width="2.4"/>
 
-        <rect x="632" y="102" width="112" height="40" rx="9" fill="#1d1815" stroke="rgba(249,115,22,0.42)"/>
+        <rect x="632" y="102" width="112" height="40" rx="9" fill="#0f172a" stroke="rgba(249,115,22,0.45)"/>
         <text x="688" y="118" text-anchor="middle" fill="#fdba74" font-family="ui-monospace,monospace" font-size="9" font-weight="700">915 MHz LORA</text>
-        <text x="688" y="132" text-anchor="middle" fill="#b0a394" font-family="ui-monospace,monospace" font-size="9">32 B sync digest</text>
+        <text x="688" y="132" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9">32 B sync digest</text>
 
-        <rect x="630" y="268" width="116" height="40" rx="9" fill="#1d1815" stroke="rgba(245,158,11,0.48)"/>
+        <rect x="630" y="268" width="116" height="40" rx="9" fill="#0f172a" stroke="rgba(245,158,11,0.48)"/>
         <text x="688" y="284" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="9" font-weight="700">WI-FI HALOW</text>
-        <text x="688" y="298" text-anchor="middle" fill="#b0a394" font-family="ui-monospace,monospace" font-size="9">1–3 km · UDP sync</text>
+        <text x="688" y="298" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9">1&ndash;3 km &middot; UDP sync</text>
 
         <g transform="translate(756, 84)">
-          <rect x="0" y="0" width="192" height="96" rx="14" fill="#1d1815" stroke="rgba(249,115,22,0.45)" stroke-width="1.4"/>
+          <rect x="0" y="0" width="192" height="96" rx="14" fill="#0f172a" stroke="rgba(249,115,22,0.48)" stroke-width="1.4"/>
           <line x1="26" y1="16" x2="26" y2="34" stroke="#fb923c" stroke-width="2.4" stroke-linecap="round"/>
-          <rect x="16" y="34" width="26" height="44" rx="5" fill="#120f0d" stroke="#fb923c" stroke-width="1.3"/>
+          <rect x="16" y="34" width="26" height="44" rx="5" fill="#070a12" stroke="#fb923c" stroke-width="1.3"/>
           <rect x="21" y="42" width="16" height="12" rx="2" fill="#f97316" opacity="0.45"/>
-          <text x="54" y="32" fill="#f7f1e8" font-family="Georgia,serif" font-size="14" font-weight="700">Field Radio</text>
-          <text x="54" y="50" fill="#fdba74" font-family="ui-monospace,monospace" font-size="10" font-weight="700">STOCK MESHCORE</text>
-          <text x="54" y="67" fill="#b0a394" font-family="-apple-system,sans-serif" font-size="11">Texts HELP / SAFE</text>
-          <text x="54" y="81" fill="#b0a394" font-family="-apple-system,sans-serif" font-size="11">from km away</text>
+          <text x="54" y="32" fill="#f8fafc" font-family="Georgia,serif" font-size="14" font-weight="700">Field Radio</text>
+          <text x="54" y="50" fill="#fdba74" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700">MESHCORE / MESHTASTIC</text>
+          <text x="54" y="67" fill="#cbd5e1" font-family="-apple-system,sans-serif" font-size="11">Texts HELP / SAFE</text>
+          <text x="54" y="81" fill="#cbd5e1" font-family="-apple-system,sans-serif" font-size="11">from km away</text>
         </g>
 
         <g transform="translate(756, 212)">
-          <rect x="0" y="0" width="192" height="104" rx="14" fill="#1d1815" stroke="rgba(245,158,11,0.45)" stroke-width="1.4"/>
-          <path d="M16 44 L31 30 L46 44 V70 H16 Z" fill="#120f0d" stroke="#f59e0b" stroke-width="1.4" stroke-linejoin="round"/>
+          <rect x="0" y="0" width="192" height="104" rx="14" fill="#0f172a" stroke="rgba(245,158,11,0.48)" stroke-width="1.4"/>
+          <path d="M16 44 L31 30 L46 44 V70 H16 Z" fill="#070a12" stroke="#f59e0b" stroke-width="1.4" stroke-linejoin="round"/>
           <rect x="27" y="54" width="8" height="16" fill="#f59e0b" opacity="0.75"/>
-          <text x="58" y="34" fill="#f7f1e8" font-family="Georgia,serif" font-size="14" font-weight="700">Next Hall Over</text>
+          <text x="58" y="34" fill="#f8fafc" font-family="Georgia,serif" font-size="14" font-weight="700">Next Hall Over</text>
           <text x="58" y="52" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="10" font-weight="700">AUTO-CONVERGE</text>
-          <text x="58" y="70" fill="#b0a394" font-family="-apple-system,sans-serif" font-size="11">Boards stay in sync</text>
-          <text x="58" y="84" fill="#b0a394" font-family="-apple-system,sans-serif" font-size="11">over LoRa or HaLow</text>
+          <text x="58" y="70" fill="#cbd5e1" font-family="-apple-system,sans-serif" font-size="11">Boards stay in sync</text>
+          <text x="58" y="84" fill="#cbd5e1" font-family="-apple-system,sans-serif" font-size="11">over LoRa or HaLow</text>
         </g>
       </svg>
 
       <div class="legend-bar">
-        <span class="lg"><span class="lg-dot" style="background:#38bdf8"></span>Local Offline Wi-Fi (0-App Captive Portal)</span>
+        <span class="lg"><span class="lg-dot" style="background:#38bdf8"></span>Local Offline Wi-Fi (0-App Portal)</span>
         <span class="lg"><span class="lg-dot" style="background:#f59e0b"></span>Battery Power &amp; Wi-Fi HaLow Bridge</span>
-        <span class="lg"><span class="lg-dot" style="background:#f97316"></span>915 MHz LoRa / MeshCore Field Radio</span>
+        <span class="lg"><span class="lg-dot" style="background:#f97316"></span>915 MHz LoRa &middot; MeshCore / Meshtastic</span>
       </div>
     </div>
   </section>
 
-  <!-- UNIFIED CAPABILITIES -->
-  <section id="features">
-    <h2>Everything a community hall needs</h2>
-    <p class="sec-sub">Stress-tested so urgent help stays pinned at the top—even with dead device clocks, patchy radios, or sudden power cuts.</p>
-    <div class="grid-2">
-      <div class="card" style="--ac:var(--unmet)">
-        <h3>HELP-First Roll Call &amp; Triage Rose</h3>
-        <p>Urgent <b>NEED HELP</b> check-ins pin to the top regardless of dead clocks, while the colorblind-safe Triage Rose spotlights unmet shortages in lantern orange and spare supply in glacier blue.</p>
+  <!-- 04: CLOCKLESS P2P SYNC CORE -->
+  <section id="crdt">
+    <div class="sec-head">
+      <div>
+        <span class="kicker c-amber">04 &middot; Clockless P2P Sync Core</span>
+        <h2>No server. No leader. No clock required.</h2>
       </div>
-      <div class="card" style="--ac:var(--surplus-hi)">
-        <h3>Stock MeshCore + LoRa Sync Bridge</h3>
-        <p>Neighbours with stock MeshCore radios text <code>HELP</code>, <code>SAFE</code>, or <code>NEED</code> from kilometres away—and two Lanterns sync over stock repeaters or Wi-Fi HaLow.</p>
-      </div>
-      <div class="card" style="--ac:var(--amber)">
-        <h3>Verified Offline App &amp; Firmware Shelf</h3>
-        <p>Citizens download Android <code>.apk</code> apps, radio <code>.uf2</code> firmware, and offline emergency guides over Wi-Fi—each verified live against its 32-byte BLAKE3 hash.</p>
-      </div>
-    </div>
-  </section>
-
-  <!-- WHAT IS A LANTERN? + $115 HARDWARE BOM -->
-  <section id="hardware" class="bom">
-    <h2>What is a Lantern?</h2>
-    <p class="sec-sub" style="margin-bottom:4px">Lantern is lightweight, self-contained software that turns almost any small computer into an offline community Wi-Fi hub and radio bridge. Build a dedicated $115 grab-and-go kit, or reuse a spare computer you already own.</p>
-
-    <div class="build-opts">
-      <div class="build-opt" style="--ac:var(--amber)">
-        <div class="build-tag">RECOMMENDED · ~$115</div>
-        <h3>Raspberry Pi Grab-and-Go Kit</h3>
-        <p>Pocket-sized, silent, and fanless. Plugs into a regular phone power bank for about 18–21 hours and broadcasts the <code>Lantern</code> Wi-Fi network automatically. Its built-in Wi-Fi serves 8 to 20 phones at once (see the note below).</p>
-      </div>
-      <div class="build-opt" style="--ac:var(--surplus-hi)">
-        <div class="build-tag">ZERO BUDGET · $0</div>
-        <h3>Any Spare Linux Laptop</h3>
-        <p>Repurpose an old laptop from the closet. Runs 4–10 hours on its own battery, hosts the same automatic Wi-Fi portal, and gives volunteers a built-in screen and keyboard.</p>
-      </div>
-      <div class="build-opt" style="--ac:var(--unmet)">
-        <div class="build-tag">FIXED HALL · EXISTING MAC</div>
-        <h3>MacBook or Mac mini + Router</h3>
-        <p>Already have a Mac at the hall? Pair it with a small $25 travel router (and a battery backup for a Mac mini) to serve the offline Wi-Fi board to every phone in the room.</p>
-      </div>
+      <p class="sec-sub">Most "mesh" tools quietly fail the moment a link splits or a Pi reboots without NTP. Lantern was engineered from scratch for hostile, narrow-band off-grid links.</p>
     </div>
 
-    <div class="bom-subhead">Dedicated $115 Raspberry Pi Parts List</div>
-    <div class="bom-grid">
-      <div class="bom-item">
-        <div class="bom-price">~$50</div>
-        <div class="bom-name">Raspberry Pi 4B (2/4 GB)</div>
-        <div class="bom-note">Built-in Wi-Fi AP for 8–20 phones at once, 4× USB, Ethernet for optional HaLow.</div>
-      </div>
-      <div class="bom-item">
-        <div class="bom-price">~$12</div>
-        <div class="bom-name">Endurance microSD</div>
-        <div class="bom-note">32–64 GB rated for sudden blackout power pulls.</div>
-      </div>
-      <div class="bom-item">
-        <div class="bom-price">~$15</div>
-        <div class="bom-name">Passive Aluminum Case</div>
-        <div class="bom-note">Zero fan noise, zero moving parts, cool &amp; rugged. A full-metal case shortens built-in Wi-Fi range.</div>
-      </div>
-      <div class="bom-item">
-        <div class="bom-price">~$35</div>
-        <div class="bom-name">20,000 mAh Power Bank</div>
-        <div class="bom-note">Standard 5V/3A USB-C; optional $50 Heltec HaLow bridge.</div>
-      </div>
-    </div>
-    <p class="sec-sub" style="margin-top:14px;max-width:none"><strong>Good to know:</strong> runtimes are estimates with a radio attached, not measurements. A Raspberry Pi's built-in Wi-Fi serves about 8 phones at once as shipped, and about 20 after switching to its "minimal" Wi-Fi firmware. For a hall with dozens of phones, add a USB Wi-Fi adapter with an external antenna, which costs some battery life. A 12V battery runs the kit for longer than a power bank.</p>
-  </section>
-
-  <!-- STANDALONE LANTERN SETUP -->
-  <section id="setup" class="setup-box">
-    <h2>Set up a Lantern</h2>
-    <p class="sec-sub" style="margin-bottom:4px">Pick your hall name and deployment mode to generate a turnkey Raspberry Pi / Linux captive-portal install or a local non-root dev command.</p>
-    <div class="setup-controls">
-      <div class="setup-field">
-        <label for="setupChannel">Community / Hall Name</label>
-        <input id="setupChannel" type="text" value="Pine Ridge" maxlength="28" />
-      </div>
-      <div class="setup-field">
-        <label>Setup Mode</label>
-        <div class="seg" role="group" aria-label="Setup mode">
-          <button type="button" class="active" data-radio-mode="meshcore">Pi Appliance + MeshCore</button>
-          <button type="button" data-radio-mode="meshtastic">Pi Appliance + Meshtastic</button>
-          <button type="button" data-radio-mode="wifi">Pi Appliance (Wi-Fi Only)</button>
-          <button type="button" data-radio-mode="dev">Local Dev (:8080)</button>
+    <div class="pillars">
+      <article class="card" style="--accent:linear-gradient(90deg,#f59e0b,#fb7185)">
+        <div class="icon-box">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#fbbf24" stroke-width="2" stroke-linecap="round">
+            <circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/><path d="M4 4l16 16" stroke="#fb7185"/>
+          </svg>
         </div>
+        <h3>Leaderless, Clockless CRDT</h3>
+        <p>Every check-in, post, dispatch update, and Official Notice is a self-signed Ed25519 op ordered by logical counters&mdash;never wall-clock time. A Pi with a dead RTC booting to <strong>1970</strong> never drops an SOS or corrupts state.</p>
+        <div class="tag-row">
+          <span class="tag">BTreeMap only</span>
+          <span class="tag">Order-independent</span>
+          <span class="tag">Zero consensus</span>
+        </div>
+      </article>
+
+      <article class="card" style="--accent:linear-gradient(90deg,#38bdf8,#818cf8)">
+        <div class="icon-box">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round">
+            <path d="M4 12a8 8 0 0 1 16 0"/><path d="M8 12a4 4 0 0 1 8 0"/><circle cx="12" cy="16" r="2" fill="#38bdf8"/>
+          </svg>
+        </div>
+        <h3>Built for Narrow LoRa Airtime</h3>
+        <p>Halls reconcile through stock repeaters via <strong>32-byte salted XOR digests</strong>, polite <strong>RFC 6206 Trickle</strong> suppression, and stateless 2-half <code>&le;172B</code> frames&mdash;plus instant UDP sync on Wi-Fi/HaLow.</p>
+        <div class="tag-row">
+          <span class="tag">32B digest</span>
+          <span class="tag">Trickle polite-listen</span>
+          <span class="tag">2-half &le;172B</span>
+        </div>
+      </article>
+
+      <article class="card" style="--accent:linear-gradient(90deg,#34d399,#38bdf8)">
+        <div class="icon-box">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#34d399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3l7 4v5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V7l7-4z"/><path d="M9 12l2 2 4-4"/>
+          </svg>
+        </div>
+        <h3>Quint-Specified &amp; DST-Tested</h3>
+        <p>The pure Rust core (<code>lantern-ops</code>) is modeled in an executable <strong>Quint</strong> state-machine spec checked by trace-replay conformance tests, and hammered by <strong>deterministic simulation tests (DST)</strong> covering packet loss, partitions, mid-write power pulls, and key revocation.</p>
+        <div class="tag-row">
+          <span class="tag">Quint spec + ITF replay</span>
+          <span class="tag">WAL-before-RF</span>
+          <span class="tag">Multi-suite DST</span>
+        </div>
+      </article>
+    </div>
+
+    <!-- Honest Security Callout -->
+    <div class="honest">
+      <div class="icon-box" style="margin:0;border-color:rgba(56,189,248,0.4)">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="9"/><path d="M12 8v4m0 4h.01"/>
+        </svg>
+      </div>
+      <div>
+        <h3>Honest About Off-Grid Trade-Offs</h3>
+        <p>Local shelter Wi-Fi intentionally serves <strong>plain HTTP</strong> so every offline phone connects immediately without broken self-signed HTTPS warnings. Lantern compensates where it counts: <strong>Wi-Fi client isolation (<code>ap_isolate=1</code>)</strong> blocks phone-to-phone sniffing, forms enforce session-bound CSRF and rate limits, unauthenticated radio chatter can't erase confirmed <code>HELP</code> entries, Desk PINs lock out brute force, and keys + WAL rest in an atomic <code>0600</code> encrypted <code>LNVT1</code> vault.</p>
       </div>
     </div>
-    <pre class="setup-cmd" id="setupCmd"></pre>
-    <div class="setup-actions">
-      <span>Open-source on <a href="https://github.com/nfurfaro/open-lantern" target="_blank" rel="noopener" style="color:var(--amber-soft);font-weight:600;text-decoration:none">GitHub ↗</a> · Neighbours join <code>Lantern</code> Wi-Fi (or <code>http://lantern.local</code>).</span>
-      <button type="button" class="btn btn-primary" id="copySetupBtn" style="padding:8px 16px;font-size:13px">Copy Setup Commands</button>
+  </section>
+
+  <!-- CLOSING LAUNCH BANNER -->
+  <section id="deploy" class="closing">
+    <div>
+      <span class="kicker c-amber">Ready in 60 Seconds</span>
+      <h2>One spare laptop&mdash;or a dedicated Pi &amp; LoRa kit. Zero specialists.</h2>
+      <p>Reuse an old laptop you already have, or assemble a self-contained Pi 4 + prebuilt LoRa radio + battery kit (~$250&ndash;$300 CAD all-in). Flip the switch and your whole town has a self-healing, multi-radio emergency board&mdash;even when everything else is dark.</p>
+    </div>
+    <div class="cmd-box" aria-label="Install commands">
+      <div><span class="dim"># Build &amp; launch a Hub with a stock MeshCore USB radio</span></div>
+      <div><span class="hl">cargo</span> build --release -p lantern</div>
+      <div><span class="hl">target/release/lantern</span> --init \</div>
+      <div>&nbsp;&nbsp;--channel <span class="hl2">pine-ridge</span> --listen 0.0.0.0:8080 \</div>
+      <div>&nbsp;&nbsp;--meshcore-port /dev/ttyACM0</div>
+      <div style="margin-top:12px"><span class="dim"># Or pre-pair an entire town's halls before a storm</span></div>
+      <div><span class="hl">target/release/lantern</span> --init-fleet ./town-kits \</div>
+      <div>&nbsp;&nbsp;--halls <span class="hl2">"Pine Ridge,Oak School,River Hall"</span></div>
     </div>
   </section>
 
   <footer>
-    <span><strong>Lantern</strong> (<a href="https://openlantern.ca">openlantern.ca</a>) — Open civic emergency software. Zero cloud. Zero tracking.</span>
-    <span>Powered by <a href="https://github.com/nfurfaro/open-lantern" target="_blank" rel="noopener">lantern-ops</a> · Works with stock MeshCore &amp; Meshtastic</span>
+    <span><strong>Lantern</strong> &mdash; Dual-licensed MIT / Apache-2.0. Zero cloud. Zero tracking.</span>
+    <span>
+      <a href="https://github.com/nfurfaro/open-lantern" target="_blank" rel="noopener">GitHub &nearr;</a> &nbsp;&middot;&nbsp;
+      <a href="https://github.com/nfurfaro/open-lantern/blob/main/SECURITY.md" target="_blank" rel="noopener">Security Policy</a>
+    </span>
   </footer>
-
 </div>
 
-<script>
-  // Locked Palette: Lantern & Glacier (Colorblind-Safe) · Mode: Demand + Match (1:1 scale)
-  const PAL = {
-    unmet: '#f97316',
-    unmetRim: '#fb923c',
-    unmetText: '#fdba74',
-    unmetSub: '#ffedd5',
-    matched: '#38322c',
-    surplus: '#1a4f66',
-    surplusStroke: 'rgba(56,189,248,0.45)',
-    surplusRim: '#38bdf8',
-    surplusText: '#7dd3fc'
-  };
-
-  const SCENES = {
-    storm: [
-      { label: 'MED',  needs: 6, offers: 2 },
-      { label: 'H2O',  needs: 3, offers: 4 },
-      { label: 'PWR',  needs: 2, offers: 5 },
-      { label: 'SHL',  needs: 2, offers: 2 },
-      { label: 'SAR',  needs: 4, offers: 1 },
-      { label: 'TOOL', needs: 3, offers: 2 },
-      { label: 'HAZ',  needs: 1, offers: 1 },
-      { label: 'COM',  needs: 1, offers: 3 }
-    ],
-    recovery: [
-      { label: 'MED',  needs: 3, offers: 2 },
-      { label: 'H2O',  needs: 2, offers: 5 },
-      { label: 'PWR',  needs: 3, offers: 6 },
-      { label: 'SHL',  needs: 1, offers: 3 },
-      { label: 'SAR',  needs: 1, offers: 2 },
-      { label: 'TOOL', needs: 4, offers: 2 },
-      { label: 'HAZ',  needs: 2, offers: 2 },
-      { label: 'COM',  needs: 1, offers: 4 }
-    ]
-  };
-
-  let currentScene = 'storm';
-
-  function polar(r, deg) {
-    const rad = (deg - 90) * Math.PI / 180;
-    return [r * Math.cos(rad), r * Math.sin(rad)];
-  }
-
-  function annularWedge(rIn, rOut, a0, a1) {
-    const [x0, y0] = polar(rIn, a0);
-    const [x1, y1] = polar(rOut, a0);
-    const [x2, y2] = polar(rOut, a1);
-    const [x3, y3] = polar(rIn, a1);
-    const large = (a1 - a0) > 180 ? 1 : 0;
-    return `M ${x0.toFixed(2)} ${y0.toFixed(2)}
-            L ${x1.toFixed(2)} ${y1.toFixed(2)}
-            A ${rOut.toFixed(2)} ${rOut.toFixed(2)} 0 ${large} 1 ${x2.toFixed(2)} ${y2.toFixed(2)}
-            L ${x3.toFixed(2)} ${y3.toFixed(2)}
-            A ${rIn.toFixed(2)} ${rIn.toFixed(2)} 0 ${large} 0 ${x0.toFixed(2)} ${y0.toFixed(2)} Z`;
-  }
-
-  function renderRose() {
-    const data = SCENES[currentScene];
-    const svg = document.getElementById('roseSvg');
-    const step = 360 / data.length;
-    const gap = 2.6;
-    const rCore = 18;
-    const rMax = 96;
-    const rRimIn = 104;
-    const rRimOut = 111;
-    const rLabel = 128;
-
-    const maxVal = Math.max(6, ...data.map(d => Math.max(d.needs, d.offers)));
-    const scale = v => rCore + (v / maxVal) * (rMax - rCore);
-
-    let html = '';
-
-    // Concentric guide rings
-    [0.33, 0.66, 1.0].forEach((f, idx) => {
-      const r = rCore + f * (rMax - rCore);
-      const dash = idx === 1 ? '3 3' : (idx === 2 ? '1.5 3' : 'none');
-      html += `<circle cx="0" cy="0" r="${r.toFixed(1)}" fill="none" stroke="rgba(255,235,210,0.09)" stroke-width="1" stroke-dasharray="${dash}"/>`;
-    });
-
-    // Outer track ring
-    html += `<circle cx="0" cy="0" r="${((rRimIn + rRimOut)/2).toFixed(1)}" fill="none" stroke="rgba(255,235,210,0.06)" stroke-width="${rRimOut - rRimIn}"/>`;
-
-    data.forEach((d, i) => {
-      const aStart = i * step - step / 2 + gap / 2;
-      const aEnd   = (i + 1) * step - step / 2 - gap / 2;
-      const aMid   = i * step;
-
-      const matched = Math.min(d.needs, d.offers);
-      const deficit = Math.max(0, d.needs - d.offers);
-      const surplus = Math.max(0, d.offers - d.needs);
-
-      html += `<g class="wedge-group"><title>${d.label}: ${d.needs} needs, ${d.offers} offers (${deficit > 0 ? '-' + deficit + ' unmet' : surplus > 0 ? '+' + surplus + ' surplus' : 'balanced'})</title>`;
-
-      const rMatched = scale(matched);
-      if (matched > 0) {
-        html += `<path d="${annularWedge(rCore, rMatched, aStart, aEnd)}" fill="${PAL.matched}"/>`;
-      }
-      if (deficit > 0) {
-        const rNeed = scale(d.needs);
-        html += `<path d="${annularWedge(rMatched, rNeed, aStart, aEnd)}" fill="${PAL.unmet}"/>`;
-        html += `<path d="${annularWedge(rRimIn, rRimOut + 2, aStart, aEnd)}" fill="${PAL.unmetRim}"/>`;
-      } else if (surplus > 0) {
-        const rOffer = scale(d.offers);
-        html += `<path d="${annularWedge(rMatched, rOffer, aStart, aEnd)}" fill="${PAL.surplus}" stroke="${PAL.surplusStroke}" stroke-width="0.8"/>`;
-        html += `<path d="${annularWedge(rRimIn + 1.5, rRimOut - 0.5, aStart, aEnd)}" fill="${PAL.surplusRim}" opacity="0.82"/>`;
-      }
-
-      const [lx, ly] = polar(rLabel, aMid);
-      const labelColor = deficit > 0 ? PAL.unmetText : (surplus > 0 ? PAL.surplusText : '#9c8f81');
-      const deltaText = deficit > 0 ? `-${deficit}` : (surplus > 0 ? `+${surplus}` : 'OK');
-      html += `
-        <text x="${lx.toFixed(1)}" y="${(ly - 3).toFixed(1)}" text-anchor="middle" dominant-baseline="middle"
-              fill="${labelColor}" font-family="ui-monospace,monospace" font-size="10.5" font-weight="800">${d.label}</text>
-        <text x="${lx.toFixed(1)}" y="${(ly + 9).toFixed(1)}" text-anchor="middle" dominant-baseline="middle"
-              fill="${deficit > 0 ? PAL.unmetSub : '#85796c'}" font-family="ui-monospace,monospace" font-size="9" font-weight="700">${deltaText}</text>
-      `;
-      html += `</g>`;
-    });
-
-    const totalUnmet = data.reduce((acc, d) => acc + Math.max(0, d.needs - d.offers), 0);
-    html += `
-      <circle cx="0" cy="0" r="${rCore}" fill="#14110f" stroke="rgba(255,235,210,0.16)" stroke-width="1.2"/>
-      <text x="0" y="-2.5" text-anchor="middle" dominant-baseline="middle"
-            fill="${totalUnmet > 0 ? PAL.unmetRim : PAL.surplusRim}" font-family="ui-monospace,monospace" font-size="11.5" font-weight="800">${totalUnmet}</text>
-      <text x="0" y="8" text-anchor="middle" dominant-baseline="middle"
-            fill="#9c8f81" font-family="ui-monospace,monospace" font-size="6.8" font-weight="700">GAPS</text>
-    `;
-
-    svg.innerHTML = html;
-
-    const deficits = data
-      .map(d => ({ ...d, gap: d.needs - d.offers }))
-      .filter(d => d.gap > 0)
-      .sort((a, b) => b.gap - a.gap);
-
-    const chips = document.getElementById('focusChips');
-    chips.innerHTML = deficits.length === 0
-      ? `<span class="f-chip calm">All domains covered</span>`
-      : deficits.map(d => `<span class="f-chip">${d.label} -${d.gap}</span>`).join('');
-  }
-
-  document.querySelectorAll('[data-scene]').forEach(btn =>
-    btn.addEventListener('click', () => {
-      currentScene = btn.dataset.scene;
-      document.querySelectorAll('[data-scene]').forEach(b => b.classList.toggle('active', b === btn));
-      renderRose();
-    })
-  );
-
-  renderRose();
-
-  // In-page screenshot lightbox
-  const lb = document.getElementById('lightbox');
-  const lbImg = document.getElementById('lbImg');
-  const lbTitle = document.getElementById('lbTitle');
-  const lbRoute = document.getElementById('lbRoute');
-  document.querySelectorAll('.shot-card').forEach(card => {
-    card.addEventListener('click', e => {
-      if (e.metaKey || e.ctrlKey || e.shiftKey) return;
-      e.preventDefault();
-      lbImg.src = card.getAttribute('href');
-      lbImg.alt = card.querySelector('img')?.alt || '';
-      lbTitle.textContent = card.dataset.lbTitle || '';
-      lbRoute.textContent = card.dataset.lbRoute || '';
-      lb.showModal();
-    });
-  });
-  document.getElementById('lbClose').addEventListener('click', () => lb.close());
-  lb.addEventListener('click', e => { if (e.target === lb) lb.close(); });
-
-  // Standalone Lantern Setup generator
-  let radioMode = 'meshcore';
-  function renderSetup() {
-    const raw = (document.getElementById('setupChannel').value || 'Pine Ridge').trim();
-    const hall = raw.replace(/"/g, '') || 'Pine Ridge';
-    const ch = raw.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'pine-ridge';
-    let cmd = '';
-    if (radioMode === 'meshcore') {
-      cmd = `# 1. Download prebuilt Linux/Pi release from GitHub Releases & extract
-# 2. Run the turnkey captive-portal installer (port 80 + hostapd + dnsmasq + udev):
-sudo ./appliance/install-appliance.sh \\
-  --hall-name "${hall}" \\
-  --meshcore-port /dev/ttyLANTERN_RADIO`;
-    } else if (radioMode === 'meshtastic') {
-      cmd = `# 1. Download prebuilt Linux/Pi release from GitHub Releases & extract
-# 2. Run the turnkey captive-portal installer (auto-provisions secondary ch1 "lantern"):
-sudo ./appliance/install-appliance.sh \\
-  --hall-name "${hall}" \\
-  --meshtastic-port /dev/ttyLANTERN_RADIO`;
-    } else if (radioMode === 'wifi') {
-      cmd = `# 1. Download prebuilt Linux/Pi release from GitHub Releases & extract
-# 2. Run the turnkey captive-portal installer (Wi-Fi hotspot "Lantern", port 80):
-sudo ./appliance/install-appliance.sh --hall-name "${hall}"`;
-    } else {
-      cmd = `# Build from source & run locally as a non-root user on port 8080:
-cargo build --release -p lantern
-./target/release/lantern --init \\
-  --channel ${ch} --hall-name "${hall}" \\
-  --listen 0.0.0.0:8080 --blob-dir ./pack`;
-    }
-    document.getElementById('setupCmd').textContent = cmd;
-  }
-  document.getElementById('setupChannel').addEventListener('input', renderSetup);
-  document.querySelectorAll('[data-radio-mode]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      radioMode = btn.dataset.radioMode;
-      document.querySelectorAll('[data-radio-mode]').forEach(b => b.classList.toggle('active', b === btn));
-      renderSetup();
-    });
-  });
-  document.getElementById('copySetupBtn').addEventListener('click', async () => {
-    try {
-      await navigator.clipboard.writeText(document.getElementById('setupCmd').textContent);
-      const b = document.getElementById('copySetupBtn');
-      b.textContent = 'Copied!';
-      setTimeout(() => b.textContent = 'Copy Setup Commands', 1400);
-    } catch (_) {}
-  });
-  renderSetup();
-</script>
 </body>
 </html>

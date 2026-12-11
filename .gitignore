@@ -8,3 +8,6 @@
 *.lock
 *.tmp
 .DS_Store
+
+# Local-only drafts (not for the public repo)
+docs/media-release.html
