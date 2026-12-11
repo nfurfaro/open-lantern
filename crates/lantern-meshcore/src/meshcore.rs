@@ -26,6 +26,7 @@ pub const CMD_APP_START: u8 = 0x01;
 pub const CMD_SEND_TXT_MSG: u8 = 0x02;
 pub const CMD_SEND_CHANNEL_TXT_MSG: u8 = 0x03;
 pub const CMD_GET_CONTACTS: u8 = 0x04;
+pub const CMD_SEND_SELF_ADVERT: u8 = 0x07;
 pub const CMD_SYNC_NEXT_MESSAGE: u8 = 0x0A;
 pub const CMD_SEND_RAW_DATA: u8 = 0x19;
 pub const CMD_SET_CHANNEL: u8 = 0x20;
@@ -48,10 +49,16 @@ pub const RESP_CODE_SENT: u8 = 0x06;
 pub const RESP_CODE_CONTACT_MSG_RECV: u8 = 0x07;
 pub const RESP_CODE_CHANNEL_MSG_RECV: u8 = 0x08;
 pub const RESP_CODE_NO_MORE_MESSAGES: u8 = 0x0A;
+/// Companion v3 direct text message (prepends `[snr: i8, rsv1: u8, rsv2: u8]`).
+pub const RESP_CODE_CONTACT_MSG_RECV_V3: u8 = 0x10;
+/// Companion v3 channel text message (prepends `[snr: i8, rsv1: u8, rsv2: u8]`).
+pub const RESP_CODE_CHANNEL_MSG_RECV_V3: u8 = 0x11;
 pub const PUSH_CODE_ADVERT: u8 = 0x80;
 pub const PUSH_CODE_MSG_WAITING: u8 = 0x83;
 pub const PUSH_CODE_RAW_DATA: u8 = 0x84;
 pub const PUSH_CODE_LOG_RX_DATA: u8 = 0x88;
+/// Companion v1.11+ new-advert push carrying the full contact record (same body as `RESP_CODE_CONTACT`).
+pub const PUSH_CODE_NEW_ADVERT: u8 = 0x8A;
 
 /// Outgoing Host -> Radio MeshCore Companion commands.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +82,9 @@ pub enum MeshCoreCommand {
     },
     /// Request the companion radio's contact table (`CMD_GET_CONTACTS = 0x04`).
     GetContacts,
+    /// Broadcast this companion radio's signed advert (`CMD_SEND_SELF_ADVERT = 0x07`).
+    /// `flood = true` sends a flood advert so phones across repeaters can discover & DM this Hub.
+    SendSelfAdvert { flood: bool },
     /// Drain the next buffered offline message (`CMD_SYNC_NEXT_MESSAGE = 0x0A`).
     SyncNextMessage,
     /// Transmit raw custom binary bytes (`CMD_SEND_RAW_DATA = 0x19`).
@@ -125,6 +135,10 @@ impl MeshCoreCommand {
                 out.extend_from_slice(text.as_bytes());
             }
             Self::GetContacts => out.push(CMD_GET_CONTACTS),
+            Self::SendSelfAdvert { flood } => {
+                out.push(CMD_SEND_SELF_ADVERT);
+                out.push(u8::from(*flood));
+            }
             Self::SyncNextMessage => out.push(CMD_SYNC_NEXT_MESSAGE),
             Self::SendRawData { path, payload } => {
                 if path.len() > 64 {
@@ -195,6 +209,10 @@ pub enum MeshCoreEvent {
         public_key: [u8; 32],
         node_type: u8,
         name: String,
+    },
+    /// Asynchronous `PUSH_CODE_ADVERT` (`0x80`) notifying that a contact with `public_key` advertised.
+    Advert {
+        public_key: [u8; 32],
     },
     ContactMsgRecv {
         pubkey_prefix: [u8; 6],
@@ -280,13 +298,13 @@ impl MeshCoreEvent {
                     name,
                 })
             }
-            RESP_CODE_CONTACT => {
+            RESP_CODE_CONTACT | PUSH_CODE_NEW_ADVERT => {
                 if body.len() < 34 {
                     return Err(MeshCoreError::MalformedFrame("CONTACT frame truncated"));
                 }
                 let public_key: [u8; 32] = body[0..32].try_into().unwrap();
                 let node_type = body[32];
-                // Companion v3 RESP_CODE_CONTACT layout (after opcode):
+                // Companion v3 RESP_CODE_CONTACT / PUSH_CODE_NEW_ADVERT layout (after opcode):
                 // [0..32]=pubkey, [32]=type, [33]=flags, [34]=out_path_len, [35..99]=out_path(64B),
                 // [99..131]=adv_name(32B, NUL-terminated).
                 let name_slice = if body.len() > 99 {
@@ -305,15 +323,28 @@ impl MeshCoreEvent {
                     name,
                 })
             }
-            RESP_CODE_CONTACT_MSG_RECV => {
-                if body.len() < 12 {
+            PUSH_CODE_ADVERT => {
+                if body.len() < 32 {
+                    return Err(MeshCoreError::MalformedFrame("PUSH_CODE_ADVERT truncated"));
+                }
+                let public_key: [u8; 32] = body[0..32].try_into().unwrap();
+                Ok(Self::Advert { public_key })
+            }
+            RESP_CODE_CONTACT_MSG_RECV | RESP_CODE_CONTACT_MSG_RECV_V3 => {
+                let offset = if opcode == RESP_CODE_CONTACT_MSG_RECV_V3 {
+                    3
+                } else {
+                    0
+                };
+                if body.len() < offset + 12 {
                     return Err(MeshCoreError::MalformedFrame("CONTACT_MSG_RECV truncated"));
                 }
-                let pubkey_prefix: [u8; 6] = body[0..6].try_into().unwrap();
-                let path_len = body[6];
-                let txt_type = body[7];
-                let timestamp = u32::from_le_bytes(body[8..12].try_into().unwrap());
-                let text = String::from_utf8_lossy(&body[12..]).into_owned();
+                let b = &body[offset..];
+                let pubkey_prefix: [u8; 6] = b[0..6].try_into().unwrap();
+                let path_len = b[6];
+                let txt_type = b[7];
+                let timestamp = u32::from_le_bytes(b[8..12].try_into().unwrap());
+                let text = String::from_utf8_lossy(&b[12..]).into_owned();
                 Ok(Self::ContactMsgRecv {
                     pubkey_prefix,
                     path_len,
@@ -322,15 +353,21 @@ impl MeshCoreEvent {
                     text,
                 })
             }
-            RESP_CODE_CHANNEL_MSG_RECV => {
-                if body.len() < 7 {
+            RESP_CODE_CHANNEL_MSG_RECV | RESP_CODE_CHANNEL_MSG_RECV_V3 => {
+                let offset = if opcode == RESP_CODE_CHANNEL_MSG_RECV_V3 {
+                    3
+                } else {
+                    0
+                };
+                if body.len() < offset + 7 {
                     return Err(MeshCoreError::MalformedFrame("CHANNEL_MSG_RECV truncated"));
                 }
-                let channel_idx = body[0];
-                let path_len = body[1];
-                let txt_type = body[2];
-                let timestamp = u32::from_le_bytes(body[3..7].try_into().unwrap());
-                let text = String::from_utf8_lossy(&body[7..]).into_owned();
+                let b = &body[offset..];
+                let channel_idx = b[0];
+                let path_len = b[1];
+                let txt_type = b[2];
+                let timestamp = u32::from_le_bytes(b[3..7].try_into().unwrap());
+                let text = String::from_utf8_lossy(&b[7..]).into_owned();
                 Ok(Self::ChannelMsgRecv {
                     channel_idx,
                     path_len,
@@ -692,5 +729,86 @@ mod tests {
             .to_payload()
             .is_err()
         );
+    }
+
+    #[test]
+    fn send_self_advert_v3_msgs_and_advert_pushes_roundtrip() {
+        assert_eq!(
+            MeshCoreCommand::SendSelfAdvert { flood: true }
+                .to_payload()
+                .unwrap(),
+            vec![CMD_SEND_SELF_ADVERT, 1]
+        );
+        assert_eq!(
+            MeshCoreCommand::SendSelfAdvert { flood: false }
+                .to_payload()
+                .unwrap(),
+            vec![CMD_SEND_SELF_ADVERT, 0]
+        );
+
+        // Companion v3 direct text message (0x10 with 3-byte [snr, rsv1, rsv2] prefix).
+        let mut dm_v3 = vec![RESP_CODE_CONTACT_MSG_RECV_V3, 24, 0, 0];
+        dm_v3.extend_from_slice(&[0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6]);
+        dm_v3.push(2); // path_len
+        dm_v3.push(0); // txt_type
+        dm_v3.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+        dm_v3.extend_from_slice(b"SAFE at creek");
+        assert_eq!(
+            MeshCoreEvent::from_payload(&dm_v3).unwrap(),
+            MeshCoreEvent::ContactMsgRecv {
+                pubkey_prefix: [0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6],
+                path_len: 2,
+                txt_type: 0,
+                timestamp: 1_700_000_000,
+                text: "SAFE at creek".into(),
+            }
+        );
+
+        // Companion v3 channel text message (0x11 with 3-byte prefix).
+        let mut ch_v3 = vec![RESP_CODE_CHANNEL_MSG_RECV_V3, 18, 0, 0, 1, 1, 0];
+        ch_v3.extend_from_slice(&42u32.to_le_bytes());
+        ch_v3.extend_from_slice(b"Ranger: HELP water");
+        assert_eq!(
+            MeshCoreEvent::from_payload(&ch_v3).unwrap(),
+            MeshCoreEvent::ChannelMsgRecv {
+                channel_idx: 1,
+                path_len: 1,
+                txt_type: 0,
+                timestamp: 42,
+                text: "Ranger: HELP water".into(),
+            }
+        );
+
+        // PUSH_CODE_ADVERT (0x80) and PUSH_CODE_NEW_ADVERT (0x8A).
+        let mut adv = vec![PUSH_CODE_ADVERT];
+        adv.extend_from_slice(&[0x55u8; 32]);
+        assert_eq!(
+            MeshCoreEvent::from_payload(&adv).unwrap(),
+            MeshCoreEvent::Advert {
+                public_key: [0x55u8; 32],
+            }
+        );
+
+        let mut new_adv = vec![PUSH_CODE_NEW_ADVERT];
+        new_adv.extend_from_slice(&[0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6]);
+        new_adv.extend_from_slice(&[0x00u8; 26]); // rest of 32B pk
+        new_adv.push(1); // node_type
+        new_adv.extend_from_slice(&[0u8; 66]); // flags + out_path_len + out_path(64)
+        let mut name_buf = [0u8; 32];
+        name_buf[..8].copy_from_slice(b"Ranger-1");
+        new_adv.extend_from_slice(&name_buf);
+        let ev = MeshCoreEvent::from_payload(&new_adv).unwrap();
+        match ev {
+            MeshCoreEvent::Contact {
+                public_key,
+                node_type,
+                name,
+            } => {
+                assert_eq!(&public_key[..6], &[0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6]);
+                assert_eq!(node_type, 1);
+                assert_eq!(name, "Ranger-1");
+            }
+            other => panic!("expected Contact from PUSH_CODE_NEW_ADVERT, got {other:?}"),
+        }
     }
 }

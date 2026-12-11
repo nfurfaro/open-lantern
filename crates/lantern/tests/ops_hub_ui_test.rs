@@ -526,7 +526,7 @@ fn rose_page_table_matches_chart_and_explains_codes() {
         assert!(page.contains(row), "missing {row}: {page}");
     }
     assert!(
-        page.contains("<code>NEED H2O 20L for a family of 5</code>"),
+        page.contains("<code>NEED H2O urgent 20L</code>") && page.contains("<code>EVAC</code>"),
         "{page}"
     );
     assert!(!page.to_ascii_lowercase().contains("<script"));
@@ -942,7 +942,7 @@ fn wp3_lantern_warm_light_mode_and_shift_summary_are_zero_js() {
     assert!(
         dark_home.contains("Check In")
             && dark_home.contains("Post Need or Offer")
-            && dark_home.contains("<option value=away>Away / Evacuated</option>")
+            && dark_home.contains("<option value=away>Evac / Left Area</option>")
     );
     assert!(dark_home.contains("Emergency") && dark_home.contains("Engine 1"));
     assert!(dark_home.contains("SAR Team 2 · 4 people"));

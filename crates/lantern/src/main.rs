@@ -87,7 +87,7 @@ struct Cli {
     #[arg(long)]
     meshcore_port: Option<PathBuf>,
 
-    /// MeshCore radio role: `bridge` (ingest chN text + sync raw ops) or `sync-only` (raw sync only).
+    /// MeshCore radio role: `bridge` (chN + DMs + sync), `dm-only` (private DMs + sync), or `sync-only`.
     #[arg(long, default_value = "bridge")]
     meshcore_mode: MeshCoreBridgeMode,
 
@@ -95,7 +95,7 @@ struct Cli {
     #[arg(long)]
     meshtastic_port: Option<PathBuf>,
 
-    /// Meshtastic radio role: `bridge` (ingest chN text + PRIVATE_APP sync) or `sync-only`.
+    /// Meshtastic radio role: `bridge` (chN + DMs + sync), `dm-only` (private DMs + sync), or `sync-only`.
     #[arg(long, default_value = "bridge")]
     meshtastic_mode: MeshCoreBridgeMode,
 

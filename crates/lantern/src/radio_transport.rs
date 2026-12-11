@@ -43,6 +43,11 @@ const MAX_RADIO_REPAIR_TXS_PER_STEP: usize = 4;
 /// Maximum cached Meshtastic NodeDB `(NodeNum -> handle)` entries per transport.
 const MAX_MESHTASTIC_NODE_CACHE: usize = 256;
 
+/// Maximum cached MeshCore contact `(pubkey_prefix6 -> handle)` entries per transport.
+const MAX_MESHCORE_CONTACT_CACHE: usize = 256;
+/// Cooldown in `poll_inbound` ticks between MeshCore `CMD_GET_CONTACTS` refreshes.
+const MESHCORE_CONTACT_SYNC_COOLDOWN_TICKS: u64 = 600;
+
 /// Cooldown in `poll_inbound` ticks between active `PORTNUM_NODEINFO_APP` requests for the same
 /// unknown `NodeNum` (at ~25ms idle sleep + 100ms serial timeout, ~2,400 ticks ≈ 5 minutes).
 const NODEINFO_REQ_COOLDOWN_TICKS: u64 = 2_400;
@@ -112,6 +117,12 @@ pub trait RadioTransport {
     /// Transmit an optional human-readable public discovery beacon text.
     fn send_public_beacon(&mut self, text: &str) -> Result<(), RadioError>;
 
+    /// Transmit a private unicast DM confirmation back to `recipient_key` (e.g. `pk:<12hex>` on
+    /// MeshCore or `mt:<8hex>` on Meshtastic). Never broadcasts to a public/group channel.
+    fn send_direct_ack(&mut self, _recipient_key: &str, _text: &str) -> Result<(), RadioError> {
+        Ok(())
+    }
+
     /// Current transport link health.
     fn transport_status(&self) -> RadioLinkStatus;
 }
@@ -129,10 +140,15 @@ pub struct MeshCoreTransport<P: MeshSerialIo> {
     beacon_ch_idx: u8,
     mode: MeshCoreBridgeMode,
     status: RadioLinkStatus,
+    /// Bounded cache mapping MeshCore 6-byte contact public-key prefixes -> display names.
+    contact_handles: BTreeMap<[u8; 6], String>,
+    poll_ticks: u64,
+    last_contact_sync_tick: Option<u64>,
 }
 
 impl<P: MeshSerialIo> MeshCoreTransport<P> {
-    /// Initialize a MeshCore Companion serial session (`AppStart` + `#lantern` auto-provisioning).
+    /// Initialize a MeshCore Companion serial session (`AppStart` + `#lantern` auto-provisioning
+    /// + `GetContacts` + startup flood advert so nearby phones can privately DM this Hub).
     pub fn connect_and_init(
         mut serial: P,
         ch_idx: u8,
@@ -157,6 +173,19 @@ impl<P: MeshSerialIo> MeshCoreTransport<P> {
         {
             serial.write_all(&ch_frame)?;
         }
+        if mode != MeshCoreBridgeMode::SyncOnly {
+            if let Ok(contacts_frame) = MeshCoreCommand::GetContacts.to_serial_frame() {
+                serial.write_all(&contacts_frame)?;
+            }
+            if let Ok(advert_frame) =
+                (MeshCoreCommand::SendSelfAdvert { flood: true }).to_serial_frame()
+            {
+                serial.write_all(&advert_frame)?;
+            }
+            if let Ok(sync_frame) = MeshCoreCommand::SyncNextMessage.to_serial_frame() {
+                serial.write_all(&sync_frame)?;
+            }
+        }
         Ok(Self {
             serial,
             decoder: MeshCoreStreamDecoder::new(),
@@ -165,7 +194,35 @@ impl<P: MeshSerialIo> MeshCoreTransport<P> {
             beacon_ch_idx,
             mode,
             status: RadioLinkStatus::Starting,
+            contact_handles: BTreeMap::new(),
+            poll_ticks: 0,
+            last_contact_sync_tick: None,
         })
+    }
+
+    fn cache_contact_handle(&mut self, prefix6: [u8; 6], handle: String) {
+        if self.contact_handles.len() >= MAX_MESHCORE_CONTACT_CACHE
+            && !self.contact_handles.contains_key(&prefix6)
+            && let Some(&first) = self.contact_handles.keys().next()
+        {
+            self.contact_handles.remove(&first);
+        }
+        self.contact_handles.insert(prefix6, handle);
+    }
+
+    fn maybe_refresh_contacts(&mut self) {
+        if self.mode == MeshCoreBridgeMode::SyncOnly {
+            return;
+        }
+        if let Some(last) = self.last_contact_sync_tick
+            && self.poll_ticks.saturating_sub(last) < MESHCORE_CONTACT_SYNC_COOLDOWN_TICKS
+        {
+            return;
+        }
+        self.last_contact_sync_tick = Some(self.poll_ticks);
+        if let Ok(frame) = MeshCoreCommand::GetContacts.to_serial_frame() {
+            let _ = self.serial.write_all(&frame);
+        }
     }
 
     pub fn into_inner(self) -> P {
@@ -183,6 +240,7 @@ impl<P: MeshSerialIo> RadioTransport for MeshCoreTransport<P> {
     }
 
     fn poll_inbound(&mut self) -> Result<Vec<RadioInbound>, RadioError> {
+        self.poll_ticks = self.poll_ticks.saturating_add(1);
         let mut inbound = Vec::new();
         match self.serial.read_chunk(&mut self.buf) {
             Ok(n) if n > 0 => {
@@ -201,6 +259,22 @@ impl<P: MeshSerialIo> RadioTransport for MeshCoreTransport<P> {
                                 self.status = RadioLinkStatus::Down;
                                 return Err(RadioError::Disconnected);
                             }
+                        }
+                        MeshCoreEvent::Contact {
+                            public_key, name, ..
+                        } => {
+                            let clean = name.trim();
+                            if !clean.is_empty() {
+                                let prefix6: [u8; 6] = public_key[..6].try_into().unwrap();
+                                self.cache_contact_handle(prefix6, clean.to_string());
+                                inbound.push(RadioInbound::NodeHandleLearned {
+                                    origin_key: format!("pk:{}", hex::encode(prefix6)),
+                                    handle: clean.to_string(),
+                                });
+                            }
+                        }
+                        MeshCoreEvent::Advert { .. } => {
+                            self.maybe_refresh_contacts();
                         }
                         MeshCoreEvent::ChannelMsgRecv {
                             channel_idx, text, ..
@@ -226,14 +300,26 @@ impl<P: MeshSerialIo> RadioTransport for MeshCoreTransport<P> {
                                     monotonic_only_on_help: true,
                                 });
                             }
+                            if let Ok(f) = MeshCoreCommand::SyncNextMessage.to_serial_frame() {
+                                let _ = self.serial.write_all(&f);
+                            }
                         }
                         MeshCoreEvent::ContactMsgRecv {
                             pubkey_prefix,
                             text,
                             ..
                         } => {
-                            if self.mode == MeshCoreBridgeMode::Bridge {
-                                let handle = format!("mc-{}", hex::encode(&pubkey_prefix[..3]));
+                            if matches!(
+                                self.mode,
+                                MeshCoreBridgeMode::Bridge | MeshCoreBridgeMode::DmOnly
+                            ) {
+                                let known = self.contact_handles.get(&pubkey_prefix).cloned();
+                                if known.is_none() {
+                                    self.maybe_refresh_contacts();
+                                }
+                                let handle = known.unwrap_or_else(|| {
+                                    format!("mc-{}", hex::encode(&pubkey_prefix[..3]))
+                                });
                                 let identity = format!("pk:{}", hex::encode(pubkey_prefix));
                                 inbound.push(RadioInbound::HumanText {
                                     handle,
@@ -241,6 +327,9 @@ impl<P: MeshSerialIo> RadioTransport for MeshCoreTransport<P> {
                                     text,
                                     monotonic_only_on_help: false,
                                 });
+                            }
+                            if let Ok(f) = MeshCoreCommand::SyncNextMessage.to_serial_frame() {
+                                let _ = self.serial.write_all(&f);
                             }
                         }
                         MeshCoreEvent::RawDataPush { payload, .. } => {
@@ -297,10 +386,14 @@ impl<P: MeshSerialIo> RadioTransport for MeshCoreTransport<P> {
     }
 
     fn send_public_beacon(&mut self, text: &str) -> Result<(), RadioError> {
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(1);
         let frame = (MeshCoreCommand::SendChannelTxtMsg {
             txt_type: 0,
             channel_idx: self.beacon_ch_idx,
-            timestamp: 0,
+            timestamp: now_ts,
             text: text.to_string(),
         })
         .to_serial_frame()
@@ -309,6 +402,37 @@ impl<P: MeshSerialIo> RadioTransport for MeshCoreTransport<P> {
             self.status = RadioLinkStatus::Down;
             RadioError::Disconnected
         })
+    }
+
+    fn send_direct_ack(&mut self, recipient_key: &str, text: &str) -> Result<(), RadioError> {
+        let Some(hex_pk) = recipient_key.strip_prefix("pk:") else {
+            return Ok(());
+        };
+        let Ok(raw) = hex::decode(hex_pk) else {
+            return Ok(());
+        };
+        let Ok(pubkey_prefix): Result<[u8; 6], _> = raw.try_into() else {
+            return Ok(());
+        };
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(1);
+        let frame = (MeshCoreCommand::SendTxtMsg {
+            txt_type: 0,
+            attempt: 0,
+            timestamp: now_ts,
+            pubkey_prefix,
+            text: text.to_string(),
+        })
+        .to_serial_frame()
+        .map_err(|e| RadioError::Protocol(e.to_string()))?;
+        self.serial.write_all(&frame).map_err(|_| {
+            self.status = RadioLinkStatus::Down;
+            RadioError::Disconnected
+        })?;
+        eprintln!("meshcore dm -> {recipient_key}: {text}");
+        Ok(())
     }
 
     fn transport_status(&self) -> RadioLinkStatus {
@@ -567,35 +691,46 @@ impl<P: MeshtasticSerialIo> RadioTransport for MeshtasticTransport<P> {
                                     });
                                 }
                             }
-                            if pkt.channel != self.channel_idx as u32 {
-                                continue;
-                            }
-                            if let Some(payload) = pkt.try_extract_private_app() {
+                            let is_dm = self
+                                .my_node_num
+                                .is_some_and(|me| pkt.to == me && pkt.to != BROADCAST_NODE_NUM);
+                            if pkt.channel == self.channel_idx as u32
+                                && let Some(payload) = pkt.try_extract_private_app()
+                            {
                                 if payload.len() <= RADIO_SYNC_MTU {
                                     inbound.push(RadioInbound::RawSyncFrame {
                                         payload: payload.to_vec(),
                                     });
                                 }
-                            } else if self.mode == MeshCoreBridgeMode::Bridge
-                                && let Some(text) = pkt.try_extract_text()
-                            {
-                                let known_handle = self.node_handles.get(&pkt.from).cloned();
-                                if known_handle.is_none() && pkt.from != 0 {
-                                    self.maybe_request_nodeinfo(pkt.from);
-                                }
-                                let handle = known_handle
-                                    .unwrap_or_else(|| format!("mt-{:04x}", pkt.from & 0xFFFF));
-                                let origin_key = if pkt.from != 0 {
-                                    Some(format!("mt:{:08x}", pkt.from))
+                            } else if let Some(text) = pkt.try_extract_text() {
+                                let accept = if is_dm {
+                                    matches!(
+                                        self.mode,
+                                        MeshCoreBridgeMode::Bridge | MeshCoreBridgeMode::DmOnly
+                                    )
                                 } else {
-                                    None
+                                    self.mode == MeshCoreBridgeMode::Bridge
+                                        && pkt.channel == self.channel_idx as u32
                                 };
-                                inbound.push(RadioInbound::HumanText {
-                                    handle,
-                                    origin_key,
-                                    text: text.to_string(),
-                                    monotonic_only_on_help: true,
-                                });
+                                if accept {
+                                    let known_handle = self.node_handles.get(&pkt.from).cloned();
+                                    if known_handle.is_none() && pkt.from != 0 {
+                                        self.maybe_request_nodeinfo(pkt.from);
+                                    }
+                                    let handle = known_handle
+                                        .unwrap_or_else(|| format!("mt-{:04x}", pkt.from & 0xFFFF));
+                                    let origin_key = if pkt.from != 0 {
+                                        Some(format!("mt:{:08x}", pkt.from))
+                                    } else {
+                                        None
+                                    };
+                                    inbound.push(RadioInbound::HumanText {
+                                        handle,
+                                        origin_key,
+                                        text: text.to_string(),
+                                        monotonic_only_on_help: !is_dm,
+                                    });
+                                }
                             }
                         }
                         FromRadioPayload::Other { .. } => {}
@@ -655,6 +790,27 @@ impl<P: MeshtasticSerialIo> RadioTransport for MeshtasticTransport<P> {
     fn send_public_beacon(&mut self, text: &str) -> Result<(), RadioError> {
         let pkt_id = self.alloc_packet_id();
         let pkt = MeshPacket::native_text(BROADCAST_NODE_NUM, 0, pkt_id, 3, text);
+        let frame = ToRadio::Packet(pkt)
+            .to_serial_frame()
+            .map_err(|e| RadioError::Protocol(e.to_string()))?;
+        self.serial.write_all(&frame).map_err(|_| {
+            self.status = RadioLinkStatus::Down;
+            RadioError::Disconnected
+        })
+    }
+
+    fn send_direct_ack(&mut self, recipient_key: &str, text: &str) -> Result<(), RadioError> {
+        let Some(hex_num) = recipient_key.strip_prefix("mt:") else {
+            return Ok(());
+        };
+        let Ok(node_num) = u32::from_str_radix(hex_num, 16) else {
+            return Ok(());
+        };
+        if node_num == 0 || node_num == BROADCAST_NODE_NUM {
+            return Ok(());
+        }
+        let pkt_id = self.alloc_packet_id();
+        let pkt = MeshPacket::native_text(node_num, 0, pkt_id, 3, text);
         let frame = ToRadio::Packet(pkt)
             .to_serial_frame()
             .map_err(|e| RadioError::Protocol(e.to_string()))?;
@@ -791,6 +947,7 @@ impl RadioBridgeSession {
             }
         };
 
+        let mut pending_dm_acks: Vec<(String, String)> = Vec::new();
         let outcome = if inbound.is_empty() {
             SerialPollOutcome::IdleHealthy
         } else {
@@ -799,10 +956,39 @@ impl RadioBridgeSession {
                 Err(p) => p.into_inner(),
             };
             for ev in inbound {
-                let _ = guard.ingest_radio_inbound(self.transport_id, ev, true, now);
+                if let Ok((_, Some(ack))) =
+                    guard.ingest_radio_inbound_with_ack(self.transport_id, ev, true, now)
+                {
+                    pending_dm_acks.push(ack);
+                }
             }
             SerialPollOutcome::ReadActive
         };
+
+        // Also drain any Desk-triggered private unicast notifications (e.g. Lock Match & Notify)
+        // addressed to radio posters on this transport.
+        {
+            let mut guard = match st.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            pending_dm_acks.extend(guard.drain_direct_dms_for(transport.transport_name()));
+        }
+
+        for (idx, (recipient_key, ack_text)) in pending_dm_acks.iter().enumerate() {
+            if idx > 0 {
+                pace_sleep(self.tx_pace);
+            }
+            if transport.send_direct_ack(recipient_key, ack_text).is_err() {
+                if let Ok(mut guard) = st.lock() {
+                    for (rem_key, rem_text) in &pending_dm_acks[idx..] {
+                        guard.enqueue_direct_dm(rem_key.clone(), rem_text.clone());
+                    }
+                    guard.set_transport_link(self.transport_id, RadioLink::Down);
+                }
+                return SerialPollOutcome::Disconnected;
+            }
+        }
 
         // Drain control frames, eager ops, and due Trickle repairs for THIS transport slot.
         let rf_frames = {

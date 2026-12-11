@@ -421,6 +421,18 @@ pub struct HubServerState {
     extra_rf_slots: BTreeMap<usize, ExtraRadioSlotQueue>,
     /// Bounded BLAKE3 dedup ring (`<= 64`) preventing cross-radio control-frame relay loops.
     relayed_control_dedup: VecDeque<[u8; 32]>,
+    /// Bounded map from committed AidPost `(author, slot, slot_inc, slot_seq)` -> radio DM origin
+    /// (`pk:<12hex>` for MeshCore or `mt:<8hex>` for Meshtastic) so Desk match locks can DM parties.
+    radio_post_origins: BTreeMap<(PeerId, u8, u32, u32), String>,
+    /// Bounded map from normalized radio handle (`handle_key`, e.g. `"n44o"`) -> private radio DM
+    /// origin (`pk:<12hex>` / `mt:<8hex>`), populated from MeshCore `CMD_GET_CONTACTS` / adverts,
+    /// Meshtastic `NodeInfo`, and inbound DMs so match notifications also work after Hub restarts.
+    radio_handle_origins: BTreeMap<String, String>,
+    /// Bounded map from locked AidPost `(author, slot, slot_inc, slot_seq)` -> Desk handoff note
+    /// (`<= 80B`, e.g. `"Meet at Bunker north door"`), shown on `/matches`, `/summary`, and owner phones.
+    match_directions: BTreeMap<(PeerId, u8, u32, u32), String>,
+    /// Bounded outbound private unicast radio DM queue (`(recipient_key, text)`, cap `64`).
+    outbound_dm_queue: VecDeque<(String, String)>,
 }
 
 /// Per-transport outbound and Trickle repair state for additional simultaneous radios (`slot >= 1`).
@@ -618,7 +630,115 @@ impl HubServerState {
             registered_radio_transports: BTreeMap::new(),
             extra_rf_slots: BTreeMap::new(),
             relayed_control_dedup: VecDeque::new(),
+            radio_post_origins: BTreeMap::new(),
+            radio_handle_origins: BTreeMap::new(),
+            match_directions: BTreeMap::new(),
+            outbound_dm_queue: VecDeque::new(),
         }
+    }
+
+    /// Record the private radio origin (`pk:<12hex>` or `mt:<8hex>`) of a radio-authored AidPost
+    /// so Desk can send private match notifications back over LoRa.
+    pub fn record_radio_post_origin(
+        &mut self,
+        post_key: (PeerId, u8, u32, u32),
+        origin_key: String,
+    ) {
+        if !(origin_key.starts_with("pk:") || origin_key.starts_with("mt:")) {
+            return;
+        }
+        if self.radio_post_origins.len() >= 512
+            && !self.radio_post_origins.contains_key(&post_key)
+            && let Some(first) = self.radio_post_origins.keys().next().copied()
+        {
+            self.radio_post_origins.remove(&first);
+        }
+        self.radio_post_origins.insert(post_key, origin_key);
+    }
+
+    /// Remember `handle -> pk:* / mt:*` from radio contact sync, adverts, or inbound DMs so
+    /// pre-restart radio posts (`"<Handle>: ..."`) can still receive private match DMs.
+    pub fn record_radio_handle_origin(&mut self, handle: &str, origin_key: &str) {
+        if !(origin_key.starts_with("pk:") || origin_key.starts_with("mt:")) {
+            return;
+        }
+        let Some(key) = handle_key(handle) else {
+            return;
+        };
+        if self.radio_handle_origins.len() >= 256
+            && !self.radio_handle_origins.contains_key(&key)
+            && let Some(first) = self.radio_handle_origins.keys().next().cloned()
+        {
+            self.radio_handle_origins.remove(&first);
+        }
+        self.radio_handle_origins.insert(key, origin_key.to_string());
+    }
+
+    /// Resolve the private radio DM address (`pk:*` or `mt:*`) for a committed AidPost, first from
+    /// exact post-origin tracking and falling back to `"<Handle>: ..."` lookup in live radio contacts.
+    pub fn resolve_radio_post_origin(
+        &self,
+        post_key: &(PeerId, u8, u32, u32),
+        body: &str,
+    ) -> Option<String> {
+        if let Some(exact) = self.radio_post_origins.get(post_key) {
+            return Some(exact.clone());
+        }
+        let (prefix, _) = body.split_once(": ")?;
+        let key = handle_key(prefix)?;
+        self.radio_handle_origins.get(&key).cloned()
+    }
+
+    /// Record a short Desk coordination/handoff direction (`<= 80B`) for a locked Need/Offer match.
+    pub fn record_match_direction(&mut self, post_key: (PeerId, u8, u32, u32), direction: String) {
+        let clean = truncate_utf8(direction.trim(), 80);
+        if clean.is_empty() {
+            return;
+        }
+        if self.match_directions.len() >= 256
+            && !self.match_directions.contains_key(&post_key)
+            && let Some(first) = self.match_directions.keys().next().copied()
+        {
+            self.match_directions.remove(&first);
+        }
+        self.match_directions.insert(post_key, clean);
+    }
+
+    /// Queue a private unicast radio DM (`pk:<12hex>` or `mt:<8hex>`) for delivery by the matching
+    /// attached radio transport. Never broadcasts to a group channel.
+    pub fn enqueue_direct_dm(&mut self, recipient_key: String, text: String) {
+        if !(recipient_key.starts_with("pk:") || recipient_key.starts_with("mt:")) {
+            return;
+        }
+        let clean = truncate_utf8(text.trim(), 135);
+        if clean.is_empty() {
+            return;
+        }
+        if self.outbound_dm_queue.len() >= 64 {
+            self.outbound_dm_queue.pop_front();
+        }
+        self.outbound_dm_queue.push_back((recipient_key, clean));
+    }
+
+    /// Drain queued private unicast DMs matching `transport_name` (`"meshcore"` -> `pk:*`,
+    /// `"meshtastic"` -> `mt:*`), leaving DMs for other transports queued intact.
+    pub fn drain_direct_dms_for(&mut self, transport_name: &str) -> Vec<(String, String)> {
+        let want_prefix = match transport_name {
+            "meshcore" => "pk:",
+            "meshtastic" => "mt:",
+            _ => return Vec::new(),
+        };
+        let mut matched = Vec::new();
+        let mut keep = VecDeque::new();
+        while let Some((k, v)) = self.outbound_dm_queue.pop_front() {
+            if k.starts_with(want_prefix) {
+                matched.push((k, v));
+            } else {
+                keep.push_back((k, v));
+            }
+        }
+        self.outbound_dm_queue = keep;
+        matched
     }
 
     /// Human-readable display name of this Hub (never falls back to raw hex).
@@ -927,7 +1047,24 @@ impl HubServerState {
         use_trickle: bool,
         now: Instant,
     ) -> Result<Vec<Vec<u8>>, OpsRuntimeError> {
+        let (outbound, _ack) =
+            self.ingest_radio_inbound_with_ack(transport_id, inbound, use_trickle, now)?;
+        Ok(outbound)
+    }
+
+    /// Same as [`Self::ingest_radio_inbound`], also returning an optional private DM confirmation
+    /// `(origin_key, receipt_text)` when an authenticated private radio DM (`!monotonic_only_on_help`)
+    /// was accepted onto the board.
+    #[allow(clippy::type_complexity)]
+    pub fn ingest_radio_inbound_with_ack(
+        &mut self,
+        transport_id: usize,
+        inbound: crate::radio_transport::RadioInbound,
+        use_trickle: bool,
+        now: Instant,
+    ) -> Result<(Vec<Vec<u8>>, Option<(String, String)>), OpsRuntimeError> {
         let mut outbound_raw = Vec::new();
+        let mut dm_ack: Option<(String, String)> = None;
         self.link.note_heard(now);
         match inbound {
             crate::radio_transport::RadioInbound::HumanText {
@@ -946,10 +1083,24 @@ impl HubServerState {
                 } else {
                     RadioTextOrigin::Legacy(None)
                 };
-                let _ = ingest_stock_radio_ops_text_with_origin(self, &handle, origin, &text, now)?;
+                if let Some(ref key) = origin_key {
+                    self.record_radio_handle_origin(&handle, key);
+                }
+                let accepted =
+                    ingest_stock_radio_ops_text_with_origin(self, &handle, origin, &text, now)?;
+                if accepted
+                    && !monotonic_only_on_help
+                    && let Some(key) = origin_key
+                {
+                    let hall = self.local_petname();
+                    dm_ack = Some((key, format!("OK: logged on {hall}")));
+                }
             }
             crate::radio_transport::RadioInbound::NodeHandleLearned { origin_key, handle } => {
                 let new_handle = truncate_utf8(handle.trim(), MAX_GUEST_HANDLE_LEN);
+                if !new_handle.is_empty() {
+                    self.record_radio_handle_origin(&new_handle, &origin_key);
+                }
                 if let (Some(sender_key), false) = (handle_key(&origin_key), new_handle.is_empty())
                 {
                     let self_id = self.runtime.state.config.self_id;
@@ -1158,7 +1309,7 @@ impl HubServerState {
                 }
             }
         }
-        Ok(outbound_raw)
+        Ok((outbound_raw, dm_ack))
     }
 
     fn push_udp_control(&mut self, target: Option<SocketAddr>, frame: Vec<u8>) {
@@ -2501,6 +2652,7 @@ impl HubCounts {
                     p.post_kind == PostKind::Offer
                         && p.trust != TrustBadge::Quarantined
                         && p.lifecycle == PostLifecycleView::Open
+                        && matches!(p.task_state, TaskState::Unassigned | TaskState::Hold)
                 })
                 .count(),
             possible_matches: match_groups(view).iter().map(|g| g.needs.len()).sum(),
@@ -2731,7 +2883,7 @@ pub fn parse_roll_filter(raw_query: &str) -> Result<RollFilter, HubQueryError> {
         None | Some("") => None,
         Some("help") => Some(WelfareStatus::Help),
         Some("safe") => Some(WelfareStatus::Safe),
-        Some("away") => Some(WelfareStatus::Away),
+        Some("away") | Some("evac") => Some(WelfareStatus::Away),
         Some(other) => return Err(HubQueryError::UnknownStatus(other.to_string())),
     };
     let query = params
@@ -2947,7 +3099,7 @@ pub fn render_roll_tile(row: &CheckInView, petnames: &BTreeMap<PeerId, String>) 
         match row.status {
             WelfareStatus::Help => ("h", "Need help"),
             WelfareStatus::Safe => ("s", "Safe"),
-            WelfareStatus::Away => ("a", "Away"),
+            WelfareStatus::Away => ("a", "Evac"),
         }
     };
     let via = match row.trust {
@@ -3013,7 +3165,7 @@ fn render_roll_controls(
         chip(
             Some(WelfareStatus::Away),
             " a",
-            "Away",
+            "Evac",
             count(WelfareStatus::Away)
         ),
         html_escape(filter.query.as_deref().unwrap_or("")),
@@ -3033,7 +3185,7 @@ fn render_roll_chip(row: &CheckInView, ctx: &PageCtx<'_>) -> String {
         match row.status {
             WelfareStatus::Help => ("h", "HELP"),
             WelfareStatus::Safe => ("s", "SAFE"),
-            WelfareStatus::Away => ("a", "AWAY"),
+            WelfareStatus::Away => ("a", "EVAC"),
         }
     };
     let name = html_escape(&roll_name(row, ctx.petnames));
@@ -3204,7 +3356,7 @@ pub fn render_hub_index_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String 
 
     // Hero 2-column deck: 2 always-visible action cards on the left, Needs vs. Offers chart on the right.
     out.push_str(&format!(
-        "<div class=deck><div class=acts><div class=\"mod act act-ci\"><div class=mhd><span>Check In</span><span class=subh>Let neighbours know you&#39;re safe or need help</span></div><form method=post action=/checkin><input type=hidden name=csrf value=\"{csrf_esc}\"><div class=flw><label>Name / Household<input name=handle placeholder=\"e.g. Alex Chen (3)\" maxlength=20 required></label><label>Status<select name=status aria-label=Status><option value=safe>Safe</option><option value=help>Need Help</option><option value=away>Away / Evacuated</option></select></label><label>Location / Note<input name=note placeholder=\"e.g. Pine St N · heat ok\" maxlength=32></label><button class=btn-k>Post</button></div></form></div><div class=\"mod act act-post\"><div class=mhd><span>Post Need or Offer</span><a class=fh href=/rose#cats>What&#39;s each category?</a></div><form method=post action=/post><input type=hidden name=csrf value=\"{csrf_esc}\"><div class=flw><label>Kind<select name=kind><option value=need>Need</option><option value=offer>Offer</option></select></label><label>Category<select name=code aria-label=Category required><option value=\"\" disabled selected>Choose category…</option><option value=med>Medical</option><option value=h2o>Water</option><option value=pwr>Power</option><option value=shl>Shelter</option><option value=sar>Search &amp; rescue</option><option value=tool>Tools</option><option value=haz>Hazard</option><option value=com>Comms</option><option value=none>Other</option></select></label><label class=urg-f>Urgency<select name=urgency aria-label=Urgency><option value=standard>Standard</option><option value=urgent>Urgent</option><option value=emergency>Emergency</option></select></label></div><div class=\"flw flw2\"><label class=fpl>Place<input name=place placeholder=\"e.g. Pine St N\" maxlength=20></label><label class=fpl>Contact<input name=contact placeholder=\"Name or spot (e.g. Maria, gym)\" maxlength=18></label><label class=fdt>Details<input name=text placeholder=\"Supplies, skills, or help needed\" maxlength=64 required></label><button>Post</button></div></form></div></div><a class=rcard href=/rose><div class=rhead><span>Needs vs. Offers</span><span class=rx>EXPAND ↗</span></div><img class=rad src=\"{radar_src}\" width=352 height=330 alt=\"Needs vs. Offers by category. Open for details.\"></a></div>"
+        "<div class=deck><div class=acts><div class=\"mod act act-ci\"><div class=mhd><span>Check In</span><span class=subh>Let neighbours know you&#39;re safe or need help</span></div><form method=post action=/checkin><input type=hidden name=csrf value=\"{csrf_esc}\"><div class=flw><label>Name / Household<input name=handle placeholder=\"e.g. Alex Chen (3)\" maxlength=20 required></label><label>Status<select name=status aria-label=Status><option value=safe>Safe</option><option value=help>Need Help</option><option value=away>Evac / Left Area</option></select></label><label>Location / Note<input name=note placeholder=\"e.g. Pine St N · heat ok\" maxlength=32></label><button class=btn-k>Post</button></div></form></div><div class=\"mod act act-post\"><div class=mhd><span>Post Need or Offer</span><a class=fh href=/rose#cats>What&#39;s each category?</a></div><form method=post action=/post><input type=hidden name=csrf value=\"{csrf_esc}\"><div class=flw><label>Kind<select name=kind><option value=need>Need</option><option value=offer>Offer</option></select></label><label>Category<select name=code aria-label=Category required><option value=\"\" disabled selected>Choose category…</option><option value=med>Medical</option><option value=h2o>Water</option><option value=pwr>Power</option><option value=shl>Shelter</option><option value=sar>Search &amp; rescue</option><option value=tool>Tools</option><option value=haz>Hazard</option><option value=com>Comms</option><option value=none>Other</option></select></label><label class=urg-f>Urgency<select name=urgency aria-label=Urgency><option value=standard>Standard</option><option value=urgent>Urgent</option><option value=emergency>Emergency</option></select></label></div><div class=\"flw flw2\"><label class=fpl>Place<input name=place placeholder=\"e.g. Pine St N\" maxlength=20></label><label class=fpl>Contact<input name=contact placeholder=\"Name or spot (e.g. Maria, gym)\" maxlength=18></label><label class=fdt>Details<input name=text placeholder=\"Supplies, skills, or help needed\" maxlength=64 required></label><button>Post</button></div></form></div></div><a class=rcard href=/rose><div class=rhead><span>Needs vs. Offers</span><span class=rx>EXPAND ↗</span></div><img class=rad src=\"{radar_src}\" width=352 height=330 alt=\"Needs vs. Offers by category. Open for details.\"></a></div>"
     ));
 
     // Field Teams (0x0B TeamCheckIn), when active.
@@ -3239,7 +3391,7 @@ pub fn render_hub_index_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String 
                             ("SAFE".to_string(), age_word(team.clock))
                         }
                     }
-                    WelfareStatus::Away => ("AWAY".to_string(), age_word(team.clock)),
+                    WelfareStatus::Away => ("EVAC".to_string(), age_word(team.clock)),
                 }
             };
             let t_cls = if is_alert { "over" } else { "ok" };
@@ -3427,7 +3579,7 @@ pub fn render_roll_page_html(
                 match s {
                     WelfareStatus::Help => "needing help",
                     WelfareStatus::Safe => "safe",
-                    WelfareStatus::Away => "away",
+                    WelfareStatus::Away => "evacuated",
                 }
                 .to_string(),
             );
@@ -3562,9 +3714,47 @@ fn parse_qcode_token(tok: &str) -> Option<QCode> {
 /// - A keyword restated at the start of the free text is dropped once
 ///   (`NEED MED NEED insulin` -> note `insulin`), so it is not duplicated on display.
 ///
+fn parse_urgency_token(raw: &str) -> Option<Urgency> {
+    match raw
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "EMERGENCY" | "EMERG" | "CRITICAL" | "911" | "SOS" => Some(Urgency::Emergency),
+        "URGENT" | "ASAP" => Some(Urgency::Urgent),
+        _ => None,
+    }
+}
+
+/// Scan free-text radio post details for explicit urgency words (`EMERGENCY`/`CRITICAL`/`911`/`SOS`
+/// -> `Urgency::Emergency`; `URGENT`/`ASAP` -> `Urgency::Urgent`), returning the highest tier found.
+fn scan_radio_urgency(text: &str) -> Urgency {
+    let mut best = Urgency::Standard;
+    for tok in text.split_whitespace() {
+        if let Some(u) = parse_urgency_token(tok) {
+            if u == Urgency::Emergency {
+                return Urgency::Emergency;
+            }
+            if u == Urgency::Urgent && best == Urgency::Standard {
+                best = Urgency::Urgent;
+            }
+        }
+    }
+    best
+}
+
 /// Returns `None` for non-ops chatter (and for a bare `NEED`/`OFFER` with neither Q-Code nor
 /// text) so normal mesh chat is ignored safely.
 pub fn parse_stock_radio_ops_text(raw: &str) -> Option<StockRadioOpsSubmission> {
+    parse_stock_radio_ops_text_with_urgency(raw).map(|(sub, _)| sub)
+}
+
+/// Parse a stock-radio ops text frame together with any urgency tier promoted from explicit
+/// `URGENT` / `EMERGENCY` keywords (`URGENT NEED MED insulin`, `NEED URGENT MED insulin`,
+/// `NEED MED urgent`, `NEED MED chest pain emergency`, etc.).
+pub fn parse_stock_radio_ops_text_with_urgency(
+    raw: &str,
+) -> Option<(StockRadioOpsSubmission, Urgency)> {
     enum Target {
         CheckIn(WelfareStatus),
         Aid(PostKind),
@@ -3574,7 +3764,27 @@ pub fn parse_stock_radio_ops_text(raw: &str) -> Option<StockRadioOpsSubmission> 
     if trimmed.is_empty() {
         return None;
     }
-    let (first_raw, rest_raw) = split_first_token(trimmed);
+    let (mut first_raw, mut rest_raw) = split_first_token(trimmed);
+    let mut urgency = Urgency::Standard;
+
+    // Optional leading urgency prefix before `NEED`/`OFFER`:
+    // e.g. `URGENT NEED MED insulin` or `EMERGENCY NEED SAR trapped on roof`.
+    if let Some(prefix_urg) = parse_urgency_token(first_raw)
+        && !rest_raw.is_empty()
+    {
+        let (next_raw, after_next) = split_first_token(rest_raw);
+        let next_kw = next_raw
+            .trim_end_matches(STOCK_RADIO_TOKEN_SEPARATORS)
+            .split_once('[')
+            .map(|(k, _)| k)
+            .unwrap_or_else(|| next_raw.trim_end_matches(STOCK_RADIO_TOKEN_SEPARATORS));
+        if next_kw.eq_ignore_ascii_case("NEED") || next_kw.eq_ignore_ascii_case("OFFER") {
+            urgency = prefix_urg;
+            first_raw = next_raw;
+            rest_raw = after_next;
+        }
+    }
+
     let first = first_raw.trim_end_matches(STOCK_RADIO_TOKEN_SEPARATORS);
 
     // Optional bracketed Q-Code glued to the keyword: `NEED[MED]` / `NEED[MED]:`.
@@ -3593,6 +3803,20 @@ pub fn parse_stock_radio_ops_text(raw: &str) -> Option<StockRadioOpsSubmission> 
         "OFFER" => Target::Aid(PostKind::Offer),
         _ => return None,
     };
+
+    // For Aid posts, allow an optional urgency word right after `NEED`/`OFFER` before the Q-Code:
+    // e.g. `NEED URGENT MED insulin` or `NEED EMERGENCY H2O baby formula`.
+    if matches!(target, Target::Aid(_)) {
+        let (tok, rem) = split_first_token(rest_raw);
+        if let Some(u) = parse_urgency_token(tok)
+            && !rem.trim().is_empty()
+        {
+            if u == Urgency::Emergency || urgency == Urgency::Standard {
+                urgency = u;
+            }
+            rest_raw = rem;
+        }
+    }
 
     // Q-Code: bracketed form wins; otherwise optionally peel one leading Q-Code token.
     let (q_code, after_q) = match bracket_q {
@@ -3616,7 +3840,7 @@ pub fn parse_stock_radio_ops_text(raw: &str) -> Option<StockRadioOpsSubmission> 
         && tok
             .trim_end_matches(STOCK_RADIO_TOKEN_SEPARATORS)
             .eq_ignore_ascii_case(keyword_raw);
-    let note = if restates_keyword {
+    let mut note = if restates_keyword {
         rem.trim_start_matches(STOCK_RADIO_TOKEN_SEPARATORS)
             .trim_start()
     } else {
@@ -3624,14 +3848,43 @@ pub fn parse_stock_radio_ops_text(raw: &str) -> Option<StockRadioOpsSubmission> 
     }
     .to_string();
 
+    if matches!(target, Target::Aid(_)) {
+        // Check for urgency word at start of note (peel it if more details follow, keep it if
+        // the urgency word IS the whole message like `NEED MED urgent`), plus scan entire note.
+        let (first_note_tok, note_rem) = split_first_token(&note);
+        if let Some(u) = parse_urgency_token(first_note_tok) {
+            if u == Urgency::Emergency || urgency == Urgency::Standard {
+                urgency = u;
+            }
+            let clean_rem = note_rem
+                .trim_start_matches(STOCK_RADIO_TOKEN_SEPARATORS)
+                .trim_start();
+            if !clean_rem.is_empty() {
+                note = clean_rem.to_string();
+            }
+        }
+        let body_urg = scan_radio_urgency(&note);
+        if body_urg == Urgency::Emergency
+            || (body_urg == Urgency::Urgent && urgency == Urgency::Standard)
+        {
+            urgency = body_urg;
+        }
+    }
+
     match target {
-        Target::CheckIn(status) => Some(StockRadioOpsSubmission::GuestCheckIn {
-            status,
-            q_code,
-            note,
-        }),
+        Target::CheckIn(status) => Some((
+            StockRadioOpsSubmission::GuestCheckIn {
+                status,
+                q_code,
+                note,
+            },
+            Urgency::Standard,
+        )),
         Target::Aid(_) if q_code == QCode::NONE && note.is_empty() => None,
-        Target::Aid(kind) => Some(StockRadioOpsSubmission::AidPost { kind, q_code, note }),
+        Target::Aid(kind) => Some((
+            StockRadioOpsSubmission::AidPost { kind, q_code, note },
+            urgency,
+        )),
     }
 }
 
@@ -3716,6 +3969,12 @@ fn peel_inline_proxy_subject(note: &str) -> Option<(String, String)> {
 /// Plain messages without a proxy subject (`"SAFE generator running"`) return `(None, submission)`
 /// and continue updating the radio owner's own row.
 pub fn parse_stock_radio_ops_proxy(raw: &str) -> Option<(Option<String>, StockRadioOpsSubmission)> {
+    parse_stock_radio_ops_proxy_with_urgency(raw).map(|(p, sub, _)| (p, sub))
+}
+
+fn parse_stock_radio_ops_proxy_with_urgency(
+    raw: &str,
+) -> Option<(Option<String>, StockRadioOpsSubmission, Urgency)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -3727,10 +3986,11 @@ pub fn parse_stock_radio_ops_proxy(raw: &str) -> Option<(Option<String>, StockRa
         let tail = tail
             .trim_start_matches(STOCK_RADIO_TOKEN_SEPARATORS)
             .trim_start();
-        if let (Some(subj), Some(sub)) =
-            (clean_proxy_subject(tok), parse_stock_radio_ops_text(tail))
-        {
-            return Some((Some(subj), sub));
+        if let (Some(subj), Some((sub, urg))) = (
+            clean_proxy_subject(tok),
+            parse_stock_radio_ops_text_with_urgency(tail),
+        ) {
+            return Some((Some(subj), sub, urg));
         }
     }
     if let Some(after_br) = trimmed.strip_prefix('[')
@@ -3740,10 +4000,11 @@ pub fn parse_stock_radio_ops_proxy(raw: &str) -> Option<(Option<String>, StockRa
         let tail = tail
             .trim_start_matches(STOCK_RADIO_TOKEN_SEPARATORS)
             .trim_start();
-        if let (Some(subj), Some(sub)) =
-            (clean_proxy_subject(inner), parse_stock_radio_ops_text(tail))
-        {
-            return Some((Some(subj), sub));
+        if let (Some(subj), Some((sub, urg))) = (
+            clean_proxy_subject(inner),
+            parse_stock_radio_ops_text_with_urgency(tail),
+        ) {
+            return Some((Some(subj), sub, urg));
         }
     }
     let (first_tok, after_for) = split_first_token(trimmed);
@@ -3751,28 +4012,28 @@ pub fn parse_stock_radio_ops_proxy(raw: &str) -> Option<(Option<String>, StockRa
         for sep in [':', '|'] {
             if let Some((cand, tail)) = after_for.split_once(sep)
                 && cand.len() <= 28
-                && let (Some(subj), Some(sub)) = (
+                && let (Some(subj), Some((sub, urg))) = (
                     clean_proxy_subject(cand),
-                    parse_stock_radio_ops_text(tail.trim_start()),
+                    parse_stock_radio_ops_text_with_urgency(tail.trim_start()),
                 )
             {
-                return Some((Some(subj), sub));
+                return Some((Some(subj), sub, urg));
             }
         }
         let (cand_tok, tail) = split_first_token(after_for);
         let tail = tail
             .trim_start_matches(STOCK_RADIO_TOKEN_SEPARATORS)
             .trim_start();
-        if let (Some(subj), Some(sub)) = (
+        if let (Some(subj), Some((sub, urg))) = (
             clean_proxy_subject(cand_tok),
-            parse_stock_radio_ops_text(tail),
+            parse_stock_radio_ops_text_with_urgency(tail),
         ) {
-            return Some((Some(subj), sub));
+            return Some((Some(subj), sub, urg));
         }
     }
 
     // 2. Parse standard keyword-first submission and inspect its note for an inline proxy subject.
-    let sub = parse_stock_radio_ops_text(trimmed)?;
+    let (sub, urg) = parse_stock_radio_ops_text_with_urgency(trimmed)?;
     match sub {
         StockRadioOpsSubmission::GuestCheckIn {
             status,
@@ -3787,6 +4048,7 @@ pub fn parse_stock_radio_ops_proxy(raw: &str) -> Option<(Option<String>, StockRa
                         q_code,
                         note: clean_note,
                     },
+                    urg,
                 ))
             } else {
                 Some((
@@ -3796,6 +4058,7 @@ pub fn parse_stock_radio_ops_proxy(raw: &str) -> Option<(Option<String>, StockRa
                         q_code,
                         note,
                     },
+                    urg,
                 ))
             }
         }
@@ -3810,11 +4073,13 @@ pub fn parse_stock_radio_ops_proxy(raw: &str) -> Option<(Option<String>, StockRa
                         q_code,
                         note: clean_note,
                     },
+                    urg,
                 ))
             } else {
                 Some((
                     None,
                     StockRadioOpsSubmission::AidPost { kind, q_code, note },
+                    urg,
                 ))
             }
         }
@@ -4186,7 +4451,8 @@ fn ingest_stock_radio_ops_text_with_origin(
     raw_text: &str,
     now: Instant,
 ) -> Result<bool, OpsRuntimeError> {
-    let Some((proxy_subject, parsed)) = parse_stock_radio_ops_proxy(raw_text) else {
+    let Some((proxy_subject, parsed, urgency)) = parse_stock_radio_ops_proxy_with_urgency(raw_text)
+    else {
         return Ok(false);
     };
     let is_proxy = proxy_subject.is_some();
@@ -4239,7 +4505,14 @@ fn ingest_stock_radio_ops_text_with_origin(
     };
 
     let epoch = hub.observed_epoch;
-    let tx = match parsed {
+    let raw_dm_origin: Option<String> = match origin_kind {
+        RadioTextOrigin::Contact { pubkey_prefix } => Some(pubkey_prefix.to_string()),
+        RadioTextOrigin::Channel {
+            sender: Some(s), ..
+        } if s.starts_with("mt:") => Some(s.to_string()),
+        _ => None,
+    };
+    let (tx, radio_aid_post_key) = match parsed {
         StockRadioOpsSubmission::GuestCheckIn {
             status,
             q_code,
@@ -4359,20 +4632,41 @@ fn ingest_stock_radio_ops_text_with_origin(
             hub.recent_radio_aid_posts.insert(dedup_key, now);
 
             let (slot, slot_inc, slot_seq) = hub.runtime.state.select_post_slot(self_id);
-            let atom = OpsAtom::OpenPost {
-                slot,
-                slot_inc,
-                slot_seq,
-                post_kind: kind,
-                q_code,
-                body,
+            let atom = if urgency == Urgency::Standard {
+                OpsAtom::OpenPost {
+                    slot,
+                    slot_inc,
+                    slot_seq,
+                    post_kind: kind,
+                    q_code,
+                    body,
+                }
+            } else {
+                OpsAtom::OpenPostV2 {
+                    slot,
+                    slot_inc,
+                    slot_seq,
+                    post_kind: kind,
+                    q_code,
+                    urgency,
+                    confirmed: false,
+                    geo: None,
+                    place: String::new(),
+                    body,
+                    contact: String::new(),
+                }
             };
-            hub.runtime
+            let tx = hub
+                .runtime
                 .state
-                .build_local_tx(&hub.runtime.local_kp, epoch, &[atom])?
+                .build_local_tx(&hub.runtime.local_kp, epoch, &[atom])?;
+            (tx, (self_id, slot, slot_inc, slot_seq))
         }
     };
     commit_hub_local_tx(hub, tx)?;
+    if let Some(origin_key) = raw_dm_origin {
+        hub.record_radio_post_origin(radio_aid_post_key, origin_key);
+    }
     Ok(true)
 }
 
@@ -5819,7 +6113,7 @@ pub fn render_desk_page_html(
             "<h2>Info &amp; Files</h2><div class=desk><p>Scan the Hub's offline files folder and pin verified BLAKE3 hashes for neighbours to download.</p><form method=post action=/desk/rescan-blobs><input type=hidden name=csrf value=\"{csrf_esc}\"><button>Rescan Info &amp; Files</button></form></div>"
         ));
         out.push_str(&format!(
-            "<h2>Field Team Check-In</h2><div class=desk><form method=post action=/team><input type=hidden name=csrf value=\"{csrf_esc}\"><input name=callsign placeholder=\"Team (e.g. SAR Team 2)\" maxlength=16 required><input name=sector placeholder=\"Sector / Area\" maxlength=24><input name=headcount type=number min=1 max=99 value=4 aria-label=People style=\"width:68px\"><select name=status><option value=safe>Safe</option><option value=help>Need Help</option><option value=away>Away</option></select><input name=interval type=number min=0 max=240 value=30 aria-label=\"Check-in minutes\" style=\"width:72px\"><button>Log Team</button></form></div>"
+            "<h2>Field Team Check-In</h2><div class=desk><form method=post action=/team><input type=hidden name=csrf value=\"{csrf_esc}\"><input name=callsign placeholder=\"Team (e.g. SAR Team 2)\" maxlength=16 required><input name=sector placeholder=\"Sector / Area\" maxlength=24><input name=headcount type=number min=1 max=99 value=4 aria-label=People style=\"width:68px\"><select name=status><option value=safe>Safe</option><option value=help>Need Help</option><option value=away>Evac</option></select><input name=interval type=number min=0 max=240 value=30 aria-label=\"Check-in minutes\" style=\"width:72px\"><button>Log Team</button></form></div>"
         ));
         out.push_str(&format!(
             "<h2>USB / Phone Sync File</h2><div class=desk><p>Carry updates between halls out of radio range on a USB drive or phone (encrypted <code>.lantern-sync</code> file).</p><p><a class=mc href=/desk/ferry.lantern-sync>Download Sync File (.lantern-sync)</a></p><form method=post action=/desk/ferry enctype=multipart/form-data><input type=hidden name=csrf value=\"{csrf_esc}\"><input type=file name=bundle accept=.lantern-sync,.bfferry,application/octet-stream required aria-label=\"Sync File\"><button>Upload Sync File</button></form></div></main>"
@@ -5912,6 +6206,36 @@ fn redirect_with(location: &str, new_cookie: Option<String>) -> HttpResponse {
     }
 }
 
+/// Parse a compact post target key `"<author_prefix_hex>:<slot>:<slot_inc>:<slot_seq>"`.
+fn parse_post_target_key(
+    state: &HubServerState,
+    k: &str,
+) -> Result<(PeerId, u8, u32, u32), HttpResponse> {
+    let bad = |m: &str| HttpResponse::text("400 Bad Request", m);
+    let parts: Vec<&str> = k.split(':').collect();
+    if parts.len() != 4 {
+        return Err(bad("invalid close key"));
+    }
+    let pfx = hex::decode(parts[0]).map_err(|_| bad("invalid author prefix"))?;
+    let slot = parts[1].parse::<u8>().map_err(|_| bad("invalid slot"))?;
+    let slot_inc = parts[2]
+        .parse::<u32>()
+        .map_err(|_| bad("invalid slot_inc"))?;
+    let slot_seq = parts[3]
+        .parse::<u32>()
+        .map_err(|_| bad("invalid slot_seq"))?;
+    let author = state
+        .runtime
+        .state
+        .config
+        .members
+        .iter()
+        .find(|p| p.0.starts_with(&pfx))
+        .copied()
+        .ok_or_else(|| HttpResponse::text("404 Not Found", "author not found"))?;
+    Ok((author, slot, slot_inc, slot_seq))
+}
+
 /// Parse the Close form's target `(author, slot, slot_inc, slot_seq)`.
 fn parse_close_target(
     state: &HubServerState,
@@ -5919,28 +6243,7 @@ fn parse_close_target(
 ) -> Result<(PeerId, u8, u32, u32), HttpResponse> {
     let bad = |m: &str| HttpResponse::text("400 Bad Request", m);
     if let Some(k) = form.get("k") {
-        let parts: Vec<&str> = k.split(':').collect();
-        if parts.len() != 4 {
-            return Err(bad("invalid close key"));
-        }
-        let pfx = hex::decode(parts[0]).map_err(|_| bad("invalid author prefix"))?;
-        let slot = parts[1].parse::<u8>().map_err(|_| bad("invalid slot"))?;
-        let slot_inc = parts[2]
-            .parse::<u32>()
-            .map_err(|_| bad("invalid slot_inc"))?;
-        let slot_seq = parts[3]
-            .parse::<u32>()
-            .map_err(|_| bad("invalid slot_seq"))?;
-        let author = state
-            .runtime
-            .state
-            .config
-            .members
-            .iter()
-            .find(|p| p.0.starts_with(&pfx))
-            .copied()
-            .ok_or_else(|| HttpResponse::text("404 Not Found", "author not found"))?;
-        Ok((author, slot, slot_inc, slot_seq))
+        parse_post_target_key(state, k)
     } else {
         let author_bytes = hex::decode(form.get("a").map(String::as_str).unwrap_or(""))
             .map_err(|_| bad("invalid author"))?;
@@ -6018,12 +6321,26 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 &page_ctx(state, &req.cookies, viewer, theme, &req_csrf, &remote_peers, now),
                 &view,
             );
+            let mut top_banners = String::new();
             let banner = render_index_notice_banner(&req.query);
-            if !banner.is_empty()
+            if !banner.is_empty() {
+                top_banners.push_str(banner);
+            }
+            if let Some(fp) = req.cookies.browser.map(|b| b.fingerprint()) {
+                let my_matched = render_owner_matched_banner(
+                    &view,
+                    state.runtime.state.config.self_id,
+                    &state.post_owners,
+                    &state.match_directions,
+                    &fp,
+                );
+                top_banners.push_str(&my_matched);
+            }
+            if !top_banners.is_empty()
                 && let Some(pos) = html.find("<main class=w>")
             {
                 let insert_at = pos + "<main class=w>".len();
-                html.insert_str(insert_at, banner);
+                html.insert_str(insert_at, &top_banners);
             }
             HttpResponse::html(html)
         }
@@ -6135,9 +6452,11 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
         }
         ("GET", "/matches") => {
             let view = state.project_deduped_view();
-            HttpResponse::html(render_matches_html(
+            HttpResponse::html(render_matches_page_with_directions(
                 &page_ctx(state, &req.cookies, viewer, theme, &req_csrf, &remote_peers, now),
                 &view,
+                &state.match_directions,
+                &req.query,
             ))
         }
         ("GET", "/info") => {
@@ -6250,7 +6569,7 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
             let Ok(status) = parse_welfare_status(status_raw) else {
                 return HttpResponse::html_error(
                     "400 Bad Request",
-                    "Please choose Safe, Need Help, or Away / Evacuated.",
+                    "Please choose Safe, Need Help, or Evac / Left Area.",
                 );
             };
             let note = raw_note.to_string();
@@ -6676,7 +6995,197 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                     &format!("Could not save assignment: {e}"),
                 );
             }
-            HttpResponse::redirect("/?notice=assigned")
+            if task_state == TaskState::Unassigned {
+                state
+                    .match_directions
+                    .remove(&(target_author, slot, slot_inc, slot_seq));
+            }
+            let back = if form.get("back").map(String::as_str) == Some("matches") {
+                "/matches?notice=unlocked"
+            } else {
+                "/?notice=assigned"
+            };
+            HttpResponse::redirect(back)
+        }
+        ("POST", "/match-claim") => {
+            let form = parse_form_urlencoded(&req.body);
+            if let Err(resp) =
+                require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
+            {
+                return resp;
+            }
+            if viewer != Viewer::Desk {
+                return HttpResponse::html_error(
+                    "403 Forbidden",
+                    "Coordinator Desk login is required to lock a match.",
+                );
+            }
+            let Some(need_raw) = form.get("need").map(String::as_str) else {
+                return HttpResponse::text("400 Bad Request", "missing need key");
+            };
+            let Some(offer_raw) = form.get("offer").map(String::as_str) else {
+                return HttpResponse::text("400 Bad Request", "missing offer key");
+            };
+            let need_t = match parse_post_target_key(state, need_raw) {
+                Ok(t) => t,
+                Err(resp) => return resp,
+            };
+            let offer_t = match parse_post_target_key(state, offer_raw) {
+                Ok(t) => t,
+                Err(resp) => return resp,
+            };
+            if need_t == offer_t {
+                return HttpResponse::text("400 Bad Request", "need and offer must be distinct");
+            }
+            let need_rec = match state.runtime.state.committed.board.get(&BoardKey {
+                author: need_t.0,
+                slot: need_t.1,
+            }) {
+                Some(r) if r.slot_inc == need_t.2 && r.slot_seq == need_t.3 => r.clone(),
+                _ => return HttpResponse::html_error("404 Not Found", "Need post not found."),
+            };
+            let offer_rec = match state.runtime.state.committed.board.get(&BoardKey {
+                author: offer_t.0,
+                slot: offer_t.1,
+            }) {
+                Some(r) if r.slot_inc == offer_t.2 && r.slot_seq == offer_t.3 => r.clone(),
+                _ => return HttpResponse::html_error("404 Not Found", "Offer post not found."),
+            };
+            if need_rec.post_kind != PostKind::Need || offer_rec.post_kind != PostKind::Offer {
+                return HttpResponse::text(
+                    "400 Bad Request",
+                    "match must pair one Need with one Offer",
+                );
+            }
+            let keep_offer = form
+                .get("keep_offer")
+                .is_some_and(|v| !v.is_empty() && v != "0" && v != "false");
+            let raw_unit = form.get("unit").map(String::as_str).unwrap_or("").trim();
+            let raw_dir = form
+                .get("direction")
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim();
+            let direction = truncate_utf8(raw_dir, 80);
+
+            let next_lamport_for = |rec: &lantern_ops::PostSlotRecord| -> Option<u32> {
+                rec.assignments
+                    .iter()
+                    .filter(|(c, _)| !state.runtime.state.blocked_latch.contains(c))
+                    .map(|(_, a)| a.lamport)
+                    .max()
+                    .unwrap_or(0)
+                    .checked_add(1)
+            };
+            let Some(need_lamport) = next_lamport_for(&need_rec) else {
+                return HttpResponse::html_error("400 Bad Request", "Need counter overflow.");
+            };
+            let Some(offer_lamport) = next_lamport_for(&offer_rec) else {
+                return HttpResponse::html_error("400 Bad Request", "Offer counter overflow.");
+            };
+
+            let need_unit = if !raw_unit.is_empty() {
+                truncate_utf8(raw_unit, MAX_ASSIGNED_UNIT_LEN)
+            } else if !offer_rec.contact.is_empty() {
+                truncate_utf8(&offer_rec.contact, MAX_ASSIGNED_UNIT_LEN)
+            } else {
+                truncate_utf8(&offer_rec.body, MAX_ASSIGNED_UNIT_LEN)
+            };
+            let offer_unit = if !raw_unit.is_empty() {
+                truncate_utf8(raw_unit, MAX_ASSIGNED_UNIT_LEN)
+            } else if !need_rec.contact.is_empty() {
+                truncate_utf8(&need_rec.contact, MAX_ASSIGNED_UNIT_LEN)
+            } else {
+                truncate_utf8(&need_rec.body, MAX_ASSIGNED_UNIT_LEN)
+            };
+
+            let mut atoms = vec![OpsAtom::AssignPost {
+                target_author: need_t.0,
+                slot: need_t.1,
+                slot_inc: need_t.2,
+                slot_seq: need_t.3,
+                lamport: need_lamport,
+                state: TaskState::Matched,
+                confirmed: true,
+                unit: need_unit,
+            }];
+            if !keep_offer {
+                atoms.push(OpsAtom::AssignPost {
+                    target_author: offer_t.0,
+                    slot: offer_t.1,
+                    slot_inc: offer_t.2,
+                    slot_seq: offer_t.3,
+                    lamport: offer_lamport,
+                    state: TaskState::Matched,
+                    confirmed: true,
+                    unit: offer_unit,
+                });
+            }
+
+            let tx = match state.runtime.state.build_local_tx(
+                &state.runtime.local_kp,
+                state.observed_epoch,
+                &atoms,
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    return HttpResponse::html_error(
+                        "400 Bad Request",
+                        &format!("Could not lock match: {e}"),
+                    );
+                }
+            };
+            if let Err(e) = commit_hub_local_tx(state, tx) {
+                return HttpResponse::html_error(
+                    "500 Internal Server Error",
+                    &format!("Could not save match: {e}"),
+                );
+            }
+
+            if !direction.is_empty() {
+                state.record_match_direction(need_t, direction.clone());
+                if !keep_offer {
+                    state.record_match_direction(offer_t, direction.clone());
+                }
+            }
+
+            // Enqueue private unicast radio DMs to whichever party(ies) submitted via LoRa!
+            let hall = state.local_petname();
+            let code = if need_rec.q_code == QCode::NONE {
+                "AID"
+            } else {
+                need_rec.q_code.mnemonic()
+            };
+            let suffix = match (raw_unit.is_empty(), direction.is_empty()) {
+                (true, true) => format!("Check in at {hall} desk."),
+                (false, true) => format!("Assigned: {}.", truncate_utf8(raw_unit, 16)),
+                (true, false) => format!("Dir: {}", truncate_utf8(&direction, 60)),
+                (false, false) => format!(
+                    "{}: {}",
+                    truncate_utf8(raw_unit, 16),
+                    truncate_utf8(&direction, 48)
+                ),
+            };
+            let mut dm_sent = 0usize;
+            if let Some(need_origin) = state.resolve_radio_post_origin(&need_t, &need_rec.body) {
+                let offer_short = truncate_utf8(&offer_rec.body, 32);
+                let msg = format!("MATCH ({code}): '{offer_short}' @ {hall}. {suffix}");
+                state.enqueue_direct_dm(need_origin, msg);
+                dm_sent += 1;
+            }
+            if let Some(offer_origin) = state.resolve_radio_post_origin(&offer_t, &offer_rec.body) {
+                let need_short = truncate_utf8(&need_rec.body, 32);
+                let msg = format!("MATCH ({code}): for '{need_short}' @ {hall}. {suffix}");
+                state.enqueue_direct_dm(offer_origin, msg);
+                dm_sent += 1;
+            }
+
+            let target = if dm_sent > 0 {
+                "/matches?notice=matched_dm"
+            } else {
+                "/matches?notice=matched"
+            };
+            HttpResponse::redirect(target)
         }
         ("POST", "/team") => {
             let form = parse_form_urlencoded(&req.body);
@@ -7767,7 +8276,7 @@ pub fn render_rose_page_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String 
         ));
     }
     out.push_str("</tbody></table>");
-    out.push_str("<div class=desk><p><b>Texting from a MeshCore radio?</b> Join the <code>#lantern</code> hashtag channel (no key needed), then start your message with <code>NEED</code> or <code>OFFER</code>, the radio code, and details — e.g. <code>NEED H2O 20L for a family of 5</code> or <code>OFFER PWR phone charging at the gym</code>. To check in, send <code>SAFE</code>, <code>HELP</code> or <code>AWAY</code> with a short note.</p></div>");
+    out.push_str("<div class=desk><p><b>Texting from a MeshCore radio?</b> DM the Hub contact (private) or use <code>#lantern</code>, starting with <code>NEED</code> or <code>OFFER</code>, a code, and details — e.g. <code>NEED H2O urgent 20L</code> or <code>OFFER PWR phone charging</code>. To check in, send <code>SAFE</code>, <code>HELP</code> or <code>EVAC</code> with a short note.</p></div>");
     out.push_str("<p class=more><a href=/matches>See possible matches →</a></p></main>");
     out
 }
@@ -8075,7 +8584,9 @@ fn is_live_post(post: &PostView) -> bool {
 /// Whether a post can take part in a possible match: still `Open` (no responder yet) and verified.
 /// Includes `QCode::NONE` ("Other") so uncategorized Needs and Offers still surface on `/matches`.
 fn is_matchable_post(post: &PostView) -> bool {
-    post.trust == TrustBadge::Verified && post.lifecycle == PostLifecycleView::Open
+    post.trust == TrustBadge::Verified
+        && post.lifecycle == PostLifecycleView::Open
+        && matches!(post.task_state, TaskState::Unassigned | TaskState::Hold)
 }
 
 /// One Q-Code category holding at least one matchable `Need` **and** one matchable `Offer`.
@@ -8137,18 +8648,47 @@ pub fn qcode_plain_name(q: QCode) -> &'static str {
 
 /// Render `GET /matches`: possible Need/Offer pairs grouped by category (zero JS).
 pub fn render_matches_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String {
+    let empty_dirs = BTreeMap::new();
+    render_matches_page_with_directions(ctx, view, &empty_dirs, "")
+}
+
+/// Render `GET /matches` together with Desk **Lock Match & Notify** controls, active locked matches,
+/// and Desk coordination directions (zero JS).
+fn render_matches_page_with_directions(
+    ctx: &PageCtx<'_>,
+    view: &ProjectedView,
+    directions: &BTreeMap<(PeerId, u8, u32, u32), String>,
+    query: &str,
+) -> String {
     let petnames = ctx.petnames;
     let groups = match_groups(view);
-    let mut out = String::with_capacity(2048);
+    let mut out = String::with_capacity(3072);
     out.push_str(&page_head_themed("Lantern · Matches", ctx.theme));
     out.push_str(&render_header(ctx, &HubCounts::of(view)));
     let needs: usize = groups.iter().map(|g| g.needs.len()).sum();
+    out.push_str("<main class=w>");
+    if query.contains("notice=matched_dm") {
+        out.push_str("<div class=nt>✓ Match locked &amp; private radio DM(s) queued for delivery.</div>");
+    } else if query.contains("notice=matched") {
+        out.push_str("<div class=nt>✓ Match locked and removed from the available offer pool.</div>");
+    } else if query.contains("notice=unlocked") {
+        out.push_str("<div class=nt>✓ Post unlocked and returned to the open pool.</div>");
+    }
     out.push_str(&format!(
-        "<main class=w><a class=back href=/>← Overview</a><h2>Possible matches <span>{needs}</span></h2><p class=hint>Someone nearby may already have what's needed. Talk to the hub desk or a coordinator to connect them.</p>"
+        "<a class=back href=/>← Overview</a><h2>Possible matches <span>{needs}</span></h2><p class=hint>Someone nearby may already have what's needed. Desk staff can lock a match to claim the offer out of the pool and notify both parties.</p>"
     ));
     if groups.is_empty() {
-        out.push_str("<div class=c style=\"--ac:var(--m)\"><div class=l>none yet</div><div class=sub>Matches appear when an open Need and an open Offer share a category.</div></div>");
+        out.push_str("<div class=c style=\"--ac:var(--m)\"><div class=l>none yet</div><div class=sub>Matches appear when an open unmatched Need and Offer share a category.</div></div>");
     }
+    let post_key_str = |p: &PostView| -> String {
+        format!(
+            "{}:{}:{}:{}",
+            hex::encode(&p.key.author.0[..8]),
+            p.key.slot,
+            p.slot_inc,
+            p.slot_seq
+        )
+    };
     let side = |posts: &[&PostView], kind: &str, ac: &str| -> String {
         posts
             .iter()
@@ -8170,6 +8710,8 @@ pub fn render_matches_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String {
             })
             .collect()
     };
+    let is_desk = ctx.rights.viewer == Viewer::Desk;
+    let csrf_esc = html_escape(ctx.csrf_nonce);
     for g in &groups {
         let cat_head = if g.q_code == QCode::NONE {
             "OTHER".to_string()
@@ -8187,8 +8729,134 @@ pub fn render_matches_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String {
             side(&g.needs, "NEED", "var(--r)"),
             side(&g.offers, "OFFER", "var(--k)"),
         ));
+        if is_desk {
+            let need_opts: String = g
+                .needs
+                .iter()
+                .map(|p| {
+                    format!(
+                        "<option value=\"{}\">NEED: {}</option>",
+                        post_key_str(p),
+                        html_escape(&truncate_utf8(&p.body, 36))
+                    )
+                })
+                .collect();
+            let offer_opts: String = g
+                .offers
+                .iter()
+                .map(|p| {
+                    format!(
+                        "<option value=\"{}\">OFFER: {}</option>",
+                        post_key_str(p),
+                        html_escape(&truncate_utf8(&p.body, 36))
+                    )
+                })
+                .collect();
+            let default_unit = html_escape(ctx.coordinator_name.unwrap_or(""));
+            out.push_str(&format!(
+                "<form class=desk method=post action=/match-claim style=\"margin-top:8px\"><input type=hidden name=csrf value=\"{csrf_esc}\"><div class=flw><label>Need<select name=need>{need_opts}</select></label><label>Offer to lock<select name=offer>{offer_opts}</select></label><label>Runner / Unit<input name=unit maxlength=16 placeholder=\"e.g. Runner Sam\" value=\"{default_unit}\"></label></div><div class=flw><label style=\"flex:2\">Direction for both parties (sent via private radio DM &amp; phone banner)<input name=direction maxlength=80 placeholder=\"e.g. Meet at Bunker north door\"></label><label style=\"display:flex;align-items:center;gap:6px;font-size:12px\"><input type=checkbox name=keep_offer value=1 style=\"width:auto\"> Keep offer open (bulk)</label><button class=btn-k>Lock Match &amp; Notify</button></div></form>"
+            ));
+        }
+    }
+
+    // Active locked / dispatched matches (so Desk and guests see what's in flight, and Desk can unlock).
+    let locked: Vec<&PostView> = view
+        .board_sorted
+        .iter()
+        .filter(|p| {
+            p.trust == TrustBadge::Verified
+                && p.lifecycle == PostLifecycleView::Open
+                && matches!(p.task_state, TaskState::Matched | TaskState::Assigned)
+        })
+        .collect();
+    if !locked.is_empty() {
+        out.push_str(&format!(
+            "<h2 style=\"margin-top:24px\">Locked &amp; Dispatched <span>{}</span></h2>",
+            locked.len()
+        ));
+        for p in locked {
+            let kind = if p.post_kind == PostKind::Need {
+                "NEED"
+            } else {
+                "OFFER"
+            };
+            let ac = if p.post_kind == PostKind::Need {
+                "var(--r)"
+            } else {
+                "var(--k)"
+            };
+            let cat = html_escape(qcode_plain_name(p.q_code));
+            let pk = (p.key.author, p.key.slot, p.slot_inc, p.slot_seq);
+            let dir_html = directions
+                .get(&pk)
+                .map(|d| format!(" · <b>Direction:</b> {}", html_escape(d)))
+                .unwrap_or_default();
+            let unit_html = if p.assigned_unit.is_empty() {
+                String::new()
+            } else {
+                format!(" · Assigned: {}", html_escape(&p.assigned_unit))
+            };
+            let unlock_btn = if is_desk {
+                format!(
+                    "<form method=post action=/assign style=\"display:inline;margin-left:8px\"><input type=hidden name=csrf value=\"{csrf_esc}\"><input type=hidden name=k value=\"{}\"><input type=hidden name=state value=unassigned><input type=hidden name=back value=matches><button class=btn-s>Unlock</button></form>",
+                    post_key_str(p)
+                )
+            } else {
+                String::new()
+            };
+            out.push_str(&format!(
+                "<div class=c style=\"--ac:{ac}\"><div class=l>{kind} · {cat} · MATCHED</div><div>{}<div class=sub>{}{unit_html}{dir_html}{unlock_btn}</div></div></div>",
+                html_escape(&p.body),
+                html_escape(&short_peer(&p.key.author, petnames)),
+            ));
+        }
     }
     out.push_str("</main>");
+    out
+}
+
+/// Render a zero-JS personal match alert banner on `GET /` for a shelter guest's Wi-Fi phone
+/// whenever one of their own posts (`post_owners`) has been locked/matched by Desk.
+fn render_owner_matched_banner(
+    view: &ProjectedView,
+    self_id: PeerId,
+    owners: &PostOwners,
+    directions: &BTreeMap<(PeerId, u8, u32, u32), String>,
+    browser_fp: &Fingerprint,
+) -> String {
+    let mut out = String::new();
+    for p in &view.board_sorted {
+        if p.lifecycle != PostLifecycleView::Open
+            || !matches!(p.task_state, TaskState::Matched | TaskState::Assigned)
+        {
+            continue;
+        }
+        if p.key.author != self_id
+            || !owners.owns(p.key.slot, p.slot_inc, p.slot_seq, *browser_fp)
+        {
+            continue;
+        }
+        let kind_word = if p.post_kind == PostKind::Need {
+            "need"
+        } else {
+            "offer"
+        };
+        let cat = html_escape(qcode_plain_name(p.q_code));
+        let unit = if p.assigned_unit.is_empty() {
+            String::new()
+        } else {
+            format!(" · Assigned: {}", html_escape(&p.assigned_unit))
+        };
+        let pk = (p.key.author, p.key.slot, p.slot_inc, p.slot_seq);
+        let dir = directions
+            .get(&pk)
+            .map(|d| format!(" · Direction: <b>{}</b>", html_escape(d)))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "<div class=nt>✓ MATCHED — Your {cat} {kind_word} (&ldquo;{}&rdquo;) is matched{unit}{dir}</div>",
+            html_escape(&truncate_utf8(&p.body, 36)),
+        ));
+    }
     out
 }
 
@@ -8617,7 +9285,7 @@ pub fn render_map_page_html(
             let st = match t.status {
                 WelfareStatus::Help => "NEED HELP",
                 WelfareStatus::Safe => "Safe",
-                WelfareStatus::Away => "Away",
+                WelfareStatus::Away => "Evac",
             };
             out.push_str(&format!(
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{st}</td></tr>",
@@ -8692,7 +9360,7 @@ pub fn render_guide_page_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String
 <table><thead><tr><th>To do this</th><th>Send this format</th><th>Example</th></tr></thead><tbody>\
 <tr><td>Check in safe</td><td><code>SAFE [note]</code> or <code>OK</code></td><td><code>SAFE all good at home</code></td></tr>\
 <tr><td>Ask for help</td><td><code>HELP [code] [note]</code> or <code>SOS</code></td><td><code>HELP MED need insulin</code></td></tr>\
-<tr><td>Mark evacuated / away</td><td><code>AWAY [note]</code> or <code>EVAC</code></td><td><code>AWAY heading west on Hwy 1</code></td></tr>\
+<tr><td>Mark evacuated / left area</td><td><code>EVAC [note]</code> or <code>AWAY</code></td><td><code>EVAC heading west on Hwy 1</code></td></tr>\
 <tr><td>Post a need</td><td><code>NEED [code] [details]</code></td><td><code>NEED H2O 20L drinking water</code></td></tr>\
 <tr><td>Post an offer</td><td><code>OFFER [code] [details]</code></td><td><code>OFFER PWR 3kW generator ready</code></td></tr>\
 </tbody></table>\
@@ -8744,7 +9412,7 @@ pub fn render_shift_summary_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> Str
         .filter(|r| r.status == WelfareStatus::Away)
         .count();
     out.push_str(&format!(
-        "<h2>People Checked In <span>{}</span></h2><p class=sub>Safe: {safe} · Need Help: {help} · Away: {away}</p>",
+        "<h2>People Checked In <span>{}</span></h2><p class=sub>Safe: {safe} · Need Help: {help} · Evac: {away}</p>",
         view.roll_call_sorted.len()
     ));
 
@@ -8783,7 +9451,7 @@ pub fn render_shift_summary_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> Str
             let st = match t.status {
                 WelfareStatus::Help => "NEED HELP",
                 WelfareStatus::Safe => "Safe",
-                WelfareStatus::Away => "Away",
+                WelfareStatus::Away => "Evac",
             };
             out.push_str(&format!(
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{st}</td></tr>",
@@ -9020,13 +9688,16 @@ const MAX_UDP_PEERS: usize = 64;
 const UDP_PEER_TTL: Duration = Duration::from_secs(15 * 60);
 const DOMAIN_V2_TRICKLE_JITTER: &str = "blackfeather-v2-ops-trickle-jitter";
 
-/// Stock MeshCore radio role on a Lantern Hub (`--meshcore-mode bridge|sync-only`).
+/// Stock MeshCore / Meshtastic radio role on a Lantern Hub (`bridge|dm-only|sync-only`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MeshCoreBridgeMode {
-    /// Ingest plain-text `chN` `HELP`/`SAFE`/`NEED`/`OFFER` messages AND sync `0x19`/`0x84` raw ops.
+    /// Ingest plain-text `chN` AND private DM `HELP`/`SAFE`/`NEED`/`OFFER` messages, plus binary sync.
     #[default]
     Bridge,
-    /// Ignore plain-text `chN` chatter (avoiding multi-Hub RF echo) while syncing `0x19`/`0x84` raw ops.
+    /// Ingest ONLY private direct messages addressed to this Hub radio (ignoring broadcast `chN`
+    /// group chatter so check-ins/posts stay private to the board), plus binary sync.
+    DmOnly,
+    /// Ignore all plain-text chatter (both channel and DM) while syncing binary ops frames.
     SyncOnly,
 }
 
@@ -9036,9 +9707,10 @@ impl std::str::FromStr for MeshCoreBridgeMode {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "bridge" => Ok(Self::Bridge),
+            "dm-only" | "dmonly" | "dm_only" => Ok(Self::DmOnly),
             "sync-only" | "synconly" | "sync_only" => Ok(Self::SyncOnly),
             other => Err(format!(
-                "unknown --meshcore-mode '{other}' (expected 'bridge' or 'sync-only')"
+                "unknown radio mode '{other}' (expected 'bridge', 'dm-only', or 'sync-only')"
             )),
         }
     }
@@ -9408,7 +10080,7 @@ pub fn ingest_meshcore_event_with_mode(
         MeshCoreEvent::ChannelMsgRecv {
             channel_idx, text, ..
         } => {
-            if mode == MeshCoreBridgeMode::SyncOnly {
+            if mode != MeshCoreBridgeMode::Bridge {
                 return Ok(outbound_raw);
             }
             if let Some(want) = filter_channel_idx

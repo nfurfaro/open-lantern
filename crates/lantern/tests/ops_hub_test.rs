@@ -2963,7 +2963,7 @@ async fn wp2_3_plain_language_matches_summary_done_autoclose_and_utf8_400_preser
     let idx = String::from_utf8(idx_body).unwrap();
     assert!(idx.contains("✓ Check-in saved"), "{idx}");
     assert!(idx.contains("Needs vs. Offers"));
-    assert!(idx.contains("Away / Evacuated"));
+    assert!(idx.contains("Evac / Left Area"));
     assert!(idx.contains("href=/matches>Matches</a>"));
     assert!(idx.contains("Info &amp; Files"));
     assert!(!idx.contains("EOC NOTICE"));
@@ -3103,6 +3103,328 @@ async fn wp2_3_plain_language_matches_summary_done_autoclose_and_utf8_400_preser
             deduped.roll_call_sorted.len(),
             2,
             "distinct Wi-Fi guests sharing first name + empty note across halls must NOT collapse"
+        );
+    }
+}
+
+#[tokio::test]
+async fn desk_lock_match_removes_offer_notifies_radio_dm_and_wifi_phone() {
+    use lantern::ops_hub::{MeshCoreBridgeMode, MeshSerialIo};
+    use lantern::radio_transport::{
+        MeshCoreTransport, RadioBridgeParams, RadioBridgeSession, RadioInbound,
+    };
+    use lantern_meshcore::meshcore::{
+        CMD_SEND_CHANNEL_TXT_MSG, CMD_SEND_TXT_MSG, FRAME_HOST_TO_RADIO,
+    };
+    use lantern_ops::TaskState;
+    use std::io;
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct MockMeshSerial {
+        tx: Vec<u8>,
+    }
+    impl MeshSerialIo for MockMeshSerial {
+        fn read_chunk(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::WouldBlock, "idle"))
+        }
+        fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+            self.tx.extend_from_slice(buf);
+            Ok(())
+        }
+        fn is_healthy(&self) -> bool {
+            true
+        }
+    }
+
+    fn parse_mc_tx(raw: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 3 <= raw.len() {
+            if raw[i] != FRAME_HOST_TO_RADIO {
+                i += 1;
+                continue;
+            }
+            let len = u16::from_le_bytes([raw[i + 1], raw[i + 2]]) as usize;
+            if i + 3 + len > raw.len() {
+                break;
+            }
+            out.push(raw[i + 3..i + 3 + len].to_vec());
+            i += 3 + len;
+        }
+        out
+    }
+
+    let fix = spawn_test_hub("lockmatch", 500.0).await;
+    let pin = lantern::hub_access::DeskPin::parse("ABCD-EFGH").unwrap();
+    fix.state.lock().unwrap().desk = lantern::hub_access::DeskAccess::new(Some(pin));
+    let hub_id = fix.state.lock().unwrap().runtime.state.config.self_id;
+    let now = Instant::now();
+
+    // 1. Radio user ("Ranger-1", MeshCore pk:a1b2c3d4e5f6) sends a private DM Need for H2O.
+    let sender_prefix: [u8; 6] = [0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6];
+    let sender_key = format!("pk:{}", hex::encode(sender_prefix));
+    {
+        let mut g = fix.state.lock().unwrap();
+        let (_rf, ack) = g
+            .ingest_radio_inbound_with_ack(
+                0,
+                RadioInbound::HumanText {
+                    handle: "Ranger-1".into(),
+                    origin_key: Some(sender_key.clone()),
+                    text: "NEED H2O 20L at creek".into(),
+                    monotonic_only_on_help: false,
+                },
+                true,
+                now,
+            )
+            .unwrap();
+        assert!(ack.is_some());
+    }
+
+    // 2. Shelter Wi-Fi guest posts an H2O Offer from their phone (mints bf_id cookie).
+    let guest_csrf = fix.csrf.clone();
+    let (st, hdrs) = post_as(
+        &fix,
+        "/post",
+        &format!("csrf={guest_csrf}&kind=offer&code=h2o&text=40L+bottled+water+at+north+door"),
+        None,
+    )
+    .await;
+    assert_eq!(st, 303);
+    let guest_cookie = set_cookie_value(&hdrs, "bf_id").expect("guest cookie minted");
+
+    // Both appear as a live Possible Match on /matches, and Ready Offers = 1.
+    let (st, _, matches_guest) = get_as(&fix, "/matches", Some(&guest_cookie)).await;
+    assert_eq!(st, 200);
+    assert!(matches_guest.contains("Ranger-1: 20L at creek"), "{matches_guest}");
+    assert!(matches_guest.contains("40L bottled water at north door"), "{matches_guest}");
+    assert!(
+        !matches_guest.contains("action=/match-claim"),
+        "guests must not see Desk Lock Match form"
+    );
+
+    // Helper to extract (need_k, offer_k) from committed board.
+    let post_keys = || {
+        let g = fix.state.lock().unwrap();
+        let v = g.runtime.project_view();
+        let fmt_k = |p: &PostView| {
+            format!(
+                "{}:{}:{}:{}",
+                hex::encode(&p.key.author.0[..8]),
+                p.key.slot,
+                p.slot_inc,
+                p.slot_seq
+            )
+        };
+        let need_k = v
+            .board_sorted
+            .iter()
+            .find(|p| p.post_kind == PostKind::Need)
+            .map(fmt_k)
+            .expect("need post");
+        let offer_k = v
+            .board_sorted
+            .iter()
+            .find(|p| p.post_kind == PostKind::Offer)
+            .map(fmt_k)
+            .expect("offer post");
+        (need_k, offer_k)
+    };
+    let (need_k, offer_k) = post_keys();
+
+    // 3. Guest cannot POST /match-claim (403 Forbidden).
+    let (st_forbid, _) = post_as(
+        &fix,
+        "/match-claim",
+        &format!("csrf={guest_csrf}&need={need_k}&offer={offer_k}&unit=Sam"),
+        Some(&guest_cookie),
+    )
+    .await;
+    assert_eq!(st_forbid, 403);
+
+    // 4. Desk signs in, views /matches with Lock Match form, and locks Need + Offer with direction.
+    let (_, _, desk_login_page) = get_as(&fix, "/desk", None).await;
+    let pre_csrf = desk_login_page
+        .split("name=csrf value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("pre-login csrf")
+        .to_string();
+    let (st, hdrs) = post_as(
+        &fix,
+        "/desk/login",
+        &format!("csrf={pre_csrf}&name=Alex&pin=ABCD-EFGH"),
+        None,
+    )
+    .await;
+    assert_eq!(st, 303);
+    let desk_cookie = set_cookie_value(&hdrs, "bf_desk").expect("desk cookie");
+
+    let (st, _, matches_desk) = get_as(&fix, "/matches", Some(&desk_cookie)).await;
+    assert_eq!(st, 200);
+    assert!(matches_desk.contains("action=/match-claim"), "{matches_desk}");
+    let desk_csrf = matches_desk
+        .split("name=csrf value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("desk csrf")
+        .to_string();
+
+    let (st, hdrs) = post_as(
+        &fix,
+        "/match-claim",
+        &format!(
+            "csrf={desk_csrf}&need={need_k}&offer={offer_k}&unit=Sam&direction=Meet+at+north+door"
+        ),
+        Some(&desk_cookie),
+    )
+    .await;
+    assert_eq!(st, 303);
+    assert!(
+        hdrs.contains("Location: /matches?notice=matched_dm"),
+        "must report queued private radio DM: {hdrs}"
+    );
+
+    // Both Need and Offer are now TaskState::Matched & removed from available match_groups!
+    {
+        let g = fix.state.lock().unwrap();
+        let v = g.runtime.project_view();
+        assert!(
+            match_groups(&v).is_empty(),
+            "locked Offer must be removed from available match pool"
+        );
+        for p in &v.board_sorted {
+            assert_eq!(p.task_state, TaskState::Matched);
+            assert!(p.confirmed);
+            assert_eq!(p.assigned_unit, "Sam");
+        }
+    }
+
+    // /matches shows the Locked & Dispatched section with direction and Unlock button.
+    let (st, _, matches_after) = get_as(&fix, "/matches?notice=matched_dm", Some(&desk_cookie)).await;
+    assert_eq!(st, 200);
+    assert!(matches_after.contains("Match locked"), "{matches_after}");
+    assert!(matches_after.contains("Locked &amp; Dispatched"), "{matches_after}");
+    assert!(matches_after.contains("Meet at north door"), "{matches_after}");
+    assert!(matches_after.contains("Unlock"), "{matches_after}");
+
+    // 5. MeshCore RadioBridgeSession transmits a private unicast DM ONLY to pk:a1b2c3d4e5f6 (zero channel broadcast!).
+    let mut transport = MeshCoreTransport::connect_and_init(
+        MockMeshSerial::default(),
+        1,
+        0,
+        MeshCoreBridgeMode::DmOnly,
+    )
+    .unwrap();
+    transport.serial_mut().tx.clear();
+    let mut session = RadioBridgeSession::new(
+        RadioBridgeParams {
+            transport_id: 0,
+            self_id: hub_id,
+            mode: MeshCoreBridgeMode::DmOnly,
+            ssid: "Lantern".into(),
+            beacon_secs: 0,
+            sync_secs: 3600,
+            tx_pace: Duration::ZERO,
+        },
+        1,
+        now,
+    );
+    session.poll_once(&mut transport, &fix.state, |_| {}, now);
+    let tx_frames = parse_mc_tx(&transport.serial_mut().tx);
+    assert!(
+        !tx_frames
+            .iter()
+            .any(|f| f.first() == Some(&CMD_SEND_CHANNEL_TXT_MSG)),
+        "match notification must NEVER broadcast to a group channel"
+    );
+    let dm_frames: Vec<&Vec<u8>> = tx_frames
+        .iter()
+        .filter(|f| f.first() == Some(&CMD_SEND_TXT_MSG))
+        .collect();
+    assert_eq!(dm_frames.len(), 1, "expected 1 private DM to radio Need poster");
+    assert_eq!(&dm_frames[0][7..13], &sender_prefix);
+    let dm_text = String::from_utf8_lossy(&dm_frames[0][13..]);
+    assert!(dm_text.contains("MATCH (H2O):"), "got: {dm_text}");
+    assert!(dm_text.contains("Meet at north door"), "got: {dm_text}");
+    assert!(dm_text.len() <= 135, "DM exceeds LoRa text budget: {}", dm_text.len());
+
+    // 6. Wi-Fi guest phone sees personal zero-JS MATCHED banner on GET /, while another phone does not.
+    let (st, _, guest_home) = get_as(&fix, "/", Some(&guest_cookie)).await;
+    assert_eq!(st, 200);
+    assert!(guest_home.contains("✓ MATCHED"), "{guest_home}");
+    assert!(guest_home.contains("Assigned: Sam"), "{guest_home}");
+    assert!(guest_home.contains("Meet at north door"), "{guest_home}");
+    assert!(!guest_home.contains("<script"), "zero-JS invariant violated");
+
+    let (st, _, other_home) = get_as(&fix, "/", None).await;
+    assert_eq!(st, 200);
+    assert!(
+        !other_home.contains("✓ MATCHED"),
+        "unrelated browser must not see another guest's personal match banner"
+    );
+
+    // Same browser while signed into Desk (carrying both bf_id + bf_desk) also sees its banner!
+    let both_cookies = format!("{guest_cookie}; {desk_cookie}");
+    let (st, _, desk_owner_home) = get_as(&fix, "/", Some(&both_cookies)).await;
+    assert_eq!(st, 200);
+    assert!(
+        desk_owner_home.contains("✓ MATCHED"),
+        "owner browser signed into Desk must still see its personal MATCHED banner"
+    );
+
+    // 7. Desk Unlock returns both Need & Offer to /matches and clears match_directions.
+    for k in [&offer_k, &need_k] {
+        let (st, hdrs) = post_as(
+            &fix,
+            "/assign",
+            &format!("csrf={desk_csrf}&k={k}&state=unassigned&back=matches"),
+            Some(&desk_cookie),
+        )
+        .await;
+        assert_eq!(st, 303);
+        assert!(hdrs.contains("Location: /matches?notice=unlocked"), "{hdrs}");
+    }
+    {
+        let g = fix.state.lock().unwrap();
+        let v = g.runtime.project_view();
+        assert_eq!(match_groups(&v).len(), 1, "unlocked pair must return to /matches");
+    }
+
+    // 8. Bulk Offer (`keep_offer=1`) locks Need while keeping the Offer open in Ready Offers,
+    //    and resolves radio handle origin via NodeHandleLearned fallback even without post-origin cache!
+    {
+        let mut g = fix.state.lock().unwrap();
+        let _ = g.ingest_radio_inbound_with_ack(
+            0,
+            RadioInbound::NodeHandleLearned {
+                origin_key: sender_key.clone(),
+                handle: "Ranger-1".into(),
+            },
+            true,
+            now,
+        );
+    }
+    let (st, hdrs) = post_as(
+        &fix,
+        "/match-claim",
+        &format!("csrf={desk_csrf}&need={need_k}&offer={offer_k}&unit=Sam&keep_offer=1"),
+        Some(&desk_cookie),
+    )
+    .await;
+    assert_eq!(st, 303);
+    assert!(hdrs.contains("Location: /matches?notice=matched_dm"), "{hdrs}");
+    {
+        let g = fix.state.lock().unwrap();
+        let v = g.runtime.project_view();
+        let need = v.board_sorted.iter().find(|p| p.post_kind == PostKind::Need).unwrap();
+        let offer = v.board_sorted.iter().find(|p| p.post_kind == PostKind::Offer).unwrap();
+        assert_eq!(need.task_state, TaskState::Matched);
+        assert_eq!(
+            offer.task_state,
+            TaskState::Unassigned,
+            "bulk offer with keep_offer=1 must remain open in the offer pool"
         );
     }
 }

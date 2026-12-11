@@ -1083,3 +1083,229 @@ fn wp3_2_meshtastic_auto_nodeinfo_request_and_live_tile_handle_upgrade() {
         .iter()
         .any(|r| r.handle == "Nick F." && r.note == "heading to gym"));
 }
+
+#[test]
+fn meshcore_dm_only_contact_name_resolution_startup_advert_and_private_receipt() {
+    use lantern_meshcore::meshcore::{
+        CMD_APP_START, CMD_GET_CONTACTS, CMD_SEND_CHANNEL_TXT_MSG, CMD_SEND_SELF_ADVERT,
+        CMD_SEND_TXT_MSG, CMD_SET_CHANNEL, CMD_SYNC_NEXT_MESSAGE, FRAME_HOST_TO_RADIO,
+        FRAME_RADIO_TO_HOST, PUSH_CODE_NEW_ADVERT, RESP_CODE_CHANNEL_MSG_RECV_V3,
+        RESP_CODE_CONTACT_MSG_RECV_V3, encode_serial_frame,
+    };
+
+    fn parse_mc_tx_payloads(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 3 <= bytes.len() {
+            if bytes[i] != FRAME_HOST_TO_RADIO {
+                i += 1;
+                continue;
+            }
+            let len = u16::from_le_bytes([bytes[i + 1], bytes[i + 2]]) as usize;
+            if i + 3 + len > bytes.len() {
+                break;
+            }
+            out.push(bytes[i + 3..i + 3 + len].to_vec());
+            i += 3 + len;
+        }
+        out
+    }
+
+    let mut rng = ChaCha20Rng::seed_from_u64(0xD0_0001);
+    let kp = MaskKeypair::generate(&mut rng);
+    let hub = make_isolated_hub("lantern", "Pine Ridge", kp, [0x88u8; 16], [0x99u8; 32], &mut rng);
+    let self_id = hub.lock().unwrap().runtime.state.config.self_id;
+    let slot_id = hub
+        .lock()
+        .unwrap()
+        .register_radio_transport(RadioLink::Starting);
+    let now = Instant::now();
+
+    let mut transport = MeshCoreTransport::connect_and_init(
+        SimSerialPipe::new(256),
+        1,
+        0,
+        MeshCoreBridgeMode::DmOnly,
+    )
+    .unwrap();
+    let mut session = RadioBridgeSession::new(
+        RadioBridgeParams::meshcore_default(
+            slot_id,
+            self_id,
+            MeshCoreBridgeMode::DmOnly,
+            "Lantern".into(),
+            0,
+            60,
+        ),
+        1,
+        now,
+    );
+
+    // Startup in DmOnly MUST send AppStart, GetContacts, flood SendSelfAdvert, SyncNextMessage,
+    // and MUST NOT provision #lantern channel!
+    let init_cmds = parse_mc_tx_payloads(&transport.serial_mut().take_tx());
+    assert!(init_cmds.iter().any(|p| p.first() == Some(&CMD_APP_START)));
+    assert!(init_cmds.iter().any(|p| p.first() == Some(&CMD_GET_CONTACTS)));
+    assert!(init_cmds.iter().any(|p| p.as_slice() == [CMD_SEND_SELF_ADVERT, 1]));
+    assert!(init_cmds.iter().any(|p| p.first() == Some(&CMD_SYNC_NEXT_MESSAGE)));
+    assert!(!init_cmds.iter().any(|p| p.first() == Some(&CMD_SET_CHANNEL)));
+
+    // 1. Broadcast #lantern channel message MUST be ignored in DmOnly mode!
+    let mut ch_msg = vec![RESP_CODE_CHANNEL_MSG_RECV_V3, 20, 0, 0, 1, 1, 0];
+    ch_msg.extend_from_slice(&100u32.to_le_bytes());
+    ch_msg.extend_from_slice(b"BroadcastUser: HELP flood chatter");
+    transport
+        .serial_mut()
+        .push_rx(&encode_serial_frame(FRAME_RADIO_TO_HOST, &ch_msg).unwrap());
+    session.poll_once(&mut transport, &hub, |_| {}, now);
+    assert!(
+        hub.lock().unwrap().runtime.project_view().roll_call_sorted.is_empty(),
+        "DmOnly must ignore broadcast channel messages"
+    );
+    let _ = transport.serial_mut().take_tx();
+
+    // 2. Private v3 DM arrives before contact table is loaded -> creates mc-a1b2c3 + sends
+    //    private CMD_SEND_TXT_MSG receipt (NEVER channel broadcast!).
+    let sender_prefix: [u8; 6] = [0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6];
+    let mut dm1 = vec![RESP_CODE_CONTACT_MSG_RECV_V3, 24, 0, 0];
+    dm1.extend_from_slice(&sender_prefix);
+    dm1.push(1); // path_len
+    dm1.push(0); // txt_type
+    dm1.extend_from_slice(&200u32.to_le_bytes());
+    dm1.extend_from_slice(b"HELP twisted ankle at creek");
+    transport
+        .serial_mut()
+        .push_rx(&encode_serial_frame(FRAME_RADIO_TO_HOST, &dm1).unwrap());
+    session.poll_once(&mut transport, &hub, |_| {}, now);
+
+    let v1 = hub.lock().unwrap().runtime.project_view();
+    assert_eq!(v1.roll_call_sorted.len(), 1);
+    assert_eq!(v1.roll_call_sorted[0].handle, "mc-a1b2c3");
+    assert_eq!(v1.roll_call_sorted[0].status, WelfareStatus::Help);
+
+    let tx_after_dm1 = parse_mc_tx_payloads(&transport.serial_mut().take_tx());
+    assert!(
+        !tx_after_dm1
+            .iter()
+            .any(|p| p.first() == Some(&CMD_SEND_CHANNEL_TXT_MSG)),
+        "private DM receipt must NEVER broadcast to a group channel"
+    );
+    let dm_acks: Vec<&Vec<u8>> = tx_after_dm1
+        .iter()
+        .filter(|p| p.first() == Some(&CMD_SEND_TXT_MSG))
+        .collect();
+    assert_eq!(dm_acks.len(), 1, "expected 1 private DM confirmation");
+    assert_eq!(&dm_acks[0][7..13], &sender_prefix);
+    assert!(
+        String::from_utf8_lossy(&dm_acks[0][13..]).contains("OK: logged on Pine Ridge"),
+        "unexpected DM ack body: {:?}",
+        String::from_utf8_lossy(&dm_acks[0][13..])
+    );
+
+    // 3. PUSH_CODE_NEW_ADVERT resolves a1b2c3d4e5f6 -> "Ranger-1": existing tile upgrades live!
+    let mut new_adv = vec![PUSH_CODE_NEW_ADVERT];
+    new_adv.extend_from_slice(&sender_prefix);
+    new_adv.extend_from_slice(&[0u8; 26]);
+    new_adv.push(1);
+    new_adv.extend_from_slice(&[0u8; 66]);
+    let mut name_buf = [0u8; 32];
+    name_buf[..8].copy_from_slice(b"Ranger-1");
+    new_adv.extend_from_slice(&name_buf);
+    transport
+        .serial_mut()
+        .push_rx(&encode_serial_frame(FRAME_RADIO_TO_HOST, &new_adv).unwrap());
+    session.poll_once(&mut transport, &hub, |_| {}, now);
+
+    let v2 = hub.lock().unwrap().runtime.project_view();
+    assert_eq!(v2.roll_call_sorted.len(), 1);
+    assert_eq!(v2.roll_call_sorted[0].handle, "Ranger-1");
+    assert_eq!(v2.roll_call_sorted[0].status, WelfareStatus::Help);
+    assert_eq!(v2.roll_call_sorted[0].note, "twisted ankle at creek");
+
+    // 4. Subsequent DM from same sender downgrades HELP -> SAFE (full DM auth D9) in same slot!
+    let mut dm2 = vec![RESP_CODE_CONTACT_MSG_RECV_V3, 24, 0, 0];
+    dm2.extend_from_slice(&sender_prefix);
+    dm2.push(1);
+    dm2.push(0);
+    dm2.extend_from_slice(&260u32.to_le_bytes());
+    dm2.extend_from_slice(b"SAFE splint on heading back");
+    transport
+        .serial_mut()
+        .push_rx(&encode_serial_frame(FRAME_RADIO_TO_HOST, &dm2).unwrap());
+    session.poll_once(&mut transport, &hub, |_| {}, now);
+
+    let v3 = hub.lock().unwrap().runtime.project_view();
+    assert_eq!(v3.roll_call_sorted.len(), 1);
+    assert_eq!(v3.roll_call_sorted[0].handle, "Ranger-1");
+    assert_eq!(v3.roll_call_sorted[0].status, WelfareStatus::Safe);
+    assert_eq!(v3.roll_call_sorted[0].note, "splint on heading back");
+
+    // 5. Radio text urgency promotion (`URGENT` / `EMERGENCY` -> Urgency badge) & `EVAC` display!
+    for (idx, body) in [
+        (300u32, "NEED MED urgent"),
+        (301u32, "EMERGENCY NEED SAR trapped on roof"),
+        (302u32, "NEED H2O standard test"),
+        (303u32, "EVAC heading south on Hwy 95"),
+    ] {
+        let mut dm = vec![RESP_CODE_CONTACT_MSG_RECV_V3, 24, 0, 0];
+        dm.extend_from_slice(&sender_prefix);
+        dm.push(1);
+        dm.push(0);
+        dm.extend_from_slice(&idx.to_le_bytes());
+        dm.extend_from_slice(body.as_bytes());
+        transport
+            .serial_mut()
+            .push_rx(&encode_serial_frame(FRAME_RADIO_TO_HOST, &dm).unwrap());
+        session.poll_once(&mut transport, &hub, |_| {}, now);
+    }
+
+    let v4 = hub.lock().unwrap().runtime.project_view();
+    assert_eq!(v4.board_sorted.len(), 3);
+    // Board sorts Emergency -> Urgent -> Standard!
+    assert_eq!(v4.board_sorted[0].urgency, lantern_ops::Urgency::Emergency);
+    assert!(!v4.board_sorted[0].confirmed);
+    assert!(v4.board_sorted[0].body.contains("trapped on roof"));
+    assert_eq!(v4.board_sorted[1].urgency, lantern_ops::Urgency::Urgent);
+    assert!(!v4.board_sorted[1].confirmed);
+    assert!(v4.board_sorted[1].body.contains("urgent"));
+    assert_eq!(v4.board_sorted[2].urgency, lantern_ops::Urgency::Standard);
+    assert!(v4.board_sorted[2].body.contains("standard test"));
+
+    // Roll Call displays EVAC (never AWAY) for WelfareStatus::Away!
+    assert_eq!(v4.roll_call_sorted[0].status, WelfareStatus::Away);
+    let hub_guard = hub.lock().unwrap();
+    let ctx = lantern::ops_hub::PageCtx {
+        channel_name: "lantern",
+        petnames: &hub_guard.petnames,
+        csrf_nonce: "nonce",
+        status: lantern::ops_hub::HubStatusView {
+            radio: RadioLink::Up,
+            last_heard_secs: Some(0),
+            people_today: 1,
+        },
+        rights: lantern::hub_access::CloseRights {
+            viewer: lantern::hub_access::Viewer::Guest { browser: None },
+            hub_id: self_id,
+            hub_is_coordinator: true,
+            owners: &hub_guard.post_owners,
+        },
+        desk_enabled: true,
+        theme: lantern::hub_access::HubTheme::Dark,
+        telemetry: None,
+        outbox_queued: 0,
+        now_epoch_secs: 0,
+        has_map_tiles: false,
+        coordinator_name: None,
+        remote_peers: &[],
+        discovered_hubs: &[],
+    };
+    let home_html = lantern::ops_hub::render_hub_index_html(&ctx, &v4);
+    assert!(
+        home_html.contains(">EVAC<"),
+        "home Roll Call badge must display EVAC"
+    );
+    assert!(
+        !home_html.contains(">AWAY<"),
+        "home Roll Call badge must not display AWAY"
+    );
+}

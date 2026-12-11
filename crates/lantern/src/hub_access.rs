@@ -585,10 +585,11 @@ impl GuestRows {
         self.by_slot
             .iter()
             .filter_map(|(&slot, (inc, seq, origin))| {
-                let matches = matches!(
-                    origin,
-                    GuestOrigin::RadioChannel { sender, .. } if sender == sender_key
-                );
+                let matches = match origin {
+                    GuestOrigin::RadioChannel { sender, .. } => sender == sender_key,
+                    GuestOrigin::RadioContact { pubkey_prefix } => pubkey_prefix == sender_key,
+                    _ => false,
+                };
                 if matches && current_version(slot) == Some((*inc, *seq)) {
                     Some((slot, origin.clone()))
                 } else {
