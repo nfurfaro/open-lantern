@@ -130,7 +130,7 @@ pub fn csrf_token_desk(secret: &[u8; 32], desk_fp: Fingerprint) -> String {
     hex::encode(&d[..16])
 }
 
-/// Configuration for the `<4 KB` Zero-JS Shelter Hub server.
+/// Configuration for the Zero-JS Shelter Hub server (`<16 KB` first load, see [`FIRST_LOAD_BUDGET_BYTES`]).
 #[derive(Debug, Clone)]
 pub struct HubConfig {
     pub listen_addr: String,

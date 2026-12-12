@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Open Lantern — Off-Grid P2P Emergency Mesh &amp; Community Hub</title>
+<title>Lantern — Off-Grid P2P Emergency Mesh &amp; Community Hub</title>
 <style>
   :root {
     --bg: #070a12;
@@ -578,20 +578,20 @@
 
 <div class="wrap">
   <header class="nav">
-    <a class="brand" href="index.html">
+    <a class="brand" href="https://openlantern.ca/">
       <span class="brand-orb" aria-hidden="true">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
           <path d="M12 3v3M6.5 8.5h11l-1 10.5a2 2 0 0 1-2 1.8h-5a2 2 0 0 1-2-1.8l-1-10.5Z" stroke="#090c14" stroke-width="2.1" stroke-linejoin="round"/>
           <circle cx="12" cy="14" r="2.2" fill="#090c14"/>
         </svg>
       </span>
-      Open Lantern
+      Lantern
     </a>
     <nav class="nav-pills" aria-label="Page sections">
       <a class="nav-pill" href="#crdt">Clockless CRDT</a>
       <a class="nav-pill" href="#radios">Multi-Radio Bridge</a>
       <a class="nav-pill" href="#shelter">Shelter Powers</a>
-      <a class="nav-pill cta" href="index.html#setup">Deploy a Hub &rarr;</a>
+      <a class="nav-pill cta" href="https://openlantern.ca/#deploy">Deploy a Hub &rarr;</a>
     </nav>
   </header>
 
@@ -613,7 +613,7 @@
         <span>Salted XOR LoRa sync digest</span>
       </div>
       <div class="metric" role="listitem">
-        <b class="c-emerald">21 / 21</b>
+        <b class="c-emerald">25 / 25</b>
         <span>Quint formal mutants killed</span>
       </div>
       <div class="metric" role="listitem">
@@ -868,7 +868,7 @@
           </svg>
         </div>
         <h3>Built for Narrow LoRa Airtime</h3>
-        <p>Halls reconcile through stock repeaters via <strong>32-byte salted XOR digests</strong>, polite <strong>RFC 6206 Trickle</strong> suppression, and stateless 2-half <code>&le;172B</code> frames—plus instant UDP sync on Wi-Fi/HaLow and encrypted <code>.lantern-sync</code> sneaker-net files.</p>
+        <p>Halls reconcile through stock repeaters via <strong>32-byte salted XOR digests</strong>, polite <strong>RFC 6206 Trickle</strong> suppression, and stateless 2-half <code>&le;172B</code> frames—plus instant UDP sync on Wi-Fi/HaLow and encrypted <code>.bfferry</code> USB sneaker-net bundles.</p>
         <div class="tag-row">
           <span class="tag">32B digest</span>
           <span class="tag">Trickle polite-listen</span>
@@ -882,8 +882,8 @@
             <path d="M12 3l7 4v5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V7l7-4z"/><path d="M9 12l2 2 4-4"/>
           </svg>
         </div>
-        <h3>Formally Verified &amp; DST-Tested</h3>
-        <p>The pure Rust core (<code>lantern-ops</code>) mirrors an executable <strong>Quint formal model</strong> (21/21 mutation checks killed) and passes 500-seed deterministic simulations covering 30% packet loss, mid-write power pulls, and key revocation.</p>
+        <h3>Quint-Specified &amp; DST-Tested</h3>
+        <p>The pure Rust core (<code>lantern-ops</code>) mirrors an executable <strong>Quint formal model</strong> (25/25 mutation checks killed) and passes 500-seed deterministic simulations covering 30% packet loss, mid-write power pulls, and key revocation.</p>
         <div class="tag-row">
           <span class="tag">Quint Spine 5</span>
           <span class="tag">WAL-before-RF</span>
@@ -977,12 +977,12 @@
 
       <div class="stack">
         <div class="mini-card" style="--bar:var(--amber)">
-          <h4>Stock MeshCore Radios <span class="badge">#lantern</span></h4>
-          <p>Auto-provisions <code>#lantern</code> on <code>ch1</code>. Neighbors text <code>HELP</code>, <code>SAFE</code>, <code>NEED</code>, <code>OFFER</code>, or <code>FOR Name:</code> from unmodified handhelds while hubs sync raw binary ops through repeaters.</p>
+          <h4>Stock MeshCore Radios <span class="badge">DM &middot; #lantern</span></h4>
+          <p>Neighbors privately DM the Hub <code>HELP</code>, <code>SAFE</code>, <code>NEED</code>, <code>OFFER</code>, or <code>FOR Name:</code> from unmodified handhelds and get a private <code>OK: logged</code> reply, while hubs sync raw binary ops through repeaters on auto-provisioned <code>#lantern</code> (<code>ch1</code>).</p>
         </div>
         <div class="mini-card" style="--bar:var(--glacier)">
-          <h4>Stock Meshtastic Radios <span class="badge">ch1 &middot; Port 256</span></h4>
-          <p>Zero-dependency minimal proto3 driver auto-provisions secondary <code>ch1 = "lantern"</code> so primary <code>LongFast</code> stays clean while repeaters forward <code>PRIVATE_APP 256</code> sync frames transparently.</p>
+          <h4>Stock Meshtastic Radios <span class="badge">DM &middot; ch1 &middot; Port 256</span></h4>
+          <p>Field handhelds DM the Hub the same keywords and get the same private reply. A zero-dependency proto3 driver auto-provisions secondary <code>ch1 = "lantern"</code> so primary <code>LongFast</code> stays clean while repeaters forward <code>PRIVATE_APP 256</code> sync frames transparently.</p>
         </div>
         <div class="mini-card" style="--bar:var(--emerald)">
           <h4>Dual-Radio Hall Bridging <span class="badge">0..N Radios</span></h4>
@@ -1112,9 +1112,9 @@
   </section>
 
   <footer>
-    <span><strong>Open Lantern</strong> &mdash; Dual-licensed MIT / Apache-2.0. Zero cloud. Zero tracking.</span>
+    <span><strong>Lantern</strong> &mdash; Dual-licensed MIT / Apache-2.0. Zero cloud. Zero tracking.</span>
     <span>
-      <a href="index.html">Full Site</a> &nbsp;&middot;&nbsp;
+      <a href="https://openlantern.ca/">Full Site</a> &nbsp;&middot;&nbsp;
       <a href="https://github.com/nfurfaro/open-lantern" target="_blank" rel="noopener">GitHub &nearr;</a>
     </span>
   </footer>

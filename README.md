@@ -5,15 +5,18 @@
 Lantern is an offline, zero-JavaScript community check-in board, mutual-aid triage hub, verified file/app shelf, and multi-hall radio sync bridge. Run it on a Raspberry Pi, spare Linux laptop, or Mac at a community hall, school gym, or warming centre so neighbours can check in from any ordinary phone browser—no internet, no accounts, and no app install required.
 
 - **Source:** [github.com/nfurfaro/open-lantern](https://github.com/nfurfaro/open-lantern)
+- **Site:** [lantern-site/index.html](lantern-site/index.html)
+- **Hardware:** a spare laptop you already own, or a dedicated Raspberry Pi + prebuilt LoRa radio kit (~$250–$300 CAD all-in). See the [Hardware & Power Guide](docs/reports/LANTERN_HARDWARE_REPORT.html).
 - **License:** Dual-licensed under `MIT OR Apache-2.0`
 
 ![Lantern community check-in board, Triage Rose, and Needs & Offers](lantern-site/img/lantern-board.jpg)
 
 ## What Lantern Does
 
-- **Zero-JS `<4 KB` Web Portal:** Serves HELP-first Roll Call (up to `1,024` guests per hall, `N × 1,024` across synced halls), Needs & Offers mutual-aid matching with poster contact info, pinned Official Notices, and a colorblind-safe Needs vs. Offers SVG chart that loads instantly on any phone over local Wi-Fi.
+- **Zero-JS Web Portal (`<16 KB` first load):** Serves HELP-first Roll Call (`1,024` guests per hall by default, configurable up to `4,096` with `--max-guests`; `N ×` that across synced halls), Needs & Offers mutual-aid matching with poster contact info, pinned Official Notices, and a colorblind-safe Needs vs. Offers SVG chart that loads instantly on any phone over local Wi-Fi.
 - **Verified Offline Shelf (`/blob/<blake3>`):** Distributes local emergency maps, guides, Android `.apk` installers, and radio `.uf2` firmware over Wi-Fi—each checked live against its 32-byte BLAKE3 hash.
-- **Stock MeshCore & Meshtastic LoRa Bridge & Sync:** Connects over USB serial to stock MeshCore Companion radios (`#lantern`), stock Meshtastic radios (secondary `ch1 = "lantern"` via `TEXT_MESSAGE_APP` + `PRIVATE_APP 256`), or **both simultaneously** on one Hub to bridge Roll Call, Mutual-Aid posts, and Official Notices between MeshCore and Meshtastic halls and handhelds.
+- **DM the Hub from Any Stock Radio:** Field users privately DM the Hub `HELP`, `SAFE`, `EVAC`, `NEED …`, `OFFER …` (or `FOR Name: …` to check someone else in; `URGENT` / `SOS` flag priority) from an unmodified MeshCore or Meshtastic handheld. The entry lands on the board and the sender gets a private `OK: logged on <hall>` reply. When a Desk volunteer locks a Need ↔ Offer match, both radio users get a private DM.
+- **Stock MeshCore & Meshtastic LoRa Bridge & Sync:** Connects over USB serial to stock MeshCore Companion radios (DMs + `#lantern`), stock Meshtastic radios (DMs + secondary `ch1 = "lantern"` via `TEXT_MESSAGE_APP` + `PRIVATE_APP 256`), or **both simultaneously** on one Hub to bridge Roll Call, Mutual-Aid posts, and Official Notices between MeshCore and Meshtastic halls and handhelds.
 - **Zero-Code Multi-Hall Linking & Wi-Fi / HaLow UDP Sync:** Pre-pair a whole town's shelters before a storm (`--init-fleet`), or tap `[ Link & Sync ]` in `/desk` on live `HubBeaconV1` discovery frames—with automatic `Adopt & Merge`, eager push, RFC 6206 Trickle suppression, and order-independent CRDT convergence.
 - **Encrypted Local Vault (`LNVT1`):** Persists hub keys, encrypted ownership tables, and ops WAL in an atomic `0600` encrypted vault (raw 32-byte keyfile or Argon2id + BLAKE3-SIV-ChaCha20) with `0600` sidecars.
 
@@ -81,9 +84,11 @@ lantern --vault lantern.enc --channel pine-ridge --listen 0.0.0.0:8080 \
   --meshtastic-port /dev/ttyUSB0 --meshtastic-mode bridge
 ```
 
+- Field radios DM the Hub directly (both MeshCore and Meshtastic); the Hub sends a startup advert so nearby MeshCore users see it as a contact.
 - MeshCore auto-provisions `#lantern` on `ch1` (`--channel-idx 1`).
 - Meshtastic auto-provisions secondary channel `ch1 = "lantern"` (`PSK = SHA256("#lantern")[0..16]`) so primary `ch0` (`LongFast`) is never spammed with raw sync frames.
-- Use `--meshcore-mode sync-only` or `--meshtastic-mode sync-only` on a second Hub within the same RF footprint to avoid duplicate text ingestion while keeping full raw sync active.
+- Radio modes (`--meshcore-mode` / `--meshtastic-mode`): `bridge` (default: DMs + channel text + sync), `dm-only` (private DMs + sync; channel text ignored), or `sync-only` (for a second Hub within the same RF footprint, to avoid duplicate text ingestion while keeping full raw sync active).
+- Unauthenticated channel text can add check-ins but can never clear a confirmed `HELP`.
 
 ### 4. Run Over Camp Wi-Fi / HaLow UDP
 
@@ -106,11 +111,11 @@ You can combine `--meshcore-port`, `--meshtastic-port`, and `--udp` / `--udp-pee
 
 ## Formal Specification & Verification (Spine 5)
 
-Lantern's core state machine (`lantern-ops`) is specified and checked against an executable [Quint](https://github.com/informalsystems/quint) formal model (`docs/spec/ops_spine.qnt`) and deterministic simulation tests:
+Lantern's core state machine (`lantern-ops`) is specified and checked against an executable [Quint](https://github.com/informalsystems/quint) formal model (`docs/spec/ops_spine.qnt`) and deterministic simulation tests (DST: 500 seeds of partitions, WAL write failures, forgery injection, and key revocation in `dst_ops_islands`, plus multi-radio suites under 30% packet drop):
 
 - **Spec ledger & invariants (`P1`–`P7`, `C1`–`C11`):** [docs/spec/ops_ledger.md](docs/spec/ops_ledger.md)
 - **Executable Quint model:** [docs/spec/ops_spine.qnt](docs/spec/ops_spine.qnt)
-- **21-mutant spec verification suite:** [docs/spec/mutate_ops.sh](docs/spec/mutate_ops.sh)
+- **25-mutant spec verification suite (25/25 killed):** [docs/spec/mutate_ops.sh](docs/spec/mutate_ops.sh)
 - **ITF conformance traces:** `docs/spec/traces/sample_spine5_ops.itf.json`, `docs/spec/traces/sample_spine5_ops_bulletin.itf.json`
 
 Run tests and checks locally:
@@ -125,6 +130,7 @@ quint typecheck docs/spec/ops_spine.qnt
 
 - [Hub Desk Sign-In Guide](docs/guides/HUB_DESK_SIGN_IN.md) — Volunteer desk PIN workflow, lockouts, and HTTP deployment notes
 - [Hardware & Power Guide](docs/reports/LANTERN_HARDWARE_REPORT.html) — Raspberry Pi / laptop builds, cold-weather power budgets, and LoRa/HaLow options
+- [DST Hardening Report](docs/reports/LANTERN_DST_HARDENING_REPORT.html) — Deterministic simulation test rounds, fault classes, and findings
 - [Visual Sync Reference](docs/reports/LANTERN_SYNC_VISUAL_GUIDE.html) — Interactive walkthrough of Lantern's CRDT convergence vs. consensus over LoRa and UDP
 - [Security Policy](SECURITY.md) — Cryptographic design, known plain-HTTP limitation, and vulnerability reporting
 

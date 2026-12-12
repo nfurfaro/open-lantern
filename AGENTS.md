@@ -12,7 +12,7 @@ Read [README.md](README.md), [SECURITY.md](SECURITY.md), and [docs/spec/ops_ledg
 - **Lean Dependency Boundary:**
   - `lantern-meshcore` MUST have zero workspace crate dependencies and zero BLE/GUI dependencies.
   - `lantern-ops` depends only on `lantern-crypto` within the workspace.
-  - The Lantern Hub web portal MUST remain **zero JavaScript** and lightweight (`<4 KB` target for core pages) so any phone browser renders it immediately offline.
+  - The Lantern Hub web portal MUST remain **zero JavaScript** and lightweight (`<16 KB` first-load budget per page, enforced as `FIRST_LOAD_BUDGET_BYTES` in `ops_hub.rs`) so any phone browser renders it immediately offline.
 - **Security & Persistence Discipline:**
   - Never commit `/target/`, `*.enc`, `*.pass`, `*.desk`, `*.guests`, `*.posts`, or `*.tmp` files.
   - Vault (`LNVT1`) and secret sidecar writes MUST use atomic `0600` temp-file + `sync_all` + rename.
