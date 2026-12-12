@@ -47,8 +47,8 @@ bash docs/spec/mutate_ops.sh
 ## Key Docs
 
 - [docs/spec/ops_ledger.md](docs/spec/ops_ledger.md) — Spine 5 properties (`P1`–`P7`), constraints (`C1`–`C11`), and decisions (`D1`–`D6`)
-- [docs/spec/ledger.md](docs/spec/ledger.md) — Project-wide decisions `D7`–`D13` (deployment, security, wire evolution, radio transport)
-- [docs/designs/PQ_BURN_AND_CHANNEL_MAC.md](docs/designs/PQ_BURN_AND_CHANNEL_MAC.md) — `D14`: PQ burn commitment and `StrictPqMac` channel MAC
+- [docs/spec/ledger.md](docs/spec/ledger.md) — Project-wide decisions `D7`–`D14` (deployment, security, wire evolution, radio transport, PQ hardening)
+- [docs/designs/PQ_BURN_AND_CHANNEL_MAC.md](docs/designs/PQ_BURN_AND_CHANNEL_MAC.md) — `D14` design: PQ burn commitment and `StrictPqMac` channel MAC
 - [docs/spec/ops_spine.qnt](docs/spec/ops_spine.qnt) — Executable Quint model for `lantern-ops`
 - [docs/guides/HUB_DESK_SIGN_IN.md](docs/guides/HUB_DESK_SIGN_IN.md) — Shelter staff desk mode and PIN handling
 - [SECURITY.md](SECURITY.md) — Security model, threat boundaries, and known plain-HTTP deployment notes
