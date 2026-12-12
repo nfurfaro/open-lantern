@@ -494,16 +494,21 @@
     border-radius: 14px;
   }
 
+  /* Loop distance must be a whole multiple of the dash period (dash + gap),
+     otherwise the dashes visibly snap back when the loop restarts. */
   .flow-blue {
-    stroke-dasharray: 7 8;
-    animation: dashFlow 2.6s linear infinite;
+    stroke-dasharray: 7 8;                          /* period 15 */
+    animation: dashFlowBlue 26s linear infinite;    /* 600 = 40 x 15, ~23 px/s */
   }
   .flow-orange {
-    stroke-dasharray: 8 9;
-    animation: dashFlow 3.1s linear infinite;
+    stroke-dasharray: 8 9;                          /* period 17 */
+    animation: dashFlowOrange 35s linear infinite;  /* 680 = 40 x 17, ~19 px/s */
   }
-  @keyframes dashFlow {
-    to { stroke-dashoffset: -60; }
+  @keyframes dashFlowBlue {
+    to { stroke-dashoffset: -600; }
+  }
+  @keyframes dashFlowOrange {
+    to { stroke-dashoffset: -680; }
   }
 
   .wifi-ring, .wifi-ring-2 {
@@ -937,8 +942,10 @@
           <text x="62" y="81" fill="#cbd5e1" font-family="-apple-system,sans-serif" font-size="11">maps &amp; local guides</text>
         </g>
 
-        <path class="flow-blue" d="M 216 131 C 272 131, 290 176, 342 176" fill="none" stroke="#38bdf8" stroke-width="2"/>
-        <path class="flow-blue" d="M 216 253 C 272 253, 290 208, 342 208" fill="none" stroke="#38bdf8" stroke-width="2"/>
+        <!-- two-way: Phone &#8596; Hub -->
+        <path class="flow-blue" transform="translate(-0.7 2.1)" d="M 216 131 C 272 131, 290 176, 342 176" fill="none" stroke="#38bdf8" stroke-width="1.3"/>
+        <path class="flow-blue" transform="translate(0.7 -2.1)" d="M 342 176 C 290 176, 272 131, 216 131" fill="none" stroke="#38bdf8" stroke-width="1.3"/>
+        <path class="flow-blue" d="M 342 208 C 290 208, 272 253, 216 253" fill="none" stroke="#38bdf8" stroke-width="2"/>
 
         <!-- CENTER ZONE: LANTERN HUB -->
         <g transform="translate(342, 114)">
@@ -974,9 +981,15 @@
         <text x="492" y="293" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">USB-C 5V</text>
 
         <!-- RIGHT ZONE: FIELD RADIO + SECOND COMMUNITY HALL -->
-        <path class="flow-orange" d="M 600 72 Q 678 40, 756 114" fill="none" stroke="#f97316" stroke-width="2.2"/>
-        <path class="flow-orange" d="M 600 72 C 668 124, 694 198, 756 238" fill="none" stroke="#f97316" stroke-width="1.8" stroke-opacity="0.82"/>
-        <path class="flow-blue" d="M 618 228 Q 686 254, 756 276" fill="none" stroke="#f59e0b" stroke-width="2.4"/>
+        <!-- two-way: Hub &#8596; Field Radio (LoRa) -->
+        <path class="flow-orange" transform="translate(-0.6 2.1)" d="M 600 72 Q 678 40, 756 114" fill="none" stroke="#f97316" stroke-width="1.3"/>
+        <path class="flow-orange" transform="translate(0.6 -2.1)" d="M 756 114 Q 678 40, 600 72" fill="none" stroke="#f97316" stroke-width="1.3"/>
+        <!-- two-way: Hub &#8596; Next Hall (LoRa) -->
+        <path class="flow-orange" transform="translate(-1.6 1.5)" d="M 600 72 C 668 124, 694 198, 756 238" fill="none" stroke="#f97316" stroke-width="1.3" stroke-opacity="0.82"/>
+        <path class="flow-orange" transform="translate(1.6 -1.5)" d="M 756 238 C 694 198, 668 124, 600 72" fill="none" stroke="#f97316" stroke-width="1.3" stroke-opacity="0.82"/>
+        <!-- two-way: Hub &#8596; Next Hall (HaLow) -->
+        <path class="flow-blue" transform="translate(-0.7 2.1)" d="M 618 228 Q 686 254, 756 276" fill="none" stroke="#f59e0b" stroke-width="1.3"/>
+        <path class="flow-blue" transform="translate(0.7 -2.1)" d="M 756 276 Q 686 254, 618 228" fill="none" stroke="#f59e0b" stroke-width="1.3"/>
 
         <rect x="632" y="102" width="112" height="40" rx="9" fill="#0f172a" stroke="rgba(249,115,22,0.45)"/>
         <text x="688" y="118" text-anchor="middle" fill="#fdba74" font-family="ui-monospace,monospace" font-size="9" font-weight="700">915 MHz LORA</text>
