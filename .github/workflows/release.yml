@@ -53,7 +53,9 @@ jobs:
 
       - name: Package release archive
         run: |
+          # Branch names may contain "/" (manual dispatch); keep the archive flat.
           TAG="${GITHUB_REF_NAME:-dev}"
+          TAG="${TAG//\//-}"
           ARCHIVE="lantern-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${ARCHIVE}"
           cp "target/${{ matrix.target }}/release/lantern" "dist/${ARCHIVE}/lantern"
