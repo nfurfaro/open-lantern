@@ -1792,38 +1792,31 @@ impl OpsHalfReassembler {
 
 /// 256 clear, unambiguous civic English words for 2-word Hub link SAS verification (`D13`).
 const HUB_SAS_WORDLIST: [&str; 256] = [
-    "ACORN", "ALDER", "AMBER", "ANCHOR", "APPLE", "ARCH", "ASPEN", "ATLAS",
-    "AUTUMN", "BADGER", "BAKER", "BAMBOO", "BANNER", "BARN", "BASALT", "BASIN",
-    "BEACON", "BEAVER", "BEECH", "BELL", "BERRY", "BIRCH", "BLUFF", "BOAT",
-    "BOULDER", "BRANCH", "BREEZE", "BRIDGE", "BROOK", "BRUSH", "CABIN", "CAIRN",
-    "CANAL", "CANDLE", "CANOE", "CANYON", "CAPE", "CEDAR", "CHALK", "CHAPEL",
-    "CHERRY", "CHIMNEY", "CIDER", "CLAY", "CLEAR", "CLIFF", "CLOCK", "CLOUD",
-    "CLOVER", "COAST", "COBBLE", "COMPASS", "COPPER", "CORAL", "COVE", "CRANE",
-    "CREEK", "CREST", "CROW", "CROWN", "CYPRESS", "DAISY", "DALE", "DAM",
-    "DAWN", "DEER", "DELTA", "DEPOT", "DEW", "DOCK", "DOVE", "DRIFT",
-    "DUNE", "EAGLE", "EAST", "ECHO", "ELDER", "ELK", "ELM", "EMBER",
-    "FALCON", "FARM", "FERN", "FERRY", "FIELD", "FINCH", "FIR", "FLINT",
-    "FLOCK", "FORD", "FOREST", "FORGE", "FOX", "FROST", "GALE", "GARDEN",
-    "GATE", "GEYSER", "GLADE", "GLEN", "GOOSE", "GORGE", "GRAIN", "GRANITE",
-    "GRAPE", "GROVE", "GULL", "HARBOR", "HARVEST", "HAWK", "HAZEL", "HEARTH",
-    "HEATH", "HEMLOCK", "HERON", "HILL", "HOLLOW", "HOLLY", "HONEY", "HORIZON",
-    "INLET", "IRIS", "IRON", "ISLAND", "IVY", "JADE", "JAY", "JUNIPER",
-    "KAYAK", "KELP", "KETTLE", "KEY", "KILN", "KNOLL", "LAKE", "LAMP",
-    "LARCH", "LARK", "LAUREL", "LEDGE", "LILAC", "LILY", "LIME", "LINDEN",
-    "LODGE", "LOON", "MAPLE", "MARBLE", "MARSH", "MASON", "MEADOW", "MESA",
-    "MILL", "MINT", "MIST", "MOOR", "MOOSE", "MORNING", "MOSS", "MOUNT",
-    "MULBERRY", "NECTAR", "NEST", "NORTH", "NUTMEG", "OAK", "OAR", "OAT",
-    "OCEAN", "OLIVE", "ORCHARD", "ORIOLE", "OSPREY", "OTTER", "OWL", "PADDLE",
-    "PALM", "PARK", "PASS", "PASTURE", "PATH", "PEAK", "PEAR", "PEBBLE",
-    "PINE", "PLAIN", "PLAZA", "PLUM", "POND", "POPLAR", "PORCH", "PORT",
-    "PRAIRIE", "QUAIL", "QUARRY", "QUARTZ", "RAFT", "RAIN", "RANCH", "RAPID",
-    "RAVEN", "REED", "REEF", "RIDGE", "RIVER", "ROBIN", "ROCK", "ROSE",
-    "ROWAN", "RUSH", "SAGE", "SAIL", "SALMON", "SAND", "SEDGE", "SEED",
-    "SHALE", "SHELTER", "SHORE", "SILVER", "SKY", "SLATE", "SNOW", "SOLAR",
-    "SOUND", "SOUTH", "SPARK", "SPARROW", "SPRING", "SPRUCE", "STAR", "STEAM",
-    "STONE", "STORK", "STORM", "STREAM", "SUMMIT", "SUN", "SWAN", "SYCAMORE",
-    "TERRACE", "THISTLE", "THORN", "THRUSH", "TIDE", "TIMBER", "TOWER", "TRAIL",
-    "TROUT", "TULIP", "VALE", "VALLEY", "WALNUT", "WATER", "WEST", "WILLOW",
+    "ACORN", "ALDER", "AMBER", "ANCHOR", "APPLE", "ARCH", "ASPEN", "ATLAS", "AUTUMN", "BADGER",
+    "BAKER", "BAMBOO", "BANNER", "BARN", "BASALT", "BASIN", "BEACON", "BEAVER", "BEECH", "BELL",
+    "BERRY", "BIRCH", "BLUFF", "BOAT", "BOULDER", "BRANCH", "BREEZE", "BRIDGE", "BROOK", "BRUSH",
+    "CABIN", "CAIRN", "CANAL", "CANDLE", "CANOE", "CANYON", "CAPE", "CEDAR", "CHALK", "CHAPEL",
+    "CHERRY", "CHIMNEY", "CIDER", "CLAY", "CLEAR", "CLIFF", "CLOCK", "CLOUD", "CLOVER", "COAST",
+    "COBBLE", "COMPASS", "COPPER", "CORAL", "COVE", "CRANE", "CREEK", "CREST", "CROW", "CROWN",
+    "CYPRESS", "DAISY", "DALE", "DAM", "DAWN", "DEER", "DELTA", "DEPOT", "DEW", "DOCK", "DOVE",
+    "DRIFT", "DUNE", "EAGLE", "EAST", "ECHO", "ELDER", "ELK", "ELM", "EMBER", "FALCON", "FARM",
+    "FERN", "FERRY", "FIELD", "FINCH", "FIR", "FLINT", "FLOCK", "FORD", "FOREST", "FORGE", "FOX",
+    "FROST", "GALE", "GARDEN", "GATE", "GEYSER", "GLADE", "GLEN", "GOOSE", "GORGE", "GRAIN",
+    "GRANITE", "GRAPE", "GROVE", "GULL", "HARBOR", "HARVEST", "HAWK", "HAZEL", "HEARTH", "HEATH",
+    "HEMLOCK", "HERON", "HILL", "HOLLOW", "HOLLY", "HONEY", "HORIZON", "INLET", "IRIS", "IRON",
+    "ISLAND", "IVY", "JADE", "JAY", "JUNIPER", "KAYAK", "KELP", "KETTLE", "KEY", "KILN", "KNOLL",
+    "LAKE", "LAMP", "LARCH", "LARK", "LAUREL", "LEDGE", "LILAC", "LILY", "LIME", "LINDEN", "LODGE",
+    "LOON", "MAPLE", "MARBLE", "MARSH", "MASON", "MEADOW", "MESA", "MILL", "MINT", "MIST", "MOOR",
+    "MOOSE", "MORNING", "MOSS", "MOUNT", "MULBERRY", "NECTAR", "NEST", "NORTH", "NUTMEG", "OAK",
+    "OAR", "OAT", "OCEAN", "OLIVE", "ORCHARD", "ORIOLE", "OSPREY", "OTTER", "OWL", "PADDLE",
+    "PALM", "PARK", "PASS", "PASTURE", "PATH", "PEAK", "PEAR", "PEBBLE", "PINE", "PLAIN", "PLAZA",
+    "PLUM", "POND", "POPLAR", "PORCH", "PORT", "PRAIRIE", "QUAIL", "QUARRY", "QUARTZ", "RAFT",
+    "RAIN", "RANCH", "RAPID", "RAVEN", "REED", "REEF", "RIDGE", "RIVER", "ROBIN", "ROCK", "ROSE",
+    "ROWAN", "RUSH", "SAGE", "SAIL", "SALMON", "SAND", "SEDGE", "SEED", "SHALE", "SHELTER",
+    "SHORE", "SILVER", "SKY", "SLATE", "SNOW", "SOLAR", "SOUND", "SOUTH", "SPARK", "SPARROW",
+    "SPRING", "SPRUCE", "STAR", "STEAM", "STONE", "STORK", "STORM", "STREAM", "SUMMIT", "SUN",
+    "SWAN", "SYCAMORE", "TERRACE", "THISTLE", "THORN", "THRUSH", "TIDE", "TIMBER", "TOWER",
+    "TRAIL", "TROUT", "TULIP", "VALE", "VALLEY", "WALNUT", "WATER", "WEST", "WILLOW",
 ];
 
 /// Compute deterministic symmetric 2-word SAS match words for a pair of Hubs (`D13`).
@@ -1835,7 +1828,10 @@ pub fn hub_sas_words(pk_a: PeerId, pk_b: PeerId) -> (&'static str, &'static str)
         (pk_b, pk_a)
     };
     let h = derive_key(DOMAIN_V2_OPS_HUB_SAS, &[lo.as_bytes(), hi.as_bytes()]);
-    (HUB_SAS_WORDLIST[h[0] as usize], HUB_SAS_WORDLIST[h[1] as usize])
+    (
+        HUB_SAS_WORDLIST[h[0] as usize],
+        HUB_SAS_WORDLIST[h[1] as usize],
+    )
 }
 
 /// Deterministic channel winner when two Hubs link (`D13`):
@@ -2101,8 +2097,7 @@ impl HubLinkGrantV1 {
         let mut shared = recipient_kp
             .x25519_ecdh(&sender_mpk)
             .map_err(|_| WireError::InvalidPublicKey)?;
-        let mut siv_key =
-            Self::derive_grant_siv_key(&shared, sender_pk, recipient_pk, &self.nonce);
+        let mut siv_key = Self::derive_grant_siv_key(&shared, sender_pk, recipient_pk, &self.nonce);
         shared.zeroize();
 
         let mut buf = self.ciphertext;
@@ -2253,10 +2248,7 @@ pub fn seal_pq_auth_frame(mac_key: &[u8; 32], inner_frame: &[u8]) -> Result<Vec<
 
 /// Constant-time verify and unwrap a `0x26 PqChannelAuthV1` frame BEFORE inner decoding (`PQ-2`).
 /// Refuses truncated frames, MAC mismatches, and nested `0x26` wrappers.
-pub fn open_pq_auth_frame<'a>(
-    mac_key: &[u8; 32],
-    wire: &'a [u8],
-) -> Result<&'a [u8], WireError> {
+pub fn open_pq_auth_frame<'a>(mac_key: &[u8; 32], wire: &'a [u8]) -> Result<&'a [u8], WireError> {
     if wire.len() < PQ_AUTH_OVERHEAD_LEN + 1 {
         return Err(WireError::PqChannelAuthFailed);
     }
@@ -2291,11 +2283,12 @@ pub fn encode_tx_for_mtu_pq(
     let Some(key) = mac_key else {
         return encode_tx_for_mtu(tx, max_payload_len);
     };
-    let inner_mtu = max_payload_len
-        .checked_sub(PQ_AUTH_OVERHEAD_LEN)
-        .ok_or(WireError::TxTooLarge {
-            actual: PQ_AUTH_OVERHEAD_LEN,
-        })?;
+    let inner_mtu =
+        max_payload_len
+            .checked_sub(PQ_AUTH_OVERHEAD_LEN)
+            .ok_or(WireError::TxTooLarge {
+                actual: PQ_AUTH_OVERHEAD_LEN,
+            })?;
     let inner_frames = encode_tx_for_mtu(tx, inner_mtu)?;
     let mut out = Vec::with_capacity(inner_frames.len());
     for inner in inner_frames {
@@ -2442,7 +2435,8 @@ pub fn seal_ferry_bundle_with_burns_and_salt(
         plain.extend_from_slice(raw);
     }
     if !pq_burn_proofs.is_empty() {
-        let burn_count = u16::try_from(pq_burn_proofs.len()).map_err(|_| WireError::FerryTooLarge)?;
+        let burn_count =
+            u16::try_from(pq_burn_proofs.len()).map_err(|_| WireError::FerryTooLarge)?;
         plain.push(OPS_TAG_PQ_BURN_V1);
         plain.extend_from_slice(&burn_count.to_le_bytes());
         for (target, preimage) in pq_burn_proofs {

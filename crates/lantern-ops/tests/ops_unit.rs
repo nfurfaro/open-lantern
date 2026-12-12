@@ -1913,7 +1913,11 @@ fn wp1_2_h4_half_reassembler_survives_forged_half1_sabotage() {
         }],
     );
     let halves_raw = encode_tx_for_mtu(&tx, 172).unwrap();
-    assert_eq!(halves_raw.len(), 2, "long bulletin must split into 2 halves");
+    assert_eq!(
+        halves_raw.len(),
+        2,
+        "long bulletin must split into 2 halves"
+    );
     let h0 = OpsTxHalfV1::decode(&halves_raw[0]).unwrap();
     let h1 = OpsTxHalfV1::decode(&halves_raw[1]).unwrap();
 
@@ -1995,8 +1999,14 @@ fn wp1_2_h5_noop_pruned_tx_replay_emits_zero_persist_effects() {
                 ops: vec![stale],
             },
         );
-        assert!(eff.is_empty(), "no-op replay must emit zero effects: {eff:?}");
-        assert!(next.staged.is_none(), "no-op replay must not stage a WAL delta");
+        assert!(
+            eff.is_empty(),
+            "no-op replay must emit zero effects: {eff:?}"
+        );
+        assert!(
+            next.staged.is_none(),
+            "no-op replay must not stage a WAL delta"
+        );
         assert_eq!(next, st);
     }
 }
@@ -2292,8 +2302,15 @@ fn d14_pq_burn_wal_gate_idempotency_sync_and_ferry_replication() {
     );
     assert_eq!(effs2, vec![OpsEffect::PersistOpsDelta]);
     let (ana_done, commit_effs) = step(&ana_staged2, OpsEvent::DiskCommitOk);
-    assert_eq!(ana_done.committed.pq_burn_proofs.get(&r.hub1), Some(&preimage));
-    assert!(commit_effs.iter().any(|e| matches!(e, OpsEffect::BroadcastPqBurn(_))));
+    assert_eq!(
+        ana_done.committed.pq_burn_proofs.get(&r.hub1),
+        Some(&preimage)
+    );
+    assert!(
+        commit_effs
+            .iter()
+            .any(|e| matches!(e, OpsEffect::BroadcastPqBurn(_)))
+    );
     assert!(commit_effs.contains(&OpsEffect::EmitOpsAlarm(OpsAlarmReason::PeerRevokedPq)));
 
     // Idempotent replay: already blocked + proof stored => zero PersistOpsDelta (zero fsyncs!).
@@ -2336,7 +2353,10 @@ fn d14_pq_burn_wal_gate_idempotency_sync_and_ferry_replication() {
         },
     );
     assert!(bo_burned.blocked_latch.contains(&r.hub1));
-    assert_eq!(bo_burned.committed.pq_burn_proofs, ana_done.committed.pq_burn_proofs);
+    assert_eq!(
+        bo_burned.committed.pq_burn_proofs,
+        ana_done.committed.pq_burn_proofs
+    );
 
     let secret = [0x77u8; 32];
     let salt = [0x55u8; 16];

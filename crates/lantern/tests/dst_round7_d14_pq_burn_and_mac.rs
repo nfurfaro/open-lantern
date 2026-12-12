@@ -58,11 +58,7 @@ struct FleetHub {
     udp_peers: UdpPeerTable,
 }
 
-fn build_fleet(
-    test_tag: &str,
-    halls: &[&str],
-    seed: u64,
-) -> (std::path::PathBuf, Vec<FleetHub>) {
+fn build_fleet(test_tag: &str, halls: &[&str], seed: u64) -> (std::path::PathBuf, Vec<FleetHub>) {
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
     let tmp = std::env::temp_dir().join(format!(
         "lantern_r7_{test_tag}_{}_{seed}",
@@ -148,7 +144,13 @@ fn dst_r7_s1_strict_pq_mac_defeats_quantum_ed25519_forger_on_lora_and_udp() {
 
     let attacker_ip: SocketAddr = "198.51.100.77:9999".parse().unwrap();
     for victim in hubs.iter_mut().skip(1) {
-        for payload in [&bare_tx, &bare_halves[0], &bare_halves[1], &bad_mac_tx, &bare_digest] {
+        for payload in [
+            &bare_tx,
+            &bare_halves[0],
+            &bare_halves[1],
+            &bad_mac_tx,
+            &bare_digest,
+        ] {
             // Attack via MeshCore LoRa raw path:
             let rf_replies = ingest_meshcore_event_with_mode(
                 &mut victim.state,
@@ -338,7 +340,14 @@ fn dst_r7_s2_single_frame_pq_burn_contains_stolen_hub_across_meshcore_meshtastic
         now,
     )
     .unwrap();
-    assert!(!hubs[0].state.runtime.state.blocked_latch.contains(&stolen_id));
+    assert!(
+        !hubs[0]
+            .state
+            .runtime
+            .state
+            .blocked_latch
+            .contains(&stolen_id)
+    );
 
     // Theft discovered! Director triggers PQ Burn on Pine Ridge using offline BURN-CODES.txt preimage.
     assert!(
@@ -347,7 +356,14 @@ fn dst_r7_s2_single_frame_pq_burn_contains_stolen_hub_across_meshcore_meshtastic
             .trigger_local_pq_burn(stolen_id, stolen_preimage, now)
             .unwrap()
     );
-    assert!(hubs[0].state.runtime.state.blocked_latch.contains(&stolen_id));
+    assert!(
+        hubs[0]
+            .state
+            .runtime
+            .state
+            .blocked_latch
+            .contains(&stolen_id)
+    );
 
     // Extract the single <= 172B 0x26(0x25) frame queued for RF broadcast!
     let rf_ctrl = hubs[0].state.drain_rf_control_frames();
@@ -369,15 +385,30 @@ fn dst_r7_s2_single_frame_pq_burn_contains_stolen_hub_across_meshcore_meshtastic
         )
         .unwrap();
     assert!(oak_relays.is_empty());
-    assert!(hubs[1].state.runtime.state.blocked_latch.contains(&stolen_id));
+    assert!(
+        hubs[1]
+            .state
+            .runtime
+            .state
+            .blocked_latch
+            .contains(&stolen_id)
+    );
     // Oak School queued the burn frame for UDP fanout too!
     assert_eq!(hubs[1].state.drain_udp_control_frames().len(), 1);
 
     // Deliver the burn to air-gapped River Hall (hub 2) via encrypted `.lantern-sync` USB ferry!
     let ferry_bundle = hubs[1].state.export_ferry_bytes(&mut rng).unwrap();
-    hubs[2].state.import_ferry_bytes(&ferry_bundle, now).unwrap();
+    hubs[2]
+        .state
+        .import_ferry_bytes(&ferry_bundle, now)
+        .unwrap();
     assert!(
-        hubs[2].state.runtime.state.blocked_latch.contains(&stolen_id),
+        hubs[2]
+            .state
+            .runtime
+            .state
+            .blocked_latch
+            .contains(&stolen_id),
         "air-gapped River Hall must latch PQ burn from .lantern-sync USB ferry"
     );
 
@@ -437,7 +468,11 @@ fn dst_r7_s2_single_frame_pq_burn_contains_stolen_hub_across_meshcore_meshtastic
 
 #[test]
 fn dst_r7_s3_authenticated_udp_digest_survives_dhcp_ip_change_without_reflection() {
-    let (tmp, mut hubs) = build_fleet("s3_udp_dhcp_pq_digest", &["Pine Ridge", "Oak School"], 0x7003);
+    let (tmp, mut hubs) = build_fleet(
+        "s3_udp_dhcp_pq_digest",
+        &["Pine Ridge", "Oak School"],
+        0x7003,
+    );
     let now = Instant::now();
 
     // Pine Ridge (hub 0) publishes an emergency check-in.
@@ -478,7 +513,11 @@ fn dst_r7_s3_authenticated_udp_digest_survives_dhcp_ip_change_without_reflection
     let new_dhcp_ip: SocketAddr = "10.77.99.42:4970".parse().unwrap();
     assert!(!hubs[0].udp_peers.is_known(new_dhcp_ip, now));
     let auth_digest = hubs[1].state.encode_sync_digest(11);
-    assert_eq!(auth_digest.len(), 49, "0x26(SyncDigestV1) must be exact 49B");
+    assert_eq!(
+        auth_digest.len(),
+        49,
+        "0x26(SyncDigestV1) must be exact 49B"
+    );
     let repairs = {
         let h0 = &mut hubs[0];
         ingest_udp_datagram(
@@ -491,7 +530,11 @@ fn dst_r7_s3_authenticated_udp_digest_survives_dhcp_ip_change_without_reflection
         )
         .unwrap()
     };
-    assert_eq!(repairs.len(), 1, "authenticated DHCP spoke must receive immediate repair");
+    assert_eq!(
+        repairs.len(),
+        1,
+        "authenticated DHCP spoke must receive immediate repair"
+    );
     assert_eq!(repairs[0].0, new_dhcp_ip);
     assert_eq!(repairs[0].1[0], OPS_TAG_PQ_AUTH_V1);
     assert!(hubs[0].udp_peers.is_known(new_dhcp_ip, now));
@@ -569,7 +612,13 @@ fn dst_r7_s4_pq_burn_wal_crash_and_write_once_commitment_hardening() {
         )
         .unwrap();
     assert_eq!(
-        hubs[0].state.runtime.state.config.pq_burn_commits.get(&target),
+        hubs[0]
+            .state
+            .runtime
+            .state
+            .config
+            .pq_burn_commits
+            .get(&target),
         Some(&orig_commit)
     );
 

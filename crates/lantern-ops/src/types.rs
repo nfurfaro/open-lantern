@@ -848,7 +848,10 @@ impl PostSlotRecord {
     }
 
     /// Winning unblocked coordinator assignment (`0x0A AssignPost`), ordered by `(lamport, state.rank(), coord)`.
-    pub fn winning_assignment_live(&self, blocked: &BTreeSet<PeerId>) -> Option<&PostAssignmentRecord> {
+    pub fn winning_assignment_live(
+        &self,
+        blocked: &BTreeSet<PeerId>,
+    ) -> Option<&PostAssignmentRecord> {
         self.assignments
             .iter()
             .filter(|(coord, _)| !blocked.contains(coord))

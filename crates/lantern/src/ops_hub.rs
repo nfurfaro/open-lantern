@@ -671,7 +671,8 @@ impl HubServerState {
         {
             self.radio_handle_origins.remove(&first);
         }
-        self.radio_handle_origins.insert(key, origin_key.to_string());
+        self.radio_handle_origins
+            .insert(key, origin_key.to_string());
     }
 
     /// Resolve the private radio DM address (`pk:*` or `mt:*`) for a committed AidPost, first from
@@ -1158,7 +1159,8 @@ impl HubServerState {
                             }
                             if transport_id == 0 {
                                 self.rf_repair_backoff.retain(|_, (_, t)| {
-                                    now.saturating_duration_since(*t) < RF_REPAIR_UNACCEPTED_COOLDOWN
+                                    now.saturating_duration_since(*t)
+                                        < RF_REPAIR_UNACCEPTED_COOLDOWN
                                 });
                                 if use_trickle {
                                     let delay = trickle_listen_delay(
@@ -1172,9 +1174,11 @@ impl HubServerState {
                                     for tx in repairs {
                                         if let Ok(h) = tx.op_hash()
                                             && !self.overheard_rf_ops.contains_key(&h)
-                                            && self.rf_repair_backoff.get(&h).is_none_or(|(cnt, _)| {
-                                                *cnt < MAX_RF_REPAIR_ATTEMPTS_BEFORE_COOLDOWN
-                                            })
+                                            && self.rf_repair_backoff.get(&h).is_none_or(
+                                                |(cnt, _)| {
+                                                    *cnt < MAX_RF_REPAIR_ATTEMPTS_BEFORE_COOLDOWN
+                                                },
+                                            )
                                         {
                                             self.trickle_repairs
                                                 .entry(h)
@@ -1208,7 +1212,8 @@ impl HubServerState {
                                 let due = now + delay;
                                 let q = self.extra_rf_slots.entry(transport_id).or_default();
                                 q.rf_repair_backoff.retain(|_, (_, t)| {
-                                    now.saturating_duration_since(*t) < RF_REPAIR_UNACCEPTED_COOLDOWN
+                                    now.saturating_duration_since(*t)
+                                        < RF_REPAIR_UNACCEPTED_COOLDOWN
                                 });
                                 if use_trickle {
                                     q.overheard_rf_ops.retain(|_, t| {
@@ -1277,7 +1282,8 @@ impl HubServerState {
                             }
                         }
                         OpsWireFrame::HubBeacon(beacon) => {
-                            let is_foreign_valid = beacon.hub_pk != self.runtime.state.config.self_id
+                            let is_foreign_valid = beacon.hub_pk
+                                != self.runtime.state.config.self_id
                                 && beacon.verify().is_ok();
                             let replies = self.ingest_hub_beacon(beacon, None, now)?;
                             outbound_raw.extend(replies);
@@ -1475,21 +1481,15 @@ impl HubServerState {
             let winner =
                 deterministic_link_winner(local_has_ops, self_id, beacon.has_ops, beacon.hub_pk);
             if winner == self_id {
-                let _ = self.authorize_peer_on_current_channel(
-                    beacon.hub_pk,
-                    Some(&beacon.petname),
-                );
+                let _ =
+                    self.authorize_peer_on_current_channel(beacon.hub_pk, Some(&beacon.petname));
                 let cid = self.runtime.state.config.channel_id;
                 let ferry = self.effective_ferry_secret();
                 self.ferry_secret = Some(ferry);
                 let nonce = self.make_link_grant_nonce(beacon.hub_pk);
-                if let Ok(grant) = HubLinkGrantV1::seal(
-                    &self.runtime.local_kp,
-                    beacon.hub_pk,
-                    cid,
-                    ferry,
-                    nonce,
-                ) {
+                if let Ok(grant) =
+                    HubLinkGrantV1::seal(&self.runtime.local_kp, beacon.hub_pk, cid, ferry, nonce)
+                {
                     replies.push(grant.encode().to_vec());
                     let salt = self.beacon_nonce.wrapping_add(1).max(1);
                     replies.push(self.encode_sync_digest(salt));
@@ -1603,10 +1603,8 @@ impl HubServerState {
         if !self.pending_link_approvals.contains_key(&sender_pk) {
             if self.pending_link_grants.len() >= MAX_DISCOVERED_HUBS
                 && !self.pending_link_grants.contains_key(&sender_pk)
-                && let Some((&oldest_pk, _)) = self
-                    .pending_link_grants
-                    .iter()
-                    .min_by_key(|(_, (_, t))| *t)
+                && let Some((&oldest_pk, _)) =
+                    self.pending_link_grants.iter().min_by_key(|(_, (_, t))| *t)
             {
                 self.pending_link_grants.remove(&oldest_pk);
             }
@@ -1695,12 +1693,14 @@ impl HubServerState {
             if bkey.author != self_id || !rec.has_open_body {
                 continue;
             }
-            let is_closed = rec.author_closed
-                || rec.coord_closers.iter().any(|c| !old_blk.contains(c));
+            let is_closed =
+                rec.author_closed || rec.coord_closers.iter().any(|c| !old_blk.contains(c));
             if is_closed {
                 continue;
             }
-            let owner = self.post_owners.owner_of(bkey.slot, rec.slot_inc, rec.slot_seq);
+            let owner = self
+                .post_owners
+                .owner_of(bkey.slot, rec.slot_inc, rec.slot_seq);
             local_posts.push((
                 bkey.slot,
                 rec.post_kind,
@@ -1806,10 +1806,10 @@ impl HubServerState {
                 handle,
                 note,
             };
-            if let Ok(tx) = self
-                .runtime
-                .state
-                .build_local_tx(&self.runtime.local_kp, epoch_day, &[atom])
+            if let Ok(tx) =
+                self.runtime
+                    .state
+                    .build_local_tx(&self.runtime.local_kp, epoch_day, &[atom])
             {
                 let (inc, seq) = (tx.inc, tx.seq);
                 if self
@@ -1827,8 +1827,19 @@ impl HubServerState {
             }
         }
 
-        for (slot, post_kind, q_code, urgency, confirmed, geo, place, body, contact, epoch_day, owner) in
-            local_posts
+        for (
+            slot,
+            post_kind,
+            q_code,
+            urgency,
+            confirmed,
+            geo,
+            place,
+            body,
+            contact,
+            epoch_day,
+            owner,
+        ) in local_posts
         {
             let (slot_inc, slot_seq) = (1u32, 1u32);
             let atom = OpsAtom::OpenPostV2 {
@@ -1844,10 +1855,10 @@ impl HubServerState {
                 body,
                 contact,
             };
-            if let Ok(tx) = self
-                .runtime
-                .state
-                .build_local_tx(&self.runtime.local_kp, epoch_day, &[atom])
+            if let Ok(tx) =
+                self.runtime
+                    .state
+                    .build_local_tx(&self.runtime.local_kp, epoch_day, &[atom])
                 && self
                     .runtime
                     .drive_event_with_persist(OpsEvent::LocalPublishTx { tx: tx.clone() }, |_| {
@@ -1882,8 +1893,17 @@ impl HubServerState {
             }
         }
 
-        for (slot, status, active_in_field, headcount, interval_mins, geo, callsign, sector, epoch_day) in
-            local_teams
+        for (
+            slot,
+            status,
+            active_in_field,
+            headcount,
+            interval_mins,
+            geo,
+            callsign,
+            sector,
+            epoch_day,
+        ) in local_teams
         {
             let atom = OpsAtom::TeamCheckIn {
                 slot,
@@ -1895,10 +1915,10 @@ impl HubServerState {
                 callsign,
                 sector,
             };
-            if let Ok(tx) = self
-                .runtime
-                .state
-                .build_local_tx(&self.runtime.local_kp, epoch_day, &[atom])
+            if let Ok(tx) =
+                self.runtime
+                    .state
+                    .build_local_tx(&self.runtime.local_kp, epoch_day, &[atom])
                 && self
                     .runtime
                     .drive_event_with_persist(OpsEvent::LocalPublishTx { tx: tx.clone() }, |_| {
@@ -1911,10 +1931,10 @@ impl HubServerState {
         }
 
         if let Some((body, epoch_day)) = local_bulletin
-            && let Ok(tx) = self
-                .runtime
-                .state
-                .build_local_bulletin_tx(&self.runtime.local_kp, epoch_day, body)
+            && let Ok(tx) =
+                self.runtime
+                    .state
+                    .build_local_bulletin_tx(&self.runtime.local_kp, epoch_day, body)
             && self
                 .runtime
                 .drive_event_with_persist(OpsEvent::LocalPublishTx { tx: tx.clone() }, |_| Ok(()))
@@ -2677,7 +2697,10 @@ pub fn most_needed(view: &ProjectedView) -> Option<CategoryTally> {
 /// Scan `dir`, rebuild canonical `lantern-pack.json` atomically if changed, and sign `PinBlob`
 /// transactions (`1` atom per tx so every tx stays `<= 240B`) for any unpinned files up to
 /// `max_blobs_per_member`. Returns the number of newly pinned files (`C-2` / WP-1.3).
-pub fn sync_blob_dir_pins(state: &mut HubServerState, dir: &Path) -> Result<usize, OpsRuntimeError> {
+pub fn sync_blob_dir_pins(
+    state: &mut HubServerState,
+    dir: &Path,
+) -> Result<usize, OpsRuntimeError> {
     let title = state.runtime.channel_name.clone();
     let built = pack::build_pack_manifest_from_dir(dir, &title)
         .map_err(|e| OpsRuntimeError::Operation(e.to_string()))?;
@@ -3105,7 +3128,9 @@ pub fn render_roll_tile(row: &CheckInView, petnames: &BTreeMap<PeerId, String>) 
     let via = match row.trust {
         TrustBadge::Verified => "member".to_string(),
         TrustBadge::GuestViaHub => match row.subject {
-            SubjectKey::Guest { hub, .. } => format!("at {}", html_escape(&short_peer(&hub, petnames))),
+            SubjectKey::Guest { hub, .. } => {
+                format!("at {}", html_escape(&short_peer(&hub, petnames)))
+            }
             SubjectKey::Member(_) => "at this hall".to_string(),
         },
         TrustBadge::Quarantined => "Unverified".to_string(),
@@ -3398,7 +3423,10 @@ pub fn render_hub_index_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String 
             let cs = html_escape(&team.callsign);
             let sec = html_escape(&team.sector);
             let people_lbl = if team.headcount > 0 {
-                format!(" · {}", plural(usize::from(team.headcount), "person", "people"))
+                format!(
+                    " · {}",
+                    plural(usize::from(team.headcount), "person", "people")
+                )
             } else {
                 String::new()
             };
@@ -4472,10 +4500,12 @@ fn ingest_stock_radio_ops_text_with_origin(
     };
 
     let combine_id = |raw_id: Option<&str>| -> Option<String> {
-        raw_id.and_then(handle_key).map(|base_id| match &sub_key_opt {
-            Some(sk) => handle_key(&format!("{base_id}/{sk}")).unwrap_or(base_id),
-            None => base_id,
-        })
+        raw_id
+            .and_then(handle_key)
+            .map(|base_id| match &sub_key_opt {
+                Some(sk) => handle_key(&format!("{base_id}/{sk}")).unwrap_or(base_id),
+                None => base_id,
+            })
     };
 
     let (is_unauth_channel, dedup_id, primary_origin) = match origin_kind {
@@ -4974,10 +5004,12 @@ async fn read_bounded_request<S: AsyncRead + Unpin>(
                 && let Some(hend) = find_header_end(&buf)
             {
                 header_end = Some(hend);
-                let hdr_str = std::str::from_utf8(&buf[..hend])
-                    .map_err(|_| HttpResponse::html_error("400 Bad Request", "Invalid request headers."))?;
-                let cl = parse_content_length(hdr_str)
-                    .map_err(|_| HttpResponse::html_error("400 Bad Request", "Invalid Content-Length header."))?;
+                let hdr_str = std::str::from_utf8(&buf[..hend]).map_err(|_| {
+                    HttpResponse::html_error("400 Bad Request", "Invalid request headers.")
+                })?;
+                let cl = parse_content_length(hdr_str).map_err(|_| {
+                    HttpResponse::html_error("400 Bad Request", "Invalid Content-Length header.")
+                })?;
                 if is_authenticated_desk_ferry_upload_header(hdr_str, &is_valid_desk_session) {
                     max_allowed = MAX_DESK_FERRY_REQUEST_BYTES;
                 }
@@ -6267,7 +6299,11 @@ fn check_utf8_len(field_label: &str, value: &str, max_bytes: usize) -> Result<()
         return Ok(());
     }
     let truncated = truncate_utf8(value, max_bytes);
-    let excess_chars = value.chars().count().saturating_sub(truncated.chars().count()).max(1);
+    let excess_chars = value
+        .chars()
+        .count()
+        .saturating_sub(truncated.chars().count())
+        .max(1);
     Err(format!(
         "Please shorten {field_label} by {excess_chars} character{} (currently {} bytes, max {max_bytes} bytes for radio).",
         if excess_chars == 1 { "" } else { "s" },
@@ -6318,7 +6354,15 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
         ("GET", "/") => {
             let view = state.project_deduped_view();
             let mut html = render_hub_index_html(
-                &page_ctx(state, &req.cookies, viewer, theme, &req_csrf, &remote_peers, now),
+                &page_ctx(
+                    state,
+                    &req.cookies,
+                    viewer,
+                    theme,
+                    &req_csrf,
+                    &remote_peers,
+                    now,
+                ),
                 &view,
             );
             let mut top_banners = String::new();
@@ -6367,14 +6411,30 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
         ("GET", "/summary") => {
             let view = state.project_deduped_view();
             HttpResponse::html(render_shift_summary_html(
-                &page_ctx(state, &req.cookies, viewer, theme, &req_csrf, &remote_peers, now),
+                &page_ctx(
+                    state,
+                    &req.cookies,
+                    viewer,
+                    theme,
+                    &req_csrf,
+                    &remote_peers,
+                    now,
+                ),
                 &view,
             ))
         }
         ("GET", "/guide") => {
             let view = state.project_deduped_view();
             HttpResponse::html(render_guide_page_html(
-                &page_ctx(state, &req.cookies, viewer, theme, &req_csrf, &remote_peers, now),
+                &page_ctx(
+                    state,
+                    &req.cookies,
+                    viewer,
+                    theme,
+                    &req_csrf,
+                    &remote_peers,
+                    now,
+                ),
                 &view,
             ))
         }
@@ -6386,7 +6446,15 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 .as_deref()
                 .and_then(|dir| resolve_tile_viewport(dir, &req.query));
             HttpResponse::html(render_map_page_html(
-                &page_ctx(state, &req.cookies, viewer, theme, &req_csrf, &remote_peers, now),
+                &page_ctx(
+                    state,
+                    &req.cookies,
+                    viewer,
+                    theme,
+                    &req_csrf,
+                    &remote_peers,
+                    now,
+                ),
                 &view,
                 tile_vp,
             ))
@@ -6433,7 +6501,15 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
             };
             let view = state.project_deduped_view();
             HttpResponse::html(render_roll_page_html(
-                &page_ctx(state, &req.cookies, viewer, theme, &req_csrf, &remote_peers, now),
+                &page_ctx(
+                    state,
+                    &req.cookies,
+                    viewer,
+                    theme,
+                    &req_csrf,
+                    &remote_peers,
+                    now,
+                ),
                 &view,
                 &filter,
             ))
@@ -6445,7 +6521,15 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
             };
             let view = state.project_deduped_view();
             HttpResponse::html(render_full_board_html(
-                &page_ctx(state, &req.cookies, viewer, theme, &req_csrf, &remote_peers, now),
+                &page_ctx(
+                    state,
+                    &req.cookies,
+                    viewer,
+                    theme,
+                    &req_csrf,
+                    &remote_peers,
+                    now,
+                ),
                 &view,
                 filter,
             ))
@@ -6453,7 +6537,15 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
         ("GET", "/matches") => {
             let view = state.project_deduped_view();
             HttpResponse::html(render_matches_page_with_directions(
-                &page_ctx(state, &req.cookies, viewer, theme, &req_csrf, &remote_peers, now),
+                &page_ctx(
+                    state,
+                    &req.cookies,
+                    viewer,
+                    theme,
+                    &req_csrf,
+                    &remote_peers,
+                    now,
+                ),
                 &view,
                 &state.match_directions,
                 &req.query,
@@ -6462,7 +6554,15 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
         ("GET", "/info") => {
             let view = state.project_deduped_view();
             HttpResponse::html(render_info_page_html(
-                &page_ctx(state, &req.cookies, viewer, theme, &req_csrf, &remote_peers, now),
+                &page_ctx(
+                    state,
+                    &req.cookies,
+                    viewer,
+                    theme,
+                    &req_csrf,
+                    &remote_peers,
+                    now,
+                ),
                 &view,
                 state.config.blob_dir.as_deref(),
             ))
@@ -6470,7 +6570,15 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
         ("GET", "/rose") => {
             let view = state.project_deduped_view();
             HttpResponse::html(render_rose_page_html(
-                &page_ctx(state, &req.cookies, viewer, theme, &req_csrf, &remote_peers, now),
+                &page_ctx(
+                    state,
+                    &req.cookies,
+                    viewer,
+                    theme,
+                    &req_csrf,
+                    &remote_peers,
+                    now,
+                ),
                 &view,
             ))
         }
@@ -6481,7 +6589,15 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
             };
             let view = state.project_deduped_view();
             let discovered: Vec<DiscoveredHub> = state.discovered_hubs.values().cloned().collect();
-            let mut ctx = page_ctx(state, &req.cookies, viewer, theme, &req_csrf, &remote_peers, now);
+            let mut ctx = page_ctx(
+                state,
+                &req.cookies,
+                viewer,
+                theme,
+                &req_csrf,
+                &remote_peers,
+                now,
+            );
             ctx.discovered_hubs = &discovered;
             HttpResponse::html(render_desk_page_html(&ctx, &view, notice))
         }
@@ -6555,13 +6671,19 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
             if let Err(msg) = check_utf8_len("Name / Household", raw_handle, MAX_GUEST_HANDLE_LEN) {
                 return HttpResponse::html_form_error(
                     &msg,
-                    &[("Name / Household", raw_handle), ("Location / Note", raw_note)],
+                    &[
+                        ("Name / Household", raw_handle),
+                        ("Location / Note", raw_note),
+                    ],
                 );
             }
             if let Err(msg) = check_utf8_len("Location / Note", raw_note, MAX_GUEST_NOTE_LEN) {
                 return HttpResponse::html_form_error(
                     &msg,
-                    &[("Name / Household", raw_handle), ("Location / Note", raw_note)],
+                    &[
+                        ("Name / Household", raw_handle),
+                        ("Location / Note", raw_note),
+                    ],
                 );
             }
             let handle = raw_handle.to_string();
@@ -6901,8 +7023,7 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
         }
         ("POST", "/assign") => {
             let form = parse_form_urlencoded(&req.body);
-            if let Err(resp) =
-                require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
+            if let Err(resp) = require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
             {
                 return resp;
             }
@@ -7009,8 +7130,7 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
         }
         ("POST", "/match-claim") => {
             let form = parse_form_urlencoded(&req.body);
-            if let Err(resp) =
-                require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
+            if let Err(resp) = require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
             {
                 return resp;
             }
@@ -7189,8 +7309,7 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
         }
         ("POST", "/team") => {
             let form = parse_form_urlencoded(&req.body);
-            if let Err(resp) =
-                require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
+            if let Err(resp) = require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
             {
                 return resp;
             }
@@ -7305,8 +7424,7 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
         }
         ("POST", "/desk/logout") => {
             let form = parse_form_urlencoded(&req.body);
-            if let Err(resp) =
-                require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
+            if let Err(resp) = require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
             {
                 return resp;
             }
@@ -7376,13 +7494,9 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 let csrf = qmap.get("csrf").cloned().unwrap_or_default();
                 (csrf, req.raw_body)
             };
-            if let Err(resp) = require_csrf_token(
-                state,
-                &req.cookies,
-                viewer,
-                CsrfScope::DeskOnly,
-                &csrf_str,
-            ) {
+            if let Err(resp) =
+                require_csrf_token(state, &req.cookies, viewer, CsrfScope::DeskOnly, &csrf_str)
+            {
                 return resp;
             }
             if bundle_bytes.is_empty() {
@@ -7439,8 +7553,7 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 );
             }
             let form = parse_form_urlencoded(&req.body);
-            if let Err(resp) =
-                require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
+            if let Err(resp) = require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
             {
                 return resp;
             }
@@ -7458,8 +7571,7 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 );
             }
             let form = parse_form_urlencoded(&req.body);
-            if let Err(resp) =
-                require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
+            if let Err(resp) = require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
             {
                 return resp;
             }
@@ -7474,8 +7586,7 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 );
             }
             let form = parse_form_urlencoded(&req.body);
-            if let Err(resp) =
-                require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
+            if let Err(resp) = require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
             {
                 return resp;
             }
@@ -7497,8 +7608,7 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 );
             }
             let form = parse_form_urlencoded(&req.body);
-            if let Err(resp) =
-                require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
+            if let Err(resp) = require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
             {
                 return resp;
             }
@@ -7540,8 +7650,7 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 );
             }
             let form = parse_form_urlencoded(&req.body);
-            if let Err(resp) =
-                require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
+            if let Err(resp) = require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
             {
                 return resp;
             }
@@ -7561,8 +7670,7 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 );
             }
             let form = parse_form_urlencoded(&req.body);
-            if let Err(resp) =
-                require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
+            if let Err(resp) = require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
             {
                 return resp;
             }
@@ -7644,8 +7752,7 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 );
             }
             let form = parse_form_urlencoded(&req.body);
-            if let Err(resp) =
-                require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
+            if let Err(resp) = require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
             {
                 return resp;
             }
@@ -8668,9 +8775,13 @@ fn render_matches_page_with_directions(
     let needs: usize = groups.iter().map(|g| g.needs.len()).sum();
     out.push_str("<main class=w>");
     if query.contains("notice=matched_dm") {
-        out.push_str("<div class=nt>✓ Match locked &amp; private radio DM(s) queued for delivery.</div>");
+        out.push_str(
+            "<div class=nt>✓ Match locked &amp; private radio DM(s) queued for delivery.</div>",
+        );
     } else if query.contains("notice=matched") {
-        out.push_str("<div class=nt>✓ Match locked and removed from the available offer pool.</div>");
+        out.push_str(
+            "<div class=nt>✓ Match locked and removed from the available offer pool.</div>",
+        );
     } else if query.contains("notice=unlocked") {
         out.push_str("<div class=nt>✓ Post unlocked and returned to the open pool.</div>");
     }
@@ -8831,8 +8942,7 @@ fn render_owner_matched_banner(
         {
             continue;
         }
-        if p.key.author != self_id
-            || !owners.owns(p.key.slot, p.slot_inc, p.slot_seq, *browser_fp)
+        if p.key.author != self_id || !owners.owns(p.key.slot, p.slot_inc, p.slot_seq, *browser_fp)
         {
             continue;
         }
@@ -8902,7 +9012,10 @@ fn render_board_card(
     let place_line = match (post.place.is_empty(), post.contact.is_empty()) {
         (true, true) => String::new(),
         (false, true) => format!("<div class=sub>{}</div>", html_escape(&post.place)),
-        (true, false) => format!("<div class=sub>Contact: {}</div>", html_escape(&post.contact)),
+        (true, false) => format!(
+            "<div class=sub>Contact: {}</div>",
+            html_escape(&post.contact)
+        ),
         (false, false) => format!(
             "<div class=sub>{} · Contact: {}</div>",
             html_escape(&post.place),
@@ -9831,9 +9944,7 @@ fn is_guest_echo_candidate(
     let SubjectKey::Guest { hub, slot } = row.subject else {
         return false;
     };
-    if hub == self_id
-        && guest_rows.is_some_and(|gr| gr.is_browser_origin(slot, row.inc, row.seq))
-    {
+    if hub == self_id && guest_rows.is_some_and(|gr| gr.is_browser_origin(slot, row.inc, row.seq)) {
         return false;
     }
     let h_low = row.handle.trim().to_ascii_lowercase();
@@ -10192,11 +10303,9 @@ pub fn ingest_meshcore_event_with_mode(
                                 }) {
                                     continue;
                                 }
-                                if let Ok(chunks) = encode_tx_for_mtu_pq(
-                                    &tx,
-                                    MAX_RAW_PAYLOAD_LEN,
-                                    mac_key.as_ref(),
-                                ) {
+                                if let Ok(chunks) =
+                                    encode_tx_for_mtu_pq(&tx, MAX_RAW_PAYLOAD_LEN, mac_key.as_ref())
+                                {
                                     if state.rf_repair_backoff.len() >= 256
                                         && !state.rf_repair_backoff.contains_key(&h)
                                         && let Some((&oldest_h, _)) = state
@@ -11049,10 +11158,7 @@ pub fn run_meshcore_civic_hub<R: RngCore + rand::CryptoRng>(
                 let serial = match SerialPort::open_115200(&mc_path, 1) {
                     Ok(s) => {
                         if logged_down {
-                            eprintln!(
-                                "lantern: reconnected MeshCore radio {}",
-                                mc_path.display()
-                            );
+                            eprintln!("lantern: reconnected MeshCore radio {}", mc_path.display());
                             logged_down = false;
                         }
                         s

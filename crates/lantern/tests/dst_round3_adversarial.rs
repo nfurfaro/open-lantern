@@ -347,9 +347,8 @@ async fn dst_r3_s2_triangle_star_invite_storm_dampening_and_desk_team_pairing() 
         let (code, hdr, _) = raw_http_exchange(&hub, ip, req.as_bytes()).await;
         assert_eq!(code, 303);
         let cookie = extract_cookie(&hdr, "bf_desk").unwrap();
-        let desk_get = format!(
-            "GET /desk HTTP/1.1\r\nHost: lantern.local\r\nCookie: {cookie}\r\n\r\n"
-        );
+        let desk_get =
+            format!("GET /desk HTTP/1.1\r\nHost: lantern.local\r\nCookie: {cookie}\r\n\r\n");
         let (gcode, _, gbody) = raw_http_exchange(&hub, ip, desk_get.as_bytes()).await;
         assert_eq!(gcode, 200);
         let html = String::from_utf8_lossy(&gbody);
@@ -482,7 +481,8 @@ async fn dst_r3_s3_multipart_ferry_fuzzer_short_boundary_and_zipbomb_dos() {
     let (c_login, login_hdr, _) = raw_http_exchange(&hub, ip, login_req.as_bytes()).await;
     assert_eq!(c_login, 303);
     let desk_cookie = extract_cookie(&login_hdr, "bf_desk").unwrap();
-    let desk_get = format!("GET /desk HTTP/1.1\r\nHost: lantern.local\r\nCookie: {desk_cookie}\r\n\r\n");
+    let desk_get =
+        format!("GET /desk HTTP/1.1\r\nHost: lantern.local\r\nCookie: {desk_cookie}\r\n\r\n");
     let (_, _, desk_html_bytes) = raw_http_exchange(&hub, ip, desk_get.as_bytes()).await;
     let desk_html = String::from_utf8_lossy(&desk_html_bytes);
     let csrf = desk_html

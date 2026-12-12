@@ -1174,7 +1174,8 @@ async fn dst_r2_s7_usb_ferry_sneakernet_live_desk_http_and_vault_lock() {
     .await;
     assert_eq!(login_a, 303);
     let desk_cookie_a = extract_cookie_pair(&hdr_a, "bf_desk").expect("desk cookie A");
-    let (_, _, desk_authed_a) = send_http(&hub_a, 51, "GET", "/desk", Some(&desk_cookie_a), "").await;
+    let (_, _, desk_authed_a) =
+        send_http(&hub_a, 51, "GET", "/desk", Some(&desk_cookie_a), "").await;
     let desk_csrf_a = extract_csrf_from_html(&desk_authed_a);
 
     let (_, _, desk_html_b) = send_http(&hub_b, 52, "GET", "/desk", None, "").await;
@@ -1190,7 +1191,8 @@ async fn dst_r2_s7_usb_ferry_sneakernet_live_desk_http_and_vault_lock() {
     .await;
     assert_eq!(login_b, 303);
     let desk_cookie_b = extract_cookie_pair(&hdr_b, "bf_desk").expect("desk cookie B");
-    let (_, _, desk_authed_b) = send_http(&hub_b, 52, "GET", "/desk", Some(&desk_cookie_b), "").await;
+    let (_, _, desk_authed_b) =
+        send_http(&hub_b, 52, "GET", "/desk", Some(&desk_cookie_b), "").await;
     let desk_csrf_b = extract_csrf_from_html(&desk_authed_b);
 
     // 2. Volunteer downloads `.bfferry` bundle from CreekHub (A) over HTTP:
@@ -1388,12 +1390,7 @@ async fn dst_r2_s8_guest_slot_saturation_help_protection() {
     save_lantern_vault_with_session_key(&vpath, &sk, &vault, &mut rng).unwrap();
 
     let (hub, _, _) = boot_hub_from_disk(&vpath, pass, "surge", DAY_ACTIVE, None, &mut rng);
-    hub.lock()
-        .unwrap()
-        .runtime
-        .state
-        .config
-        .max_guests_per_hub = 32;
+    hub.lock().unwrap().runtime.state.config.max_guests_per_hub = 32;
     let (_, _, html) = send_http(&hub, 60, "GET", "/", None, "").await;
     let csrf = extract_csrf_from_html(&html);
 
@@ -1451,7 +1448,8 @@ fn hybrid_lantern_hashtag_channel_auto_provisions_and_beacons_on_public() {
     vault.ensure_channel("pine-ridge-demo", &mut rng).unwrap();
     let vpath = dir.join("pine.enc");
     save_lantern_vault_with_session_key(&vpath, &sk, &vault, &mut rng).unwrap();
-    let (hub, _, _) = boot_hub_from_disk(&vpath, pass, "pine-ridge-demo", DAY_ACTIVE, None, &mut rng);
+    let (hub, _, _) =
+        boot_hub_from_disk(&vpath, pass, "pine-ridge-demo", DAY_ACTIVE, None, &mut rng);
     let self_id = hub.lock().unwrap().runtime.state.config.self_id;
     let t0 = Instant::now();
 

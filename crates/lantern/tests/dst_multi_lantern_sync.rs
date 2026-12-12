@@ -1285,10 +1285,7 @@ fn wp2_2_init_fleet_pre_paired_zero_touch_convergence_and_petnames() {
     };
     use std::fs;
 
-    let tmp = std::env::temp_dir().join(format!(
-        "lantern-wp22-fleet-{}",
-        std::process::id()
-    ));
+    let tmp = std::env::temp_dir().join(format!("lantern-wp22-fleet-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     let mut rng = ChaCha20Rng::seed_from_u64(0x2201);
     let halls = vec![
@@ -1315,7 +1312,11 @@ fn wp2_2_init_fleet_pre_paired_zero_touch_convergence_and_petnames() {
             load_lantern_vault_with_session_key(&kit.dir.join("lantern.enc"), key_hex.trim())
                 .unwrap();
         let names = vault.build_petname_map();
-        assert_eq!(names.len(), 3, "fleet must pre-populate all 3 hall petnames");
+        assert_eq!(
+            names.len(),
+            3,
+            "fleet must pre-populate all 3 hall petnames"
+        );
         let ferry_secret = vault.channel_ferry_secret("pine-ridge").unwrap();
         let rt = vault.load_ops_runtime("pine-ridge", EPOCH_DAY).unwrap();
         assert_eq!(
@@ -1401,13 +1402,12 @@ fn wp2_2_hub_beacon_mutual_one_tap_link_adopt_and_merge_and_raw_hex_guard() {
         load_lantern_vault_with_session_key, save_lantern_vault_with_session_key,
     };
     use lantern::ops_hub::LinkOutcome;
-    use lantern_ops::{OpsAtom, PostKind, QCode, Urgency, deterministic_link_winner, hub_sas_words};
+    use lantern_ops::{
+        OpsAtom, PostKind, QCode, Urgency, deterministic_link_winner, hub_sas_words,
+    };
     use std::fs;
 
-    let tmp = std::env::temp_dir().join(format!(
-        "lantern-wp22-beacon-{}",
-        std::process::id()
-    ));
+    let tmp = std::env::temp_dir().join(format!("lantern-wp22-beacon-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
     let mut rng = ChaCha20Rng::seed_from_u64(0x2202);
@@ -1623,7 +1623,11 @@ fn wp2_2_hub_beacon_mutual_one_tap_link_adopt_and_merge_and_raw_hex_guard() {
     let va = adopter.runtime.project_view();
     assert_eq!(vw, va, "both halls must converge after Adopt & Merge");
     assert_eq!(vw.roll_call_sorted.len(), 2, "both Maria and Sam preserved");
-    assert_eq!(vw.board_sorted.len(), 1, "OpenPostV2 with contact preserved");
+    assert_eq!(
+        vw.board_sorted.len(),
+        1,
+        "OpenPostV2 with contact preserved"
+    );
     assert_eq!(vw.board_sorted[0].contact, "Maria, gym");
 
     // Verify adopter's LNVT1 vault dropped the old superseded channel (exactly 1 channel on disk).

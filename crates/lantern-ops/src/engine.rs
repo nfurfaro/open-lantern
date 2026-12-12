@@ -331,7 +331,11 @@ pub const fn project_clock(epoch_day: u32, epoch_floor: u32) -> ClockBadge {
 
 /// C2: Pick a guest slot in `0..max_guests_per_hub` for `hub`, choosing unused first, then
 /// lowest-`(inc, seq)` non-`Help` (`Safe`/`Away` or dismissed) before EVER overwriting an active `Help` slot.
-pub fn select_hub_guest_slot(store: &CommittedOpsStore, hub: PeerId, max_guests_per_hub: u16) -> u16 {
+pub fn select_hub_guest_slot(
+    store: &CommittedOpsStore,
+    hub: PeerId,
+    max_guests_per_hub: u16,
+) -> u16 {
     let empty_blocked = BTreeSet::new();
     select_hub_guest_slot_live(store, &empty_blocked, hub, max_guests_per_hub)
 }
@@ -1687,7 +1691,8 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
                 if next.config.compact_op_log {
                     sd.next_store.op_log.retain(|_, tx| tx.signer != target);
                 }
-                sd.commit_effects.push(OpsEffect::BroadcastPqBurn(burn_frame));
+                sd.commit_effects
+                    .push(OpsEffect::BroadcastPqBurn(burn_frame));
                 sd.commit_effects
                     .push(OpsEffect::EmitOpsAlarm(OpsAlarmReason::PeerRevokedPq));
             } else {

@@ -88,11 +88,7 @@ fn gen_seeds(n: usize, rng: &mut ChaCha20Rng) -> Vec<[u8; 32]> {
     (0..n).map(|_| rng.r#gen::<[u8; 32]>()).collect()
 }
 
-fn publish_atoms(
-    hub: &mut HubServerState,
-    epoch: u32,
-    atoms: &[OpsAtom],
-) -> SignedOpsTxV1 {
+fn publish_atoms(hub: &mut HubServerState, epoch: u32, atoms: &[OpsAtom]) -> SignedOpsTxV1 {
     let (tx, _) = hub
         .runtime
         .publish_local_atoms(epoch, atoms, |_| Ok(()))
@@ -120,7 +116,13 @@ fn dst_r6_s1_leaderless_clockless_crdt_dead_rtc_and_25_random_permutations() {
     //   Hub 2: 10 days slow (20_540)
     //   Hub 3: +100 day clock spike (20_650 -> quarantined by C7!)
     //   Hub 4: Normal clock, later performs backup restore (RecoverIncarnation -> inc=2)
-    let epochs = [0u32, BASE_EPOCH, BASE_EPOCH - 10, BASE_EPOCH + 100, BASE_EPOCH];
+    let epochs = [
+        0u32,
+        BASE_EPOCH,
+        BASE_EPOCH - 10,
+        BASE_EPOCH + 100,
+        BASE_EPOCH,
+    ];
     let mut producers: Vec<HubServerState> = (0..5)
         .map(|i| make_hub_state(i, &seeds, epochs[i].min(BASE_EPOCH), &mut rng))
         .collect();
@@ -298,19 +300,13 @@ fn dst_r6_s1_leaderless_clockless_crdt_dead_rtc_and_25_random_permutations() {
         let block_at = prng.gen_range(0..=stream.len());
         for (i, tx) in stream.into_iter().enumerate() {
             if i == block_at {
-                let (ns, _) = step(
-                    &replica.runtime.state,
-                    OpsEvent::BlockPeer { peer: ids[3] },
-                );
+                let (ns, _) = step(&replica.runtime.state, OpsEvent::BlockPeer { peer: ids[3] });
                 replica.runtime.state = ns;
             }
             let _ = replica.ingest_signed_tx(tx, now).unwrap();
         }
         if block_at == all_txs.len() + 6 {
-            let (ns, _) = step(
-                &replica.runtime.state,
-                OpsEvent::BlockPeer { peer: ids[3] },
-            );
+            let (ns, _) = step(&replica.runtime.state, OpsEvent::BlockPeer { peer: ids[3] });
             replica.runtime.state = ns;
         }
 
@@ -396,12 +392,10 @@ fn dst_r6_s2_stock_repeater_32b_salted_xor_digest_convergence_under_35pct_loss()
             geo: GeoPoint::new(49_51000 + (i as i32) * 100, -117_29000),
             place: format!("Shelter Hall #{i} Gym!"), // <=20B
             contact: format!("Lead {i}, desk 1"),     // <=18B
-            body: format!(
-                "Hall {i} water filter & clean jerrycans needed/available for 40ppl"
-            )
-            .chars()
-            .take(64)
-            .collect(),
+            body: format!("Hall {i} water filter & clean jerrycans needed/available for 40ppl")
+                .chars()
+                .take(64)
+                .collect(),
         };
         publish_atoms(hub, BASE_EPOCH, &[max_post]);
         // Clear eager queues so convergence MUST happen strictly via 32B salted XOR SyncDigestV1!
@@ -696,7 +690,18 @@ fn dst_r6_s4_stateless_2half_172b_adversarial_interleaving_spoofing_and_loss() {
         }
     }
     for k in 0..44u8 {
-        let mut fake = vec![OPS_TAG_RAW_HALF_V1, 1, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, k, 220, 0];
+        let mut fake = vec![
+            OPS_TAG_RAW_HALF_V1,
+            1,
+            0xDE,
+            0xAD,
+            0xBE,
+            0xEF,
+            0x00,
+            k,
+            220,
+            0,
+        ];
         fake.extend_from_slice(&[k ^ 0xA5; 110]);
         forged_halves.push(fake);
     }
@@ -785,7 +790,7 @@ impl UdpDatagramIo for SimUdp {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dst_r6_s5_instant_udp_wifi_halow_and_encrypted_lantern_sync_sneakernet_4_island_convergence()
-{
+ {
     let mut rng = ChaCha20Rng::from_seed([0x55; 32]);
     let seeds = gen_seeds(4, &mut rng);
 
@@ -1058,7 +1063,10 @@ async fn dst_r6_s5_instant_udp_wifi_halow_and_encrypted_lantern_sync_sneakernet_
     }
 
     // Drain Hub B -> Hub C over LoRa AND wait for Hub B -> Hub A eager UDP push!
-    let eager_for_c = hub_b.lock().unwrap().drain_eager_rf_frames(MAX_RAW_PAYLOAD_LEN);
+    let eager_for_c = hub_b
+        .lock()
+        .unwrap()
+        .drain_eager_rf_frames(MAX_RAW_PAYLOAD_LEN);
     for raw in eager_for_c {
         assert!(raw.len() <= MAX_RAW_PAYLOAD_LEN);
         let _ = ingest_meshcore_event_with_mode(
@@ -1079,8 +1087,14 @@ async fn dst_r6_s5_instant_udp_wifi_halow_and_encrypted_lantern_sync_sneakernet_
     for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(5)).await;
         let va = hub_a.lock().unwrap().runtime.project_view();
-        if va.roll_call_sorted.iter().any(|r| r.handle == "Island-D Evac")
-            && va.board_sorted.iter().any(|p| p.contact == "Ken, radio desk")
+        if va
+            .roll_call_sorted
+            .iter()
+            .any(|r| r.handle == "Island-D Evac")
+            && va
+                .board_sorted
+                .iter()
+                .any(|p| p.contact == "Ken, radio desk")
         {
             break;
         }
@@ -1097,11 +1111,25 @@ async fn dst_r6_s5_instant_udp_wifi_halow_and_encrypted_lantern_sync_sneakernet_
     let vd = hub_d.runtime.project_view();
 
     assert_eq!(va, vb, "Island A (UDP) and Island B (Bridge) must converge");
-    assert_eq!(vb, vc, "Island B (Bridge) and Island C (LoRa) must converge");
-    assert_eq!(vc, vd, "Island C (LoRa) and Island D (Air-gapped Ferry) must converge");
+    assert_eq!(
+        vb, vc,
+        "Island B (Bridge) and Island C (LoRa) must converge"
+    );
+    assert_eq!(
+        vc, vd,
+        "Island C (LoRa) and Island D (Air-gapped Ferry) must converge"
+    );
     assert!(va.roll_call_sorted.iter().any(|r| r.handle == "Alice UDP"));
-    assert!(va.roll_call_sorted.iter().any(|r| r.handle == "Island-D Evac"));
-    assert!(va.board_sorted.iter().any(|p| p.contact == "Ken, radio desk"));
+    assert!(
+        va.roll_call_sorted
+            .iter()
+            .any(|r| r.handle == "Island-D Evac")
+    );
+    assert!(
+        va.board_sorted
+            .iter()
+            .any(|p| p.contact == "Ken, radio desk")
+    );
     assert!(va.teams_sorted.iter().any(|t| t.callsign == "Bridge Crew"));
     assert_eq!(
         va.bulletin.as_ref().map(|b| b.body.as_str()),

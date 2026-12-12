@@ -16,8 +16,8 @@ use lantern_meshcore::meshcore::{
 };
 use lantern_meshtastic::{
     BROADCAST_NODE_NUM, FromRadioPayload, LANTERN_MESHTASTIC_CHANNEL_IDX, MeshPacket,
-    MeshtasticChannel, MeshtasticStreamDecoder, MeshtasticUser,
-    SerialPort as MeshtasticSerialPort, ToRadio,
+    MeshtasticChannel, MeshtasticStreamDecoder, MeshtasticUser, SerialPort as MeshtasticSerialPort,
+    ToRadio,
 };
 use lantern_ops::PeerId;
 use thiserror::Error;
@@ -772,12 +772,8 @@ impl<P: MeshtasticSerialIo> RadioTransport for MeshtasticTransport<P> {
             });
         }
         let pkt_id = self.alloc_packet_id();
-        let pkt = MeshPacket::private_app_broadcast(
-            self.channel_idx as u32,
-            pkt_id,
-            3,
-            payload.to_vec(),
-        );
+        let pkt =
+            MeshPacket::private_app_broadcast(self.channel_idx as u32, pkt_id, 3, payload.to_vec());
         let frame = ToRadio::Packet(pkt)
             .to_serial_frame()
             .map_err(|e| RadioError::Protocol(e.to_string()))?;

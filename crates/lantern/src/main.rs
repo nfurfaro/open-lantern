@@ -235,10 +235,14 @@ impl VaultCredential {
         rng: &mut OsRng,
     ) -> Result<VaultSessionKey, Box<dyn std::error::Error>> {
         match self {
-            Self::Passphrase(p) => {
-                Ok(derive_lantern_session_key(p.as_str(), Argon2Params::DESKTOP, rng)?)
+            Self::Passphrase(p) => Ok(derive_lantern_session_key(
+                p.as_str(),
+                Argon2Params::DESKTOP,
+                rng,
+            )?),
+            Self::RawKeyfile { raw_key, .. } => {
+                Ok(derive_lantern_keyfile_session_key(raw_key, rng))
             }
-            Self::RawKeyfile { raw_key, .. } => Ok(derive_lantern_keyfile_session_key(raw_key, rng)),
         }
     }
 }
@@ -502,7 +506,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             ch.channel_auth_mode = lantern_ops::ChannelAuthMode::StrictPqMac;
             vault_dirty = true;
-            eprintln!("Enabled StrictPqMac (0x26 16B PQ-PSK channel MAC) on channel '{active_channel}'");
+            eprintln!(
+                "Enabled StrictPqMac (0x26 16B PQ-PSK channel MAC) on channel '{active_channel}'"
+            );
         }
     }
 

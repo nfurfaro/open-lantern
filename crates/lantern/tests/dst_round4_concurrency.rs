@@ -1193,12 +1193,14 @@ async fn dst_r4_s6_live_desk_pair_ferry_blockpeer_racing_half_frames() {
         raw_http_exchange(&hub, IpAddr::V4(Ipv4Addr::new(192, 168, 4, 2)), &login_req).await;
     assert_eq!(lcode, 303);
     let desk_cookie = extract_cookie_kv(&lhdr, "bf_desk=").expect("desk cookie");
-    let desk_get = format!(
-        "GET /desk HTTP/1.1\r\nHost: 192.168.4.1:8080\r\nCookie: {desk_cookie}\r\n\r\n"
-    );
-    let (_, _, desk_body) =
-        raw_http_exchange(&hub, IpAddr::V4(Ipv4Addr::new(192, 168, 4, 2)), desk_get.as_bytes())
-            .await;
+    let desk_get =
+        format!("GET /desk HTTP/1.1\r\nHost: 192.168.4.1:8080\r\nCookie: {desk_cookie}\r\n\r\n");
+    let (_, _, desk_body) = raw_http_exchange(
+        &hub,
+        IpAddr::V4(Ipv4Addr::new(192, 168, 4, 2)),
+        desk_get.as_bytes(),
+    )
+    .await;
     let desk_html = String::from_utf8_lossy(&desk_body);
     let csrf = desk_html
         .split("name=csrf value=\"")

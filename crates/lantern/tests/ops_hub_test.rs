@@ -255,10 +255,7 @@ async fn hub_badges_matched_need_offer_pairs_and_highlights_radar_axes() {
     // Action forms precede Needs vs. Offers on the hero deck.
     let acts_at = html.find("class=acts").unwrap();
     let radar_at = html.find("class=rcard").unwrap();
-    assert!(
-        acts_at < radar_at,
-        "Action forms precede Needs vs. Offers"
-    );
+    assert!(acts_at < radar_at, "Action forms precede Needs vs. Offers");
 
     let (_, _, board) = send_raw_http(
         &fix.state,
@@ -2101,7 +2098,13 @@ async fn guests_can_still_close_their_own_posts_after_a_restart() {
         None,
         "a stranger still gets no Close"
     );
-    let (st, _) = post_as(&fix, "/close", &format!("csrf={ana_csrf}&k={key}"), Some(&ana)).await;
+    let (st, _) = post_as(
+        &fix,
+        "/close",
+        &format!("csrf={ana_csrf}&k={key}"),
+        Some(&ana),
+    )
+    .await;
     assert_eq!(st, 303);
     assert_eq!(
         lifecycle_of(&fix, "Water for Ana"),
@@ -2406,9 +2409,8 @@ async fn wp3_http_post_v2_assign_team_theme_map_and_summary() {
         .expect("desk csrf")
         .to_string();
 
-    let desk_assign_form = format!(
-        "csrf={desk_csrf}&k={target_k}&state=assigned&unit=Engine+1&confirmed=1"
-    );
+    let desk_assign_form =
+        format!("csrf={desk_csrf}&k={target_k}&state=assigned&unit=Engine+1&confirmed=1");
     let assign_auth = format!(
         "POST /assign HTTP/1.1\r\nHost: localhost\r\nCookie: {desk_cookie}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
         desk_assign_form.len(),
@@ -2437,7 +2439,14 @@ async fn wp3_http_post_v2_assign_team_theme_map_and_summary() {
     let (status, _, _) = send_raw_http(&fix.state, unauth_team_req.as_bytes()).await;
     assert_eq!(status, 403, "unauthenticated POST /team must be rejected");
     assert!(
-        fix.state.lock().unwrap().runtime.state.committed.teams.is_empty(),
+        fix.state
+            .lock()
+            .unwrap()
+            .runtime
+            .state
+            .committed
+            .teams
+            .is_empty(),
         "rejected POST /team must not mutate committed teams"
     );
 
@@ -2928,8 +2937,7 @@ async fn wp2_3_plain_language_matches_summary_done_autoclose_and_utf8_400_preser
     let long_handle = "Élodie-Marie-Charlottes"; // > 20 UTF-8 bytes
     let form = format!(
         "csrf={}&handle={}&status=help&note=gym",
-        fix.csrf,
-        "Élodie-Marie-Charlottes"
+        fix.csrf, "Élodie-Marie-Charlottes"
     );
     let req = format!(
         "POST /checkin HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
@@ -2940,14 +2948,20 @@ async fn wp2_3_plain_language_matches_summary_done_autoclose_and_utf8_400_preser
     assert_eq!(st, 400);
     let body_s = String::from_utf8(body).unwrap();
     assert!(body_s.contains("Please shorten Name / Household"));
-    assert!(body_s.contains(long_handle), "must preserve user text: {body_s}");
+    assert!(
+        body_s.contains(long_handle),
+        "must preserve user text: {body_s}"
+    );
     assert!(body_s.contains("← Back to Board"));
 
     // 2. Valid HELP check-in redirects with ?notice=checked_in and appears in /summary Urgent Help table.
     let (st, hdrs) = post_as(
         &fix,
         "/checkin",
-        &format!("csrf={}&handle=Maria&status=help&note=42+Pine+St+no+power", fix.csrf),
+        &format!(
+            "csrf={}&handle=Maria&status=help&note=42+Pine+St+no+power",
+            fix.csrf
+        ),
         None,
     )
     .await;
@@ -2979,7 +2993,10 @@ async fn wp2_3_plain_language_matches_summary_done_autoclose_and_utf8_400_preser
     assert_eq!(st, 200);
     let sum = String::from_utf8(sum_body).unwrap();
     assert!(sum.contains("Urgent Help Check-Ins (Roll Call)"), "{sum}");
-    assert!(sum.contains("Maria") && sum.contains("42 Pine St no power"), "{sum}");
+    assert!(
+        sum.contains("Maria") && sum.contains("42 Pine St no power"),
+        "{sum}"
+    );
 
     // 3. Post Need + Offer with Contact -> /matches renders contact + place + hall + age_word.
     let (st, hdrs) = post_as(
@@ -3004,7 +3021,10 @@ async fn wp2_3_plain_language_matches_summary_done_autoclose_and_utf8_400_preser
     assert_eq!(st, 200);
     let m_html = String::from_utf8(m_body).unwrap();
     assert!(m_html.contains("Contact: Maria, cot 4"), "{m_html}");
-    assert!(m_html.contains("Gym") && m_html.contains("Today"), "{m_html}");
+    assert!(
+        m_html.contains("Gym") && m_html.contains("Today"),
+        "{m_html}"
+    );
 
     // 4. Desk POST /assign state=done auto-closes the Open post!
     let (st, hdrs) = post_as(
@@ -3059,7 +3079,10 @@ async fn wp2_3_plain_language_matches_summary_done_autoclose_and_utf8_400_preser
         let hub_a = PeerId::from_label("hall-a");
         let hub_b = PeerId::from_label("hall-b");
         let r_a = lantern_ops::CheckInView {
-            subject: SubjectKey::Guest { hub: hub_a, slot: 0 },
+            subject: SubjectKey::Guest {
+                hub: hub_a,
+                slot: 0,
+            },
             status: WelfareStatus::Safe,
             q_code: QCode::NONE,
             handle: "Maria".into(),
@@ -3071,7 +3094,10 @@ async fn wp2_3_plain_language_matches_summary_done_autoclose_and_utf8_400_preser
             seq: 1,
         };
         let r_b = lantern_ops::CheckInView {
-            subject: SubjectKey::Guest { hub: hub_b, slot: 0 },
+            subject: SubjectKey::Guest {
+                hub: hub_b,
+                slot: 0,
+            },
             status: WelfareStatus::Safe,
             q_code: QCode::NONE,
             handle: "Maria".into(),
@@ -3083,7 +3109,10 @@ async fn wp2_3_plain_language_matches_summary_done_autoclose_and_utf8_400_preser
             seq: 1,
         };
         let raw_view = ProjectedView {
-            roll_call_view: BTreeMap::from([(r_a.subject, r_a.clone()), (r_b.subject, r_b.clone())]),
+            roll_call_view: BTreeMap::from([
+                (r_a.subject, r_a.clone()),
+                (r_b.subject, r_b.clone()),
+            ]),
             roll_call_sorted: vec![r_a, r_b],
             board_view: BTreeMap::new(),
             board_sorted: Vec::new(),
@@ -3197,8 +3226,14 @@ async fn desk_lock_match_removes_offer_notifies_radio_dm_and_wifi_phone() {
     // Both appear as a live Possible Match on /matches, and Ready Offers = 1.
     let (st, _, matches_guest) = get_as(&fix, "/matches", Some(&guest_cookie)).await;
     assert_eq!(st, 200);
-    assert!(matches_guest.contains("Ranger-1: 20L at creek"), "{matches_guest}");
-    assert!(matches_guest.contains("40L bottled water at north door"), "{matches_guest}");
+    assert!(
+        matches_guest.contains("Ranger-1: 20L at creek"),
+        "{matches_guest}"
+    );
+    assert!(
+        matches_guest.contains("40L bottled water at north door"),
+        "{matches_guest}"
+    );
     assert!(
         !matches_guest.contains("action=/match-claim"),
         "guests must not see Desk Lock Match form"
@@ -3263,7 +3298,10 @@ async fn desk_lock_match_removes_offer_notifies_radio_dm_and_wifi_phone() {
 
     let (st, _, matches_desk) = get_as(&fix, "/matches", Some(&desk_cookie)).await;
     assert_eq!(st, 200);
-    assert!(matches_desk.contains("action=/match-claim"), "{matches_desk}");
+    assert!(
+        matches_desk.contains("action=/match-claim"),
+        "{matches_desk}"
+    );
     let desk_csrf = matches_desk
         .split("name=csrf value=\"")
         .nth(1)
@@ -3302,11 +3340,18 @@ async fn desk_lock_match_removes_offer_notifies_radio_dm_and_wifi_phone() {
     }
 
     // /matches shows the Locked & Dispatched section with direction and Unlock button.
-    let (st, _, matches_after) = get_as(&fix, "/matches?notice=matched_dm", Some(&desk_cookie)).await;
+    let (st, _, matches_after) =
+        get_as(&fix, "/matches?notice=matched_dm", Some(&desk_cookie)).await;
     assert_eq!(st, 200);
     assert!(matches_after.contains("Match locked"), "{matches_after}");
-    assert!(matches_after.contains("Locked &amp; Dispatched"), "{matches_after}");
-    assert!(matches_after.contains("Meet at north door"), "{matches_after}");
+    assert!(
+        matches_after.contains("Locked &amp; Dispatched"),
+        "{matches_after}"
+    );
+    assert!(
+        matches_after.contains("Meet at north door"),
+        "{matches_after}"
+    );
     assert!(matches_after.contains("Unlock"), "{matches_after}");
 
     // 5. MeshCore RadioBridgeSession transmits a private unicast DM ONLY to pk:a1b2c3d4e5f6 (zero channel broadcast!).
@@ -3343,12 +3388,20 @@ async fn desk_lock_match_removes_offer_notifies_radio_dm_and_wifi_phone() {
         .iter()
         .filter(|f| f.first() == Some(&CMD_SEND_TXT_MSG))
         .collect();
-    assert_eq!(dm_frames.len(), 1, "expected 1 private DM to radio Need poster");
+    assert_eq!(
+        dm_frames.len(),
+        1,
+        "expected 1 private DM to radio Need poster"
+    );
     assert_eq!(&dm_frames[0][7..13], &sender_prefix);
     let dm_text = String::from_utf8_lossy(&dm_frames[0][13..]);
     assert!(dm_text.contains("MATCH (H2O):"), "got: {dm_text}");
     assert!(dm_text.contains("Meet at north door"), "got: {dm_text}");
-    assert!(dm_text.len() <= 135, "DM exceeds LoRa text budget: {}", dm_text.len());
+    assert!(
+        dm_text.len() <= 135,
+        "DM exceeds LoRa text budget: {}",
+        dm_text.len()
+    );
 
     // 6. Wi-Fi guest phone sees personal zero-JS MATCHED banner on GET /, while another phone does not.
     let (st, _, guest_home) = get_as(&fix, "/", Some(&guest_cookie)).await;
@@ -3356,7 +3409,10 @@ async fn desk_lock_match_removes_offer_notifies_radio_dm_and_wifi_phone() {
     assert!(guest_home.contains("✓ MATCHED"), "{guest_home}");
     assert!(guest_home.contains("Assigned: Sam"), "{guest_home}");
     assert!(guest_home.contains("Meet at north door"), "{guest_home}");
-    assert!(!guest_home.contains("<script"), "zero-JS invariant violated");
+    assert!(
+        !guest_home.contains("<script"),
+        "zero-JS invariant violated"
+    );
 
     let (st, _, other_home) = get_as(&fix, "/", None).await;
     assert_eq!(st, 200);
@@ -3384,12 +3440,19 @@ async fn desk_lock_match_removes_offer_notifies_radio_dm_and_wifi_phone() {
         )
         .await;
         assert_eq!(st, 303);
-        assert!(hdrs.contains("Location: /matches?notice=unlocked"), "{hdrs}");
+        assert!(
+            hdrs.contains("Location: /matches?notice=unlocked"),
+            "{hdrs}"
+        );
     }
     {
         let g = fix.state.lock().unwrap();
         let v = g.runtime.project_view();
-        assert_eq!(match_groups(&v).len(), 1, "unlocked pair must return to /matches");
+        assert_eq!(
+            match_groups(&v).len(),
+            1,
+            "unlocked pair must return to /matches"
+        );
     }
 
     // 8. Bulk Offer (`keep_offer=1`) locks Need while keeping the Offer open in Ready Offers,
@@ -3414,12 +3477,23 @@ async fn desk_lock_match_removes_offer_notifies_radio_dm_and_wifi_phone() {
     )
     .await;
     assert_eq!(st, 303);
-    assert!(hdrs.contains("Location: /matches?notice=matched_dm"), "{hdrs}");
+    assert!(
+        hdrs.contains("Location: /matches?notice=matched_dm"),
+        "{hdrs}"
+    );
     {
         let g = fix.state.lock().unwrap();
         let v = g.runtime.project_view();
-        let need = v.board_sorted.iter().find(|p| p.post_kind == PostKind::Need).unwrap();
-        let offer = v.board_sorted.iter().find(|p| p.post_kind == PostKind::Offer).unwrap();
+        let need = v
+            .board_sorted
+            .iter()
+            .find(|p| p.post_kind == PostKind::Need)
+            .unwrap();
+        let offer = v
+            .board_sorted
+            .iter()
+            .find(|p| p.post_kind == PostKind::Offer)
+            .unwrap();
         assert_eq!(need.task_state, TaskState::Matched);
         assert_eq!(
             offer.task_state,

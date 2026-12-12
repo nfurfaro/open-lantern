@@ -562,7 +562,9 @@ impl LanternVault {
         if trimmed.is_empty() {
             return;
         }
-        if let Ok(fid_hex) = self.resolve_channel(channel_query).map(|c| c.flock_id_hex.clone())
+        if let Ok(fid_hex) = self
+            .resolve_channel(channel_query)
+            .map(|c| c.flock_id_hex.clone())
             && let Some(ch) = self.channels.get_mut(&fid_hex)
         {
             ch.peer_petnames.insert(peer.to_hex(), trimmed);
@@ -952,7 +954,11 @@ impl LanternPeerInvite {
                 + 1
                 + name.len()
                 + usize::from(use_v2) * (1 + pet.len())
-                + if extra.is_empty() { 0 } else { 1 + extra.len() * 32 }
+                + if extra.is_empty() {
+                    0
+                } else {
+                    1 + extra.len() * 32
+                }
                 + 64,
         );
         msg.extend_from_slice(if use_v2 {
@@ -1174,11 +1180,7 @@ impl OpsPersistence for LanternVaultPersistence {
         guest_rows_text: &str,
         post_closers_text: &str,
     ) -> Result<(), OpsRuntimeError> {
-        self.stage_ownership(
-            flock_id_hex,
-            Some(guest_rows_text),
-            Some(post_closers_text),
-        );
+        self.stage_ownership(flock_id_hex, Some(guest_rows_text), Some(post_closers_text));
         let mut rng = OsRng;
         save_lantern_vault_with_session_key(
             &self.vault_path,

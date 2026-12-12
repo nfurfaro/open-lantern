@@ -369,8 +369,8 @@ pub fn open_vault_raw(
             k
         }
         KDF_ID_RAW_KEYFILE_V1 => {
-            let mut decoded = hex::decode(passphrase.trim())
-                .map_err(|_| VaultContainerError::DecryptFailed)?;
+            let mut decoded =
+                hex::decode(passphrase.trim()).map_err(|_| VaultContainerError::DecryptFailed)?;
             if decoded.len() != 32 {
                 decoded.zeroize();
                 return Err(VaultContainerError::DecryptFailed);
