@@ -18,7 +18,10 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all --check
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
