@@ -4,8 +4,8 @@
 
 Lantern is an offline, zero-JavaScript community check-in board, mutual-aid triage hub, verified file/app shelf, and multi-hall radio sync bridge. Run it on a Raspberry Pi, spare Linux laptop, or Mac at a community hall, school gym, or warming centre so neighbours can check in from any ordinary phone browser—no internet, no accounts, and no app install required.
 
+- **Website:** [openlantern.ca](https://openlantern.ca/)
 - **Source:** [github.com/nfurfaro/open-lantern](https://github.com/nfurfaro/open-lantern)
-- **Site:** [lantern-site/index.html](lantern-site/index.html)
 - **Hardware:** a spare laptop you already own, or a dedicated Raspberry Pi + prebuilt LoRa radio kit (~$250–$300 CAD all-in). See the [Hardware & Power Guide](docs/reports/LANTERN_HARDWARE_REPORT.html).
 - **License:** Dual-licensed under `MIT OR Apache-2.0`
 
