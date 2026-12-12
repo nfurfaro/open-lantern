@@ -795,7 +795,7 @@ pub fn generate_fleet_kits<R: RngCore + CryptoRng>(
         } else {
             peer_list.join(", ")
         };
-        let card = format!(
+        let mut card = format!(
             "============================================================\n\
              OPEN LANTERN SHELTER KIT CARD\n\
              ============================================================\n\
@@ -817,7 +817,10 @@ pub fn generate_fleet_kits<R: RngCore + CryptoRng>(
              ============================================================\n",
             &hub_id.to_hex()[..16]
         );
-        std::fs::write(&card_path, card)?;
+        // The card carries the plaintext Desk PIN: same atomic 0600 discipline as the sidecars.
+        let card_res = write_atomic_0600(&card_path, card.as_bytes(), rng);
+        card.zeroize();
+        card_res.map_err(|e| OpsRuntimeError::Persistence(e.to_string()))?;
 
         burn_sheet.push_str(&format!(
             "Hall: {hall_name}\n  Burn Token: {}:{}\n  CLI: lantern --vault <healthy.enc> --channel {channel} --pq-burn {}:{}\n\n",

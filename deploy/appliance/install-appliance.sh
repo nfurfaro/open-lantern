@@ -211,6 +211,9 @@ if [[ -f /var/lib/lantern/lantern.enc.desk ]]; then
   DESK_PIN="$(tr -d '[:space:]' < /var/lib/lantern/lantern.enc.desk)"
 fi
 
+# Create it 0600 from the first byte (umask + fresh file), not chmod after the PIN is on disk.
+rm -f /var/lib/lantern/KIT-CARD.txt
+( umask 077
 cat > /var/lib/lantern/KIT-CARD.txt <<EOF
 ================================================================
   OPEN LANTERN — SHELTER KIT CARD
@@ -236,6 +239,7 @@ VOLUNTEER QUICKSTART:
    with the public Wi-Fi board.
 ================================================================
 EOF
+)
 chmod 0600 /var/lib/lantern/KIT-CARD.txt
 chown lantern:lantern /var/lib/lantern/KIT-CARD.txt
 
