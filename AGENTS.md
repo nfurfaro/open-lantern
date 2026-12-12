@@ -29,6 +29,7 @@ Read [README.md](README.md), [SECURITY.md](SECURITY.md), and [docs/spec/ops_ledg
 Use `--offline` when running inside sandboxed/offline environments where `~/.cargo/registry/src` is pre-populated:
 
 ```sh
+cargo fmt --all --check
 cargo test --offline --workspace
 cargo clippy --offline --workspace --all-targets -- -D warnings
 cargo build --offline -p lantern
