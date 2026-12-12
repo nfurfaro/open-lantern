@@ -28,3 +28,32 @@ jobs:
 
       - name: Run workspace clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+  commit-email-scan:
+    name: Commit email scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Fails if any commit in the PR (or pushed to main) carries a non-noreply
+      # email in its author, committer, or message (e.g. Co-authored-by: trailers).
+      # GitHub builds squash-merge messages from PR commit authors, so clean PR
+      # commits mean a clean merge; the push-to-main run re-checks the result.
+      - name: Scan commit emails
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = pull_request ]; then
+            scripts/check-commit-emails.sh "$PR_BASE..$PR_HEAD"
+          elif [ -n "${PUSH_BEFORE//0/}" ] && git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null; then
+            scripts/check-commit-emails.sh "$PUSH_BEFORE..$PUSH_AFTER"
+          else
+            scripts/check-commit-emails.sh "$PUSH_AFTER"
+          fi
