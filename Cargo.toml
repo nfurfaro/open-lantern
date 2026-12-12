@@ -45,3 +45,8 @@ opt-level = 2
 
 [profile.test]
 opt-level = 2
+
+# Release binaries ship without debug symbols (smaller downloads for
+# low-bandwidth installs). Panics still print messages; backtraces lose names.
+[profile.release]
+strip = true
