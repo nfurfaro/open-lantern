@@ -1303,6 +1303,19 @@ fn wp2_2_init_fleet_pre_paired_zero_touch_convergence_and_petnames() {
         assert!(kit.dir.join("lantern.enc.key").exists());
         assert!(kit.dir.join("lantern.enc.desk").exists());
         let card = fs::read_to_string(kit.dir.join("KIT-CARD.txt")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(kit.dir.join("KIT-CARD.txt"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o600,
+                "KIT-CARD.txt holds the Desk PIN: must be 0600"
+            );
+        }
         assert!(card.contains(&kit.hall_name));
         assert!(card.contains(&kit.desk_pin_display));
         pins.insert(kit.desk_pin_display.clone());

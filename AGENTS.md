@@ -10,20 +10,26 @@ Read [README.md](README.md), [SECURITY.md](SECURITY.md), and [docs/spec/ops_ledg
   - **Zero** ambient RNG (`OsRng`, `thread_rng`). Inject explicit `R: RngCore + CryptoRng` from the shell boundary.
   - All state transitions in `lantern-ops` follow `step(state, event) -> (state', effects)` with explicit WAL durability gating (`PersistOpsDelta` before RF/UDP emission, `P4`).
 - **Lean Dependency Boundary:**
-  - `lantern-meshcore` MUST have zero workspace crate dependencies and zero BLE/GUI dependencies.
+  - `lantern-meshcore` and `lantern-meshtastic` MUST have zero workspace crate dependencies and zero BLE/GUI dependencies (today: only `libc` and `thiserror`).
   - `lantern-ops` depends only on `lantern-crypto` within the workspace.
   - The Lantern Hub web portal MUST remain **zero JavaScript** and lightweight (`<16 KB` first-load budget per page, enforced as `FIRST_LOAD_BUDGET_BYTES` in `ops_hub.rs`) so any phone browser renders it immediately offline.
 - **Security & Persistence Discipline:**
-  - Never commit `/target/`, `*.enc`, `*.pass`, `*.desk`, `*.guests`, `*.posts`, or `*.tmp` files.
-  - Vault (`LNVT1`) and secret sidecar writes MUST use atomic `0600` temp-file + `sync_all` + rename.
-  - USB serial opens in `lantern-meshcore` MUST preserve `O_NOFOLLOW` symlink rejection and TTY verification.
+  - Never commit `/target/`, `*.enc`, `*.pass`, `*.key`, `*.desk`, `*.guests`, `*.posts`, `*.tmp`, `.DS_Store`, `KIT-CARD.txt` (plaintext Desk PIN), or `BURN-CODES.txt` (PQ burn tokens).
+  - Vault (`LNVT1`), secret sidecar, and printed-secret (`KIT-CARD.txt`, `BURN-CODES.txt`) writes MUST use atomic `0600` temp-file + `sync_all` + rename (`write_atomic_0600`).
+  - USB serial opens in `lantern-meshcore` and `lantern-meshtastic` MUST preserve `O_NOFOLLOW` symlink rejection and TTY verification.
   - Use neutral fictional placeholders (such as `pine-ridge` / `Pine Ridge`) in tests, docs, and examples.
+
+## Git & PR Workflow
+
+- `main` is protected: work on a branch and open a PR. The `Test & Clippy (Linux x86_64)` and `Commit email scan` CI checks must pass; force-pushes to `main` are rejected.
+- Every commit must use a GitHub noreply address (`<id>+<user>@users.noreply.github.com`) as author **and** committer, and its message must contain no other email, including `Co-authored-by:` trailers. The only other allowed addresses are `noreply@github.com` and `noreply@anthropic.com`. `scripts/check-commit-emails.sh <base>..HEAD` checks a range locally; the `Commit email scan` CI job enforces it.
 
 ## Verification Commands
 
 Use `--offline` when running inside sandboxed/offline environments where `~/.cargo/registry/src` is pre-populated:
 
 ```sh
+cargo fmt --all --check
 cargo test --offline --workspace
 cargo clippy --offline --workspace --all-targets -- -D warnings
 cargo build --offline -p lantern
@@ -42,6 +48,8 @@ bash docs/spec/mutate_ops.sh
 ## Key Docs
 
 - [docs/spec/ops_ledger.md](docs/spec/ops_ledger.md) — Spine 5 properties (`P1`–`P7`), constraints (`C1`–`C11`), and decisions (`D1`–`D6`)
+- [docs/spec/ledger.md](docs/spec/ledger.md) — Project-wide decisions `D7`–`D14` (deployment, security, wire evolution, radio transport, PQ hardening)
+- [docs/designs/PQ_BURN_AND_CHANNEL_MAC.md](docs/designs/PQ_BURN_AND_CHANNEL_MAC.md) — `D14` design: PQ burn commitment and `StrictPqMac` channel MAC
 - [docs/spec/ops_spine.qnt](docs/spec/ops_spine.qnt) — Executable Quint model for `lantern-ops`
 - [docs/guides/HUB_DESK_SIGN_IN.md](docs/guides/HUB_DESK_SIGN_IN.md) — Shelter staff desk mode and PIN handling
 - [SECURITY.md](SECURITY.md) — Security model, threat boundaries, and known plain-HTTP deployment notes
