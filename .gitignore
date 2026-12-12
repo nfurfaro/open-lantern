@@ -6,8 +6,11 @@
 *.guests
 *.posts
 *.lock
+!Cargo.lock
 *.tmp
 .DS_Store
+KIT-CARD.txt
+BURN-CODES.txt
 
 # Local-only drafts (not for the public repo)
 docs/media-release.html
