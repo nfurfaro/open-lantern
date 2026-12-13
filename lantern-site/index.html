@@ -676,6 +676,14 @@
     line-height: 1.65;
   }
 
+  .closing p.contact { margin-top: 14px; }
+  .closing p.contact a {
+    color: var(--amber-hi);
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .closing p.contact a:hover { text-decoration: underline; }
+
   .cmd-box {
     background: #080c17;
     border: 1px solid rgba(148, 163, 184, 0.22);
@@ -1106,6 +1114,7 @@
       <span class="kicker c-amber">Ready in 60 Seconds</span>
       <h2>One spare laptop&mdash;or a dedicated Pi &amp; LoRa kit. Zero specialists.</h2>
       <p>Reuse an old laptop you already have, or assemble a self-contained Pi 4 + prebuilt LoRa radio + battery kit (~$250&ndash;$300 CAD all-in). Flip the switch and your whole town has a self-healing, multi-radio emergency board&mdash;even when everything else is dark.</p>
+      <p class="contact">Questions, or want Lantern for your town? Email <a href="mailto:openlanterninfo@proton.me">openlanterninfo@proton.me</a>.</p>
     </div>
     <div class="cmd-box" aria-label="Install commands">
       <div><span class="dim"># Pi / Linux appliance from a prebuilt release</span></div>
@@ -1125,6 +1134,7 @@
   <footer>
     <span><strong>Lantern</strong> &mdash; Dual-licensed MIT / Apache-2.0. Zero cloud. Zero tracking.</span>
     <span>
+      <a href="mailto:openlanterninfo@proton.me">Contact</a> &nbsp;&middot;&nbsp;
       <a href="https://github.com/nfurfaro/open-lantern" target="_blank" rel="noopener">GitHub &nearr;</a> &nbsp;&middot;&nbsp;
       <a href="https://github.com/nfurfaro/open-lantern/blob/main/SECURITY.md" target="_blank" rel="noopener">Security Policy</a>
     </span>
