@@ -14,25 +14,34 @@ env:
 
 jobs:
   build:
-    name: Build static lantern (${{ matrix.target }})
+    name: Build lantern (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-24.04
+            os: linux
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
+            os: linux
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            os: macos
+          - target: x86_64-apple-darwin
+            runner: macos-15
+            os: macos
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
 
       - name: Install musl toolchain
+        if: matrix.os == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
 
-      - name: Install Rust stable with musl target
+      - name: Install Rust stable with target
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -40,7 +49,8 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build static lantern binary
+      - name: Build static Linux lantern binary
+        if: matrix.os == 'linux'
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
@@ -51,7 +61,18 @@ jobs:
           cargo build --release --target "${{ matrix.target }}" -p lantern
           file "target/${{ matrix.target }}/release/lantern"
 
+      - name: Build macOS lantern binary
+        if: matrix.os == 'macos'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          cargo build --release --target "${{ matrix.target }}" -p lantern
+          file "target/${{ matrix.target }}/release/lantern"
+          otool -L "target/${{ matrix.target }}/release/lantern"
+
       - name: Package release archive
+        env:
+          COPYFILE_DISABLE: "1"
         run: |
           # Branch names may contain "/" (manual dispatch); keep the archive flat.
           TAG="${GITHUB_REF_NAME:-dev}"
@@ -60,8 +81,10 @@ jobs:
           mkdir -p "dist/${ARCHIVE}"
           cp "target/${{ matrix.target }}/release/lantern" "dist/${ARCHIVE}/lantern"
           cp README.md LICENSE-MIT LICENSE-APACHE "dist/${ARCHIVE}/"
-          cp -r deploy/appliance "dist/${ARCHIVE}/appliance"
-          chmod +x "dist/${ARCHIVE}/appliance/install-appliance.sh"
+          if [ "${{ matrix.os }}" = "linux" ]; then
+            cp -r deploy/appliance "dist/${ARCHIVE}/appliance"
+            chmod +x "dist/${ARCHIVE}/appliance/install-appliance.sh"
+          fi
           tar -C dist -czf "dist/${ARCHIVE}.tar.gz" "${ARCHIVE}"
 
       - name: Upload build artifact
@@ -95,3 +118,61 @@ jobs:
           files: |
             dist/lantern-*.tar.gz
             dist/SHA256SUMS
+
+  update-homebrew-tap:
+    name: Update Homebrew tap formula
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download release archives
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Push updated Formula/lantern.rb to homebrew-lantern
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: nfurfaro/homebrew-lantern
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "HOMEBREW_TAP_TOKEN secret is not set; skipping Homebrew tap update."
+            exit 0
+          fi
+
+          VERSION="${TAG#v}"
+          sha_for() {
+            sha256sum "dist/lantern-${TAG}-$1.tar.gz" | awk '{print $1}'
+          }
+
+          SHA_MAC_ARM="$(sha_for aarch64-apple-darwin)"
+          SHA_MAC_X64="$(sha_for x86_64-apple-darwin)"
+          SHA_LIN_ARM="$(sha_for aarch64-unknown-linux-musl)"
+          SHA_LIN_X64="$(sha_for x86_64-unknown-linux-musl)"
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${TAP_REPO}.git" tap
+          mkdir -p tap/Formula
+          sed \
+            -e "s/version \"[^\"]*\"/version \"${VERSION}\"/" \
+            -e "s/REPLACE_WITH_SHA256_AARCH64_APPLE_DARWIN/${SHA_MAC_ARM}/" \
+            -e "s/REPLACE_WITH_SHA256_X86_64_APPLE_DARWIN/${SHA_MAC_X64}/" \
+            -e "s/REPLACE_WITH_SHA256_AARCH64_UNKNOWN_LINUX_MUSL/${SHA_LIN_ARM}/" \
+            -e "s/REPLACE_WITH_SHA256_X86_64_UNKNOWN_LINUX_MUSL/${SHA_LIN_X64}/" \
+            deploy/homebrew/lantern.rb > tap/Formula/lantern.rb
+
+          cd tap
+          if git diff --quiet -- Formula/lantern.rb && [ -z "$(git ls-files --others --exclude-standard Formula/lantern.rb)" ]; then
+            echo "Formula/lantern.rb is already up to date."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/lantern.rb
+          git commit -m "lantern ${VERSION}"
+          git push origin HEAD
