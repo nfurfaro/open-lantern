@@ -3502,3 +3502,915 @@ async fn desk_lock_match_removes_offer_notifies_radio_dm_and_wifi_phone() {
         );
     }
 }
+
+#[tokio::test]
+async fn stage1_f03_strict_pq_mac_no_downgrade_burn_preservation_and_1tap_promotion() {
+    use lantern::lantern_vault::{
+        LanternPeerInvite, LanternVault, LanternVaultPersistence,
+        derive_lantern_session_key_for_test, generate_fleet_kits,
+        load_lantern_vault_with_session_key, load_lantern_vault_with_session_key_for_test,
+        save_lantern_vault_with_session_key,
+    };
+    use lantern::ops_hub::{MeshCoreBridgeMode, ingest_meshcore_event_with_mode};
+    use lantern_meshcore::meshcore::MeshCoreEvent;
+    use lantern_ops::ChannelAuthMode;
+    use std::time::Instant;
+
+    let mut rng = ChaCha20Rng::seed_from_u64(0xF030_0002);
+    let tmp = std::env::temp_dir().join(format!("lantern-stage1-f03-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let halls = vec![
+        "Pine Ridge".to_string(),
+        "River Hall".to_string(),
+        "Hilltop".to_string(),
+    ];
+    let kits = generate_fleet_kits(&tmp, "pine-ridge", &halls, &mut rng).unwrap();
+
+    // Load Pine Ridge (kit 0) as a live HubServerState backed by LanternVaultPersistence.
+    let key0 = fs::read_to_string(kits[0].dir.join("lantern.enc.key")).unwrap();
+    let vpath0 = kits[0].dir.join("lantern.enc");
+    let (vault0, sk0) = load_lantern_vault_with_session_key(&vpath0, key0.trim()).unwrap();
+    let ferry0 = vault0.channel_ferry_secret("pine-ridge").unwrap();
+    let names0 = vault0.build_petname_map();
+    let rt0 = vault0.load_ops_runtime("pine-ridge", 20_600).unwrap();
+    let cfg0 = HubConfig::new("127.0.0.1:0".into(), None, &mut rng);
+    let mut pine = HubServerState::new(
+        rt0,
+        names0,
+        cfg0,
+        20_600,
+        Some(Box::new(LanternVaultPersistence {
+            vault: vault0,
+            vault_path: vpath0.clone(),
+            session_key: sk0.clone(),
+        })),
+    );
+    pine.set_ferry_secret(ferry0);
+    let now = Instant::now();
+
+    // Trigger a verified PQ Burn on Hilltop (kit 2) BEFORE adopting a new channel!
+    let stolen_id = kits[2].hub_id;
+    let stolen_preimage: [u8; 32] = hex::decode(&kits[2].pq_burn_preimage_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert!(
+        pine.trigger_local_pq_burn(stolen_id, stolen_preimage, now)
+            .unwrap()
+    );
+    assert!(pine.runtime.state.blocked_latch.contains(&stolen_id));
+    assert_eq!(
+        pine.runtime
+            .state
+            .committed
+            .pq_burn_proofs
+            .get(&stolen_id)
+            .copied(),
+        Some(stolen_preimage)
+    );
+
+    // 1. Even if Pine Ridge adopts another Hub's channel via a legacy HybridOptional invite,
+    //    StrictPqMac MUST NOT downgrade, and pq_burn_commits + pq_burn_proofs MUST survive!
+    let other_kp = MaskKeypair::generate(&mut rng);
+    let other_id = PeerId::from(other_kp.public_key());
+    let new_cid = [0x99u8; 16];
+    let new_ferry = [0x77u8; 32];
+    let legacy_invite =
+        LanternPeerInvite::sign(&other_kp, "pine-ridge-v2", new_cid, new_ferry).unwrap();
+    pine.pair_peer_or_invite(&legacy_invite).unwrap();
+
+    assert_eq!(
+        pine.runtime.state.config.channel_auth_mode,
+        ChannelAuthMode::StrictPqMac,
+        "StrictPqMac must NEVER downgrade to HybridOptional across adopt_and_merge_channel"
+    );
+    assert!(
+        pine.runtime
+            .state
+            .config
+            .pq_burn_commits
+            .contains_key(&stolen_id),
+        "old pq_burn_commits must be preserved across channel adoption"
+    );
+    assert!(
+        pine.runtime.state.blocked_latch.contains(&stolen_id),
+        "blocked_latch must stay intact across channel adoption"
+    );
+    assert_eq!(
+        pine.runtime
+            .state
+            .committed
+            .pq_burn_proofs
+            .get(&stolen_id)
+            .copied(),
+        Some(stolen_preimage),
+        "verified pq_burn_proofs must be preserved in adopted OpsState"
+    );
+
+    // Reload Pine Ridge's LNVT1 vault from disk and verify StrictPqMac + commits + proofs persisted!
+    let (reloaded_v0, _) = load_lantern_vault_with_session_key(&vpath0, key0.trim()).unwrap();
+    let reloaded_rt0 = reloaded_v0
+        .load_ops_runtime(&hex::encode(new_cid), 20_600)
+        .unwrap();
+    assert_eq!(
+        reloaded_rt0.state.config.channel_auth_mode,
+        ChannelAuthMode::StrictPqMac
+    );
+    assert!(
+        reloaded_rt0
+            .state
+            .config
+            .pq_burn_commits
+            .contains_key(&stolen_id)
+    );
+    assert_eq!(
+        reloaded_rt0
+            .state
+            .committed
+            .pq_burn_proofs
+            .get(&stolen_id)
+            .copied(),
+        Some(stolen_preimage)
+    );
+
+    // 2. Two fresh unpaired `--init` (HybridOptional) Hubs link via 1-tap HubLinkGrantV1:
+    //    both sides share 256-bit `ferry_secret` and MUST promote consistently to StrictPqMac
+    //    without locking out either peer!
+    let make_solo_hub = |name: &str, seed: u64| -> (PathBuf, HubServerState) {
+        let mut r = ChaCha20Rng::seed_from_u64(seed);
+        let p = tmp.join(format!("solo-{name}.enc"));
+        let mut v = LanternVault::initialize(name, &mut r);
+        v.ensure_channel("pine-ridge", &mut r).unwrap();
+        let sk = derive_lantern_session_key_for_test("pass-pine-ridge", &mut r).unwrap();
+        save_lantern_vault_with_session_key(&p, &sk, &v, &mut r).unwrap();
+        let rt = v.load_ops_runtime("pine-ridge", 20_600).unwrap();
+        assert_eq!(
+            rt.state.config.channel_auth_mode,
+            ChannelAuthMode::HybridOptional
+        );
+        let names = v.build_petname_map();
+        let cfg = HubConfig::new("127.0.0.1:0".into(), None, &mut r);
+        let hs = HubServerState::new(
+            rt,
+            names,
+            cfg,
+            20_600,
+            Some(Box::new(LanternVaultPersistence {
+                vault: v,
+                vault_path: p.clone(),
+                session_key: sk,
+            })),
+        );
+        (p, hs)
+    };
+    let (p_west, mut west) = make_solo_hub("Pine West", 0x00F0_3011);
+    let (p_east, mut east) = make_solo_hub("Pine East", 0x00F0_3022);
+    let id_west = west.runtime.state.config.self_id;
+    let id_east = east.runtime.state.config.self_id;
+
+    let b_west = west.build_hub_beacon().unwrap().encode().unwrap();
+    let b_east = east.build_hub_beacon().unwrap().encode().unwrap();
+    ingest_meshcore_event_with_mode(
+        &mut east,
+        &MeshCoreEvent::RawDataPush {
+            last_snr_quarter_db: 20,
+            last_rssi_dbm: -70,
+            payload: b_west,
+        },
+        Some(1),
+        MeshCoreBridgeMode::Bridge,
+        false,
+        now,
+    )
+    .unwrap();
+    ingest_meshcore_event_with_mode(
+        &mut west,
+        &MeshCoreEvent::RawDataPush {
+            last_snr_quarter_db: 20,
+            last_rssi_dbm: -70,
+            payload: b_east,
+        },
+        Some(1),
+        MeshCoreBridgeMode::Bridge,
+        false,
+        now,
+    )
+    .unwrap();
+
+    west.approve_discovered_hub_link(id_east, now).unwrap();
+    east.approve_discovered_hub_link(id_west, now).unwrap();
+
+    for _ in 0..4 {
+        let mut from_w = west.drain_rf_control_frames();
+        from_w.extend(west.drain_eager_rf_frames(172));
+        for raw in from_w {
+            let rep = ingest_meshcore_event_with_mode(
+                &mut east,
+                &MeshCoreEvent::RawDataPush {
+                    last_snr_quarter_db: 20,
+                    last_rssi_dbm: -70,
+                    payload: raw,
+                },
+                Some(1),
+                MeshCoreBridgeMode::Bridge,
+                false,
+                now,
+            )
+            .unwrap();
+            for r in rep {
+                let _ = ingest_meshcore_event_with_mode(
+                    &mut west,
+                    &MeshCoreEvent::RawDataPush {
+                        last_snr_quarter_db: 20,
+                        last_rssi_dbm: -70,
+                        payload: r,
+                    },
+                    Some(1),
+                    MeshCoreBridgeMode::Bridge,
+                    false,
+                    now,
+                )
+                .unwrap();
+            }
+        }
+        let mut from_e = east.drain_rf_control_frames();
+        from_e.extend(east.drain_eager_rf_frames(172));
+        for raw in from_e {
+            let rep = ingest_meshcore_event_with_mode(
+                &mut west,
+                &MeshCoreEvent::RawDataPush {
+                    last_snr_quarter_db: 20,
+                    last_rssi_dbm: -70,
+                    payload: raw,
+                },
+                Some(1),
+                MeshCoreBridgeMode::Bridge,
+                false,
+                now,
+            )
+            .unwrap();
+            for r in rep {
+                let _ = ingest_meshcore_event_with_mode(
+                    &mut east,
+                    &MeshCoreEvent::RawDataPush {
+                        last_snr_quarter_db: 20,
+                        last_rssi_dbm: -70,
+                        payload: r,
+                    },
+                    Some(1),
+                    MeshCoreBridgeMode::Bridge,
+                    false,
+                    now,
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    assert_eq!(
+        west.runtime.state.config.channel_id,
+        east.runtime.state.config.channel_id
+    );
+    assert_eq!(
+        west.runtime.state.config.channel_auth_mode,
+        ChannelAuthMode::StrictPqMac
+    );
+    assert_eq!(
+        east.runtime.state.config.channel_auth_mode,
+        ChannelAuthMode::StrictPqMac
+    );
+    assert_eq!(west.pq_channel_mac_key(), east.pq_channel_mac_key());
+    assert!(west.pq_channel_mac_key().is_some());
+
+    // Reload both vaults from disk and confirm StrictPqMac + matching ferry_secret persisted!
+    let (vw_disk, _) =
+        load_lantern_vault_with_session_key_for_test(&p_west, "pass-pine-ridge").unwrap();
+    let (ve_disk, _) =
+        load_lantern_vault_with_session_key_for_test(&p_east, "pass-pine-ridge").unwrap();
+    assert_eq!(
+        vw_disk.channel_ferry_secret("pine-ridge").unwrap(),
+        ve_disk.channel_ferry_secret("pine-ridge").unwrap()
+    );
+    assert_eq!(
+        vw_disk
+            .load_ops_runtime("pine-ridge", 20_600)
+            .unwrap()
+            .state
+            .config
+            .channel_auth_mode,
+        ChannelAuthMode::StrictPqMac
+    );
+    assert_eq!(
+        ve_disk
+            .load_ops_runtime("pine-ridge", 20_600)
+            .unwrap()
+            .state
+            .config
+            .channel_auth_mode,
+        ChannelAuthMode::StrictPqMac
+    );
+    let _ = other_id;
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn stage1_f11_live_desk_pq_burn_route_csrf_persistence_and_broadcast() {
+    use lantern::hub_access::DeskPin;
+    use lantern::lantern_vault::{
+        LanternVaultPersistence, generate_fleet_kits, load_lantern_vault_with_session_key,
+    };
+
+    let mut rng = ChaCha20Rng::seed_from_u64(0xF110_0001);
+    let tmp = std::env::temp_dir().join(format!("lantern-stage1-f11-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let halls = vec!["Pine Ridge".to_string(), "Hilltop".to_string()];
+    let kits = generate_fleet_kits(&tmp, "pine-ridge", &halls, &mut rng).unwrap();
+
+    let key0 = fs::read_to_string(kits[0].dir.join("lantern.enc.key")).unwrap();
+    let vpath0 = kits[0].dir.join("lantern.enc");
+    let (vault0, sk0) = load_lantern_vault_with_session_key(&vpath0, key0.trim()).unwrap();
+    let ferry0 = vault0.channel_ferry_secret("pine-ridge").unwrap();
+    let names0 = vault0.build_petname_map();
+    let rt0 = vault0.load_ops_runtime("pine-ridge", 20_600).unwrap();
+    let pin = DeskPin::parse(&kits[0].desk_pin_display).unwrap();
+    let mut cfg0 = HubConfig::new("127.0.0.1:0".into(), None, &mut rng);
+    cfg0.rate_limit_burst = 200.0;
+    cfg0.rate_limit_refill_per_sec = 200.0;
+    cfg0.desk_pin = Some(pin.clone());
+    let anon_csrf = cfg0.csrf_nonce.clone();
+    let mut hs = HubServerState::new(
+        rt0,
+        names0,
+        cfg0,
+        20_600,
+        Some(Box::new(LanternVaultPersistence {
+            vault: vault0,
+            vault_path: vpath0.clone(),
+            session_key: sk0,
+        })),
+    );
+    hs.set_ferry_secret(ferry0);
+    let fix = TestHubFixture {
+        state: Arc::new(Mutex::new(hs)),
+        csrf: anon_csrf,
+        pinner_kp: MaskKeypair::generate(&mut rng),
+        pinner_id: PeerId::from_label("unused"),
+        blob_dir: tmp.join("blobs"),
+    };
+
+    let stolen_id = kits[1].hub_id;
+    let valid_token = format!("{}:{}", stolen_id.to_hex(), kits[1].pq_burn_preimage_hex);
+
+    // 1. Unauthenticated guest POST /desk/pq-burn MUST be rejected with 403 Forbidden.
+    let (st_unauth, _) = post_as(
+        &fix,
+        "/desk/pq-burn",
+        &format!("csrf={}&token={valid_token}", fix.csrf),
+        None,
+    )
+    .await;
+    assert_eq!(st_unauth, 403);
+
+    // 2. Sign in at /desk.
+    let (st_login, hdrs_login) = post_as(
+        &fix,
+        "/desk/login",
+        &format!("csrf={}&name=Dana&pin={}", fix.csrf, pin.display()),
+        None,
+    )
+    .await;
+    assert_eq!(st_login, 303);
+    let desk_cookie = set_cookie_value(&hdrs_login, "bf_desk").expect("desk cookie");
+    let (_, _, desk_html) = get_as(&fix, "/desk", Some(&desk_cookie)).await;
+    assert!(desk_html.contains("action=/desk/pq-burn"), "{desk_html}");
+    let desk_csrf = desk_html
+        .split("name=csrf value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("desk csrf")
+        .to_string();
+
+    // 3. Bad CSRF with valid Desk cookie MUST be rejected with 403 Forbidden.
+    let (st_bad_csrf, _) = post_as(
+        &fix,
+        "/desk/pq-burn",
+        &format!("csrf=00000000000000000000000000000000&token={valid_token}"),
+        Some(&desk_cookie),
+    )
+    .await;
+    assert_eq!(st_bad_csrf, 403);
+
+    // 4. Wrong preimage redirects to /desk?e=pq_burn and does NOT block Hilltop.
+    let wrong_token = format!("{}:{}", stolen_id.to_hex(), "aa".repeat(32));
+    let (st_wrong, hdrs_wrong) = post_as(
+        &fix,
+        "/desk/pq-burn",
+        &format!("csrf={desk_csrf}&token={wrong_token}"),
+        Some(&desk_cookie),
+    )
+    .await;
+    assert_eq!(st_wrong, 303);
+    assert!(hdrs_wrong.contains("/desk?e=pq_burn"), "{hdrs_wrong}");
+    assert!(
+        !fix.state
+            .lock()
+            .unwrap()
+            .runtime
+            .state
+            .blocked_latch
+            .contains(&stolen_id)
+    );
+
+    // 5. Valid BURN-CODES.txt token `<target_pk_hex>:<preimage_hex>` revokes Hilltop live,
+    //    persists to LNVT1 vault, and queues 87B 0x26(0x25) eagerly on RF + UDP!
+    let (st_ok, hdrs_ok) = post_as(
+        &fix,
+        "/desk/pq-burn",
+        &format!("csrf={desk_csrf}&token={}", valid_token.replace(':', "%3A")),
+        Some(&desk_cookie),
+    )
+    .await;
+    assert_eq!(st_ok, 303);
+    assert!(hdrs_ok.contains("/desk?ok=pq_burn"), "{hdrs_ok}");
+
+    {
+        let mut g = fix.state.lock().unwrap();
+        assert!(g.runtime.state.blocked_latch.contains(&stolen_id));
+        let rf = g.drain_rf_control_frames();
+        assert_eq!(rf.len(), 1, "must queue single 0x26(0x25) frame on RF");
+        assert_eq!(rf[0].len(), 87);
+        let udp = g.drain_udp_control_frames();
+        assert_eq!(udp.len(), 1, "must queue single 0x26(0x25) frame on UDP");
+        assert_eq!(udp[0].1.len(), 87);
+    }
+
+    // Verify LNVT1 vault persistence on disk without shutting down the Hub!
+    let (reloaded, _) = load_lantern_vault_with_session_key(&vpath0, key0.trim()).unwrap();
+    let reloaded_rt = reloaded.load_ops_runtime("pine-ridge", 20_600).unwrap();
+    assert!(reloaded_rt.state.blocked_latch.contains(&stolen_id));
+    assert!(
+        reloaded_rt
+            .state
+            .committed
+            .pq_burn_proofs
+            .contains_key(&stolen_id)
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn stage1_f09_stateless_udp_cookie_defeats_49b_replay_eviction_and_reflection() {
+    use lantern::lantern_vault::generate_fleet_kits;
+    use lantern::lantern_vault::load_lantern_vault_with_session_key;
+    use lantern::ops_hub::{UdpDatagramIo, UdpPeerTable, ingest_udp_datagram, run_udp_sync_loop};
+    use lantern_ops::{OPS_TAG_PQ_AUTH_V1, OpsWireFrame, decode_wire_frame_with_auth};
+    use std::net::SocketAddr;
+    use std::time::{Duration, Instant};
+
+    let mut rng = ChaCha20Rng::seed_from_u64(0xF090_0001);
+    let tmp = std::env::temp_dir().join(format!("lantern-stage1-f09-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let halls = vec!["Pine Ridge".to_string(), "River Hall".to_string()];
+    let kits = generate_fleet_kits(&tmp, "pine-ridge", &halls, &mut rng).unwrap();
+
+    let load_hub = |idx: usize, rng: &mut ChaCha20Rng| -> HubServerState {
+        let key = fs::read_to_string(kits[idx].dir.join("lantern.enc.key")).unwrap();
+        let (v, _) =
+            load_lantern_vault_with_session_key(&kits[idx].dir.join("lantern.enc"), key.trim())
+                .unwrap();
+        let ferry = v.channel_ferry_secret("pine-ridge").unwrap();
+        let names = v.build_petname_map();
+        let rt = v.load_ops_runtime("pine-ridge", 20_600).unwrap();
+        let cfg = HubConfig::new("127.0.0.1:0".into(), None, rng);
+        let mut hs = HubServerState::new(rt, names, cfg, 20_600, None);
+        hs.set_ferry_secret(ferry);
+        hs
+    };
+
+    let mut pine = load_hub(0, &mut rng);
+    let river = load_hub(1, &mut rng);
+    let now = Instant::now();
+
+    // Seed Pine Ridge with 16 check-ins across buckets so a naive bucket dump would blast >2 KB!
+    for i in 0..16usize {
+        let _ = pine
+            .runtime
+            .publish_guest_checkin(
+                20_600,
+                WelfareStatus::Safe,
+                format!("PineGuest{i:02}"),
+                "shelter cot".into(),
+                |_| Ok(()),
+            )
+            .unwrap();
+    }
+
+    // Fill Pine Ridge's UdpPeerTable with 64 legitimate dynamic peers!
+    let mut pine_peers = UdpPeerTable::new();
+    let mut legit_peers = Vec::new();
+    for i in 1..=64u8 {
+        let sa: SocketAddr = format!("10.20.0.{i}:4970").parse().unwrap();
+        assert!(pine_peers.touch(sa, now));
+        legit_peers.push(sa);
+    }
+    assert_eq!(pine_peers.active_addrs(now).len(), 64);
+
+    // Attacker captures ONE genuine 49B 0x26(SyncDigestV1) from River Hall and replays it from
+    // 80 spoofed UDP SocketAddrs!
+    let captured_49b = river.encode_sync_digest(55);
+    assert_eq!(captured_49b.len(), 49);
+    let mac_key = pine.pq_channel_mac_key();
+
+    for i in 1..=80u8 {
+        let spoof_sa: SocketAddr = format!("198.51.100.{i}:9999").parse().unwrap();
+        let replies = ingest_udp_datagram(
+            &mut pine,
+            &mut pine_peers,
+            spoof_sa,
+            &captured_49b,
+            100 + u32::from(i),
+            now,
+        )
+        .unwrap();
+        // MUST NOT dump any bucket repair txs or enter UdpPeerTable!
+        assert!(!pine_peers.is_known(spoof_sa, now));
+        assert!(
+            replies.len() <= 1,
+            "unverified UDP source must receive at most 1 stateless cookie challenge"
+        );
+        for (_, pkt) in &replies {
+            assert!(
+                pkt.len() < captured_49b.len(),
+                "cookie challenge ({} B) must be strictly smaller than 49 B input (zero amplification)",
+                pkt.len()
+            );
+            assert!(
+                !matches!(
+                    decode_wire_frame_with_auth(
+                        pkt,
+                        lantern_ops::ChannelAuthMode::StrictPqMac,
+                        mac_key.as_ref(),
+                    ),
+                    Ok((OpsWireFrame::SignedTx(_), _))
+                ),
+                "must NEVER reflect SignedTx repairs to unverified dynamic UDP source"
+            );
+        }
+    }
+    // All 64 legitimate dynamic peers MUST still be intact in UdpPeerTable!
+    for sa in &legit_peers {
+        assert!(
+            pine_peers.is_known(*sa, now),
+            "replayed 49B digests must NEVER evict legitimate dynamic peers from UdpPeerTable"
+        );
+    }
+
+    // Static `--udp-peer` entry MUST bypass the cookie challenge for instant 1-RTT repair!
+    let static_river_sa: SocketAddr = "10.99.0.2:4970".parse().unwrap();
+    let mut static_table = UdpPeerTable::new();
+    static_table.add_static(static_river_sa);
+    let instant_repairs = ingest_udp_datagram(
+        &mut pine,
+        &mut static_table,
+        static_river_sa,
+        &captured_49b,
+        500,
+        now,
+    )
+    .unwrap();
+    assert_eq!(
+        instant_repairs.len(),
+        16,
+        "static --udp-peer must receive immediate 1-RTT bucket repairs"
+    );
+    assert_eq!(instant_repairs[0].1[0], OPS_TAG_PQ_AUTH_V1);
+
+    // Dynamic DHCP Spoke (`run_udp_sync_loop`) with NO static entry on Pine Ridge:
+    // River Hall has Pine Ridge as static `--udp-peer`, while Pine Ridge has an empty UdpPeerTable.
+    // `run_udp_sync_loop` must automatically complete the stateless BLAKE3 cookie echo and converge!
+    struct ChanUdp {
+        rx: tokio::sync::mpsc::UnboundedReceiver<(Vec<u8>, SocketAddr)>,
+        peers: BTreeMap<SocketAddr, tokio::sync::mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>>,
+        local: SocketAddr,
+    }
+    impl UdpDatagramIo for ChanUdp {
+        async fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+            match self.rx.recv().await {
+                Some((pkt, src)) => {
+                    let n = pkt.len().min(buf.len());
+                    buf[..n].copy_from_slice(&pkt[..n]);
+                    Ok((n, src))
+                }
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed",
+                )),
+            }
+        }
+        async fn send_to(&mut self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
+            if let Some(tx) = self.peers.get(&target) {
+                let _ = tx.send((buf.to_vec(), self.local));
+            }
+            Ok(buf.len())
+        }
+    }
+
+    let pine_addr: SocketAddr = "10.88.0.1:4970".parse().unwrap();
+    let river_dhcp_addr: SocketAddr = "10.88.9.77:4970".parse().unwrap();
+    let (tx_pine, rx_pine) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_river, rx_river) = tokio::sync::mpsc::unbounded_channel();
+
+    // Seed River Hall with a fresh SyncDigest kick into Pine Ridge once loops start.
+    let init_digest = river.encode_sync_digest(901);
+    let pine_id = pine.runtime.state.config.self_id;
+    let river_id = river.runtime.state.config.self_id;
+    let pine_arc = Arc::new(Mutex::new(pine));
+    let river_arc = Arc::new(Mutex::new(river));
+    let n_pine = pine_arc.lock().unwrap().udp_notify();
+    let n_river = river_arc.lock().unwrap().udp_notify();
+
+    let sock_pine = ChanUdp {
+        rx: rx_pine,
+        peers: BTreeMap::from([(river_dhcp_addr, tx_river.clone())]),
+        local: pine_addr,
+    };
+    let sock_river = ChanUdp {
+        rx: rx_river,
+        peers: BTreeMap::from([(pine_addr, tx_pine.clone())]),
+        local: river_dhcp_addr,
+    };
+    let mut river_table = UdpPeerTable::new();
+    river_table.add_static(pine_addr);
+
+    let t_pine = tokio::spawn(run_udp_sync_loop(
+        sock_pine,
+        Arc::clone(&pine_arc),
+        n_pine,
+        UdpPeerTable::new(), // Pine Ridge does NOT know River Hall's new DHCP IP!
+        pine_id,
+        60,
+    ));
+    let t_river = tokio::spawn(run_udp_sync_loop(
+        sock_river,
+        Arc::clone(&river_arc),
+        n_river,
+        river_table,
+        river_id,
+        60,
+    ));
+
+    let _ = tx_pine.send((init_digest, river_dhcp_addr));
+    let mut converged = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        if river_arc
+            .lock()
+            .unwrap()
+            .runtime
+            .project_view()
+            .roll_call_sorted
+            .len()
+            == 16
+        {
+            converged = true;
+            break;
+        }
+    }
+    t_pine.abort();
+    t_river.abort();
+    assert!(
+        converged,
+        "run_udp_sync_loop must automatically echo stateless UDP cookie and converge all 16 ops"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn stage1_f07_trickle_repairs_triage_priority_salted_rank_and_bounds() {
+    use lantern::lantern_vault::{generate_fleet_kits, load_lantern_vault_with_session_key};
+    use lantern::ops_hub::{
+        MAX_SPECULATIVE_RF_REPAIRS_PER_DIGEST, MAX_TRICKLE_REPAIRS, MeshCoreBridgeMode,
+        ingest_meshcore_event_with_mode, tx_triage_tier,
+    };
+    use lantern_meshcore::meshcore::{MAX_RAW_PAYLOAD_LEN, MeshCoreEvent};
+    use lantern_ops::{OpsWireFrame, TaskState, Urgency, decode_wire_frame_with_auth};
+    use std::time::{Duration, Instant};
+
+    let mut rng = ChaCha20Rng::seed_from_u64(0xF070_0001);
+    let tmp = std::env::temp_dir().join(format!("lantern-stage1-f07-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let halls = vec![
+        "Pine Ridge".to_string(),
+        "River Hall".to_string(),
+        "Hilltop".to_string(),
+    ];
+    let kits = generate_fleet_kits(&tmp, "pine-ridge", &halls, &mut rng).unwrap();
+
+    let load_hub = |idx: usize, rng: &mut ChaCha20Rng| -> HubServerState {
+        let key = fs::read_to_string(kits[idx].dir.join("lantern.enc.key")).unwrap();
+        let (v, _) =
+            load_lantern_vault_with_session_key(&kits[idx].dir.join("lantern.enc"), key.trim())
+                .unwrap();
+        let ferry = v.channel_ferry_secret("pine-ridge").unwrap();
+        let names = v.build_petname_map();
+        let rt = v.load_ops_runtime("pine-ridge", 20_600).unwrap();
+        let cfg = HubConfig::new("127.0.0.1:0".into(), None, rng);
+        let mut hs = HubServerState::new(rt, names, cfg, 20_600, None);
+        hs.set_ferry_secret(ferry);
+        hs
+    };
+
+    let mut pine = load_hub(0, &mut rng);
+    let cold_river = load_hub(1, &mut rng);
+    let now = Instant::now();
+
+    // 0. Trigger a PQ Burn on Hilltop (Tier 0: PqBurn) so Pine Ridge holds a verified pq_burn_proof.
+    let stolen_id = kits[2].hub_id;
+    let stolen_pre: [u8; 32] = hex::decode(&kits[2].pq_burn_preimage_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert!(
+        pine.trigger_local_pq_burn(stolen_id, stolen_pre, now)
+            .unwrap()
+    );
+    let _ = pine.drain_rf_control_frames();
+
+    // Seed 96 low-priority Tier 5 Safe check-ins (~12 per bucket, so every bucket has > 4 ops!).
+    for i in 0..96usize {
+        let _ = pine
+            .runtime
+            .publish_guest_checkin(
+                20_600,
+                WelfareStatus::Safe,
+                format!("SafeGuest{i:02}"),
+                "ok".into(),
+                |_| Ok(()),
+            )
+            .unwrap();
+    }
+    // Seed 1 Tier 4 TeamCheckIn, 1 Tier 3 OpenPostV2(Need), 1 Tier 2 GuestCheckIn(Help), 1 Tier 1 SetBulletin.
+    let (team_tx, _) = pine
+        .runtime
+        .publish_local_atoms(
+            20_600,
+            &[OpsAtom::TeamCheckIn {
+                slot: 0,
+                status: WelfareStatus::Safe,
+                active_in_field: true,
+                headcount: 4,
+                interval_mins: 30,
+                geo: None,
+                callsign: "SAR-1".into(),
+                sector: "North Ridge".into(),
+            }],
+            |_| Ok(()),
+        )
+        .unwrap();
+    let (need_tx, _) = pine
+        .runtime
+        .publish_local_atoms(
+            20_600,
+            &[OpsAtom::OpenPostV2 {
+                slot: 0,
+                slot_inc: 1,
+                slot_seq: 1,
+                post_kind: PostKind::Need,
+                q_code: QCode::Med,
+                urgency: Urgency::Emergency,
+                confirmed: true,
+                geo: None,
+                place: "Pine Gym".into(),
+                body: "Need oxygen".into(),
+                contact: String::new(),
+            }],
+            |_| Ok(()),
+        )
+        .unwrap();
+    let (assign_tx, _) = pine
+        .runtime
+        .publish_local_atoms(
+            20_600,
+            &[OpsAtom::AssignPost {
+                target_author: pine.runtime.state.config.self_id,
+                slot: 0,
+                slot_inc: 1,
+                slot_seq: 1,
+                lamport: 1,
+                state: TaskState::Assigned,
+                confirmed: true,
+                unit: "Medic-1".into(),
+            }],
+            |_| Ok(()),
+        )
+        .unwrap();
+    let (help_tx, _) = pine
+        .runtime
+        .publish_guest_checkin(
+            20_600,
+            WelfareStatus::Help,
+            "UrgentMaria".into(),
+            "chest pain".into(),
+            |_| Ok(()),
+        )
+        .unwrap();
+    let bul_tx = pine
+        .runtime
+        .state
+        .build_local_bulletin_tx(
+            &pine.runtime.local_kp,
+            20_600,
+            "Boil water order in Pine Ridge".into(),
+        )
+        .unwrap();
+    pine.runtime
+        .drive_event_with_persist(OpsEvent::LocalPublishTx { tx: bul_tx.clone() }, |_| Ok(()))
+        .unwrap();
+    let _ = pine.drain_eager_rf_frames(MAX_RAW_PAYLOAD_LEN);
+
+    assert_eq!(tx_triage_tier(&bul_tx), 1);
+    assert_eq!(tx_triage_tier(&help_tx), 2);
+    assert_eq!(tx_triage_tier(&need_tx), 3);
+    assert_eq!(tx_triage_tier(&assign_tx), 3);
+    assert_eq!(tx_triage_tier(&team_tx), 4);
+
+    // Cold River Hall sends ONE SyncDigestV1 over RF with Trickle enabled!
+    let cold_digest = cold_river.encode_sync_digest(12345);
+    let immediate_rf = ingest_meshcore_event_with_mode(
+        &mut pine,
+        &MeshCoreEvent::RawDataPush {
+            last_snr_quarter_db: 20,
+            last_rssi_dbm: -70,
+            payload: cold_digest,
+        },
+        Some(1),
+        MeshCoreBridgeMode::Bridge,
+        true,
+        now,
+    )
+    .unwrap();
+
+    // Tier 0 (`PqBurn`) emits immediately ahead of Trickle queue!
+    let mac_key = pine.pq_channel_mac_key();
+    assert_eq!(immediate_rf.len(), 1);
+    assert!(matches!(
+        decode_wire_frame_with_auth(
+            &immediate_rf[0],
+            lantern_ops::ChannelAuthMode::StrictPqMac,
+            mac_key.as_ref(),
+        ),
+        Ok((OpsWireFrame::PqBurn(_), true))
+    ));
+
+    // Speculative full-bucket RF emissions per digest MUST be capped at <= 8 (`MAX_SPECULATIVE_RF_REPAIRS_PER_DIGEST`)!
+    assert_eq!(MAX_SPECULATIVE_RF_REPAIRS_PER_DIGEST, 8);
+    const { assert!(MAX_TRICKLE_REPAIRS <= 256) };
+    let flushed = pine.flush_due_rf_repairs(
+        now + Duration::from_secs(15),
+        MAX_RAW_PAYLOAD_LEN,
+        64, // ask for up to 64 txs, must only have queued <= 8 speculative txs from the 1 digest!
+    );
+
+    // Reassemble any 2-half frames to inspect exact tx order!
+    let mut decoded_txs = Vec::new();
+    let mut reasm = lantern_ops::OpsHalfReassembler::default();
+    for frame in &flushed {
+        match decode_wire_frame_with_auth(
+            frame,
+            lantern_ops::ChannelAuthMode::StrictPqMac,
+            mac_key.as_ref(),
+        )
+        .unwrap()
+        .0
+        {
+            OpsWireFrame::SignedTx(tx) => decoded_txs.push(tx),
+            OpsWireFrame::TxHalf(half) => {
+                if let Ok(Some(tx)) = reasm.push_half(half) {
+                    decoded_txs.push(tx);
+                }
+            }
+            other => panic!("unexpected repair frame: {other:?}"),
+        }
+    }
+    assert_eq!(
+        decoded_txs.len(),
+        MAX_SPECULATIVE_RF_REPAIRS_PER_DIGEST,
+        "must cap speculative RF emissions per digest to <= 8 txs (not all 45 ops!)"
+    );
+
+    // Verify flush order is strictly non-decreasing by triage_tier:
+    // Tier 1 (Bulletin) -> Tier 2 (Help) -> Tier 3 (Need + AssignPost) -> Tier 4 (Team) -> Tier 5 (Safe)!
+    let tiers: Vec<u8> = decoded_txs.iter().map(tx_triage_tier).collect();
+    assert_eq!(
+        &tiers[..5],
+        &[1, 2, 3, 3, 4],
+        "Trickle queue must flush Bulletin(1) < Help(2) < Need/Assign(3) < Team(4) < Safe(5), got {tiers:?}"
+    );
+    for w in tiers.windows(2) {
+        assert!(w[0] <= w[1], "triage tiers must be monotonic: {tiers:?}");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}

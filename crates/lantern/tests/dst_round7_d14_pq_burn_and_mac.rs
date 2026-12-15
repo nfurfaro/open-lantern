@@ -509,7 +509,10 @@ fn dst_r7_s3_authenticated_udp_digest_survives_dhcp_ip_change_without_reflection
     assert!(scanner_replies.is_empty());
     assert!(!hubs[0].udp_peers.is_known(scanner_ip, now));
 
-    // 2. Oak School changes DHCP IP and sends a 49B 0x26-authenticated SyncDigestV1 -> immediate repair!
+    // 2. Oak School changes DHCP IP and sends a 49B 0x26-authenticated SyncDigestV1 (`D14` + `F-09`):
+    //    Step 2a: First datagram from unverified `new_dhcp_ip` returns ONLY the lightweight
+    //             stateless `0x26(0x29)` cookie challenge (`42 B < 49 B`, zero SignedTx reflection,
+    //             and not yet inserted into `UdpPeerTable`).
     let new_dhcp_ip: SocketAddr = "10.77.99.42:4970".parse().unwrap();
     assert!(!hubs[0].udp_peers.is_known(new_dhcp_ip, now));
     let auth_digest = hubs[1].state.encode_sync_digest(11);
@@ -518,7 +521,7 @@ fn dst_r7_s3_authenticated_udp_digest_survives_dhcp_ip_change_without_reflection
         49,
         "0x26(SyncDigestV1) must be exact 49B"
     );
-    let repairs = {
+    let challenge = {
         let h0 = &mut hubs[0];
         ingest_udp_datagram(
             &mut h0.state,
@@ -531,27 +534,62 @@ fn dst_r7_s3_authenticated_udp_digest_survives_dhcp_ip_change_without_reflection
         .unwrap()
     };
     assert_eq!(
-        repairs.len(),
+        challenge.len(),
         1,
-        "authenticated DHCP spoke must receive immediate repair"
+        "unverified DHCP spoke must receive single stateless cookie challenge"
     );
-    assert_eq!(repairs[0].0, new_dhcp_ip);
-    assert_eq!(repairs[0].1[0], OPS_TAG_PQ_AUTH_V1);
-    assert!(hubs[0].udp_peers.is_known(new_dhcp_ip, now));
+    assert_eq!(challenge[0].0, new_dhcp_ip);
+    assert_eq!(challenge[0].1[0], OPS_TAG_PQ_AUTH_V1);
+    assert!(
+        challenge[0].1.len() < auth_digest.len(),
+        "cookie challenge must be strictly smaller than 49B digest (zero amplification)"
+    );
+    assert!(
+        !hubs[0].udp_peers.is_known(new_dhcp_ip, now),
+        "new_dhcp_ip must not enter UdpPeerTable before echoing cookie"
+    );
 
-    // Deliver the 0x26-wrapped repair to Oak School -> instant convergence!
+    //    Step 2b: Oak School receives the cookie challenge and auto-echoes cookie response + digest;
+    //             Pine Ridge verifies the cookie, inserts `new_dhcp_ip` into `UdpPeerTable`, and
+    //             immediately serves the `0x26`-wrapped repair!
     let pine_addr = hubs[0].udp_addr;
-    {
+    let spoke_echo = {
         let h1 = &mut hubs[1];
-        let _ = ingest_udp_datagram(
+        ingest_udp_datagram(
             &mut h1.state,
             &mut h1.udp_peers,
             pine_addr,
-            &repairs[0].1,
+            &challenge[0].1,
             13,
             now,
         )
-        .unwrap();
+        .unwrap()
+    };
+    assert_eq!(
+        spoke_echo.len(),
+        2,
+        "spoke must echo cookie response + digest"
+    );
+    let mut repairs = Vec::new();
+    for (_, pkt) in &spoke_echo {
+        let h0 = &mut hubs[0];
+        let out = ingest_udp_datagram(&mut h0.state, &mut h0.udp_peers, new_dhcp_ip, pkt, 14, now)
+            .unwrap();
+        repairs.extend(out);
+    }
+    assert!(
+        hubs[0].udp_peers.is_known(new_dhcp_ip, now),
+        "cookie-verified DHCP spoke must enter UdpPeerTable"
+    );
+
+    // Deliver Pine Ridge's responses (including the 0x26-wrapped SignedTx repair) to Oak School -> instant convergence!
+    {
+        let h1 = &mut hubs[1];
+        h1.udp_peers.add_static(pine_addr);
+        for (_, pkt) in &repairs {
+            let _ = ingest_udp_datagram(&mut h1.state, &mut h1.udp_peers, pine_addr, pkt, 15, now)
+                .unwrap();
+        }
     }
     assert_eq!(
         hubs[1].state.runtime.project_view().roll_call_sorted.len(),
