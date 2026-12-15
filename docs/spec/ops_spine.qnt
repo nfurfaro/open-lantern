@@ -1634,7 +1634,7 @@ module ops_spine {
     inc: 1,
     seq: 5,
     epoch_day: 100,
-    atoms: [AtomSetGuestDisposition({ disp_action: DispDismiss, hub: "hub2", slot: 1, target_inc: 1, target_seq: 1 })],
+    atoms: [AtomSetGuestDisposition({ disp_action: DispDismiss, hub: "hub2", slot: 1, target_inc: 1, target_seq: 2 })],
     author_sig_valid: true,
   }
 
