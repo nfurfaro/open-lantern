@@ -37,7 +37,7 @@ use lantern_ops::{
     OpsEvent, OpsHalfReassembler, OpsState, OpsWireFrame, PeerId, PostKind, PostLifecycleView,
     PostView, PqBurnRevocationV1, ProjectedView, QCode, SignedOpsTxV1, SubjectKey, TaskState,
     TeamKey, TrustBadge, Urgency, WelfareStatus, compute_repair_ops, compute_repair_pq_burns,
-    compute_sync_digest, decode_wire_frame_with_auth, deterministic_link_winner,
+    compute_sync_digest, decode_wire_frame_with_auth, deterministic_link_winner_with_peers,
     encode_tx_for_mtu_pq, hub_sas_words, seal_pq_auth_frame,
 };
 use rand::RngCore;
@@ -333,6 +333,7 @@ pub struct DiscoveredHub {
     pub petname: String,
     pub flock_tag: FlockTag,
     pub has_ops: bool,
+    pub peer_count: u8,
     pub last_heard: Instant,
     pub udp_addr: Option<SocketAddr>,
     pub approved_by_local_desk: bool,
@@ -791,11 +792,20 @@ impl HubServerState {
         self.beacon_nonce = self.beacon_nonce.wrapping_add(1).max(1);
         let flock_tag = FlockTag::derive(&self.runtime.state.config.channel_id);
         let has_ops = !self.runtime.state.committed.op_log.is_empty();
+        let peer_count = self
+            .runtime
+            .state
+            .config
+            .members
+            .len()
+            .saturating_sub(1)
+            .min(127) as u8;
         let petname = self.local_petname();
-        Ok(HubBeaconV1::sign(
+        Ok(HubBeaconV1::sign_with_peers(
             &self.runtime.local_kp,
             flock_tag,
             has_ops,
+            peer_count,
             petname,
             self.beacon_nonce,
         )?)
@@ -1469,6 +1479,7 @@ impl HubServerState {
                 petname: truncate_petname(&beacon.petname),
                 flock_tag: beacon.flock_tag,
                 has_ops: beacon.has_ops,
+                peer_count: beacon.peer_count,
                 last_heard: now,
                 udp_addr: src_udp,
                 approved_by_local_desk: approved,
@@ -1478,8 +1489,22 @@ impl HubServerState {
         let mut replies = Vec::new();
         if approved {
             let local_has_ops = !self.runtime.state.committed.op_log.is_empty();
-            let winner =
-                deterministic_link_winner(local_has_ops, self_id, beacon.has_ops, beacon.hub_pk);
+            let local_peers = self
+                .runtime
+                .state
+                .config
+                .members
+                .len()
+                .saturating_sub(1)
+                .min(127) as u8;
+            let winner = deterministic_link_winner_with_peers(
+                local_peers,
+                local_has_ops,
+                self_id,
+                beacon.peer_count,
+                beacon.has_ops,
+                beacon.hub_pk,
+            );
             if winner == self_id {
                 let _ =
                     self.authorize_peer_on_current_channel(beacon.hub_pk, Some(&beacon.petname));
@@ -1530,7 +1555,22 @@ impl HubServerState {
         }
 
         let local_has_ops = !self.runtime.state.committed.op_log.is_empty();
-        let winner = deterministic_link_winner(local_has_ops, self_id, disc.has_ops, peer);
+        let local_peers = self
+            .runtime
+            .state
+            .config
+            .members
+            .len()
+            .saturating_sub(1)
+            .min(127) as u8;
+        let winner = deterministic_link_winner_with_peers(
+            local_peers,
+            local_has_ops,
+            self_id,
+            disc.peer_count,
+            disc.has_ops,
+            peer,
+        );
         if winner == self_id {
             self.authorize_peer_on_current_channel(peer, Some(&disc.petname))?;
             self.discovered_hubs.remove(&peer);
@@ -1778,6 +1818,14 @@ impl HubServerState {
         new_cfg.max_post_slots = old_cfg.max_post_slots;
         new_cfg.max_blobs_per_member = old_cfg.max_blobs_per_member;
         new_cfg.max_teams_per_hub = old_cfg.max_teams_per_hub;
+        new_cfg.channel_auth_mode = old_cfg.channel_auth_mode;
+
+        // Snapshot pre-migration state so a WAL persistence failure rolls back atomically (`P4`).
+        let prev_flock_id = self.runtime.flock_id_hex.clone();
+        let prev_state = self.runtime.state.clone();
+        let prev_ferry_secret = self.ferry_secret;
+        let prev_petnames = self.petnames.clone();
+        let injected_disk_fail = std::mem::take(&mut self.runtime.inject_disk_fail_next);
 
         let new_fid = hex::encode(new_channel_id);
         let new_state = OpsState::new(new_cfg, self.observed_epoch);
@@ -1943,16 +1991,15 @@ impl HubServerState {
             resigned_txs.push(tx);
         }
 
-        self.guest_rows = new_guest_rows;
-        self.post_owners = new_post_owners;
-        let g_txt = self.guest_rows.to_text();
-        let p_txt = self.post_owners.to_text();
-        if let Some(files) = &self.owner_files {
-            save_owner_file(&files.guests, &g_txt);
-            save_owner_file(&files.posts, &p_txt);
-        }
+        let g_txt = new_guest_rows.to_text();
+        let p_txt = new_post_owners.to_text();
 
-        if let Some(ref mut p) = self.persistence {
+        let persist_res: Result<(), OpsRuntimeError> = if injected_disk_fail {
+            Err(OpsRuntimeError::Persistence(
+                "WAL persistence failed during adopt_and_merge (disk full or voltage brownout)"
+                    .into(),
+            ))
+        } else if let Some(ref mut p) = self.persistence {
             p.adopt_channel_and_drop_old(
                 &old_fid,
                 &self.runtime,
@@ -1960,7 +2007,22 @@ impl HubServerState {
                 &self.petnames,
                 &g_txt,
                 &p_txt,
-            )?;
+            )
+        } else {
+            Ok(())
+        };
+        if let Err(err) = persist_res {
+            self.runtime.flock_id_hex = prev_flock_id;
+            self.runtime.state = prev_state;
+            self.ferry_secret = prev_ferry_secret;
+            self.petnames = prev_petnames;
+            return Err(err);
+        }
+        self.guest_rows = new_guest_rows;
+        self.post_owners = new_post_owners;
+        if let Some(files) = &self.owner_files {
+            save_owner_file(&files.guests, &g_txt);
+            save_owner_file(&files.posts, &p_txt);
         }
 
         self.discovered_hubs.remove(&peer_pk);

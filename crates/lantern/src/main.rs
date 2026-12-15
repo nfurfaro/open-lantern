@@ -83,6 +83,10 @@ struct Cli {
     #[arg(long)]
     map_tiles: Option<PathBuf>,
 
+    /// List candidate USB serial radio ports (/dev/ttyACM*, /dev/ttyUSB*, /dev/cu.usb*) and exit.
+    #[arg(long)]
+    list_ports: bool,
+
     /// Optional USB serial port of a stock MeshCore Companion radio (e.g. /dev/ttyACM0).
     #[arg(long)]
     meshcore_port: Option<PathBuf>,
@@ -385,6 +389,24 @@ fn resolve_desk_pin(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if cli.list_ports {
+        let ports = lantern_meshcore::serial::list_serial_ports();
+        if ports.is_empty() {
+            println!("No USB serial radio ports found under /dev.");
+            println!(
+                "Plug in your MeshCore or Meshtastic radio with a data-capable USB cable and re-run."
+            );
+        } else {
+            println!("Detected USB serial radio port(s):");
+            for p in &ports {
+                println!("  {}", p.display());
+            }
+            println!(
+                "\nPass a direct path above to --meshcore-port or --meshtastic-port (symlinks are rejected)."
+            );
+        }
+        return Ok(());
+    }
     let mut rng = OsRng;
 
     if let Some(ref fleet_dir) = cli.init_fleet {

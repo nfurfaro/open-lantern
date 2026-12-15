@@ -154,6 +154,22 @@ quint typecheck docs/spec/ops_spine.qnt
 - [Hardware & Power Guide](docs/reports/LANTERN_HARDWARE_REPORT.html) — Raspberry Pi / laptop builds, cold-weather power budgets, and LoRa/HaLow options
 - [Security Policy](SECURITY.md) — Cryptographic design, known plain-HTTP limitation, and vulnerability reporting
 
+## Contributing & Design Principles
+
+PRs, hardware field reports, and bug fixes are welcome. Lantern is built for grid-down community shelters, so contributions are held to a few deliberate constraints:
+
+- **Deliberate minimalism:** One self-contained static binary, zero external database, and a strict dependency boundary—`lantern-meshcore` and `lantern-meshtastic` stay free of workspace, BLE, and GUI dependencies.
+- **Zero JavaScript & `<16 KB` first-load budget:** The Hub web portal stays pure HTML/CSS/SVG under `16 KB` per page so it renders instantly over congested shelter Wi-Fi on 10-year-old phones, low-battery devices, and stripped-down captive-portal webviews—with zero client-side supply-chain or XSS bloat.
+- **Pure deterministic core, imperative shell:** `lantern-ops` and `lantern-crypto` use zero `HashMap`/`HashSet` (only `BTreeMap`/`BTreeSet`), zero wall-clock calls, and zero ambient RNG. Keeping the state machine pure lets us formally model-check it in [Quint](docs/spec/ops_spine.qnt) and hammer it with deterministic simulation testing (DST).
+
+Before opening a PR, run the local checks and read [AGENTS.md](AGENTS.md) and [docs/spec/ops_ledger.md](docs/spec/ops_ledger.md) for the full set of invariants:
+
+```sh
+cargo fmt --all --check
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT) at your option.
