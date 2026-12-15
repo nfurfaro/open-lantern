@@ -1406,6 +1406,17 @@ fn fuzz_f10_30k_adversarial_wire_frames_and_reassembler_hardening() {
                         },
                     );
                 }
+                OpsWireFrame::SyncSubDigest(sd) => {
+                    let _ = lantern_ops::compute_sub_bucket_repair_ops(&base_state, &sd);
+                    let _ = lantern_ops::compute_sub_bucket_repair_pq_burns(&base_state, &sd);
+                }
+                OpsWireFrame::RosterVouch(v) => {
+                    let _ = v.verify_against_coordinators(
+                        &base_state.config.channel_id,
+                        &base_state.config.coordinators,
+                        &base_state.blocked_latch,
+                    );
+                }
             }
         }
 
