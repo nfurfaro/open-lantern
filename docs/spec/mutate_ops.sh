@@ -66,7 +66,7 @@ open('$mut_file', 'w').write(s.replace(old, new, 1))
   fi
 }
 
-echo "=== Open Lantern Spine 5 (lantern-ops) Mutation Suite (25 Mutants) ==="
+echo "=== Open Lantern Spine 5 (lantern-ops) Mutation Suite (30 Mutants) ==="
 
 run_mutant "OM01_broadcast_before_wal_commit" \
   "P4: Emit BroadcastOpsFrame immediately on LocalPublishTx before DiskCommitOk" \
@@ -110,7 +110,7 @@ run_mutant "OM10_slot_reuse_overwrites_open_need_over_offer" \
 
 run_mutant "OM11_stale_usb_open_resurrects_closed_post" \
   "C5 / P1: Incoming AtomOpenPost clears author_closed / coord_closers at equal (slot_inc, slot_seq)" \
-  '("val merged: PostSlotRecord = {\n              ...cur,\n              has_open_body: true,\n              post_kind: merged_kind,\n              q_code: if (cur.has_open_body) max_int(cur.q_code, op_post.q_code) else op_post.q_code,\n              epoch_day: if (cur.has_open_body) max_int(cur.epoch_day, op.epoch_day) else op.epoch_day,\n            }", "val merged: PostSlotRecord = {\n              ...cur,\n              has_open_body: true,\n              post_kind: merged_kind,\n              q_code: op_post.q_code,\n              epoch_day: op.epoch_day,\n              author_closed: false,\n              coord_closers: Set(),\n            }")'
+  '("val merged: PostSlotRecord = {\n              ...cur,\n              has_open_body: true,\n              post_kind: if (take_incoming) op_post.post_kind else cur.post_kind,\n              q_code: if (take_incoming) op_post.q_code else cur.q_code,\n              epoch_day: if (take_incoming) op.epoch_day else cur.epoch_day,\n            }", "val merged: PostSlotRecord = {\n              ...cur,\n              has_open_body: true,\n              post_kind: if (take_incoming) op_post.post_kind else cur.post_kind,\n              q_code: op_post.q_code,\n              epoch_day: op.epoch_day,\n              author_closed: false,\n              coord_closers: Set(),\n            }")'
 
 run_mutant "OM12_member_block_keeps_answered_vouch" \
   "C6 / P6: Fail to strip blocked members from active Answered responder sets" \
@@ -179,6 +179,32 @@ run_mutant "OM24_strict_pq_mac_downgrades_to_bare" \
 run_mutant "OM25_pq_burn_not_replicated_to_island" \
   "D14 / P1+P7: Fail to replicate committed pq_burn_proofs across island anti-entropy sync" \
   '("sender.committed.pq_burn_proofs.keys().exclude(peer_known_burns)", "Set()")' \
+  inv 1500:45
+
+# Spine 5 Hardening (`F-01` equivocation + compaction, `F-05` version-bound guest disposition, `F-06` self-excluding Lamport recovery).
+run_mutant "OM26_compact_drops_winning_equivocation_tx" \
+  "F-01 / P1+P7: compact_op_log ignores winning payload match on equal (inc, seq) equivocation" \
+  '("val payload_ok = atom_payload_matches_winner(store, op, atom)", "val payload_ok = true")' \
+  inv 1000:45
+
+run_mutant "OM27_dismiss_poisons_reused_guest_slot" \
+  "F-05 / C2+P1: Newer (inc, seq) AtomGuestCheckIn inherits prior occupant ver_dismissed_by on slot reuse" \
+  '("cleared_by: cur.cleared_by,\n                  ver_cleared_by: Set(),\n                  ver_dismissed_by: Set(),", "cleared_by: cur.cleared_by,\n                  ver_cleared_by: Set(),\n                  ver_dismissed_by: cur.ver_dismissed_by,")' \
+  inv 1000:45
+
+run_mutant "OM28_blocked_coord_dismiss_stays_hidden" \
+  "F-05 / C6+P6: project_view forgets .exclude(blk) on ver_dismissed_by after Coordinator BlockPeer" \
+  '("r.has_body and (r.ver_dismissed_by.exclude(blk).size() == 0)", "r.has_body and (r.ver_dismissed_by.size() == 0)")' \
+  inv 1500:45
+
+run_mutant "OM29_bulletin_equal_seq_order_dependent" \
+  "F-01 / C8+P1: AtomSetBulletin overwrites equal (inc, seq) unconditionally by arrival order" \
+  '("bulletin_equiv_beats(sb.lamport, sb.msg, store.bulletins.get(op.signer).lamport, store.bulletins.get(op.signer).msg)", "true")' \
+  inv 1000:45
+
+run_mutant "OM30_lamport_self_pin_blocks_honest_recovery" \
+  "F-06 / C8+C9: next_bulletin_lamport_for includes self register and wedges recovery at MAX_LAMPORT after BlockPeer" \
+  '("val others = store.bulletins.keys().exclude(blocked).filter(a => a != coord)", "val others = store.bulletins.keys().exclude(blocked)")' \
   inv 1500:45
 
 echo "=== Summary: $killed / $total killed ($survived survived) ==="
