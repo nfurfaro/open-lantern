@@ -107,6 +107,10 @@ struct Cli {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     meshtastic_provision_channel: bool,
 
+    /// Meshtastic LoRa hop limit for PRIVATE_APP CRDT sync broadcasts (`1..=7`, default `3`).
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=7))]
+    meshtastic_hop_limit: u8,
+
     /// MeshCore channel index for structured radio ops (default 1 = auto-provisioned `#lantern`; use 0 for Public).
     #[arg(long, default_value_t = 1)]
     channel_idx: u8,
@@ -665,6 +669,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         meshtastic_mode: cli.meshtastic_mode,
         meshtastic_channel_idx: cli.meshtastic_channel_idx,
         meshtastic_provision_channel: cli.meshtastic_provision_channel,
+        meshtastic_hop_limit: cli.meshtastic_hop_limit,
     };
 
     run_meshcore_civic_hub(
@@ -678,4 +683,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut rng,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_meshtastic_hop_limit_defaults_to_3_and_enforces_1_to_7() {
+        let default_cli = Cli::try_parse_from(["lantern"]).expect("default cli");
+        assert_eq!(default_cli.meshtastic_hop_limit, 3);
+
+        for valid in 1u8..=7u8 {
+            let parsed =
+                Cli::try_parse_from(["lantern", "--meshtastic-hop-limit", &valid.to_string()])
+                    .expect("valid hop limit");
+            assert_eq!(parsed.meshtastic_hop_limit, valid);
+        }
+
+        for invalid in ["0", "8", "255"] {
+            assert!(
+                Cli::try_parse_from(["lantern", "--meshtastic-hop-limit", invalid]).is_err(),
+                "--meshtastic-hop-limit {invalid} must be rejected"
+            );
+        }
+    }
 }

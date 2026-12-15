@@ -9858,6 +9858,8 @@ pub struct MeshCoreCivicConfig {
     /// Automatically provision secondary channel `"lantern"` (`PSK = SHA256("#lantern")[0..16]`)
     /// if absent during initial config sync.
     pub meshtastic_provision_channel: bool,
+    /// Meshtastic LoRa `hop_limit` (`1..=7`, default `3`) for `PRIVATE_APP` CRDT sync broadcasts.
+    pub meshtastic_hop_limit: u8,
 }
 
 /// Bounded bidirectional UDP peer table tracking both static `--udp-peer` endpoints and
@@ -11240,6 +11242,7 @@ pub fn run_meshcore_civic_hub<R: RngCore + rand::CryptoRng>(
         let ch_idx = civic.meshtastic_channel_idx;
         let mode = civic.meshtastic_mode;
         let provision = civic.meshtastic_provision_channel;
+        let hop_limit = civic.meshtastic_hop_limit.clamp(1, 7);
         let ssid = civic.wifi_ssid.clone();
         let beacon_secs = civic.beacon_interval_secs;
         let sync_secs = civic
@@ -11280,6 +11283,7 @@ pub fn run_meshcore_civic_hub<R: RngCore + rand::CryptoRng>(
                 };
                 let Ok(mut transport) =
                     MeshtasticTransport::connect_and_init(serial, ch_idx, mode, provision)
+                        .and_then(|t| t.with_hop_limit(hop_limit))
                 else {
                     if let Ok(mut guard) = st_mt.lock() {
                         guard.set_transport_link(transport_id, RadioLink::Down);
