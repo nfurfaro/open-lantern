@@ -810,11 +810,10 @@ impl DstCluster {
                     "C8 violation: non-coordinator holds a bulletin register"
                 );
             }
-            let fell_back = newest.is_some_and(|(_, live)| {
-                node.committed
-                    .bulletins
-                    .iter()
-                    .any(|(a, r)| node.blocked_latch.contains(a) && r.lamport > live.lamport)
+            let fell_back = newest.is_some_and(|(live_a, live)| {
+                node.committed.bulletins.iter().any(|(a, r)| {
+                    node.blocked_latch.contains(a) && (r.lamport, a) > (live.lamport, live_a)
+                })
             });
             match (newest, &v.bulletin) {
                 (None, None) => (false, false, false),

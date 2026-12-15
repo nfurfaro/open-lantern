@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::codebook::QCode;
-use crate::wire::{PqBurnRevocationV1, SignedOpsTxV1, SyncDigestV1};
+use crate::wire::{PqBurnRevocationV1, SignedOpsTxV1, SyncDigestV1, WireError};
 
 /// Domain-separation context for `FlockTag([u8; 4])`.
 pub const DOMAIN_V2_OPS_FLOCK: &str = "blackfeather-v2-ops-flock";
@@ -521,15 +521,22 @@ pub struct BoardKey {
     pub slot: u8,
 }
 
+const fn default_has_body_true() -> bool {
+    true
+}
+
 /// Committed Roll Call register record (`ops_spine.qnt` `CheckInRecord`).
 ///
 /// An `inc == 0` record represents a pre-staged quarantine review (`ClearQuarantine` arriving
-/// out-of-order ahead of `GuestCheckIn` per `P1`); `has_checkin()` becomes `true` once any valid
-/// `inc >= 1` check-in arrives and joins commutatively with `cleared_by` / `dismissed_by`.
+/// out-of-order ahead of `GuestCheckIn` per `P1`), and a `has_body == false` (`inc >= 1`) record
+/// represents a version-bound pre-staged `0x0C SetGuestDisposition` placeholder; `has_checkin()`
+/// becomes `true` once any valid `inc >= 1` check-in body arrives and joins commutatively.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckInRecord {
     pub inc: u32,
     pub seq: u64,
+    #[serde(default = "default_has_body_true")]
+    pub has_body: bool,
     pub status: WelfareStatus,
     pub q_code: QCode,
     pub handle: String,
@@ -546,6 +553,12 @@ pub struct CheckInRecord {
     /// Unblocked-filterable set of coordinators who dismissed this guest slot (`C2`, `C6`, `P1`).
     #[serde(default)]
     pub dismissed_by: BTreeSet<PeerId>,
+    /// Version-bound (`(inc, seq)`) set of coordinators who kept/cleared quarantine via `0x0C SetGuestDisposition`.
+    #[serde(default)]
+    pub ver_cleared_by: BTreeSet<PeerId>,
+    /// Version-bound (`(inc, seq)`) set of coordinators who dismissed this exact guest version via `0x0C SetGuestDisposition`.
+    #[serde(default)]
+    pub ver_dismissed_by: BTreeSet<PeerId>,
 }
 
 impl CheckInRecord {
@@ -554,6 +567,7 @@ impl CheckInRecord {
         Self {
             inc: 0,
             seq: 0,
+            has_body: false,
             status: WelfareStatus::Safe,
             q_code: QCode::NONE,
             handle: String::new(),
@@ -564,29 +578,36 @@ impl CheckInRecord {
             dismissed: false,
             cleared_by: BTreeSet::new(),
             dismissed_by: BTreeSet::new(),
+            ver_cleared_by: BTreeSet::new(),
+            ver_dismissed_by: BTreeSet::new(),
         }
     }
 
-    /// True once at least one valid `MemberCheckIn` / `GuestCheckIn` (`inc >= 1`) has populated this row.
+    /// True once at least one valid `MemberCheckIn` / `GuestCheckIn` (`inc >= 1`) body has populated this row.
     #[inline]
     pub const fn has_checkin(&self) -> bool {
-        self.inc > 0
+        self.inc > 0 && self.has_body
     }
 
     /// True if an unblocked coordinator (or legacy snapshot flag) cleared quarantine on this row.
     pub fn is_cleared_live(&self, blocked: &BTreeSet<PeerId>) -> bool {
-        self.cleared_quarantine || self.cleared_by.iter().any(|c| !blocked.contains(c))
+        self.cleared_quarantine
+            || self.cleared_by.iter().any(|c| !blocked.contains(c))
+            || self.ver_cleared_by.iter().any(|c| !blocked.contains(c))
     }
 
-    /// True if this row belongs to a quarantined (`blocked`) Hub AND an unblocked coordinator
-    /// (or legacy snapshot flag) dismissed it (`C2`, `C6`).
-    ///
-    /// Scoping dismissal to `blocked.contains(&self.signer)` guarantees that pre-staged or rogue
-    /// `ClearQuarantine(Dismiss)` atoms can never censor or black-hole reusable slots on an active,
-    /// unblocked Hub.
+    /// True if an unblocked coordinator dismissed this row:
+    /// - Legacy `0x07 ClearQuarantine(Dismiss)` (`dismissed` / `dismissed_by`) applies only when
+    ///   `self.signer` is quarantined (`blocked.contains(&self.signer)`), so unversioned slot-wide
+    ///   marks never poison reusable slots on an active Hub.
+    /// - Version-bound `0x0C SetGuestDisposition(Dismiss)` (`ver_dismissed_by`) applies on BOTH
+    ///   active and quarantined Hubs for the exact `(inc, seq)` occupant, reversing immediately if
+    ///   the dismissing coordinator is blocked (`C6`) and resetting when `(inc', seq') > (inc, seq)`.
     pub fn is_dismissed_live(&self, blocked: &BTreeSet<PeerId>) -> bool {
-        blocked.contains(&self.signer)
-            && (self.dismissed || self.dismissed_by.iter().any(|c| !blocked.contains(c)))
+        let legacy_quarantine_dismissed = blocked.contains(&self.signer)
+            && (self.dismissed || self.dismissed_by.iter().any(|c| !blocked.contains(c)));
+        let version_dismissed = self.ver_dismissed_by.iter().any(|c| !blocked.contains(c));
+        legacy_quarantine_dismissed || version_dismissed
     }
 }
 
@@ -871,6 +892,27 @@ impl PostSlotRecord {
                 .winning_assignment_live(blocked)
                 .is_some_and(|a| a.confirmed)
     }
+
+    /// Self-excluding next Lamport counter for a coordinator `AssignPost` (`0x0A`) on this post:
+    /// one above the highest counter held by any OTHER unblocked coordinator (`F-06`, `C6`, `P1`).
+    ///
+    /// Excluding `author` is order-independent because `author`'s new `(inc, seq + 1)` transaction
+    /// overwrites `self.assignments[&author]`, preventing contagious `u32::MAX` self-pinning after
+    /// `BlockPeer(rogue)`.
+    pub fn next_assign_lamport_for(
+        &self,
+        author: PeerId,
+        blocked: &BTreeSet<PeerId>,
+    ) -> Result<u32, WireError> {
+        self.assignments
+            .iter()
+            .filter(|(coord, _)| **coord != author && !blocked.contains(coord))
+            .map(|(_, a)| a.lamport)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(WireError::InvalidBulletinLamport)
+    }
 }
 
 /// Projected Mutual-Aid Board post view.
@@ -1084,6 +1126,15 @@ pub enum OpsAtom {
         geo: Option<GeoPoint>,
         callsign: String,
         sector: String,
+    },
+    /// Coordinator version-bound guest disposition (`0x0C SetGuestDisposition`, `24 B` atom),
+    /// scoping `Keep` / `Dismiss` strictly to `(hub, slot, target_inc, target_seq)`.
+    SetGuestDisposition {
+        action: ClearQuarantineAction,
+        hub: PeerId,
+        slot: u16,
+        target_inc: u32,
+        target_seq: u64,
     },
 }
 
