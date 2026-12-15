@@ -14,8 +14,8 @@ use crate::types::{
     BlobHash, BlobPinEntry, BlobPinRecord, BlobPinView, BoardKey, BulletinRecord, BulletinView,
     ChannelAuthMode, CheckInRecord, CheckInView, ClearQuarantineAction, ClockBadge,
     DEFAULT_MAX_BLOBS_PER_MEMBER, DEFAULT_MAX_EPOCH_STEP_DAYS, DEFAULT_MAX_GUESTS_PER_HUB,
-    DEFAULT_MAX_POST_SLOTS, DEFAULT_MAX_TEAMS_PER_HUB, FlockTag, MAX_TX_ATOMS, OpHash,
-    OpsAlarmReason, OpsAtom, OpsEffect, OpsEvent, PeerId, PostAssignmentRecord, PostKind,
+    DEFAULT_MAX_POST_SLOTS, DEFAULT_MAX_TEAMS_PER_HUB, FlockTag, MAX_TX_ATOMS, MAX_WIRE_GUEST_SLOT,
+    OpHash, OpsAlarmReason, OpsAtom, OpsEffect, OpsEvent, PeerId, PostAssignmentRecord, PostKind,
     PostLifecycleView, PostSlotRecord, PostView, ProjectedView, SubjectKey, TaskState,
     TeamCheckInRecord, TeamKey, TeamView, TrustBadge, Urgency, WelfareStatus,
 };
@@ -476,7 +476,10 @@ fn resolve_and_authorize_atom(
             handle,
             note,
         } => {
-            if !config.hub_relays.contains(&signer) || *slot >= config.max_guests_per_hub {
+            // Decouple remote receive validation (`MAX_WIRE_GUEST_SLOT`) from local `--max-guests`
+            // allocation cap (`config.max_guests_per_hub`) so hubs with heterogeneous `--max-guests`
+            // converge cleanly without dropping `HELP` rows or flapping digests (`FAQ-002`).
+            if !config.hub_relays.contains(&signer) || *slot > MAX_WIRE_GUEST_SLOT {
                 return None;
             }
             Some(OpsAtom::GuestCheckIn {
@@ -577,7 +580,7 @@ fn resolve_and_authorize_atom(
             hub_prefix,
             slot,
         } => {
-            if !config.coordinators.contains(&signer) || *slot >= config.max_guests_per_hub {
+            if !config.coordinators.contains(&signer) || *slot > MAX_WIRE_GUEST_SLOT {
                 return None;
             }
             let hub = resolve_prefix8(&config.hub_relays, hub_prefix)?;
