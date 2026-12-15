@@ -30,15 +30,16 @@ use lantern_meshcore::meshcore::{
 };
 use lantern_meshcore::serial::SerialPort;
 use lantern_ops::{
-    BlobHash, BoardKey, CheckInView, ClearQuarantineAction, ClockBadge, FlockTag, GeoPoint,
-    HubBeaconV1, HubLinkGrantV1, MAX_ASSIGNED_UNIT_LEN, MAX_BLOB_FILENAME_LEN, MAX_BULLETIN_LEN,
-    MAX_GUEST_HANDLE_LEN, MAX_GUEST_NOTE_LEN, MAX_POST_BODY_LEN, MAX_POST_CONTACT_LEN,
-    MAX_POST_PLACE_LEN, MAX_TEAM_CALLSIGN_LEN, MAX_TEAM_SECTOR_LEN, OpHash, OpsAtom, OpsConfig,
-    OpsEvent, OpsHalfReassembler, OpsState, OpsWireFrame, PeerId, PostKind, PostLifecycleView,
-    PostView, PqBurnRevocationV1, ProjectedView, QCode, SignedOpsTxV1, SubjectKey, TaskState,
-    TeamKey, TrustBadge, Urgency, WelfareStatus, compute_repair_ops, compute_repair_pq_burns,
-    compute_sync_digest, decode_wire_frame_with_auth, deterministic_link_winner,
-    encode_tx_for_mtu_pq, hub_sas_words, seal_pq_auth_frame,
+    BlobHash, BoardKey, ChannelAuthMode, CheckInView, ClearQuarantineAction, ClockBadge, FlockTag,
+    GeoPoint, HubBeaconV1, HubLinkGrantV1, MAX_ASSIGNED_UNIT_LEN, MAX_BLOB_FILENAME_LEN,
+    MAX_BULLETIN_LEN, MAX_GUEST_HANDLE_LEN, MAX_GUEST_NOTE_LEN, MAX_POST_BODY_LEN,
+    MAX_POST_CONTACT_LEN, MAX_POST_PLACE_LEN, MAX_TEAM_CALLSIGN_LEN, MAX_TEAM_SECTOR_LEN,
+    OPS_TAG_PQ_AUTH_V1, OpHash, OpsAtom, OpsAtomWire, OpsConfig, OpsEvent, OpsHalfReassembler,
+    OpsState, OpsWireFrame, PeerId, PostKind, PostLifecycleView, PostView, PqBurnRevocationV1,
+    ProjectedView, QCode, SignedOpsTxV1, SubjectKey, TaskState, TeamKey, TrustBadge, Urgency,
+    WelfareStatus, bucket_index, compute_repair_ops, compute_repair_pq_burns, compute_sync_digest,
+    decode_wire_frame_with_auth, deterministic_link_winner, encode_tx_for_mtu_pq, hub_sas_words,
+    open_pq_auth_frame, seal_pq_auth_frame,
 };
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -347,6 +348,17 @@ pub enum LinkOutcome {
     LinkedAndSynced,
 }
 
+/// Bounded Trickle repair queue entry ordered at flush time by
+/// `(triage_tier, prior_attempts, salted_rank, OpHash)` (`F-07`).
+#[derive(Debug, Clone)]
+struct TrickleRepairEntry {
+    due_at: Instant,
+    triage_tier: u8,
+    prior_attempts: u8,
+    salted_rank: u32,
+    tx: SignedOpsTxV1,
+}
+
 /// Shared mutable state served by the `<4 KB` Zero-JS Shelter Hub.
 pub struct HubServerState {
     pub runtime: OpsRuntime,
@@ -377,9 +389,10 @@ pub struct HubServerState {
     eager_rf_queue: Vec<SignedOpsTxV1>,
     /// Wakes the async UDP sync loop immediately when a local write commits.
     udp_notify: Arc<Notify>,
-    /// `RFC 6206` Trickle pending RF repairs `(due_at, tx)` keyed by `OpHash` so overheard peer
-    /// transmissions cancel duplicate broadcasts before `due_at`.
-    trickle_repairs: BTreeMap<OpHash, (Instant, SignedOpsTxV1)>,
+    /// `RFC 6206` Trickle pending RF repairs (`<= MAX_TRICKLE_REPAIRS`) keyed by `OpHash` so
+    /// overheard peer transmissions cancel duplicate broadcasts before `due_at`, while flushing
+    /// in `(triage_tier, prior_attempts, salted_rank, OpHash)` order (`F-07`).
+    trickle_repairs: BTreeMap<OpHash, TrickleRepairEntry>,
     /// Recently overheard `OpHash`es on RF (pruned after `TRICKLE_OVERHEARD_TTL`) to suppress echoes.
     overheard_rf_ops: BTreeMap<OpHash, Instant>,
     /// Optional 32-byte `.bfferry` AEAD secret enabling Desk Mode USB/phone sync bundle export & import.
@@ -433,6 +446,10 @@ pub struct HubServerState {
     match_directions: BTreeMap<(PeerId, u8, u32, u32), String>,
     /// Bounded outbound private unicast radio DM queue (`(recipient_key, text)`, cap `64`).
     outbound_dm_queue: VecDeque<(String, String)>,
+    /// Monotonic base instant used for stateless coarse-slot UDP cookie challenges (`F-09`).
+    boot_instant: Instant,
+    /// Per-Hub 256-bit secret keying stateless BLAKE3 UDP cookie tokens (`F-09`).
+    udp_cookie_secret: [u8; 32],
 }
 
 /// Per-transport outbound and Trickle repair state for additional simultaneous radios (`slot >= 1`).
@@ -441,7 +458,7 @@ struct ExtraRadioSlotQueue {
     eager_rf_queue: Vec<SignedOpsTxV1>,
     unsent_rf_wire_queue: VecDeque<Vec<u8>>,
     outbound_rf_control: VecDeque<Vec<u8>>,
-    trickle_repairs: BTreeMap<OpHash, (Instant, SignedOpsTxV1)>,
+    trickle_repairs: BTreeMap<OpHash, TrickleRepairEntry>,
     overheard_rf_ops: BTreeMap<OpHash, Instant>,
     rf_repair_backoff: BTreeMap<OpHash, (u8, Instant)>,
 }
@@ -593,6 +610,13 @@ impl HubServerState {
         let desk = DeskAccess::new(config.desk_pin.clone());
         let observed_epoch =
             sanitize_observed_epoch(observed_epoch, runtime.state.committed.epoch_floor);
+        let udp_cookie_secret = derive_key(
+            "lantern-v1-udp-cookie-secret",
+            &[
+                &config.csrf_secret,
+                runtime.local_kp.public_key().as_bytes(),
+            ],
+        );
         Self {
             runtime,
             petnames,
@@ -634,6 +658,8 @@ impl HubServerState {
             radio_handle_origins: BTreeMap::new(),
             match_directions: BTreeMap::new(),
             outbound_dm_queue: VecDeque::new(),
+            boot_instant: Instant::now(),
+            udp_cookie_secret,
         }
     }
 
@@ -762,8 +788,8 @@ impl HubServerState {
         })
     }
 
-    /// Sign a live `lantern1:` team invite containing this Hub's `PeerId`, petname, and all currently
-    /// authorized unblocked channel peers.
+    /// Sign a live `LNTI\x03` `lantern1:` team invite containing this Hub's `PeerId`, petname,
+    /// `channel_auth_mode`, public `pq_burn_commits`, and all currently authorized unblocked peers.
     pub fn export_live_team_invite(&self) -> Result<String, OpsRuntimeError> {
         let ferry_secret = self.effective_ferry_secret();
         let cfg = &self.runtime.state.config;
@@ -776,13 +802,15 @@ impl HubServerState {
             .filter(|p| *p != cfg.self_id && !blk.contains(p))
             .collect();
         let local_pet = self.local_petname();
-        LanternPeerInvite::sign_with_peers_and_petname(
+        LanternPeerInvite::sign_v3(
             &self.runtime.local_kp,
             &self.runtime.channel_name,
             &local_pet,
             cfg.channel_id,
             ferry_secret,
             &peers,
+            cfg.channel_auth_mode,
+            &cfg.pq_burn_commits,
         )
     }
 
@@ -936,7 +964,8 @@ impl HubServerState {
         }
     }
 
-    /// Flush due Trickle-scheduled repairs for transport slot `slot`.
+    /// Flush due Trickle-scheduled repairs for transport slot `slot` in
+    /// `(triage_tier, prior_attempts, salted_rank, OpHash)` priority order (`F-07`).
     pub fn flush_due_rf_repairs_for(
         &mut self,
         slot: usize,
@@ -951,44 +980,15 @@ impl HubServerState {
         let Some(q) = self.extra_rf_slots.get_mut(&slot) else {
             return Vec::new();
         };
-        q.overheard_rf_ops
-            .retain(|_, t| now.saturating_duration_since(*t) < TRICKLE_OVERHEARD_TTL);
-        q.rf_repair_backoff
-            .retain(|_, (_, t)| now.saturating_duration_since(*t) < REPAIR_UNACCEPTED_COOLDOWN);
-        let due_hashes: Vec<OpHash> = q
-            .trickle_repairs
-            .iter()
-            .filter(|(h, (due, _))| *due <= now && !q.overheard_rf_ops.contains_key(h))
-            .map(|(h, _)| *h)
-            .take(max_txs.max(1))
-            .collect();
-        let overheard_keys: Vec<OpHash> = q.overheard_rf_ops.keys().copied().collect();
-        for h in overheard_keys {
-            q.trickle_repairs.remove(&h);
-        }
-        let mut out = Vec::new();
-        for h in due_hashes {
-            if let Some((_, tx)) = q.trickle_repairs.remove(&h)
-                && let Ok(chunks) = encode_tx_for_mtu_pq(&tx, max_mtu, mac_key.as_ref())
-            {
-                if q.rf_repair_backoff.len() >= 256
-                    && !q.rf_repair_backoff.contains_key(&h)
-                    && let Some((&oldest_h, _)) =
-                        q.rf_repair_backoff.iter().min_by_key(|(_, (_, t))| *t)
-                {
-                    q.rf_repair_backoff.remove(&oldest_h);
-                }
-                q.rf_repair_backoff
-                    .entry(h)
-                    .and_modify(|(cnt, ts)| {
-                        *cnt = cnt.saturating_add(1);
-                        *ts = now;
-                    })
-                    .or_insert((1, now));
-                out.extend(chunks);
-            }
-        }
-        out
+        flush_trickle_repair_map(
+            &mut q.trickle_repairs,
+            &mut q.overheard_rf_ops,
+            &mut q.rf_repair_backoff,
+            now,
+            max_mtu,
+            max_txs,
+            mac_key.as_ref(),
+        )
     }
 
     fn enqueue_eager_rf_for_other_transports(&mut self, src_slot: usize, tx: SignedOpsTxV1) {
@@ -1026,16 +1026,13 @@ impl HubServerState {
         let Some(q) = self.extra_rf_slots.get_mut(&slot) else {
             return;
         };
-        q.overheard_rf_ops
-            .retain(|_, t| now.saturating_duration_since(*t) < TRICKLE_OVERHEARD_TTL);
-        if q.overheard_rf_ops.len() >= 128
-            && !q.overheard_rf_ops.contains_key(&h)
-            && let Some((&oldest_h, _)) = q.overheard_rf_ops.iter().min_by_key(|(_, t)| *t)
-        {
-            q.overheard_rf_ops.remove(&oldest_h);
-        }
-        q.overheard_rf_ops.insert(h, now);
-        q.trickle_repairs.remove(&h);
+        record_overheard_into_maps(
+            &mut q.trickle_repairs,
+            &mut q.overheard_rf_ops,
+            &mut q.rf_repair_backoff,
+            h,
+            now,
+        );
     }
 
     /// Ingest a normalized [`crate::radio_transport::RadioInbound`] event from `transport_id`
@@ -1152,104 +1149,37 @@ impl HubServerState {
                             for burn in compute_repair_pq_burns(&self.runtime.state, &digest) {
                                 outbound_raw.push(self.wrap_wire_frame(burn.encode().to_vec()));
                             }
-                            let mut repairs = compute_repair_ops(&self.runtime.state, &digest);
-                            if !repairs.is_empty() {
-                                let rot = (digest.salt_nonce as usize) % repairs.len();
-                                repairs.rotate_left(rot);
-                            }
+                            let repairs = compute_repair_ops(&self.runtime.state, &digest);
+                            let self_id = self.runtime.state.config.self_id;
+                            let delay = trickle_listen_delay(self_id, digest.salt_nonce);
+                            let due = now + delay;
                             if transport_id == 0 {
-                                self.rf_repair_backoff.retain(|_, (_, t)| {
-                                    now.saturating_duration_since(*t)
-                                        < RF_REPAIR_UNACCEPTED_COOLDOWN
-                                });
-                                if use_trickle {
-                                    let delay = trickle_listen_delay(
-                                        self.runtime.state.config.self_id,
-                                        digest.salt_nonce,
-                                    );
-                                    let due = now + delay;
-                                    self.overheard_rf_ops.retain(|_, t| {
-                                        now.saturating_duration_since(*t) < TRICKLE_OVERHEARD_TTL
-                                    });
-                                    for tx in repairs {
-                                        if let Ok(h) = tx.op_hash()
-                                            && !self.overheard_rf_ops.contains_key(&h)
-                                            && self.rf_repair_backoff.get(&h).is_none_or(
-                                                |(cnt, _)| {
-                                                    *cnt < MAX_RF_REPAIR_ATTEMPTS_BEFORE_COOLDOWN
-                                                },
-                                            )
-                                        {
-                                            self.trickle_repairs
-                                                .entry(h)
-                                                .and_modify(|(cur_due, _)| {
-                                                    if due < *cur_due {
-                                                        *cur_due = due;
-                                                    }
-                                                })
-                                                .or_insert((due, tx));
-                                        }
-                                    }
-                                } else {
-                                    for tx in repairs {
-                                        if outbound_raw.len() >= MAX_RF_REPAIR_TXS_PER_STEP * 2 {
-                                            break;
-                                        }
-                                        if let Ok(chunks) = encode_tx_for_mtu_pq(
-                                            &tx,
-                                            MAX_RAW_PAYLOAD_LEN,
-                                            mac_key.as_ref(),
-                                        ) {
-                                            outbound_raw.extend(chunks);
-                                        }
-                                    }
-                                }
-                            } else {
-                                let delay = trickle_listen_delay(
-                                    self.runtime.state.config.self_id,
+                                schedule_or_emit_rf_repairs(
+                                    repairs,
                                     digest.salt_nonce,
+                                    use_trickle,
+                                    due,
+                                    now,
+                                    mac_key.as_ref(),
+                                    &mut self.trickle_repairs,
+                                    &mut self.overheard_rf_ops,
+                                    &mut self.rf_repair_backoff,
+                                    &mut outbound_raw,
                                 );
-                                let due = now + delay;
+                            } else {
                                 let q = self.extra_rf_slots.entry(transport_id).or_default();
-                                q.rf_repair_backoff.retain(|_, (_, t)| {
-                                    now.saturating_duration_since(*t)
-                                        < RF_REPAIR_UNACCEPTED_COOLDOWN
-                                });
-                                if use_trickle {
-                                    q.overheard_rf_ops.retain(|_, t| {
-                                        now.saturating_duration_since(*t) < TRICKLE_OVERHEARD_TTL
-                                    });
-                                    for tx in repairs {
-                                        if let Ok(h) = tx.op_hash()
-                                            && !q.overheard_rf_ops.contains_key(&h)
-                                            && q.rf_repair_backoff.get(&h).is_none_or(|(cnt, _)| {
-                                                *cnt < MAX_RF_REPAIR_ATTEMPTS_BEFORE_COOLDOWN
-                                            })
-                                        {
-                                            q.trickle_repairs
-                                                .entry(h)
-                                                .and_modify(|(cur_due, _)| {
-                                                    if due < *cur_due {
-                                                        *cur_due = due;
-                                                    }
-                                                })
-                                                .or_insert((due, tx));
-                                        }
-                                    }
-                                } else {
-                                    for tx in repairs {
-                                        if outbound_raw.len() >= MAX_RF_REPAIR_TXS_PER_STEP * 2 {
-                                            break;
-                                        }
-                                        if let Ok(chunks) = encode_tx_for_mtu_pq(
-                                            &tx,
-                                            MAX_RAW_PAYLOAD_LEN,
-                                            mac_key.as_ref(),
-                                        ) {
-                                            outbound_raw.extend(chunks);
-                                        }
-                                    }
-                                }
+                                schedule_or_emit_rf_repairs(
+                                    repairs,
+                                    digest.salt_nonce,
+                                    use_trickle,
+                                    due,
+                                    now,
+                                    mac_key.as_ref(),
+                                    &mut q.trickle_repairs,
+                                    &mut q.overheard_rf_ops,
+                                    &mut q.rf_repair_backoff,
+                                    &mut outbound_raw,
+                                );
                             }
                         }
                         OpsWireFrame::SignedTx(tx) => {
@@ -1481,11 +1411,25 @@ impl HubServerState {
             let winner =
                 deterministic_link_winner(local_has_ops, self_id, beacon.has_ops, beacon.hub_pk);
             if winner == self_id {
+                let can_promote_strict = self.runtime.state.config.channel_auth_mode
+                    == ChannelAuthMode::StrictPqMac
+                    || self.ferry_secret.is_some()
+                    || self
+                        .runtime
+                        .state
+                        .config
+                        .members
+                        .iter()
+                        .all(|p| *p == self_id || *p == beacon.hub_pk);
                 let _ =
                     self.authorize_peer_on_current_channel(beacon.hub_pk, Some(&beacon.petname));
                 let cid = self.runtime.state.config.channel_id;
                 let ferry = self.effective_ferry_secret();
                 self.ferry_secret = Some(ferry);
+                if can_promote_strict {
+                    self.runtime.state.config.channel_auth_mode = ChannelAuthMode::StrictPqMac;
+                }
+                self.persist_current_channel_with_ferry(ferry)?;
                 let nonce = self.make_link_grant_nonce(beacon.hub_pk);
                 if let Ok(grant) =
                     HubLinkGrantV1::seal(&self.runtime.local_kp, beacon.hub_pk, cid, ferry, nonce)
@@ -1532,11 +1476,25 @@ impl HubServerState {
         let local_has_ops = !self.runtime.state.committed.op_log.is_empty();
         let winner = deterministic_link_winner(local_has_ops, self_id, disc.has_ops, peer);
         if winner == self_id {
+            let can_promote_strict = self.runtime.state.config.channel_auth_mode
+                == ChannelAuthMode::StrictPqMac
+                || self.ferry_secret.is_some()
+                || self
+                    .runtime
+                    .state
+                    .config
+                    .members
+                    .iter()
+                    .all(|p| *p == self_id || *p == peer);
             self.authorize_peer_on_current_channel(peer, Some(&disc.petname))?;
             self.discovered_hubs.remove(&peer);
             let cid = self.runtime.state.config.channel_id;
             let ferry = self.effective_ferry_secret();
             self.ferry_secret = Some(ferry);
+            if can_promote_strict {
+                self.runtime.state.config.channel_auth_mode = ChannelAuthMode::StrictPqMac;
+            }
+            self.persist_current_channel_with_ferry(ferry)?;
             let nonce = self.make_link_grant_nonce(peer);
             let grant = HubLinkGrantV1::seal(&self.runtime.local_kp, peer, cid, ferry, nonce)?;
             let grant_bytes = grant.encode().to_vec();
@@ -1552,7 +1510,7 @@ impl HubServerState {
         if let Some((grant, _)) = self.pending_link_grants.remove(&peer)
             && let Ok((new_cid, new_ferry)) = grant.open(peer, &self.runtime.local_kp)
         {
-            self.adopt_and_merge_channel(
+            self.adopt_and_merge_channel_with_pq(
                 new_cid,
                 new_ferry,
                 peer,
@@ -1560,6 +1518,8 @@ impl HubServerState {
                 &BTreeSet::from([peer]),
                 disc.udp_addr,
                 now,
+                true,
+                &BTreeMap::new(),
             )?;
             return Ok(LinkOutcome::LinkedAndSynced);
         }
@@ -1616,7 +1576,7 @@ impl HubServerState {
             .discovered_hubs
             .get(&sender_pk)
             .map(|d| d.petname.clone());
-        self.adopt_and_merge_channel(
+        self.adopt_and_merge_channel_with_pq(
             new_cid,
             new_ferry,
             sender_pk,
@@ -1624,6 +1584,8 @@ impl HubServerState {
             &BTreeSet::from([sender_pk]),
             src_udp,
             now,
+            true,
+            &BTreeMap::new(),
         )?;
         let salt = self.beacon_nonce.wrapping_add(1).max(1);
         let mac_key = self.pq_channel_mac_key();
@@ -1636,10 +1598,30 @@ impl HubServerState {
         Ok(replies)
     }
 
+    fn persist_current_channel_with_ferry(
+        &mut self,
+        ferry_secret: [u8; 32],
+    ) -> Result<(), OpsRuntimeError> {
+        if let Some(ref mut p) = self.persistence {
+            let fid = self.runtime.flock_id_hex.clone();
+            let g_txt = self.guest_rows.to_text();
+            let p_txt = self.post_owners.to_text();
+            p.adopt_channel_and_drop_old(
+                &fid,
+                &self.runtime,
+                ferry_secret,
+                &self.petnames,
+                &g_txt,
+                &p_txt,
+            )?;
+        }
+        Ok(())
+    }
+
     /// `D13` **Adopt & Merge**: switch this Hub to `(new_channel_id, new_ferry_secret)`, re-sign
     /// all live local guest check-ins, open/answered posts, blob pins, field teams, and bulletin
-    /// into the adopted channel, remove the superseded channel from `LanternVault.channels`, and
-    /// queue immediate sync so both halls converge within seconds.
+    /// into the adopted channel, preserve `StrictPqMac` + PQ burn state (`F-03`), remove the
+    /// superseded channel from `LanternVault.channels`, and queue immediate sync.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn adopt_and_merge_channel(
         &mut self,
@@ -1649,11 +1631,40 @@ impl HubServerState {
         peer_petname: Option<&str>,
         extra_peers: &BTreeSet<PeerId>,
         peer_udp: Option<SocketAddr>,
+        now: Instant,
+    ) -> Result<(), OpsRuntimeError> {
+        self.adopt_and_merge_channel_with_pq(
+            new_channel_id,
+            new_ferry_secret,
+            peer_pk,
+            peer_petname,
+            extra_peers,
+            peer_udp,
+            now,
+            false,
+            &BTreeMap::new(),
+        )
+    }
+
+    /// `D13` + `D14` **Adopt & Merge** with monotonic `StrictPqMac` promotion and write-once
+    /// `pq_burn_commits` + verified `pq_burn_proofs` preservation (`F-03`).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn adopt_and_merge_channel_with_pq(
+        &mut self,
+        new_channel_id: [u8; 16],
+        new_ferry_secret: [u8; 32],
+        peer_pk: PeerId,
+        peer_petname: Option<&str>,
+        extra_peers: &BTreeSet<PeerId>,
+        peer_udp: Option<SocketAddr>,
         _now: Instant,
+        promote_strict_pq: bool,
+        incoming_pq_commits: &BTreeMap<PeerId, [u8; 32]>,
     ) -> Result<(), OpsRuntimeError> {
         let old_fid = self.runtime.flock_id_hex.clone();
         let old_cfg = self.runtime.state.config.clone();
         let old_blk = self.runtime.state.blocked_latch.clone();
+        let old_pq_proofs = self.runtime.state.committed.pq_burn_proofs.clone();
         let self_id = old_cfg.self_id;
 
         let mut local_guests: Vec<(u16, WelfareStatus, String, String, u32, Option<GuestOrigin>)> =
@@ -1778,12 +1789,30 @@ impl HubServerState {
         new_cfg.max_post_slots = old_cfg.max_post_slots;
         new_cfg.max_blobs_per_member = old_cfg.max_blobs_per_member;
         new_cfg.max_teams_per_hub = old_cfg.max_teams_per_hub;
+        new_cfg.channel_auth_mode =
+            if old_cfg.channel_auth_mode == ChannelAuthMode::StrictPqMac || promote_strict_pq {
+                ChannelAuthMode::StrictPqMac
+            } else {
+                ChannelAuthMode::HybridOptional
+            };
+        new_cfg.pq_burn_commits = old_cfg.pq_burn_commits;
+        for (&peer, &commit) in incoming_pq_commits {
+            new_cfg.pq_burn_commits.entry(peer).or_insert(commit);
+        }
 
         let new_fid = hex::encode(new_channel_id);
         let new_state = OpsState::new(new_cfg, self.observed_epoch);
         self.runtime.flock_id_hex = new_fid;
         self.runtime.state = new_state;
-        self.runtime.state.blocked_latch = old_blk;
+        // Re-apply verified PQ burn preimage proofs before unioning `old_blk` so both
+        // `blocked_latch` and `committed.pq_burn_proofs` survive channel adoption (`F-03`).
+        for (target, preimage) in old_pq_proofs {
+            let _ = self
+                .runtime
+                .drive_event_with_persist(OpsEvent::ReceivePqBurn { target, preimage }, |_| Ok(()));
+        }
+        let _ = self.runtime.drain_outbound_pq_burns();
+        self.runtime.state.blocked_latch.extend(old_blk);
         self.runtime.half_reassembler = OpsHalfReassembler::default();
         self.half_reassembler = OpsHalfReassembler::default();
         self.ferry_secret = Some(new_ferry_secret);
@@ -2003,7 +2032,8 @@ impl HubServerState {
                 extra.insert(invite.inviter_pk);
                 let pet_opt = (!invite.inviter_petname.trim().is_empty())
                     .then_some(invite.inviter_petname.as_str());
-                self.adopt_and_merge_channel(
+                let promote_strict = invite.channel_auth_mode == ChannelAuthMode::StrictPqMac;
+                self.adopt_and_merge_channel_with_pq(
                     invite.channel_id,
                     invite.ferry_secret,
                     invite.inviter_pk,
@@ -2011,6 +2041,8 @@ impl HubServerState {
                     &extra,
                     None,
                     Instant::now(),
+                    promote_strict,
+                    &invite.pq_burn_commits,
                 )?;
                 let added = self
                     .runtime
@@ -2027,8 +2059,19 @@ impl HubServerState {
                     "team invite signer is not an authorized member of this Hub's channel".into(),
                 ));
             }
-            if self.ferry_secret.is_none() {
+            if self.ferry_secret.is_none()
+                || invite.channel_auth_mode == ChannelAuthMode::StrictPqMac
+            {
                 self.ferry_secret = Some(invite.ferry_secret);
+            }
+            if invite.channel_auth_mode == ChannelAuthMode::StrictPqMac {
+                self.runtime.state.config.channel_auth_mode = ChannelAuthMode::StrictPqMac;
+            }
+            for (&peer, &commit) in &invite.pq_burn_commits {
+                let _ = self.runtime.drive_event_with_persist(
+                    OpsEvent::RegisterPqBurnCommit { peer, commit },
+                    |_| Ok(()),
+                );
             }
             if !invite.inviter_petname.trim().is_empty() {
                 let clean = truncate_petname(&invite.inviter_petname);
@@ -2318,14 +2361,6 @@ impl HubServerState {
         let burn = PqBurnRevocationV1::new(&self.runtime.state.config.channel_id, target, preimage);
         if let Some(wrapped) = self.ingest_pq_burn(burn, now)? {
             self.push_rf_control(wrapped.clone());
-            for (&slot, q) in &mut self.extra_rf_slots {
-                if slot != 0 {
-                    if q.outbound_rf_control.len() >= 32 {
-                        q.outbound_rf_control.pop_front();
-                    }
-                    q.outbound_rf_control.push_back(wrapped.clone());
-                }
-            }
             self.push_udp_control(None, wrapped);
             return Ok(true);
         }
@@ -2357,53 +2392,24 @@ impl HubServerState {
     }
 
     /// Flush up to `max_txs` Trickle-scheduled RF repairs whose polite-listen window has elapsed
-    /// at `now`, encoding oversized ops via `0x22` halves so `<= max_mtu` is always honoured.
+    /// at `now` in `(triage_tier, prior_attempts, salted_rank, OpHash)` priority order (`F-07`),
+    /// encoding oversized ops via `0x22` halves so `<= max_mtu` is always honoured.
     pub fn flush_due_rf_repairs(
         &mut self,
         now: Instant,
         max_mtu: usize,
         max_txs: usize,
     ) -> Vec<Vec<u8>> {
-        self.overheard_rf_ops
-            .retain(|_, t| now.saturating_duration_since(*t) < TRICKLE_OVERHEARD_TTL);
-        self.rf_repair_backoff
-            .retain(|_, (_, t)| now.saturating_duration_since(*t) < REPAIR_UNACCEPTED_COOLDOWN);
-        let due_hashes: Vec<OpHash> = self
-            .trickle_repairs
-            .iter()
-            .filter(|(h, (due, _))| *due <= now && !self.overheard_rf_ops.contains_key(h))
-            .map(|(h, _)| *h)
-            .take(max_txs.max(1))
-            .collect();
-        // Drop any queued entry that WAS overheard before its timer fired!
-        let overheard_keys: Vec<OpHash> = self.overheard_rf_ops.keys().copied().collect();
-        for h in overheard_keys {
-            self.trickle_repairs.remove(&h);
-        }
         let mac_key = self.pq_channel_mac_key();
-        let mut out = Vec::new();
-        for h in due_hashes {
-            if let Some((_, tx)) = self.trickle_repairs.remove(&h)
-                && let Ok(chunks) = encode_tx_for_mtu_pq(&tx, max_mtu, mac_key.as_ref())
-            {
-                if self.rf_repair_backoff.len() >= 256
-                    && !self.rf_repair_backoff.contains_key(&h)
-                    && let Some((&oldest_h, _)) =
-                        self.rf_repair_backoff.iter().min_by_key(|(_, (_, t))| *t)
-                {
-                    self.rf_repair_backoff.remove(&oldest_h);
-                }
-                self.rf_repair_backoff
-                    .entry(h)
-                    .and_modify(|(cnt, ts)| {
-                        *cnt = cnt.saturating_add(1);
-                        *ts = now;
-                    })
-                    .or_insert((1, now));
-                out.extend(chunks);
-            }
-        }
-        out
+        flush_trickle_repair_map(
+            &mut self.trickle_repairs,
+            &mut self.overheard_rf_ops,
+            &mut self.rf_repair_backoff,
+            now,
+            max_mtu,
+            max_txs,
+            mac_key.as_ref(),
+        )
     }
 
     /// Load the saved ownership tables next to `vault_path` (`<vault>.guests` and
@@ -5952,6 +5958,8 @@ pub enum DeskNotice {
     BlobsNoDir,
     PeerBlocked,
     PeerBlockInvalid,
+    PqBurned,
+    PqBurnInvalid,
     HubScanSent,
     HubLinkWaiting,
     HubLinked,
@@ -5993,6 +6001,7 @@ pub fn parse_desk_notice(raw_query: &str) -> Result<DeskNotice, HubQueryError> {
                 Ok(DeskNotice::BlobsRescanned { pinned })
             }
             "blocked" => Ok(DeskNotice::PeerBlocked),
+            "pq_burn" => Ok(DeskNotice::PqBurned),
             "scan" => Ok(DeskNotice::HubScanSent),
             "link_wait" => Ok(DeskNotice::HubLinkWaiting),
             "linked" => Ok(DeskNotice::HubLinked),
@@ -6008,6 +6017,7 @@ pub fn parse_desk_notice(raw_query: &str) -> Result<DeskNotice, HubQueryError> {
         Some("bulletin") => Ok(DeskNotice::BulletinInvalid),
         Some("blobs") => Ok(DeskNotice::BlobsNoDir),
         Some("block") => Ok(DeskNotice::PeerBlockInvalid),
+        Some("pq_burn") => Ok(DeskNotice::PqBurnInvalid),
         Some("link") => Ok(DeskNotice::HubLinkInvalid),
         Some(other) => Err(HubQueryError::UnknownStatus(other.to_string())),
     }
@@ -6073,6 +6083,12 @@ pub fn render_desk_page_html(
             DeskNotice::PeerBlockInvalid => {
                 "<p class=bad>Could not revoke that Hub ID.</p>".to_string()
             }
+            DeskNotice::PqBurned => {
+                "<p class=rs><b>Emergency PQ Revoke broadcast:</b> stolen Hub permanently quarantined across LoRa, Wi-Fi, and Sync Files.</p>".to_string()
+            }
+            DeskNotice::PqBurnInvalid => {
+                "<p class=bad>Invalid PQ Burn Token (expected <code>&lt;hub_64hex&gt;:&lt;preimage_64hex&gt;</code> matching offline <code>BURN-CODES.txt</code>).</p>".to_string()
+            }
             DeskNotice::HubScanSent => {
                 "<p class=rs><b>Nearby Hub scan sent</b> over radio and local Wi-Fi. Refresh in a few seconds to see responding halls.</p>".to_string()
             }
@@ -6117,7 +6133,7 @@ pub fn render_desk_page_html(
                     )
                 };
                 nearby_html.push_str(&format!(
-                    "<li>Nearby Hub heard over radio: &ldquo;<b>{name_esc}</b>&rdquo; &middot; Match words: <b>{w1} {w2}</b> &middot; {btn}</li>"
+                    "<li>Nearby Hub heard over radio: “<b>{name_esc}</b>” · Match words: <b>{w1} {w2}</b> · {btn}</li>"
                 ));
             }
             nearby_html.push_str("</ul>");
@@ -6139,7 +6155,10 @@ pub fn render_desk_page_html(
             peer_list.push_str("</ul>");
         }
         out.push_str(&format!(
-            "<h2>Team Hubs</h2><div class=desk><p>This Hub's ID: <code>{hub_id_hex}</code></p><p><a class=mc href=/desk/invite.txt>View / Copy Team Invite</a></p>{peer_list}<form method=post action=/desk/pair><input type=hidden name=csrf value=\"{csrf_esc}\"><input name=peer placeholder=\"Paste lantern1:... team invite\" autocomplete=off maxlength=3000 required aria-label=\"Team invite\"><button>Add to Team</button></form></div>"
+            "<h2>Team Hubs</h2><div class=desk><p>This Hub's ID: <code>{hub_id_hex}</code></p><p><a class=mc href=/desk/invite.txt>View / Copy Team Invite</a></p>{peer_list}<form method=post action=/desk/pair><input type=hidden name=csrf value=\"{csrf_esc}\"><input name=peer placeholder=\"Paste lantern1:... team invite\" autocomplete=off maxlength=5000 required aria-label=\"Team invite\"><button>Add to Team</button></form></div>"
+        ));
+        out.push_str(&format!(
+            "<h2>Emergency PQ Revoke</h2><div class=desk><p>If a field Hub is stolen, paste its offline <code>BURN-CODES.txt</code> token (<code>&lt;hub_id&gt;:&lt;preimage&gt;</code>) to permanently quarantine it across radio and Wi-Fi.</p><form method=post action=/desk/pq-burn><input type=hidden name=csrf value=\"{csrf_esc}\"><input name=token placeholder=\"64-hex Hub ID : 64-hex PQ burn preimage\" autocomplete=off maxlength=160 required aria-label=\"PQ Burn Token\"><button class=cb>Emergency PQ Revoke</button></form></div>"
         ));
         out.push_str(&format!(
             "<h2>Info &amp; Files</h2><div class=desk><p>Scan the Hub's offline files folder and pin verified BLAKE3 hashes for neighbours to download.</p><form method=post action=/desk/rescan-blobs><input type=hidden name=csrf value=\"{csrf_esc}\"><button>Rescan Info &amp; Files</button></form></div>"
@@ -7763,6 +7782,40 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
             match block_peer_durable(state, peer) {
                 Ok(()) => HttpResponse::redirect("/desk?ok=blocked"),
                 Err(_) => HttpResponse::redirect("/desk?e=block"),
+            }
+        }
+        ("POST", "/desk/pq-burn") => {
+            if viewer != Viewer::Desk {
+                return HttpResponse::html_error(
+                    "403 Forbidden",
+                    "Sign in at /desk first to trigger an Emergency PQ Revoke.",
+                );
+            }
+            let form = parse_form_urlencoded(&req.body);
+            if let Err(resp) = require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
+            {
+                return resp;
+            }
+            let Some((target, mut preimage)) = parse_desk_pq_burn_form(&form) else {
+                return HttpResponse::redirect("/desk?e=pq_burn");
+            };
+            if target == state.runtime.state.config.self_id {
+                zeroize::Zeroize::zeroize(&mut preimage);
+                return HttpResponse::redirect("/desk?e=pq_burn");
+            }
+            let outcome = state.trigger_local_pq_burn(target, preimage, now);
+            let already_burned = state
+                .runtime
+                .state
+                .committed
+                .pq_burn_proofs
+                .get(&target)
+                .is_some_and(|p| p == &preimage);
+            zeroize::Zeroize::zeroize(&mut preimage);
+            match outcome {
+                Ok(true) => HttpResponse::redirect("/desk?ok=pq_burn"),
+                Ok(false) if already_burned => HttpResponse::redirect("/desk?ok=pq_burn"),
+                _ => HttpResponse::redirect("/desk?e=pq_burn"),
             }
         }
         ("GET", path) if is_captive_portal_probe_path(path) => HttpResponse {
@@ -9794,6 +9847,23 @@ const RF_REPAIR_UNACCEPTED_COOLDOWN: Duration = Duration::from_secs(180);
 const MAX_RF_REPAIR_ATTEMPTS_BEFORE_COOLDOWN: u8 = 10;
 /// Maximum transactions flushed per MeshCore `0x19` step so serial/TX ring buffers never overflow.
 pub const MAX_RF_REPAIR_TXS_PER_STEP: usize = 8;
+/// Maximum Trickle-pending repair entries buffered per radio slot (`<= 256` memory cap, `F-07`).
+pub const MAX_TRICKLE_REPAIRS: usize = 256;
+/// Maximum speculative full-bucket RF repair transactions scheduled per received `SyncDigestV1`
+/// across crowded buckets (`> SUB_DIGEST_BUCKET_THRESHOLD` ops) before waiting for the next salted
+/// digest / sub-digest (`F-07`).
+pub const MAX_SPECULATIVE_RF_REPAIRS_PER_DIGEST: usize = 8;
+/// Bucket population threshold above which full-bucket RF dumps are speculative (`> 4` ops;
+/// small buckets `<= 4` repair directly without sub-digest drill-down, `F-07`).
+pub const SUB_DIGEST_BUCKET_THRESHOLD: usize = 4;
+/// UDP-only stateless cookie challenge/response wire tag (`25 B` raw / `42 B` `0x26`-MAC'd, `F-09`).
+pub const OPS_TAG_UDP_COOKIE_V1: u8 = 0x29;
+/// Exact raw byte length of a stateless `0x29` UDP cookie control datagram (`F-09`).
+pub const UDP_COOKIE_RAW_LEN: usize = 25;
+const UDP_COOKIE_MAGIC: &[u8; 7] = b"LNUDPCK";
+const UDP_COOKIE_MODE_CHALLENGE: u8 = 0x01;
+const UDP_COOKIE_MODE_RESPONSE: u8 = 0x02;
+const UDP_COOKIE_SLOT_SECS: u64 = 60;
 /// Inter-frame pacing delay when writing multi-frame bursts to a MeshCore Companion UART (`65ms`).
 pub(crate) const MESHCORE_UART_PACE: Duration = Duration::from_millis(65);
 /// Dynamic UDP peer table cap & expiry (`15 min`).
@@ -10255,78 +10325,24 @@ pub fn ingest_meshcore_event_with_mode(
                         for burn in compute_repair_pq_burns(&state.runtime.state, &digest) {
                             outbound_raw.push(state.wrap_wire_frame(burn.encode().to_vec()));
                         }
-                        let mut repairs = compute_repair_ops(&state.runtime.state, &digest);
-                        if !repairs.is_empty() {
-                            let rot = (digest.salt_nonce as usize) % repairs.len();
-                            repairs.rotate_left(rot);
-                        }
-                        state.rf_repair_backoff.retain(|_, (_, t)| {
-                            now.saturating_duration_since(*t) < RF_REPAIR_UNACCEPTED_COOLDOWN
-                        });
-                        if use_trickle {
-                            let delay = trickle_listen_delay(
-                                state.runtime.state.config.self_id,
-                                digest.salt_nonce,
-                            );
-                            let due = now + delay;
-                            state.overheard_rf_ops.retain(|_, t| {
-                                now.saturating_duration_since(*t) < TRICKLE_OVERHEARD_TTL
-                            });
-                            for tx in repairs {
-                                if let Ok(h) = tx.op_hash()
-                                    && !state.overheard_rf_ops.contains_key(&h)
-                                    && state.rf_repair_backoff.get(&h).is_none_or(|(cnt, _)| {
-                                        *cnt < MAX_RF_REPAIR_ATTEMPTS_BEFORE_COOLDOWN
-                                    })
-                                {
-                                    state
-                                        .trickle_repairs
-                                        .entry(h)
-                                        .and_modify(|(cur_due, _)| {
-                                            if due < *cur_due {
-                                                *cur_due = due;
-                                            }
-                                        })
-                                        .or_insert((due, tx));
-                                }
-                            }
-                        } else {
-                            for tx in repairs {
-                                if outbound_raw.len() >= MAX_RF_REPAIR_TXS_PER_STEP * 2 {
-                                    break;
-                                }
-                                let Ok(h) = tx.op_hash() else {
-                                    continue;
-                                };
-                                if state.rf_repair_backoff.get(&h).is_some_and(|(cnt, _)| {
-                                    *cnt >= MAX_RF_REPAIR_ATTEMPTS_BEFORE_COOLDOWN
-                                }) {
-                                    continue;
-                                }
-                                if let Ok(chunks) =
-                                    encode_tx_for_mtu_pq(&tx, MAX_RAW_PAYLOAD_LEN, mac_key.as_ref())
-                                {
-                                    if state.rf_repair_backoff.len() >= 256
-                                        && !state.rf_repair_backoff.contains_key(&h)
-                                        && let Some((&oldest_h, _)) = state
-                                            .rf_repair_backoff
-                                            .iter()
-                                            .min_by_key(|(_, (_, t))| *t)
-                                    {
-                                        state.rf_repair_backoff.remove(&oldest_h);
-                                    }
-                                    state
-                                        .rf_repair_backoff
-                                        .entry(h)
-                                        .and_modify(|(cnt, ts)| {
-                                            *cnt = cnt.saturating_add(1);
-                                            *ts = now;
-                                        })
-                                        .or_insert((1, now));
-                                    outbound_raw.extend(chunks);
-                                }
-                            }
-                        }
+                        let repairs = compute_repair_ops(&state.runtime.state, &digest);
+                        let delay = trickle_listen_delay(
+                            state.runtime.state.config.self_id,
+                            digest.salt_nonce,
+                        );
+                        let due = now + delay;
+                        schedule_or_emit_rf_repairs(
+                            repairs,
+                            digest.salt_nonce,
+                            use_trickle,
+                            due,
+                            now,
+                            mac_key.as_ref(),
+                            &mut state.trickle_repairs,
+                            &mut state.overheard_rf_ops,
+                            &mut state.rf_repair_backoff,
+                            &mut outbound_raw,
+                        );
                     }
                     OpsWireFrame::SignedTx(tx) => {
                         record_overheard_rf_tx(state, &tx, now);
@@ -10371,21 +10387,399 @@ pub fn ingest_meshcore_event_with_mode(
     Ok(outbound_raw)
 }
 
+/// Parse `<target_pk_64hex>:<preimage_64hex>` (or optional `"Burn Token:"` prefix, or separate
+/// `target`/`peer` + `preimage` fields) submitted to `POST /desk/pq-burn` (`F-11`).
+fn parse_desk_pq_burn_form(form: &BTreeMap<String, String>) -> Option<(PeerId, [u8; 32])> {
+    let combined = form
+        .get("token")
+        .or_else(|| form.get("burn_token"))
+        .or_else(|| form.get("burn"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let (pk_str, pre_str) = if let Some(raw) = combined {
+        let stripped = raw
+            .strip_prefix("Burn Token:")
+            .or_else(|| raw.strip_prefix("burn token:"))
+            .unwrap_or(raw)
+            .trim();
+        let (a, b) = stripped.split_once(':')?;
+        (a.trim(), b.trim())
+    } else {
+        let a = form
+            .get("target")
+            .or_else(|| form.get("peer"))
+            .map(|s| s.trim())?;
+        let b = form.get("preimage").map(|s| s.trim())?;
+        (a, b)
+    };
+    let target = PeerId::from_hex(pk_str).ok()?;
+    let mut pre_vec = hex::decode(pre_str).ok()?;
+    if pre_vec.len() != 32 {
+        zeroize::Zeroize::zeroize(&mut pre_vec);
+        return None;
+    }
+    let mut preimage = [0u8; 32];
+    preimage.copy_from_slice(&pre_vec);
+    zeroize::Zeroize::zeroize(&mut pre_vec);
+    Some((target, preimage))
+}
+
+/// Classify a [`SignedOpsTxV1`] into its life-safety RF repair priority tier (`1..=5`, `F-07`):
+/// `PqBurn (0) < SetBulletin (1) < Help CheckIn (2) < Open Need / AssignPost (3) < Team / Vouch / Close (4) < Safe / Offer / PinBlob (5)`.
+pub fn tx_triage_tier(tx: &SignedOpsTxV1) -> u8 {
+    tx.atoms
+        .iter()
+        .map(|atom| match atom {
+            OpsAtomWire::SetBulletin { .. } => 1,
+            OpsAtomWire::MemberCheckIn {
+                status: WelfareStatus::Help,
+                ..
+            }
+            | OpsAtomWire::GuestCheckIn {
+                status: WelfareStatus::Help,
+                ..
+            } => 2,
+            OpsAtomWire::OpenPost {
+                post_kind: PostKind::Need,
+                ..
+            }
+            | OpsAtomWire::OpenPostV2 {
+                post_kind: PostKind::Need,
+                ..
+            }
+            | OpsAtomWire::AssignPost { .. } => 3,
+            OpsAtomWire::TeamCheckIn { .. }
+            | OpsAtomWire::MarkAnswered { .. }
+            | OpsAtomWire::ClosePost { .. }
+            | OpsAtomWire::ClearQuarantine { .. } => 4,
+            OpsAtomWire::MemberCheckIn { .. }
+            | OpsAtomWire::GuestCheckIn { .. }
+            | OpsAtomWire::OpenPost { .. }
+            | OpsAtomWire::OpenPostV2 { .. }
+            | OpsAtomWire::PinBlob { .. } => 5,
+        })
+        .min()
+        .unwrap_or(5)
+}
+
+fn salted_repair_rank(op_hash: &OpHash, salt_nonce: u32) -> u32 {
+    let d = derive_key(
+        "lantern-v1-trickle-repair-rank",
+        &[op_hash.as_bytes(), &salt_nonce.to_le_bytes()],
+    );
+    u32::from_le_bytes([d[0], d[1], d[2], d[3]])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn schedule_or_emit_rf_repairs(
+    repairs: Vec<SignedOpsTxV1>,
+    salt_nonce: u32,
+    use_trickle: bool,
+    due: Instant,
+    now: Instant,
+    mac_key: Option<&[u8; 32]>,
+    trickle_repairs: &mut BTreeMap<OpHash, TrickleRepairEntry>,
+    overheard_rf_ops: &mut BTreeMap<OpHash, Instant>,
+    rf_repair_backoff: &mut BTreeMap<OpHash, (u8, Instant)>,
+    outbound_raw: &mut Vec<Vec<u8>>,
+) {
+    rf_repair_backoff
+        .retain(|_, (_, t)| now.saturating_duration_since(*t) < RF_REPAIR_UNACCEPTED_COOLDOWN);
+    overheard_rf_ops.retain(|_, t| now.saturating_duration_since(*t) < TRICKLE_OVERHEARD_TTL);
+
+    let mut bucket_counts = [0usize; 8];
+    let mut with_hashes: Vec<(OpHash, SignedOpsTxV1)> = Vec::with_capacity(repairs.len());
+    for tx in repairs {
+        if let Ok(h) = tx.op_hash() {
+            bucket_counts[bucket_index(&h)] += 1;
+            with_hashes.push((h, tx));
+        }
+    }
+
+    let mut ranked: Vec<(u8, u8, u32, OpHash, SignedOpsTxV1)> = with_hashes
+        .into_iter()
+        .filter_map(|(h, tx)| {
+            if use_trickle && overheard_rf_ops.contains_key(&h) {
+                return None;
+            }
+            let attempts = rf_repair_backoff.get(&h).map_or(0, |(cnt, _)| *cnt);
+            if attempts >= MAX_RF_REPAIR_ATTEMPTS_BEFORE_COOLDOWN {
+                return None;
+            }
+            let tier = tx_triage_tier(&tx);
+            let rank = salted_repair_rank(&h, salt_nonce);
+            Some((tier, attempts, rank, h, tx))
+        })
+        .collect();
+    ranked.sort_by_key(|(tier, attempts, rank, h, _)| (*tier, *attempts, *rank, *h));
+
+    let has_speculative_bucket = bucket_counts
+        .iter()
+        .any(|&c| c > SUB_DIGEST_BUCKET_THRESHOLD);
+    if has_speculative_bucket {
+        ranked.truncate(MAX_SPECULATIVE_RF_REPAIRS_PER_DIGEST);
+    }
+
+    if use_trickle {
+        for (tier, attempts, rank, h, tx) in ranked {
+            if let Some(cur) = trickle_repairs.get_mut(&h) {
+                if due < cur.due_at {
+                    cur.due_at = due;
+                }
+                cur.triage_tier = cur.triage_tier.min(tier);
+                cur.prior_attempts = attempts;
+                cur.salted_rank = rank;
+                continue;
+            }
+            if trickle_repairs.len() >= MAX_TRICKLE_REPAIRS
+                && let Some((&worst_h, worst_e)) = trickle_repairs.iter().max_by_key(|(wh, we)| {
+                    (we.triage_tier, we.prior_attempts, we.salted_rank, **wh)
+                })
+            {
+                if (tier, attempts, rank, h)
+                    < (
+                        worst_e.triage_tier,
+                        worst_e.prior_attempts,
+                        worst_e.salted_rank,
+                        worst_h,
+                    )
+                {
+                    trickle_repairs.remove(&worst_h);
+                } else {
+                    continue;
+                }
+            }
+            trickle_repairs.insert(
+                h,
+                TrickleRepairEntry {
+                    due_at: due,
+                    triage_tier: tier,
+                    prior_attempts: attempts,
+                    salted_rank: rank,
+                    tx,
+                },
+            );
+        }
+    } else {
+        for (_, _, _, h, tx) in ranked {
+            if outbound_raw.len() >= MAX_RF_REPAIR_TXS_PER_STEP * 2 {
+                break;
+            }
+            if let Ok(chunks) = encode_tx_for_mtu_pq(&tx, MAX_RAW_PAYLOAD_LEN, mac_key) {
+                record_rf_repair_attempt(rf_repair_backoff, h, now);
+                outbound_raw.extend(chunks);
+            }
+        }
+    }
+}
+
+fn record_rf_repair_attempt(
+    rf_repair_backoff: &mut BTreeMap<OpHash, (u8, Instant)>,
+    h: OpHash,
+    now: Instant,
+) {
+    if rf_repair_backoff.len() >= 256
+        && !rf_repair_backoff.contains_key(&h)
+        && let Some((&oldest_h, _)) = rf_repair_backoff.iter().min_by_key(|(_, (_, t))| *t)
+    {
+        rf_repair_backoff.remove(&oldest_h);
+    }
+    rf_repair_backoff
+        .entry(h)
+        .and_modify(|(cnt, ts)| {
+            *cnt = cnt.saturating_add(1);
+            *ts = now;
+        })
+        .or_insert((1, now));
+}
+
+fn flush_trickle_repair_map(
+    trickle_repairs: &mut BTreeMap<OpHash, TrickleRepairEntry>,
+    overheard_rf_ops: &mut BTreeMap<OpHash, Instant>,
+    rf_repair_backoff: &mut BTreeMap<OpHash, (u8, Instant)>,
+    now: Instant,
+    max_mtu: usize,
+    max_txs: usize,
+    mac_key: Option<&[u8; 32]>,
+) -> Vec<Vec<u8>> {
+    overheard_rf_ops.retain(|_, t| now.saturating_duration_since(*t) < TRICKLE_OVERHEARD_TTL);
+    rf_repair_backoff
+        .retain(|_, (_, t)| now.saturating_duration_since(*t) < RF_REPAIR_UNACCEPTED_COOLDOWN);
+    let overheard_keys: Vec<OpHash> = overheard_rf_ops.keys().copied().collect();
+    for h in overheard_keys {
+        trickle_repairs.remove(&h);
+    }
+    let mut due_entries: Vec<(u8, u8, u32, OpHash)> = trickle_repairs
+        .iter()
+        .filter(|(_, e)| e.due_at <= now)
+        .map(|(h, e)| (e.triage_tier, e.prior_attempts, e.salted_rank, *h))
+        .collect();
+    due_entries.sort_unstable();
+    due_entries.truncate(max_txs.max(1));
+
+    let mut out = Vec::new();
+    for (_, _, _, h) in due_entries {
+        if let Some(entry) = trickle_repairs.remove(&h)
+            && let Ok(chunks) = encode_tx_for_mtu_pq(&entry.tx, max_mtu, mac_key)
+        {
+            record_rf_repair_attempt(rf_repair_backoff, h, now);
+            out.extend(chunks);
+        }
+    }
+    out
+}
+
+fn record_overheard_into_maps(
+    trickle_repairs: &mut BTreeMap<OpHash, TrickleRepairEntry>,
+    overheard_rf_ops: &mut BTreeMap<OpHash, Instant>,
+    rf_repair_backoff: &mut BTreeMap<OpHash, (u8, Instant)>,
+    h: OpHash,
+    now: Instant,
+) {
+    overheard_rf_ops.retain(|_, t| now.saturating_duration_since(*t) < TRICKLE_OVERHEARD_TTL);
+    if overheard_rf_ops.len() >= 128
+        && !overheard_rf_ops.contains_key(&h)
+        && let Some((&oldest_h, _)) = overheard_rf_ops.iter().min_by_key(|(_, t)| *t)
+    {
+        overheard_rf_ops.remove(&oldest_h);
+    }
+    overheard_rf_ops.insert(h, now);
+    trickle_repairs.remove(&h);
+    // Mark that `h` was already broadcast on the shared RF medium in this cooldown window so
+    // unsent `prior_attempts == 0` ops in the same bucket sweep ahead on the next digest round,
+    // without letting neighbor overhears hit the local hard cooldown ceiling.
+    if rf_repair_backoff.len() < 256 || rf_repair_backoff.contains_key(&h) {
+        let cap = MAX_RF_REPAIR_ATTEMPTS_BEFORE_COOLDOWN
+            .saturating_sub(1)
+            .max(1);
+        rf_repair_backoff
+            .entry(h)
+            .and_modify(|(cnt, ts)| {
+                if *cnt < cap {
+                    *cnt += 1;
+                }
+                *ts = now;
+            })
+            .or_insert((1, now));
+    }
+}
+
 fn record_overheard_rf_tx(state: &mut HubServerState, tx: &SignedOpsTxV1, now: Instant) {
     let Ok(h) = tx.op_hash() else {
         return;
     };
-    state
-        .overheard_rf_ops
-        .retain(|_, t| now.saturating_duration_since(*t) < TRICKLE_OVERHEARD_TTL);
-    if state.overheard_rf_ops.len() >= 128
-        && !state.overheard_rf_ops.contains_key(&h)
-        && let Some((&oldest_h, _)) = state.overheard_rf_ops.iter().min_by_key(|(_, t)| *t)
+    record_overheard_into_maps(
+        &mut state.trickle_repairs,
+        &mut state.overheard_rf_ops,
+        &mut state.rf_repair_backoff,
+        h,
+        now,
+    );
+}
+
+fn encode_udp_cookie_raw(mode: u8, token16: &[u8; 16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(UDP_COOKIE_RAW_LEN);
+    out.push(OPS_TAG_UDP_COOKIE_V1);
+    out.extend_from_slice(UDP_COOKIE_MAGIC);
+    out.push(mode);
+    out.extend_from_slice(token16);
+    debug_assert_eq!(out.len(), UDP_COOKIE_RAW_LEN);
+    out
+}
+
+fn try_decode_udp_cookie_frame(
+    payload: &[u8],
+    auth_mode: ChannelAuthMode,
+    mac_key: Option<&[u8; 32]>,
+) -> Option<(u8, [u8; 16])> {
+    let inner = if payload.first() == Some(&OPS_TAG_PQ_AUTH_V1) {
+        let key = mac_key?;
+        open_pq_auth_frame(key, payload).ok()?
+    } else {
+        if auth_mode == ChannelAuthMode::StrictPqMac {
+            return None;
+        }
+        payload
+    };
+    if inner.len() != UDP_COOKIE_RAW_LEN
+        || inner[0] != OPS_TAG_UDP_COOKIE_V1
+        || &inner[1..8] != UDP_COOKIE_MAGIC
     {
-        state.overheard_rf_ops.remove(&oldest_h);
+        return None;
     }
-    state.overheard_rf_ops.insert(h, now);
-    state.trickle_repairs.remove(&h);
+    let mode = inner[8];
+    if mode != UDP_COOKIE_MODE_CHALLENGE && mode != UDP_COOKIE_MODE_RESPONSE {
+        return None;
+    }
+    let mut token = [0u8; 16];
+    token.copy_from_slice(&inner[9..25]);
+    Some((mode, token))
+}
+
+fn compute_udp_cookie_token(
+    secret: &[u8; 32],
+    flock_tag: FlockTag,
+    src: SocketAddr,
+    slot: u64,
+) -> [u8; 16] {
+    let mut h = blake3::Hasher::new_keyed(secret);
+    h.update(b"LNUDPCOOKIE1");
+    h.update(&flock_tag.0);
+    match src {
+        SocketAddr::V4(v4) => {
+            h.update(&[4u8]);
+            h.update(&v4.ip().octets());
+            h.update(&v4.port().to_le_bytes());
+        }
+        SocketAddr::V6(v6) => {
+            h.update(&[6u8]);
+            h.update(&v6.ip().octets());
+            h.update(&v6.port().to_le_bytes());
+        }
+    }
+    h.update(&slot.to_le_bytes());
+    let full = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full.as_bytes()[..16]);
+    out
+}
+
+fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn issue_udp_cookie_challenge(state: &HubServerState, src: SocketAddr, now: Instant) -> Vec<u8> {
+    let slot = now.saturating_duration_since(state.boot_instant).as_secs() / UDP_COOKIE_SLOT_SECS;
+    let flock_tag = FlockTag::derive(&state.runtime.state.config.channel_id);
+    let token = compute_udp_cookie_token(&state.udp_cookie_secret, flock_tag, src, slot);
+    state.wrap_wire_frame(encode_udp_cookie_raw(UDP_COOKIE_MODE_CHALLENGE, &token))
+}
+
+fn verify_udp_cookie_response(
+    state: &HubServerState,
+    src: SocketAddr,
+    token: &[u8; 16],
+    now: Instant,
+) -> bool {
+    let cur_slot =
+        now.saturating_duration_since(state.boot_instant).as_secs() / UDP_COOKIE_SLOT_SECS;
+    let flock_tag = FlockTag::derive(&state.runtime.state.config.channel_id);
+    let expected_cur = compute_udp_cookie_token(&state.udp_cookie_secret, flock_tag, src, cur_slot);
+    if ct_eq_16(token, &expected_cur) {
+        return true;
+    }
+    if cur_slot > 0 {
+        let expected_prev =
+            compute_udp_cookie_token(&state.udp_cookie_secret, flock_tag, src, cur_slot - 1);
+        if ct_eq_16(token, &expected_prev) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Process one inbound UDP datagram (`0x20`, `0x21`, or `0x22`) from `src`:
@@ -10402,6 +10796,29 @@ pub fn ingest_udp_datagram(
 ) -> Result<Vec<(SocketAddr, Vec<u8>)>, OpsRuntimeError> {
     let auth_mode = state.runtime.state.config.channel_auth_mode;
     let mac_key = state.pq_channel_mac_key();
+    if let Some((cookie_mode, token16)) =
+        try_decode_udp_cookie_frame(payload, auth_mode, mac_key.as_ref())
+    {
+        return match cookie_mode {
+            UDP_COOKIE_MODE_CHALLENGE => {
+                // Automatically echo the stateless cookie response plus our current SyncDigestV1
+                // so a spoke Hub whose DHCP IP changed completes verification in 1 RTT (`F-09`).
+                let echo = state
+                    .wrap_wire_frame(encode_udp_cookie_raw(UDP_COOKIE_MODE_RESPONSE, &token16));
+                let our_digest = state.encode_sync_digest(reply_salt);
+                Ok(vec![(src, echo), (src, our_digest)])
+            }
+            UDP_COOKIE_MODE_RESPONSE => {
+                if verify_udp_cookie_response(state, src, &token16, now) {
+                    peer_table.touch(src, now);
+                    Ok(vec![(src, state.encode_sync_digest(reply_salt))])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            _ => Ok(Vec::new()),
+        };
+    }
     let Ok((frame, pq_authenticated)) =
         decode_wire_frame_with_auth(payload, auth_mode, mac_key.as_ref())
     else {
@@ -10414,13 +10831,20 @@ pub fn ingest_udp_datagram(
             if digest.flock_tag != local_matching.flock_tag {
                 return Ok(Vec::new());
             }
-            // H-5 + D14 §4.5: Unauthenticated bare `SyncDigestV1` frames MUST NOT poison
-            // `UdpPeerTable` or trigger reflection to unknown source IPs. A `0x26`-authenticated
-            // digest proves possession of the 256-bit channel `ferry_secret`, so a spoke Hub
-            // whose DHCP IP changed can safely be learned and repaired immediately.
-            if pq_authenticated {
+            // H-5 + F-09:
+            // - Static `--udp-peer` entries and already cookie-verified dynamic peers in
+            //   `UdpPeerTable` bypass the cookie challenge for instant 1-RTT repair.
+            // - An unknown dynamic `SocketAddr` presenting a valid `0x26`-MAC'd `49 B` digest MUST
+            //   first echo a stateless BLAKE3 UDP cookie (`25 B` raw / `42 B` `0x26`-MAC'd < `49 B`)
+            //   before entering `UdpPeerTable` or triggering a multi-packet bucket dump, defeating
+            //   captured-packet spoofed-IP table eviction and reflection amplification!
+            // - Unauthenticated bare digests from unknown IPs drop with zero bytes.
+            if peer_table.is_known(src, now) {
                 peer_table.touch(src, now);
-            } else if !peer_table.is_known(src, now) {
+            } else if pq_authenticated {
+                let challenge = issue_udp_cookie_challenge(state, src, now);
+                return Ok(vec![(src, challenge)]);
+            } else {
                 return Ok(Vec::new());
             }
             for burn in compute_repair_pq_burns(&state.runtime.state, &digest) {
@@ -10511,14 +10935,6 @@ pub fn ingest_udp_datagram(
             if let Some(wrapped) = state.ingest_pq_burn(burn, now)? {
                 peer_table.touch(src, now);
                 state.push_rf_control(wrapped.clone());
-                for (&slot, q) in &mut state.extra_rf_slots {
-                    if slot != 0 {
-                        if q.outbound_rf_control.len() >= 32 {
-                            q.outbound_rf_control.pop_front();
-                        }
-                        q.outbound_rf_control.push_back(wrapped.clone());
-                    }
-                }
                 for peer_addr in peer_table.active_addrs(now) {
                     if peer_addr != src {
                         outbound.push((peer_addr, wrapped.clone()));
@@ -10556,6 +10972,11 @@ fn absorb_and_relay_udp_tx(
     let rf_bridge_copy = tx.clone();
     let newly_committed = state.ingest_signed_tx(tx, now)?;
     let now_committed = state.runtime.state.committed.op_log.contains_key(&op_hash);
+    if !peer_table.is_known(src, now) && !newly_committed {
+        // Replayed already-known SignedTx from an unknown SocketAddr: require cookie echo first (`F-09`).
+        outbound.push((src, issue_udp_cookie_challenge(state, src, now)));
+        return Ok(());
+    }
     let newly_learned = peer_table.touch(src, now);
     if newly_learned {
         let our_digest = state.encode_sync_digest(reply_salt);
