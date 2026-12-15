@@ -36,10 +36,11 @@ use lantern_ops::{
     MAX_POST_CONTACT_LEN, MAX_POST_PLACE_LEN, MAX_TEAM_CALLSIGN_LEN, MAX_TEAM_SECTOR_LEN,
     OPS_TAG_PQ_AUTH_V1, OpHash, OpsAtom, OpsAtomWire, OpsConfig, OpsEvent, OpsHalfReassembler,
     OpsState, OpsWireFrame, PeerId, PostKind, PostLifecycleView, PostView, PqBurnRevocationV1,
-    ProjectedView, QCode, SignedOpsTxV1, SubjectKey, TaskState, TeamKey, TrustBadge, Urgency,
-    WelfareStatus, bucket_index, compute_repair_ops, compute_repair_pq_burns, compute_sync_digest,
-    decode_wire_frame_with_auth, deterministic_link_winner, encode_tx_for_mtu_pq, hub_sas_words,
-    open_pq_auth_frame, seal_pq_auth_frame,
+    ProjectedView, QCode, RosterVouchV1, SignedOpsTxV1, SubjectKey, TaskState, TeamKey, TrustBadge,
+    Urgency, WelfareStatus, bucket_index, compute_repair_ops, compute_repair_pq_burns,
+    compute_sub_bucket_repair_ops, compute_sub_bucket_repair_pq_burns, compute_sync_digest,
+    compute_sync_sub_digest, decode_wire_frame_with_auth, deterministic_link_winner,
+    encode_tx_for_mtu_pq, hub_sas_words, open_pq_auth_frame, seal_pq_auth_frame,
 };
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -348,6 +349,18 @@ pub enum LinkOutcome {
     LinkedAndSynced,
 }
 
+/// Outcome of processing an inbound `0x28 RosterVouchV1` endorsement (`F-04`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RosterVouchOutcome {
+    /// Endorsement verified against an unblocked coordinator, newly updated local `OpsConfig`,
+    /// persisted to vault, and produced a `0x26`-wrapped (or bare) `0x28` frame for relay.
+    NewlyApplied(Vec<u8>),
+    /// Endorsement verified against an unblocked coordinator, and `peer_pk` was already authorized.
+    AlreadyKnownVerified,
+    /// Endorsement failed channel `flock_tag`, blocked-latch, or coordinator signature check.
+    Rejected,
+}
+
 /// Bounded Trickle repair queue entry ordered at flush time by
 /// `(triage_tier, prior_attempts, salted_rank, OpHash)` (`F-07`).
 #[derive(Debug, Clone)]
@@ -450,6 +463,23 @@ pub struct HubServerState {
     boot_instant: Instant,
     /// Per-Hub 256-bit secret keying stateless BLAKE3 UDP cookie tokens (`F-09`).
     udp_cookie_secret: [u8; 32],
+    /// Bounded ring (`<= 64`) of `(salt_nonce, bucket_idx)` `0x27 SyncSubDigestV1` drill-downs
+    /// already emitted by this Hub, preventing 3rd-leg sub-digest ping-pong (`F-07`).
+    sent_sub_digests: VecDeque<(u32, u8)>,
+    /// Per-transport LoRa Time-on-Air aware Trickle polite-listen windows `(min_ms, max_ms)`
+    /// populated by [`crate::radio_transport::RadioBridgeSession`] (`F-07`).
+    rf_trickle_windows_ms: BTreeMap<usize, (u64, u64)>,
+    /// Verified or locally signed `0x28 RosterVouchV1` endorsements cached for active channel
+    /// peers so 3+ Hub ad-hoc 1-tap links converge transitively (`F-04`).
+    known_roster_vouches: BTreeMap<PeerId, RosterVouchV1>,
+    /// Set `true` when peers join dynamically via 1-tap `Link & Sync`, `lantern1:` invite, or
+    /// `0x28 RosterVouchV1` so transitive vouch re-announcements stay silent on static fleets.
+    has_dynamic_roster_vouches: bool,
+    /// Cooldown timestamp gating `0x28 RosterVouchV1` catch-up re-announcements (`30s`, `F-04`).
+    last_roster_vouch_announce: Option<Instant>,
+    /// Per-bucket flag tracking an unanswered `0x27 SyncSubDigestV1` drill-down so a dropped
+    /// sub-digest or v1 digest-only peer falls back cleanly on the next round (`F-07`).
+    sub_digest_awaiting_reply: [bool; 8],
 }
 
 /// Per-transport outbound and Trickle repair state for additional simultaneous radios (`slot >= 1`).
@@ -660,6 +690,12 @@ impl HubServerState {
             outbound_dm_queue: VecDeque::new(),
             boot_instant: Instant::now(),
             udp_cookie_secret,
+            sent_sub_digests: VecDeque::new(),
+            rf_trickle_windows_ms: BTreeMap::new(),
+            known_roster_vouches: BTreeMap::new(),
+            has_dynamic_roster_vouches: false,
+            last_roster_vouch_announce: None,
+            sub_digest_awaiting_reply: [false; 8],
         }
     }
 
@@ -840,6 +876,70 @@ impl HubServerState {
             }
             slot.outbound_rf_control.push_back(frame.clone());
         }
+    }
+
+    /// Queue an immediate RF control frame (`0x25`, `0x27`, `0x28`, etc.) specifically onto
+    /// attached radio transport `slot` (`0..N`).
+    pub fn push_rf_control_to_slot(&mut self, slot: usize, frame: Vec<u8>) {
+        if slot == 0 {
+            if self.outbound_rf_control.len() >= 32 {
+                self.outbound_rf_control.pop_front();
+            }
+            self.outbound_rf_control.push_back(frame);
+        } else {
+            let q = self.extra_rf_slots.entry(slot).or_default();
+            if q.outbound_rf_control.len() >= 32 {
+                q.outbound_rf_control.pop_front();
+            }
+            q.outbound_rf_control.push_back(frame);
+        }
+    }
+
+    /// Record the active radio transport's LoRa Time-on-Air aware Trickle polite-listen window
+    /// `(min_ms, max_ms)` for `slot` (`F-07`).
+    pub fn set_rf_trickle_listen_window_ms(&mut self, slot: usize, window_ms: (u64, u64)) {
+        self.rf_trickle_windows_ms.insert(slot, window_ms);
+    }
+
+    fn rf_trickle_delay_for(&self, slot: usize, salt_nonce: u32) -> Duration {
+        let self_id = self.runtime.state.config.self_id;
+        if let Some(&(min_ms, max_ms)) = self.rf_trickle_windows_ms.get(&slot) {
+            let lo = min_ms.max(1);
+            let span = max_ms.saturating_sub(lo).max(1);
+            let d = derive_key(
+                "lantern-v2-rf-trickle-listen",
+                &[self_id.as_bytes(), &salt_nonce.to_le_bytes()],
+            );
+            let jitter = u64::from(u32::from_le_bytes([d[0], d[1], d[2], d[3]])) % span;
+            Duration::from_millis(lo + jitter)
+        } else {
+            trickle_listen_delay(self_id, salt_nonce)
+        }
+    }
+
+    fn already_sent_sub_digest(&self, salt_nonce: u32, bucket_idx: u8) -> bool {
+        self.sent_sub_digests.contains(&(salt_nonce, bucket_idx))
+    }
+
+    fn record_sent_sub_digest(&mut self, salt_nonce: u32, bucket_idx: u8) {
+        if self.sent_sub_digests.contains(&(salt_nonce, bucket_idx)) {
+            return;
+        }
+        if self.sent_sub_digests.len() >= 64 {
+            self.sent_sub_digests.pop_front();
+        }
+        self.sent_sub_digests.push_back((salt_nonce, bucket_idx));
+    }
+
+    fn count_local_unblocked_buckets(&self) -> [usize; 8] {
+        let mut counts = [0usize; 8];
+        let blk = &self.runtime.state.blocked_latch;
+        for (h, tx) in &self.runtime.state.committed.op_log {
+            if !blk.contains(&tx.signer) {
+                counts[bucket_index(h)] += 1;
+            }
+        }
+        counts
     }
 
     fn push_rf_control_for_other_transports(&mut self, src_slot: usize, frame: Vec<u8>) {
@@ -1141,48 +1241,170 @@ impl HubServerState {
             crate::radio_transport::RadioInbound::RawSyncFrame { payload } => {
                 let auth_mode = self.runtime.state.config.channel_auth_mode;
                 let mac_key = self.pq_channel_mac_key();
-                if let Ok((frame, _pq_auth)) =
+                if let Ok((frame, pq_auth)) =
                     decode_wire_frame_with_auth(&payload, auth_mode, mac_key.as_ref())
                 {
                     match frame {
                         OpsWireFrame::SyncDigest(digest) => {
-                            for burn in compute_repair_pq_burns(&self.runtime.state, &digest) {
-                                outbound_raw.push(self.wrap_wire_frame(burn.encode().to_vec()));
+                            let local_digest =
+                                compute_sync_digest(&self.runtime.state, digest.salt_nonce);
+                            if digest.flock_tag == local_digest.flock_tag {
+                                for burn in compute_repair_pq_burns(&self.runtime.state, &digest) {
+                                    outbound_raw.push(self.wrap_wire_frame(burn.encode().to_vec()));
+                                }
+                                let local_counts = self.count_local_unblocked_buckets();
+                                let mut drilldown_buckets = [false; 8];
+                                for b in 0..8 {
+                                    if local_digest.bucket_digests[b] == digest.bucket_digests[b] {
+                                        self.sub_digest_awaiting_reply[b] = false;
+                                    } else if local_counts[b] > SUB_DIGEST_BUCKET_THRESHOLD
+                                        && digest.bucket_digests[b] != 0
+                                    {
+                                        if !self.sub_digest_awaiting_reply[b] {
+                                            self.sub_digest_awaiting_reply[b] = true;
+                                            drilldown_buckets[b] = true;
+                                            if !self
+                                                .already_sent_sub_digest(digest.salt_nonce, b as u8)
+                                            {
+                                                self.record_sent_sub_digest(
+                                                    digest.salt_nonce,
+                                                    b as u8,
+                                                );
+                                                let sub = compute_sync_sub_digest(
+                                                    &self.runtime.state,
+                                                    digest.salt_nonce,
+                                                    b as u8,
+                                                );
+                                                outbound_raw.push(
+                                                    self.wrap_wire_frame(sub.encode().to_vec()),
+                                                );
+                                            }
+                                        } else {
+                                            self.sub_digest_awaiting_reply[b] = false;
+                                        }
+                                    }
+                                }
+                                let repairs: Vec<SignedOpsTxV1> =
+                                    compute_repair_ops(&self.runtime.state, &digest)
+                                        .into_iter()
+                                        .filter(|tx| {
+                                            tx.op_hash()
+                                                .map(|h| !drilldown_buckets[bucket_index(&h)])
+                                                .unwrap_or(false)
+                                        })
+                                        .collect();
+                                if !repairs.is_empty() {
+                                    let delay =
+                                        self.rf_trickle_delay_for(transport_id, digest.salt_nonce);
+                                    let due = now + delay;
+                                    if transport_id == 0 {
+                                        schedule_or_emit_rf_repairs(
+                                            repairs,
+                                            digest.salt_nonce,
+                                            use_trickle,
+                                            due,
+                                            now,
+                                            mac_key.as_ref(),
+                                            &mut self.trickle_repairs,
+                                            &mut self.overheard_rf_ops,
+                                            &mut self.rf_repair_backoff,
+                                            &mut outbound_raw,
+                                        );
+                                    } else {
+                                        let q =
+                                            self.extra_rf_slots.entry(transport_id).or_default();
+                                        schedule_or_emit_rf_repairs(
+                                            repairs,
+                                            digest.salt_nonce,
+                                            use_trickle,
+                                            due,
+                                            now,
+                                            mac_key.as_ref(),
+                                            &mut q.trickle_repairs,
+                                            &mut q.overheard_rf_ops,
+                                            &mut q.rf_repair_backoff,
+                                            &mut outbound_raw,
+                                        );
+                                    }
+                                }
                             }
-                            let repairs = compute_repair_ops(&self.runtime.state, &digest);
-                            let self_id = self.runtime.state.config.self_id;
-                            let delay = trickle_listen_delay(self_id, digest.salt_nonce);
-                            let due = now + delay;
-                            if transport_id == 0 {
-                                schedule_or_emit_rf_repairs(
-                                    repairs,
-                                    digest.salt_nonce,
-                                    use_trickle,
-                                    due,
-                                    now,
-                                    mac_key.as_ref(),
-                                    &mut self.trickle_repairs,
-                                    &mut self.overheard_rf_ops,
-                                    &mut self.rf_repair_backoff,
-                                    &mut outbound_raw,
+                        }
+                        OpsWireFrame::SyncSubDigest(sub_digest) => {
+                            let expected_tag =
+                                FlockTag::derive(&self.runtime.state.config.channel_id);
+                            if sub_digest.bucket_idx <= 7 && sub_digest.flock_tag == expected_tag {
+                                self.sub_digest_awaiting_reply
+                                    [usize::from(sub_digest.bucket_idx)] = false;
+                                for burn in compute_sub_bucket_repair_pq_burns(
+                                    &self.runtime.state,
+                                    &sub_digest,
+                                ) {
+                                    outbound_raw.push(self.wrap_wire_frame(burn.encode().to_vec()));
+                                }
+                                let local_sub = compute_sync_sub_digest(
+                                    &self.runtime.state,
+                                    sub_digest.salt_nonce,
+                                    sub_digest.bucket_idx,
                                 );
-                            } else {
-                                let q = self.extra_rf_slots.entry(transport_id).or_default();
-                                schedule_or_emit_rf_repairs(
-                                    repairs,
-                                    digest.salt_nonce,
-                                    use_trickle,
-                                    due,
-                                    now,
-                                    mac_key.as_ref(),
-                                    &mut q.trickle_repairs,
-                                    &mut q.overheard_rf_ops,
-                                    &mut q.rf_repair_backoff,
-                                    &mut outbound_raw,
-                                );
+                                let peer_may_have_missing = (0..64).any(|sb| {
+                                    local_sub.sub_digests[sb] != sub_digest.sub_digests[sb]
+                                        && sub_digest.sub_digests[sb] != 0
+                                });
+                                if peer_may_have_missing
+                                    && !self.already_sent_sub_digest(
+                                        sub_digest.salt_nonce,
+                                        sub_digest.bucket_idx,
+                                    )
+                                {
+                                    self.record_sent_sub_digest(
+                                        sub_digest.salt_nonce,
+                                        sub_digest.bucket_idx,
+                                    );
+                                    outbound_raw
+                                        .push(self.wrap_wire_frame(local_sub.encode().to_vec()));
+                                }
+                                let repairs =
+                                    compute_sub_bucket_repair_ops(&self.runtime.state, &sub_digest);
+                                if !repairs.is_empty() {
+                                    let delay = self
+                                        .rf_trickle_delay_for(transport_id, sub_digest.salt_nonce);
+                                    let due = now + delay;
+                                    if transport_id == 0 {
+                                        schedule_or_emit_rf_repairs(
+                                            repairs,
+                                            sub_digest.salt_nonce,
+                                            use_trickle,
+                                            due,
+                                            now,
+                                            mac_key.as_ref(),
+                                            &mut self.trickle_repairs,
+                                            &mut self.overheard_rf_ops,
+                                            &mut self.rf_repair_backoff,
+                                            &mut outbound_raw,
+                                        );
+                                    } else {
+                                        let q =
+                                            self.extra_rf_slots.entry(transport_id).or_default();
+                                        schedule_or_emit_rf_repairs(
+                                            repairs,
+                                            sub_digest.salt_nonce,
+                                            use_trickle,
+                                            due,
+                                            now,
+                                            mac_key.as_ref(),
+                                            &mut q.trickle_repairs,
+                                            &mut q.overheard_rf_ops,
+                                            &mut q.rf_repair_backoff,
+                                            &mut outbound_raw,
+                                        );
+                                    }
+                                }
                             }
                         }
                         OpsWireFrame::SignedTx(tx) => {
+                            let unknown_pq_peer = pq_auth
+                                && !self.runtime.state.config.is_known_principal(&tx.signer)
+                                && !self.runtime.state.blocked_latch.contains(&tx.signer);
                             self.record_overheard_rf_tx_for(transport_id, &tx, now);
                             let bridge_copy = tx.clone();
                             if self.ingest_signed_tx(tx, now)? {
@@ -1191,6 +1413,9 @@ impl HubServerState {
                                     transport_id,
                                     bridge_copy,
                                 );
+                            } else if unknown_pq_peer {
+                                outbound_raw
+                                    .extend(self.maybe_request_or_catchup_roster_vouches(now));
                             }
                         }
                         OpsWireFrame::TxHalf(half) => {
@@ -1239,6 +1464,23 @@ impl HubServerState {
                                     wrapped.clone(),
                                 );
                                 self.push_udp_control(None, wrapped);
+                            }
+                        }
+                        OpsWireFrame::RosterVouch(vouch) => {
+                            match self.ingest_roster_vouch(vouch, now)? {
+                                RosterVouchOutcome::NewlyApplied(wrapped) => {
+                                    self.push_rf_control_for_other_transports(
+                                        transport_id,
+                                        wrapped.clone(),
+                                    );
+                                    self.push_udp_control(None, wrapped);
+                                    self.beacon_nonce = self.beacon_nonce.wrapping_add(1).max(1);
+                                    outbound_raw.push(self.encode_sync_digest(self.beacon_nonce));
+                                }
+                                RosterVouchOutcome::AlreadyKnownVerified => {
+                                    outbound_raw.extend(self.maybe_catchup_roster_vouches(now));
+                                }
+                                RosterVouchOutcome::Rejected => {}
                             }
                         }
                     }
@@ -1349,6 +1591,23 @@ impl HubServerState {
         nonce
     }
 
+    /// Returns `true` when this Hub is already part of an active multi-Hub channel containing at
+    /// least one unblocked peer other than `self_id` and `excluding_peer`.
+    ///
+    /// An established multi-Hub mesh never abandons its existing peers for a newly discovered
+    /// standalone Hub (`F-04`): instead it issues a `0x24 HubLinkGrantV1` + `0x28 RosterVouchV1`
+    /// inviting the newcomer to adopt and merge into the active mesh.
+    fn is_established_multi_hub_mesh(&self, excluding_peer: PeerId) -> bool {
+        let self_id = self.runtime.state.config.self_id;
+        let blk = &self.runtime.state.blocked_latch;
+        self.runtime.state.config.members.iter().any(|&p| {
+            p != self_id
+                && p != excluding_peer
+                && !blk.contains(&p)
+                && !self.pending_link_approvals.contains_key(&p)
+        })
+    }
+
     /// Process an inbound `0x23 HubBeaconV1` from RF or UDP (`D13`).
     /// Returns any immediate response wire frames (e.g., `0x24 HubLinkGrantV1` + `0x20 SyncDigestV1`)
     /// when local Desk already approved linking with this peer and this Hub is the deterministic winner.
@@ -1408,9 +1667,10 @@ impl HubServerState {
         let mut replies = Vec::new();
         if approved {
             let local_has_ops = !self.runtime.state.committed.op_log.is_empty();
-            let winner =
-                deterministic_link_winner(local_has_ops, self_id, beacon.has_ops, beacon.hub_pk);
-            if winner == self_id {
+            let self_wins = self.is_established_multi_hub_mesh(beacon.hub_pk)
+                || deterministic_link_winner(local_has_ops, self_id, beacon.has_ops, beacon.hub_pk)
+                    == self_id;
+            if self_wins {
                 let can_promote_strict = self.runtime.state.config.channel_auth_mode
                     == ChannelAuthMode::StrictPqMac
                     || self.ferry_secret.is_some()
@@ -1434,7 +1694,16 @@ impl HubServerState {
                 if let Ok(grant) =
                     HubLinkGrantV1::seal(&self.runtime.local_kp, beacon.hub_pk, cid, ferry, nonce)
                 {
+                    self.has_dynamic_roster_vouches = true;
+                    self.last_roster_vouch_announce = None;
                     replies.push(grant.encode().to_vec());
+                    for vf in self.build_roster_vouch_frames() {
+                        if src_udp.is_some() {
+                            self.push_rf_control(vf.clone());
+                        }
+                        self.push_udp_control(None, vf.clone());
+                        replies.push(vf);
+                    }
                     let salt = self.beacon_nonce.wrapping_add(1).max(1);
                     replies.push(self.encode_sync_digest(salt));
                 }
@@ -1473,9 +1742,29 @@ impl HubServerState {
             d.approved_by_local_desk = true;
         }
 
+        let self_is_established = self.is_established_multi_hub_mesh(peer);
+        if !self_is_established
+            && let Some((grant, _)) = self.pending_link_grants.remove(&peer)
+            && let Ok((new_cid, new_ferry)) = grant.open(peer, &self.runtime.local_kp)
+        {
+            self.adopt_and_merge_channel_with_pq(
+                new_cid,
+                new_ferry,
+                peer,
+                Some(&disc.petname),
+                &BTreeSet::from([peer]),
+                disc.udp_addr,
+                now,
+                true,
+                &BTreeMap::new(),
+            )?;
+            return Ok(LinkOutcome::LinkedAndSynced);
+        }
+
         let local_has_ops = !self.runtime.state.committed.op_log.is_empty();
-        let winner = deterministic_link_winner(local_has_ops, self_id, disc.has_ops, peer);
-        if winner == self_id {
+        let self_wins = self_is_established
+            || deterministic_link_winner(local_has_ops, self_id, disc.has_ops, peer) == self_id;
+        if self_wins {
             let can_promote_strict = self.runtime.state.config.channel_auth_mode
                 == ChannelAuthMode::StrictPqMac
                 || self.ferry_secret.is_some()
@@ -1495,32 +1784,27 @@ impl HubServerState {
                 self.runtime.state.config.channel_auth_mode = ChannelAuthMode::StrictPqMac;
             }
             self.persist_current_channel_with_ferry(ferry)?;
+            self.has_dynamic_roster_vouches = true;
+            self.last_roster_vouch_announce = None;
             let nonce = self.make_link_grant_nonce(peer);
             let grant = HubLinkGrantV1::seal(&self.runtime.local_kp, peer, cid, ferry, nonce)?;
             let grant_bytes = grant.encode().to_vec();
+            let vouch_frames = self.build_roster_vouch_frames();
             let salt = self.beacon_nonce.wrapping_add(1).max(1);
             let digest_bytes = self.encode_sync_digest(salt);
             self.push_rf_control(grant_bytes.clone());
+            for vf in &vouch_frames {
+                self.push_rf_control(vf.clone());
+            }
             self.push_rf_control(digest_bytes.clone());
             self.push_udp_control(disc.udp_addr, grant_bytes);
+            for vf in vouch_frames {
+                self.push_udp_control(None, vf.clone());
+                if let Some(sa) = disc.udp_addr {
+                    self.push_udp_control(Some(sa), vf);
+                }
+            }
             self.push_udp_control(disc.udp_addr, digest_bytes);
-            return Ok(LinkOutcome::LinkedAndSynced);
-        }
-
-        if let Some((grant, _)) = self.pending_link_grants.remove(&peer)
-            && let Ok((new_cid, new_ferry)) = grant.open(peer, &self.runtime.local_kp)
-        {
-            self.adopt_and_merge_channel_with_pq(
-                new_cid,
-                new_ferry,
-                peer,
-                Some(&disc.petname),
-                &BTreeSet::from([peer]),
-                disc.udp_addr,
-                now,
-                true,
-                &BTreeMap::new(),
-            )?;
             return Ok(LinkOutcome::LinkedAndSynced);
         }
 
@@ -1559,6 +1843,12 @@ impl HubServerState {
         let Ok((new_cid, new_ferry)) = grant.open(sender_pk, &self.runtime.local_kp) else {
             return Ok(Vec::new());
         };
+        if self.is_established_multi_hub_mesh(sender_pk)
+            || (new_cid == self.runtime.state.config.channel_id
+                && self.runtime.state.config.members.contains(&sender_pk))
+        {
+            return Ok(Vec::new());
+        }
 
         if !self.pending_link_approvals.contains_key(&sender_pk) {
             if self.pending_link_grants.len() >= MAX_DISCOVERED_HUBS
@@ -1589,7 +1879,8 @@ impl HubServerState {
         )?;
         let salt = self.beacon_nonce.wrapping_add(1).max(1);
         let mac_key = self.pq_channel_mac_key();
-        let mut replies = vec![self.encode_sync_digest(salt)];
+        let mut replies = self.build_roster_vouch_frames();
+        replies.push(self.encode_sync_digest(salt));
         for tx in self.runtime.state.committed.op_log.values() {
             if let Ok(chunks) = encode_tx_for_mtu_pq(tx, MAX_RAW_PAYLOAD_LEN, mac_key.as_ref()) {
                 replies.extend(chunks);
@@ -1828,30 +2119,55 @@ impl HubServerState {
         let mut new_post_owners = PostOwners::default();
         let mut resigned_txs: Vec<SignedOpsTxV1> = Vec::new();
 
+        let mut guests_by_epoch: BTreeMap<
+            u32,
+            Vec<(u16, WelfareStatus, String, String, Option<GuestOrigin>)>,
+        > = BTreeMap::new();
         for (slot, status, handle, note, epoch_day, origin) in local_guests {
-            let atom = OpsAtom::GuestCheckIn {
-                slot,
-                status,
-                handle,
-                note,
-            };
-            if let Ok(tx) =
-                self.runtime
-                    .state
-                    .build_local_tx(&self.runtime.local_kp, epoch_day, &[atom])
-            {
-                let (inc, seq) = (tx.inc, tx.seq);
-                if self
-                    .runtime
-                    .drive_event_with_persist(OpsEvent::LocalPublishTx { tx: tx.clone() }, |_| {
-                        Ok(())
-                    })
-                    .is_ok()
-                {
-                    if let Some(o) = origin {
-                        new_guest_rows.record(slot, inc, seq, o);
+            guests_by_epoch
+                .entry(epoch_day)
+                .or_default()
+                .push((slot, status, handle, note, origin));
+        }
+        for (epoch_day, group) in guests_by_epoch {
+            let mut slot_origins: BTreeMap<u16, GuestOrigin> = BTreeMap::new();
+            let mut batch_input: Vec<(u16, WelfareStatus, String, String)> =
+                Vec::with_capacity(group.len());
+            for (slot, status, handle, note, origin) in group {
+                if let Some(o) = origin {
+                    slot_origins.insert(slot, o);
+                }
+                batch_input.push((slot, status, handle, note));
+            }
+            let start_inc = self.runtime.state.committed.local_inc;
+            let start_seq = self.runtime.state.committed.local_seq.saturating_add(1);
+            if let Ok(batched_txs) = OpsState::build_local_guest_batch_txs(
+                &self.runtime.local_kp,
+                &new_channel_id,
+                start_inc,
+                start_seq,
+                epoch_day,
+                &batch_input,
+            ) {
+                for tx in batched_txs {
+                    let (inc, seq) = (tx.inc, tx.seq);
+                    if self
+                        .runtime
+                        .drive_event_with_persist(
+                            OpsEvent::LocalPublishTx { tx: tx.clone() },
+                            |_| Ok(()),
+                        )
+                        .is_ok()
+                    {
+                        for atom in &tx.atoms {
+                            if let OpsAtomWire::GuestCheckIn { slot, .. } = atom
+                                && let Some(o) = slot_origins.get(slot)
+                            {
+                                new_guest_rows.record(*slot, inc, seq, o.clone());
+                            }
+                        }
+                        resigned_txs.push(tx);
                     }
-                    resigned_txs.push(tx);
                 }
             }
         }
@@ -1998,8 +2314,20 @@ impl HubServerState {
         self.udp_repair_cooldown.clear();
         self.rf_repair_backoff.clear();
         self.trickle_repairs.clear();
+        self.sent_sub_digests.clear();
+        self.sub_digest_awaiting_reply = [false; 8];
+        self.known_roster_vouches.clear();
+        self.last_roster_vouch_announce = None;
+        self.has_dynamic_roster_vouches = true;
         for tx in resigned_txs {
             enqueue_eager_tx(self, tx);
+        }
+        for vf in self.build_roster_vouch_frames() {
+            self.push_rf_control(vf.clone());
+            self.push_udp_control(None, vf.clone());
+            if let Some(sa) = peer_udp {
+                self.push_udp_control(Some(sa), vf);
+            }
         }
         let salt = self.beacon_nonce.wrapping_add(1).max(1);
         let digest = self.encode_sync_digest(salt);
@@ -2142,6 +2470,13 @@ impl HubServerState {
         }
         self.udp_repair_cooldown.clear();
         self.rf_repair_backoff.clear();
+        if added > 0 {
+            self.has_dynamic_roster_vouches = true;
+            for vf in self.build_roster_vouch_frames() {
+                self.push_rf_control(vf.clone());
+                self.push_udp_control(None, vf);
+            }
+        }
         Ok(added)
     }
 
@@ -2365,6 +2700,196 @@ impl HubServerState {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Build `0x26`-wrapped (or bare) `0x28 RosterVouchV1` endorsement frames for all currently
+    /// authorized, unblocked channel peers (`F-04`), including this Hub's own public
+    /// `pq_burn_commit` (`peer_pk == self_id`) when registered so linked peers learn burn commits.
+    pub fn build_roster_vouch_frames(&self) -> Vec<Vec<u8>> {
+        let cfg = &self.runtime.state.config;
+        let blk = &self.runtime.state.blocked_latch;
+        let self_id = cfg.self_id;
+        if !cfg.coordinators.contains(&self_id) || blk.contains(&self_id) {
+            return self
+                .known_roster_vouches
+                .iter()
+                .filter(|(p, _)| !blk.contains(p))
+                .map(|(_, v)| self.wrap_wire_frame(v.encode()))
+                .collect();
+        }
+        let peers: BTreeSet<PeerId> = cfg
+            .members
+            .iter()
+            .chain(cfg.coordinators.iter())
+            .chain(cfg.hub_relays.iter())
+            .copied()
+            .filter(|p| !blk.contains(p) && (*p != self_id || cfg.pq_burn_commits.contains_key(p)))
+            .collect();
+        let mut out = Vec::with_capacity(peers.len());
+        for peer_pk in peers {
+            let is_coord = cfg.coordinators.contains(&peer_pk);
+            let is_hub = cfg.hub_relays.contains(&peer_pk);
+            let commit = cfg.pq_burn_commits.get(&peer_pk).copied();
+            if let Ok(vouch) = RosterVouchV1::sign(
+                &self.runtime.local_kp,
+                &cfg.channel_id,
+                peer_pk,
+                is_coord,
+                is_hub,
+                commit,
+            ) {
+                out.push(self.wrap_wire_frame(vouch.encode()));
+            }
+        }
+        out
+    }
+
+    fn maybe_catchup_roster_vouches(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        const ROSTER_VOUCH_ANNOUNCE_COOLDOWN: Duration = Duration::from_secs(30);
+        if !self.has_dynamic_roster_vouches || self.runtime.state.config.members.len() <= 2 {
+            return Vec::new();
+        }
+        if self
+            .last_roster_vouch_announce
+            .is_some_and(|t| now.saturating_duration_since(t) < ROSTER_VOUCH_ANNOUNCE_COOLDOWN)
+        {
+            return Vec::new();
+        }
+        self.last_roster_vouch_announce = Some(now);
+        self.build_roster_vouch_frames()
+    }
+
+    fn maybe_request_or_catchup_roster_vouches(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        const ROSTER_VOUCH_ANNOUNCE_COOLDOWN: Duration = Duration::from_secs(30);
+        if !self.has_dynamic_roster_vouches {
+            return Vec::new();
+        }
+        if self
+            .last_roster_vouch_announce
+            .is_some_and(|t| now.saturating_duration_since(t) < ROSTER_VOUCH_ANNOUNCE_COOLDOWN)
+        {
+            return Vec::new();
+        }
+        self.last_roster_vouch_announce = Some(now);
+        self.build_roster_vouch_frames()
+    }
+
+    /// Verify and apply an inbound `0x28 RosterVouchV1` (`F-04`) against currently unblocked
+    /// channel coordinators, persisting newly endorsed peers (and optional `pq_burn_commit`s)
+    /// into `OpsConfig` and the `LNVT1` vault.
+    pub fn ingest_roster_vouch(
+        &mut self,
+        vouch: RosterVouchV1,
+        now: Instant,
+    ) -> Result<RosterVouchOutcome, OpsRuntimeError> {
+        let cid = self.runtime.state.config.channel_id;
+        if vouch.flock_tag != FlockTag::derive(&cid) {
+            return Ok(RosterVouchOutcome::Rejected);
+        }
+        let blk = &self.runtime.state.blocked_latch;
+        if blk.contains(&vouch.peer_pk) {
+            return Ok(RosterVouchOutcome::Rejected);
+        }
+        let coords = &self.runtime.state.config.coordinators;
+        let Ok(voucher_pk) = vouch.verify_against_coordinators(&cid, coords, blk) else {
+            return Ok(RosterVouchOutcome::Rejected);
+        };
+        self.pending_link_approvals.remove(&voucher_pk);
+        self.pending_link_approvals.remove(&vouch.peer_pk);
+
+        self.has_dynamic_roster_vouches = true;
+        let cfg = &self.runtime.state.config;
+        let was_member = cfg.members.contains(&vouch.peer_pk);
+        let was_coord = cfg.coordinators.contains(&vouch.peer_pk);
+        let was_hub = cfg.hub_relays.contains(&vouch.peer_pk);
+        let had_commit = cfg.pq_burn_commits.contains_key(&vouch.peer_pk);
+
+        let need_member = !was_member;
+        let need_coord = vouch.is_coord && !was_coord;
+        let need_hub = vouch.is_hub && !was_hub;
+        let need_commit = vouch.pq_burn_commit.is_some() && !had_commit;
+
+        self.known_roster_vouches
+            .entry(vouch.peer_pk)
+            .or_insert_with(|| vouch.clone());
+
+        if !(need_member || need_coord || need_hub || need_commit) {
+            return Ok(RosterVouchOutcome::AlreadyKnownVerified);
+        }
+
+        let mut members = cfg.members.clone();
+        let mut coordinators = cfg.coordinators.clone();
+        let mut hub_relays = cfg.hub_relays.clone();
+        if !was_member {
+            validate_peer_key_and_prefix8(vouch.peer_pk, &members)?;
+            members.insert(vouch.peer_pk);
+        }
+        if vouch.is_coord {
+            coordinators.insert(vouch.peer_pk);
+        }
+        if vouch.is_hub {
+            hub_relays.insert(vouch.peer_pk);
+        }
+        self.runtime.drive_event_with_persist(
+            OpsEvent::ConfigureRoster {
+                members,
+                coordinators,
+                hub_relays,
+            },
+            |_| Ok(()),
+        )?;
+        if let Some(commit) = vouch.pq_burn_commit {
+            let _ = self.runtime.drive_event_with_persist(
+                OpsEvent::RegisterPqBurnCommit {
+                    peer: vouch.peer_pk,
+                    commit,
+                },
+                |_| Ok(()),
+            );
+        }
+        if let Some(ref mut p) = self.persistence {
+            p.sync_runtime(&self.runtime)?;
+        }
+        self.discovered_hubs.remove(&vouch.peer_pk);
+        self.udp_repair_cooldown.clear();
+        self.rf_repair_backoff.clear();
+        self.last_roster_vouch_announce = None;
+        self.link.note_heard(now);
+
+        let self_id = self.runtime.state.config.self_id;
+        let relay_vouch = if self.runtime.state.config.coordinators.contains(&self_id)
+            && !self.runtime.state.blocked_latch.contains(&self_id)
+        {
+            let commit = self
+                .runtime
+                .state
+                .config
+                .pq_burn_commits
+                .get(&vouch.peer_pk)
+                .copied();
+            RosterVouchV1::sign(
+                &self.runtime.local_kp,
+                &cid,
+                vouch.peer_pk,
+                self.runtime
+                    .state
+                    .config
+                    .coordinators
+                    .contains(&vouch.peer_pk),
+                self.runtime
+                    .state
+                    .config
+                    .hub_relays
+                    .contains(&vouch.peer_pk),
+                commit,
+            )
+            .unwrap_or(vouch)
+        } else {
+            vouch
+        };
+        Ok(RosterVouchOutcome::NewlyApplied(
+            self.wrap_wire_frame(relay_vouch.encode()),
+        ))
     }
 
     /// Drain newly committed local transactions (plus any salvaged frames from an interrupted USB
@@ -7071,14 +7596,9 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                     .coord_closers
                     .iter()
                     .any(|c| !state.runtime.state.blocked_latch.contains(c));
-            let Some(next_lamport) = rec
-                .assignments
-                .iter()
-                .filter(|(c, _)| !state.runtime.state.blocked_latch.contains(c))
-                .map(|(_, a)| a.lamport)
-                .max()
-                .unwrap_or(0)
-                .checked_add(1)
+            let self_id = state.runtime.state.config.self_id;
+            let Ok(next_lamport) =
+                rec.next_assign_lamport_for(self_id, &state.runtime.state.blocked_latch)
             else {
                 return HttpResponse::html_error(
                     "400 Bad Request",
@@ -7207,19 +7727,15 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 .trim();
             let direction = truncate_utf8(raw_dir, 80);
 
-            let next_lamport_for = |rec: &lantern_ops::PostSlotRecord| -> Option<u32> {
-                rec.assignments
-                    .iter()
-                    .filter(|(c, _)| !state.runtime.state.blocked_latch.contains(c))
-                    .map(|(_, a)| a.lamport)
-                    .max()
-                    .unwrap_or(0)
-                    .checked_add(1)
-            };
-            let Some(need_lamport) = next_lamport_for(&need_rec) else {
+            let self_id = state.runtime.state.config.self_id;
+            let Ok(need_lamport) =
+                need_rec.next_assign_lamport_for(self_id, &state.runtime.state.blocked_latch)
+            else {
                 return HttpResponse::html_error("400 Bad Request", "Need counter overflow.");
             };
-            let Some(offer_lamport) = next_lamport_for(&offer_rec) else {
+            let Ok(offer_lamport) =
+                offer_rec.next_assign_lamport_for(self_id, &state.runtime.state.blocked_latch)
+            else {
                 return HttpResponse::html_error("400 Bad Request", "Offer counter overflow.");
             };
 
@@ -7733,11 +8249,42 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                     handle: existing.handle,
                     note,
                 }
-            } else if action == "dismiss" {
-                OpsAtom::ClearQuarantine {
-                    action: ClearQuarantineAction::Dismiss,
-                    hub,
-                    slot,
+            } else if action == "dismiss" || action == "keep" {
+                let disp_action = if action == "keep" {
+                    ClearQuarantineAction::Keep
+                } else {
+                    ClearQuarantineAction::Dismiss
+                };
+                let existing = state
+                    .runtime
+                    .state
+                    .committed
+                    .roll_call
+                    .get(&SubjectKey::Guest { hub, slot });
+                let target_inc = form
+                    .get("inc")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .or_else(|| existing.map(|r| r.inc))
+                    .unwrap_or(0);
+                let target_seq = form
+                    .get("seq")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| existing.map(|r| r.seq))
+                    .unwrap_or(0);
+                if target_inc > 0 && target_seq > 0 {
+                    OpsAtom::SetGuestDisposition {
+                        action: disp_action,
+                        hub,
+                        slot,
+                        target_inc,
+                        target_seq,
+                    }
+                } else {
+                    OpsAtom::ClearQuarantine {
+                        action: disp_action,
+                        hub,
+                        slot,
+                    }
                 }
             } else {
                 return HttpResponse::html_error("400 Bad Request", "Unsupported resolve action.");
@@ -10319,38 +10866,136 @@ pub fn ingest_meshcore_event_with_mode(
         MeshCoreEvent::RawDataPush { payload, .. } => {
             let auth_mode = state.runtime.state.config.channel_auth_mode;
             let mac_key = state.pq_channel_mac_key();
-            if let Ok((frame, _pq_auth)) =
+            if let Ok((frame, pq_auth)) =
                 decode_wire_frame_with_auth(payload, auth_mode, mac_key.as_ref())
             {
                 match frame {
                     OpsWireFrame::SyncDigest(digest) => {
-                        for burn in compute_repair_pq_burns(&state.runtime.state, &digest) {
-                            outbound_raw.push(state.wrap_wire_frame(burn.encode().to_vec()));
+                        let local_digest =
+                            compute_sync_digest(&state.runtime.state, digest.salt_nonce);
+                        if digest.flock_tag == local_digest.flock_tag {
+                            for burn in compute_repair_pq_burns(&state.runtime.state, &digest) {
+                                outbound_raw.push(state.wrap_wire_frame(burn.encode().to_vec()));
+                            }
+                            let local_counts = state.count_local_unblocked_buckets();
+                            let mut drilldown_buckets = [false; 8];
+                            for b in 0..8 {
+                                if local_digest.bucket_digests[b] == digest.bucket_digests[b] {
+                                    state.sub_digest_awaiting_reply[b] = false;
+                                } else if local_counts[b] > SUB_DIGEST_BUCKET_THRESHOLD
+                                    && digest.bucket_digests[b] != 0
+                                {
+                                    if !state.sub_digest_awaiting_reply[b] {
+                                        state.sub_digest_awaiting_reply[b] = true;
+                                        drilldown_buckets[b] = true;
+                                        if !state
+                                            .already_sent_sub_digest(digest.salt_nonce, b as u8)
+                                        {
+                                            state
+                                                .record_sent_sub_digest(digest.salt_nonce, b as u8);
+                                            let sub = compute_sync_sub_digest(
+                                                &state.runtime.state,
+                                                digest.salt_nonce,
+                                                b as u8,
+                                            );
+                                            outbound_raw
+                                                .push(state.wrap_wire_frame(sub.encode().to_vec()));
+                                        }
+                                    } else {
+                                        state.sub_digest_awaiting_reply[b] = false;
+                                    }
+                                }
+                            }
+                            let repairs: Vec<SignedOpsTxV1> =
+                                compute_repair_ops(&state.runtime.state, &digest)
+                                    .into_iter()
+                                    .filter(|tx| {
+                                        tx.op_hash()
+                                            .map(|h| !drilldown_buckets[bucket_index(&h)])
+                                            .unwrap_or(false)
+                                    })
+                                    .collect();
+                            if !repairs.is_empty() {
+                                let delay = state.rf_trickle_delay_for(0, digest.salt_nonce);
+                                let due = now + delay;
+                                schedule_or_emit_rf_repairs(
+                                    repairs,
+                                    digest.salt_nonce,
+                                    use_trickle,
+                                    due,
+                                    now,
+                                    mac_key.as_ref(),
+                                    &mut state.trickle_repairs,
+                                    &mut state.overheard_rf_ops,
+                                    &mut state.rf_repair_backoff,
+                                    &mut outbound_raw,
+                                );
+                            }
                         }
-                        let repairs = compute_repair_ops(&state.runtime.state, &digest);
-                        let delay = trickle_listen_delay(
-                            state.runtime.state.config.self_id,
-                            digest.salt_nonce,
-                        );
-                        let due = now + delay;
-                        schedule_or_emit_rf_repairs(
-                            repairs,
-                            digest.salt_nonce,
-                            use_trickle,
-                            due,
-                            now,
-                            mac_key.as_ref(),
-                            &mut state.trickle_repairs,
-                            &mut state.overheard_rf_ops,
-                            &mut state.rf_repair_backoff,
-                            &mut outbound_raw,
-                        );
+                    }
+                    OpsWireFrame::SyncSubDigest(sub_digest) => {
+                        let expected_tag = FlockTag::derive(&state.runtime.state.config.channel_id);
+                        if sub_digest.bucket_idx <= 7 && sub_digest.flock_tag == expected_tag {
+                            state.sub_digest_awaiting_reply[usize::from(sub_digest.bucket_idx)] =
+                                false;
+                            for burn in compute_sub_bucket_repair_pq_burns(
+                                &state.runtime.state,
+                                &sub_digest,
+                            ) {
+                                outbound_raw.push(state.wrap_wire_frame(burn.encode().to_vec()));
+                            }
+                            let local_sub = compute_sync_sub_digest(
+                                &state.runtime.state,
+                                sub_digest.salt_nonce,
+                                sub_digest.bucket_idx,
+                            );
+                            let peer_may_have_missing = (0..64).any(|sb| {
+                                local_sub.sub_digests[sb] != sub_digest.sub_digests[sb]
+                                    && sub_digest.sub_digests[sb] != 0
+                            });
+                            if peer_may_have_missing
+                                && !state.already_sent_sub_digest(
+                                    sub_digest.salt_nonce,
+                                    sub_digest.bucket_idx,
+                                )
+                            {
+                                state.record_sent_sub_digest(
+                                    sub_digest.salt_nonce,
+                                    sub_digest.bucket_idx,
+                                );
+                                outbound_raw
+                                    .push(state.wrap_wire_frame(local_sub.encode().to_vec()));
+                            }
+                            let repairs =
+                                compute_sub_bucket_repair_ops(&state.runtime.state, &sub_digest);
+                            if !repairs.is_empty() {
+                                let delay = state.rf_trickle_delay_for(0, sub_digest.salt_nonce);
+                                let due = now + delay;
+                                schedule_or_emit_rf_repairs(
+                                    repairs,
+                                    sub_digest.salt_nonce,
+                                    use_trickle,
+                                    due,
+                                    now,
+                                    mac_key.as_ref(),
+                                    &mut state.trickle_repairs,
+                                    &mut state.overheard_rf_ops,
+                                    &mut state.rf_repair_backoff,
+                                    &mut outbound_raw,
+                                );
+                            }
+                        }
                     }
                     OpsWireFrame::SignedTx(tx) => {
+                        let unknown_pq_peer = pq_auth
+                            && !state.runtime.state.config.is_known_principal(&tx.signer)
+                            && !state.runtime.state.blocked_latch.contains(&tx.signer);
                         record_overheard_rf_tx(state, &tx, now);
                         let bridge_copy = tx.clone();
                         if state.ingest_signed_tx(tx, now)? {
                             enqueue_eager_udp_only(state, bridge_copy);
+                        } else if unknown_pq_peer {
+                            outbound_raw.extend(state.maybe_request_or_catchup_roster_vouches(now));
                         }
                     }
                     OpsWireFrame::TxHalf(half) => {
@@ -10379,6 +11024,20 @@ pub fn ingest_meshcore_event_with_mode(
                         if let Some(wrapped) = state.ingest_pq_burn(burn, now)? {
                             state.push_udp_control(None, wrapped.clone());
                             outbound_raw.push(wrapped);
+                        }
+                    }
+                    OpsWireFrame::RosterVouch(vouch) => {
+                        match state.ingest_roster_vouch(vouch, now)? {
+                            RosterVouchOutcome::NewlyApplied(wrapped) => {
+                                state.push_udp_control(None, wrapped.clone());
+                                outbound_raw.push(wrapped);
+                                state.beacon_nonce = state.beacon_nonce.wrapping_add(1).max(1);
+                                outbound_raw.push(state.encode_sync_digest(state.beacon_nonce));
+                            }
+                            RosterVouchOutcome::AlreadyKnownVerified => {
+                                outbound_raw.extend(state.maybe_catchup_roster_vouches(now));
+                            }
+                            RosterVouchOutcome::Rejected => {}
                         }
                     }
                 }
@@ -10453,7 +11112,8 @@ pub fn tx_triage_tier(tx: &SignedOpsTxV1) -> u8 {
             OpsAtomWire::TeamCheckIn { .. }
             | OpsAtomWire::MarkAnswered { .. }
             | OpsAtomWire::ClosePost { .. }
-            | OpsAtomWire::ClearQuarantine { .. } => 4,
+            | OpsAtomWire::ClearQuarantine { .. }
+            | OpsAtomWire::SetGuestDisposition { .. } => 4,
             OpsAtomWire::MemberCheckIn { .. }
             | OpsAtomWire::GuestCheckIn { .. }
             | OpsAtomWire::OpenPost { .. }
@@ -10856,43 +11516,55 @@ pub fn ingest_udp_datagram(
                 .udp_repair_cooldown
                 .retain(|_, (_, t)| now.saturating_duration_since(*t) < REPAIR_UNACCEPTED_COOLDOWN);
             let repairs = compute_repair_ops(&state.runtime.state, &digest);
-            for tx in repairs {
-                let Ok(h) = tx.op_hash() else {
-                    continue;
-                };
-                if state
-                    .udp_repair_cooldown
-                    .get(&(src, h))
-                    .is_some_and(|(cnt, _)| *cnt >= MAX_REPAIR_ATTEMPTS_BEFORE_COOLDOWN)
-                {
-                    continue;
-                }
-                if let Ok(raw_inner) = tx.encode() {
-                    let raw = state.wrap_wire_frame(raw_inner);
-                    if state.udp_repair_cooldown.len() >= 512
-                        && !state.udp_repair_cooldown.contains_key(&(src, h))
-                        && let Some((oldest_k, _)) = state
-                            .udp_repair_cooldown
-                            .iter()
-                            .min_by_key(|(_, (_, t))| *t)
-                            .map(|(k, v)| (*k, *v))
-                    {
-                        state.udp_repair_cooldown.remove(&oldest_k);
-                    }
-                    state
-                        .udp_repair_cooldown
-                        .entry((src, h))
-                        .and_modify(|(cnt, ts)| {
-                            *cnt = cnt.saturating_add(1);
-                            *ts = now;
-                        })
-                        .or_insert((1, now));
-                    outbound.push((src, raw));
-                }
+            emit_udp_repairs_with_cooldown(state, src, repairs, now, &mut outbound);
+        }
+        OpsWireFrame::SyncSubDigest(sub_digest) => {
+            let expected_tag = FlockTag::derive(&state.runtime.state.config.channel_id);
+            if sub_digest.bucket_idx > 7 || sub_digest.flock_tag != expected_tag {
+                return Ok(Vec::new());
             }
+            if peer_table.is_known(src, now) {
+                peer_table.touch(src, now);
+            } else if pq_authenticated {
+                let challenge = issue_udp_cookie_challenge(state, src, now);
+                return Ok(vec![(src, challenge)]);
+            } else {
+                return Ok(Vec::new());
+            }
+            for burn in compute_sub_bucket_repair_pq_burns(&state.runtime.state, &sub_digest) {
+                outbound.push((src, state.wrap_wire_frame(burn.encode().to_vec())));
+            }
+            let local_sub = compute_sync_sub_digest(
+                &state.runtime.state,
+                sub_digest.salt_nonce,
+                sub_digest.bucket_idx,
+            );
+            let peer_may_have_missing = (0..64).any(|sb| {
+                local_sub.sub_digests[sb] != sub_digest.sub_digests[sb]
+                    && sub_digest.sub_digests[sb] != 0
+            });
+            if peer_may_have_missing
+                && !state.already_sent_sub_digest(sub_digest.salt_nonce, sub_digest.bucket_idx)
+            {
+                state.record_sent_sub_digest(sub_digest.salt_nonce, sub_digest.bucket_idx);
+                outbound.push((src, state.wrap_wire_frame(local_sub.encode().to_vec())));
+            }
+            state
+                .udp_repair_cooldown
+                .retain(|_, (_, t)| now.saturating_duration_since(*t) < REPAIR_UNACCEPTED_COOLDOWN);
+            let repairs = compute_sub_bucket_repair_ops(&state.runtime.state, &sub_digest);
+            emit_udp_repairs_with_cooldown(state, src, repairs, now, &mut outbound);
         }
         OpsWireFrame::SignedTx(tx) => {
+            let unknown_pq_peer = pq_authenticated
+                && !state.runtime.state.config.is_known_principal(&tx.signer)
+                && !state.runtime.state.blocked_latch.contains(&tx.signer);
             absorb_and_relay_udp_tx(state, peer_table, src, tx, reply_salt, now, &mut outbound)?;
+            if unknown_pq_peer && peer_table.is_known(src, now) {
+                for vf in state.maybe_request_or_catchup_roster_vouches(now) {
+                    outbound.push((src, vf));
+                }
+            }
         }
         OpsWireFrame::TxHalf(half) => {
             let cfg = &state.runtime.state.config;
@@ -10944,8 +11616,74 @@ pub fn ingest_udp_datagram(
                 }
             }
         }
+        OpsWireFrame::RosterVouch(vouch) => match state.ingest_roster_vouch(vouch, now)? {
+            RosterVouchOutcome::NewlyApplied(wrapped) => {
+                peer_table.touch(src, now);
+                state.push_rf_control(wrapped.clone());
+                for peer_addr in peer_table.active_addrs(now) {
+                    if peer_addr != src {
+                        outbound.push((peer_addr, wrapped.clone()));
+                    }
+                }
+                outbound.push((src, state.encode_sync_digest(reply_salt)));
+            }
+            RosterVouchOutcome::AlreadyKnownVerified => {
+                if peer_table.is_known(src, now) {
+                    peer_table.touch(src, now);
+                    for vf in state.maybe_catchup_roster_vouches(now) {
+                        outbound.push((src, vf));
+                    }
+                } else if pq_authenticated {
+                    outbound.push((src, issue_udp_cookie_challenge(state, src, now)));
+                }
+            }
+            RosterVouchOutcome::Rejected => {}
+        },
     }
     Ok(outbound)
+}
+
+fn emit_udp_repairs_with_cooldown(
+    state: &mut HubServerState,
+    src: SocketAddr,
+    repairs: Vec<SignedOpsTxV1>,
+    now: Instant,
+    outbound: &mut Vec<(SocketAddr, Vec<u8>)>,
+) {
+    for tx in repairs {
+        let Ok(h) = tx.op_hash() else {
+            continue;
+        };
+        if state
+            .udp_repair_cooldown
+            .get(&(src, h))
+            .is_some_and(|(cnt, _)| *cnt >= MAX_REPAIR_ATTEMPTS_BEFORE_COOLDOWN)
+        {
+            continue;
+        }
+        if let Ok(raw_inner) = tx.encode() {
+            let raw = state.wrap_wire_frame(raw_inner);
+            if state.udp_repair_cooldown.len() >= 512
+                && !state.udp_repair_cooldown.contains_key(&(src, h))
+                && let Some((oldest_k, _)) = state
+                    .udp_repair_cooldown
+                    .iter()
+                    .min_by_key(|(_, (_, t))| *t)
+                    .map(|(k, v)| (*k, *v))
+            {
+                state.udp_repair_cooldown.remove(&oldest_k);
+            }
+            state
+                .udp_repair_cooldown
+                .entry((src, h))
+                .and_modify(|(cnt, ts)| {
+                    *cnt = cnt.saturating_add(1);
+                    *ts = now;
+                })
+                .or_insert((1, now));
+            outbound.push((src, raw));
+        }
+    }
 }
 
 fn absorb_and_relay_udp_tx(

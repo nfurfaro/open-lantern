@@ -4414,3 +4414,785 @@ fn stage1_f07_trickle_repairs_triage_priority_salted_rank_and_bounds() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn stage2_f05_f06_desk_set_guest_disposition_active_hub_slot_reuse_and_assign_lamport_recovery()
+ {
+    use lantern::hub_access::{DeskAccess, DeskPin};
+    use lantern_ops::{OpsAtomWire, SignedOpsTxV1, TaskState};
+
+    let fix = spawn_test_hub("stage2-f05-f06", 200.0).await;
+    let pin = DeskPin::parse("6789-2345").unwrap();
+    {
+        let mut g = fix.state.lock().unwrap();
+        g.desk = DeskAccess::new(Some(pin.clone()));
+        // Authorize `pinner_id` as a second coordinator + hub_relay so we can test both active
+        // remote-Hub dismissal AND rogue-coordinator u32::MAX-1 Lamport recovery!
+        let mut members = g.runtime.state.config.members.clone();
+        let mut coordinators = g.runtime.state.config.coordinators.clone();
+        let mut hub_relays = g.runtime.state.config.hub_relays.clone();
+        members.insert(fix.pinner_id);
+        coordinators.insert(fix.pinner_id);
+        hub_relays.insert(fix.pinner_id);
+        g.runtime
+            .drive_event_with_persist(
+                OpsEvent::ConfigureRoster {
+                    members,
+                    coordinators,
+                    hub_relays,
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+    }
+
+    let (st, hdrs) = post_as(
+        &fix,
+        "/desk/login",
+        &format!("csrf={}&name=Dana&pin={}", fix.csrf, pin.display()),
+        None,
+    )
+    .await;
+    assert_eq!(st, 303);
+    let desk_cookie = set_cookie_value(&hdrs, "bf_desk").expect("desk cookie");
+    let (_, _, desk_html) = get_as(&fix, "/desk", Some(&desk_cookie)).await;
+    let desk_csrf = desk_html
+        .split("name=csrf value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("desk csrf")
+        .to_string();
+
+    // --- Part A (F-05): Active-Hub Desk [Dismiss] via `0x0C SetGuestDisposition` + Slot Reuse ---
+    // 1. Active (unblocked!) remote Hub `pinner_id` submits a duplicate/spam HELP guest row on slot 0.
+    let ch_id = fix.state.lock().unwrap().runtime.state.config.channel_id;
+    let spam_tx = SignedOpsTxV1::sign(
+        &fix.pinner_kp,
+        &ch_id,
+        1,
+        1,
+        20_500,
+        vec![OpsAtomWire::GuestCheckIn {
+            slot: 0,
+            status: WelfareStatus::Help,
+            handle: "DuplicateSpam".into(),
+            note: "test".into(),
+        }],
+    )
+    .unwrap();
+    fix.state
+        .lock()
+        .unwrap()
+        .ingest_signed_tx(spam_tx, std::time::Instant::now())
+        .unwrap();
+    assert!(
+        roll_rows(&fix).iter().any(|(h, _)| h == "DuplicateSpam"),
+        "spam row should initially appear on active Roll Call"
+    );
+
+    // 2. Desk clicks [Dismiss] on the ACTIVE (unblocked) remote Hub's guest row!
+    let remote_hex = fix.pinner_id.to_hex();
+    let (st_dis, _) = post_as(
+        &fix,
+        "/desk/resolve-guest",
+        &format!("csrf={desk_csrf}&hub={remote_hex}&slot=0&action=dismiss&redirect=/roll"),
+        Some(&desk_cookie),
+    )
+    .await;
+    assert_eq!(st_dis, 303);
+    assert!(
+        !roll_rows(&fix).iter().any(|(h, _)| h == "DuplicateSpam"),
+        "F-05: POST /desk/resolve-guest must dismiss guest row even when its Hub is active/unblocked"
+    );
+
+    // 3. Later, a real family reuses `(pinner_id, slot=0)` at `(inc=1, seq=2)`:
+    //    `0x0C SetGuestDisposition` bound to `(1, 1)` MUST NOT poison `(1, 2)`!
+    let real_family_tx = SignedOpsTxV1::sign(
+        &fix.pinner_kp,
+        &ch_id,
+        1,
+        2,
+        20_500,
+        vec![OpsAtomWire::GuestCheckIn {
+            slot: 0,
+            status: WelfareStatus::Help,
+            handle: "PineFamily".into(),
+            note: "need blankets".into(),
+        }],
+    )
+    .unwrap();
+    fix.state
+        .lock()
+        .unwrap()
+        .ingest_signed_tx(real_family_tx, std::time::Instant::now())
+        .unwrap();
+    assert!(
+        roll_rows(&fix)
+            .iter()
+            .any(|(h, s)| h == "PineFamily" && *s == WelfareStatus::Help),
+        "F-05: reused guest slot at higher (inc, seq) must NEVER be poisoned by prior dismissal"
+    );
+
+    // 4. Rogue coordinator `pinner_id` maliciously dismisses a local guest row `(hub_id, slot=0)`,
+    //    then `pinner_id` is blocked via POST /desk/block-peer -> honest guest row immediately reappears!
+    checkin_as(&fix, None, "HonestNeighbor", "help").await;
+    let (local_hub_id, local_slot, local_inc, local_seq) = {
+        let g = fix.state.lock().unwrap();
+        let row = g
+            .runtime
+            .project_view()
+            .roll_call_sorted
+            .into_iter()
+            .find(|r| r.handle == "HonestNeighbor")
+            .unwrap();
+        match row.subject {
+            SubjectKey::Guest { hub, slot } => (hub, slot, row.inc, row.seq),
+            _ => panic!("expected guest"),
+        }
+    };
+    let rogue_dismiss = SignedOpsTxV1::sign(
+        &fix.pinner_kp,
+        &ch_id,
+        1,
+        3,
+        20_500,
+        vec![OpsAtomWire::SetGuestDisposition {
+            action: lantern_ops::ClearQuarantineAction::Dismiss,
+            hub_prefix: local_hub_id.prefix8(),
+            slot: local_slot,
+            target_inc: local_inc,
+            target_seq: local_seq,
+        }],
+    )
+    .unwrap();
+    fix.state
+        .lock()
+        .unwrap()
+        .ingest_signed_tx(rogue_dismiss, std::time::Instant::now())
+        .unwrap();
+    assert!(
+        !roll_rows(&fix).iter().any(|(h, _)| h == "HonestNeighbor"),
+        "unblocked coordinator dismissal hides row"
+    );
+
+    // --- Part B (F-06): Rogue coordinator inflates AssignPost lamport to u32::MAX - 1 ---
+    post_board(&fix, "need", "med", "Pine+Ridge+first+aid").await;
+    let post_view = {
+        let g = fix.state.lock().unwrap();
+        g.runtime
+            .project_view()
+            .board_sorted
+            .into_iter()
+            .find(|p| p.body == "Pine Ridge first aid")
+            .unwrap()
+    };
+    let rogue_assign = SignedOpsTxV1::sign(
+        &fix.pinner_kp,
+        &ch_id,
+        1,
+        4,
+        20_500,
+        vec![OpsAtomWire::AssignPost {
+            target_author_prefix: post_view.key.author.prefix8(),
+            slot: post_view.key.slot,
+            slot_inc: post_view.slot_inc,
+            slot_seq: post_view.slot_seq,
+            lamport: u32::MAX - 1,
+            state: TaskState::Hold,
+            confirmed: false,
+            unit: "RogueHold".into(),
+        }],
+    )
+    .unwrap();
+    fix.state
+        .lock()
+        .unwrap()
+        .ingest_signed_tx(rogue_assign, std::time::Instant::now())
+        .unwrap();
+
+    // Honest Desk assigns the post BEFORE blocking the rogue coordinator (hitting lamport = u32::MAX!).
+    let post_k = format!(
+        "{}:{}:{}:{}",
+        hex::encode(&post_view.key.author.0[..8]),
+        post_view.key.slot,
+        post_view.slot_inc,
+        post_view.slot_seq
+    );
+    let (st_a1, _) = post_as(
+        &fix,
+        "/assign",
+        &format!("csrf={desk_csrf}&k={post_k}&state=assigned&unit=Medic-1"),
+        Some(&desk_cookie),
+    )
+    .await;
+    assert_eq!(st_a1, 303);
+
+    // Now Desk blocks rogue coordinator `pinner_id`!
+    // 1) `HonestNeighbor` reappears immediately (`C6`), AND
+    // 2) Honest Desk can STILL update `/assign` cleanly (self-excluding `next_assign_lamport_for` recovers to 1)!
+    let (st_blk, _) = post_as(
+        &fix,
+        "/desk/block-peer",
+        &format!("csrf={desk_csrf}&peer={remote_hex}"),
+        Some(&desk_cookie),
+    )
+    .await;
+    assert_eq!(st_blk, 303);
+    assert!(
+        roll_rows(&fix).iter().any(|(h, _)| h == "HonestNeighbor"),
+        "C6: blocking rogue coordinator must immediately reverse their 0x0C dismissal"
+    );
+
+    let (st_a2, _) = post_as(
+        &fix,
+        "/assign",
+        &format!("csrf={desk_csrf}&k={post_k}&state=assigned&unit=Medic-2"),
+        Some(&desk_cookie),
+    )
+    .await;
+    assert_eq!(
+        st_a2, 303,
+        "F-06: POST /assign must self-heal from u32::MAX after rogue coordinator is blocked"
+    );
+    let updated_post = fix
+        .state
+        .lock()
+        .unwrap()
+        .runtime
+        .project_view()
+        .board_sorted
+        .into_iter()
+        .find(|p| p.body == "Pine Ridge first aid")
+        .unwrap();
+    assert_eq!(updated_post.assigned_unit, "Medic-2");
+}
+
+#[test]
+fn stage2_f04_transitive_4hub_one_tap_link_and_roster_vouch_convergence() {
+    use lantern::lantern_vault::LanternVault;
+    use lantern::ops_hub::{MeshCoreBridgeMode, ingest_meshcore_event_with_mode};
+    use lantern_meshcore::meshcore::{MAX_RAW_PAYLOAD_LEN, MeshCoreEvent};
+    use lantern_ops::ChannelAuthMode;
+    use std::time::{Duration, Instant};
+
+    let make_hub = |name: &str, seed: u64| -> HubServerState {
+        let mut r = ChaCha20Rng::seed_from_u64(seed);
+        let mut v = LanternVault::initialize(name, &mut r);
+        v.ensure_channel("pine-ridge", &mut r).unwrap();
+        let rt = v.load_ops_runtime("pine-ridge", 20_600).unwrap();
+        let names = v.build_petname_map();
+        let cfg = HubConfig::new("127.0.0.1:0".into(), None, &mut r);
+        HubServerState::new(rt, names, cfg, 20_600, None)
+    };
+
+    // 4 initially unlinked ad-hoc Shelter Hubs!
+    let mut hubs = [
+        make_hub("Pine North", 0x0404_0001),
+        make_hub("Pine South", 0x0404_0002),
+        make_hub("Pine East", 0x0404_0003),
+        make_hub("Pine West", 0x0404_0004),
+    ];
+    let ids: Vec<PeerId> = hubs
+        .iter()
+        .map(|h| h.runtime.state.config.self_id)
+        .collect();
+    let mut now = Instant::now();
+
+    // Seed each hall with a local guest check-in BEFORE linking so `Adopt & Merge` + transitive
+    // `0x28 RosterVouchV1` must preserve and converge all 4 halls' check-ins!
+    for (idx, label) in ["NorthFam", "SouthFam", "EastFam", "WestFam"]
+        .iter()
+        .enumerate()
+    {
+        let _ = hubs[idx]
+            .runtime
+            .publish_guest_checkin(
+                20_600,
+                WelfareStatus::Safe,
+                (*label).to_string(),
+                "present".into(),
+                |_| Ok(()),
+            )
+            .unwrap();
+        let _ = hubs[idx].drain_eager_rf_frames(MAX_RAW_PAYLOAD_LEN);
+    }
+
+    let pump_rf_mesh = |hubs: &mut [HubServerState; 4], now: &mut Instant, rounds: usize| {
+        for r in 0..rounds {
+            *now += Duration::from_secs(6);
+            let mut broadcast_bus: Vec<(usize, Vec<u8>)> = Vec::new();
+            for (src, h) in hubs.iter_mut().enumerate() {
+                for f in h.drain_rf_control_frames() {
+                    assert!(
+                        f.len() <= MAX_RAW_PAYLOAD_LEN,
+                        "control frame {}B > 172B",
+                        f.len()
+                    );
+                    broadcast_bus.push((src, f));
+                }
+                for f in h.drain_eager_rf_frames(MAX_RAW_PAYLOAD_LEN) {
+                    assert!(f.len() <= MAX_RAW_PAYLOAD_LEN);
+                    broadcast_bus.push((src, f));
+                }
+                for f in h.flush_due_rf_repairs(*now, MAX_RAW_PAYLOAD_LEN, 8) {
+                    assert!(f.len() <= MAX_RAW_PAYLOAD_LEN);
+                    broadcast_bus.push((src, f));
+                }
+                if r % 2 == 1 {
+                    let d = h.encode_sync_digest(500 + (src as u32) * 31 + r as u32);
+                    broadcast_bus.push((src, d));
+                }
+            }
+            let mut depth = 0usize;
+            while !broadcast_bus.is_empty() && depth < 6 {
+                depth += 1;
+                let batch = std::mem::take(&mut broadcast_bus);
+                for (src, payload) in batch {
+                    for (dst, h_dst) in hubs.iter_mut().enumerate() {
+                        if dst == src {
+                            continue;
+                        }
+                        let replies = ingest_meshcore_event_with_mode(
+                            h_dst,
+                            &MeshCoreEvent::RawDataPush {
+                                last_snr_quarter_db: 20,
+                                last_rssi_dbm: -70,
+                                payload: payload.clone(),
+                            },
+                            Some(1),
+                            MeshCoreBridgeMode::Bridge,
+                            false,
+                            *now,
+                        )
+                        .unwrap();
+                        for rep in replies {
+                            assert!(
+                                rep.len() <= MAX_RAW_PAYLOAD_LEN,
+                                "RF reply {}B exceeded 172B MTU",
+                                rep.len()
+                            );
+                            broadcast_bus.push((dst, rep));
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    // Step 1: 1-tap link Hub 0 (North) <-> Hub 1 (South).
+    for h in &mut hubs {
+        h.queue_hub_beacon();
+    }
+    pump_rf_mesh(&mut hubs, &mut now, 2);
+    hubs[0].approve_discovered_hub_link(ids[1], now).unwrap();
+    hubs[1].approve_discovered_hub_link(ids[0], now).unwrap();
+    pump_rf_mesh(&mut hubs, &mut now, 3);
+
+    // Step 2: 1-tap link ONLY Hub 0 (North) <-> Hub 2 (East) — Hub 1 (South) NEVER taps East!
+    // Deliberately stagger taps so North taps first, RF frames fly, and East taps 6s later!
+    for h in &mut hubs {
+        h.queue_hub_beacon();
+    }
+    pump_rf_mesh(&mut hubs, &mut now, 2);
+    hubs[0].approve_discovered_hub_link(ids[2], now).unwrap();
+    pump_rf_mesh(&mut hubs, &mut now, 2);
+    hubs[2].approve_discovered_hub_link(ids[0], now).unwrap();
+    pump_rf_mesh(&mut hubs, &mut now, 4);
+
+    // Step 3: 1-tap link ONLY Hub 2 (East) <-> Hub 3 (West) — neither North nor South taps West!
+    for h in &mut hubs {
+        h.queue_hub_beacon();
+    }
+    pump_rf_mesh(&mut hubs, &mut now, 2);
+    hubs[2].approve_discovered_hub_link(ids[3], now).unwrap();
+    hubs[3].approve_discovered_hub_link(ids[2], now).unwrap();
+    pump_rf_mesh(&mut hubs, &mut now, 5);
+
+    // Verify ALL 4 hubs share the exact same channel_id, StrictPqMac, 4-peer roster, and Roll Call!
+    let expected_cid = hubs[0].runtime.state.config.channel_id;
+    let expected_members: BTreeSet<PeerId> = ids.iter().copied().collect();
+    let expected_view = hubs[0].runtime.project_view();
+    assert_eq!(expected_view.roll_call_sorted.len(), 4);
+
+    for (idx, h) in hubs.iter().enumerate() {
+        assert_eq!(h.runtime.state.config.channel_id, expected_cid);
+        assert_eq!(
+            h.runtime.state.config.channel_auth_mode,
+            ChannelAuthMode::StrictPqMac
+        );
+        assert_eq!(
+            h.runtime.state.config.members, expected_members,
+            "Hub {idx} failed transitive 0x28 RosterVouchV1 convergence"
+        );
+        assert_eq!(
+            h.runtime.project_view(),
+            expected_view,
+            "Hub {idx} view diverged after 4-hub transitive pairing"
+        );
+    }
+
+    // Verify 0 repair storm once converged!
+    let digest0 = hubs[0].encode_sync_digest(9999);
+    for h in hubs.iter_mut().skip(1) {
+        let rep = ingest_meshcore_event_with_mode(
+            h,
+            &MeshCoreEvent::RawDataPush {
+                last_snr_quarter_db: 20,
+                last_rssi_dbm: -70,
+                payload: digest0.clone(),
+            },
+            Some(1),
+            MeshCoreBridgeMode::Bridge,
+            false,
+            now + Duration::from_secs(30),
+        )
+        .unwrap();
+        assert!(
+            rep.is_empty(),
+            "converged 4-hub network must emit 0 repair frames on SyncDigest"
+        );
+    }
+}
+
+#[test]
+fn stage2_f07_sync_sub_digest_512_guest_single_loss_drilldown_and_toa_trickle_window() {
+    use lantern::lantern_vault::{generate_fleet_kits, load_lantern_vault_with_session_key};
+    use lantern::ops_hub::{MeshCoreBridgeMode, ingest_meshcore_event_with_mode};
+    use lantern::radio_transport::{MeshCoreTransport, RadioBridgeParams, RadioBridgeSession};
+    use lantern_meshcore::meshcore::{MAX_RAW_PAYLOAD_LEN, MeshCoreEvent};
+    use lantern_ops::{OPS_TAG_PQ_AUTH_V1, OpsWireFrame, decode_wire_frame_with_auth};
+    use std::time::{Duration, Instant};
+
+    let mut rng = ChaCha20Rng::seed_from_u64(0x2700_0512);
+    let tmp = std::env::temp_dir().join(format!("lantern-stage2-f07-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let halls = vec!["Pine Ridge".to_string(), "River Hall".to_string()];
+    let kits = generate_fleet_kits(&tmp, "pine-ridge", &halls, &mut rng).unwrap();
+
+    let load_hub = |idx: usize, rng: &mut ChaCha20Rng| -> HubServerState {
+        let key = fs::read_to_string(kits[idx].dir.join("lantern.enc.key")).unwrap();
+        let (v, _) =
+            load_lantern_vault_with_session_key(&kits[idx].dir.join("lantern.enc"), key.trim())
+                .unwrap();
+        let ferry = v.channel_ferry_secret("pine-ridge").unwrap();
+        let names = v.build_petname_map();
+        let rt = v.load_ops_runtime("pine-ridge", 20_600).unwrap();
+        let cfg = HubConfig::new("127.0.0.1:0".into(), None, rng);
+        let mut hs = HubServerState::new(rt, names, cfg, 20_600, None);
+        hs.set_ferry_secret(ferry);
+        hs
+    };
+
+    let mut pine = load_hub(0, &mut rng);
+    let mut river = load_hub(1, &mut rng);
+    let now = Instant::now();
+
+    // Populate Pine Ridge with 512 guests (~64 ops per bucket!), replicating 511 of them to River Hall
+    // and dropping guest #333 (simulating 1 dropped LoRa packet in a 512-guest shelter!).
+    for i in 0..512usize {
+        let (tx, _) = pine
+            .runtime
+            .publish_guest_checkin(
+                20_600,
+                if i == 333 {
+                    WelfareStatus::Help
+                } else {
+                    WelfareStatus::Safe
+                },
+                format!("Guest{i:03}"),
+                "cot".into(),
+                |_| Ok(()),
+            )
+            .unwrap();
+        if i != 333 {
+            river.ingest_signed_tx(tx, now).unwrap();
+        }
+    }
+    let _ = pine.drain_eager_rf_frames(MAX_RAW_PAYLOAD_LEN);
+    let _ = river.drain_eager_rf_frames(MAX_RAW_PAYLOAD_LEN);
+    assert_eq!(river.runtime.project_view().roll_call_sorted.len(), 511);
+
+    // River Hall broadcasts its 49B 0x26(SyncDigestV1) over RF!
+    // Without 0x27 SyncSubDigestV1, Pine Ridge would dump ~64 full txs from the mismatched bucket.
+    // With 0x27 SyncSubDigestV1:
+    //   1. Pine Ridge emits 1 `0x26(0x27 SyncSubDigestV1)` (`155 B <= 172 B`), 0 full-bucket ops!
+    //   2. River Hall replies with 1 `0x26(0x27 SyncSubDigestV1)` (`155 B <= 172 B`)!
+    //   3. Pine Ridge emits ONLY the ~1-2 ops in the differing 1/512th sub-bucket!
+    let mac_key = pine.pq_channel_mac_key();
+    let river_digest = river.encode_sync_digest(777);
+    let step1_from_pine = ingest_meshcore_event_with_mode(
+        &mut pine,
+        &MeshCoreEvent::RawDataPush {
+            last_snr_quarter_db: 20,
+            last_rssi_dbm: -70,
+            payload: river_digest,
+        },
+        Some(1),
+        MeshCoreBridgeMode::Bridge,
+        true,
+        now,
+    )
+    .unwrap();
+    assert_eq!(
+        step1_from_pine.len(),
+        1,
+        "must emit single 0x27 SyncSubDigestV1 drill-down instead of full bucket"
+    );
+    assert_eq!(step1_from_pine[0][0], OPS_TAG_PQ_AUTH_V1);
+    assert_eq!(
+        step1_from_pine[0].len(),
+        155,
+        "0x26(SyncSubDigestV1) must be exact 155B <= 172B"
+    );
+    assert!(matches!(
+        decode_wire_frame_with_auth(
+            &step1_from_pine[0],
+            lantern_ops::ChannelAuthMode::StrictPqMac,
+            mac_key.as_ref(),
+        ),
+        Ok((OpsWireFrame::SyncSubDigest(_), true))
+    ));
+    // And 0 speculative full-bucket ops were dumped into trickle_repairs!
+    assert!(
+        pine.flush_due_rf_repairs(now + Duration::from_secs(20), MAX_RAW_PAYLOAD_LEN, 64)
+            .is_empty(),
+        "crowded bucket drill-down must wait for SyncSubDigestV1 instead of dumping full bucket"
+    );
+
+    // Deliver Pine's SyncSubDigestV1 to River -> River echoes its SyncSubDigestV1.
+    let step2_from_river = ingest_meshcore_event_with_mode(
+        &mut river,
+        &MeshCoreEvent::RawDataPush {
+            last_snr_quarter_db: 20,
+            last_rssi_dbm: -70,
+            payload: step1_from_pine[0].clone(),
+        },
+        Some(1),
+        MeshCoreBridgeMode::Bridge,
+        true,
+        now + Duration::from_secs(1),
+    )
+    .unwrap();
+    assert_eq!(step2_from_river.len(), 1);
+    assert_eq!(step2_from_river[0].len(), 155);
+
+    // Deliver River's SyncSubDigestV1 to Pine -> Pine queues ONLY the exact sub-bucket's ~1-2 ops!
+    let step3_ctrl = ingest_meshcore_event_with_mode(
+        &mut pine,
+        &MeshCoreEvent::RawDataPush {
+            last_snr_quarter_db: 20,
+            last_rssi_dbm: -70,
+            payload: step2_from_river[0].clone(),
+        },
+        Some(1),
+        MeshCoreBridgeMode::Bridge,
+        true,
+        now + Duration::from_secs(2),
+    )
+    .unwrap();
+    assert!(
+        step3_ctrl.is_empty(),
+        "must not ping-pong a 3rd SyncSubDigestV1 on the same (salt, bucket)"
+    );
+
+    let sub_repairs =
+        pine.flush_due_rf_repairs(now + Duration::from_secs(20), MAX_RAW_PAYLOAD_LEN, 64);
+    assert!(
+        !sub_repairs.is_empty() && sub_repairs.len() <= 4,
+        "sub-bucket drill-down must emit <= 4 frames (vs 64+ full-bucket dump), got {}",
+        sub_repairs.len()
+    );
+    for f in &sub_repairs {
+        assert!(f.len() <= MAX_RAW_PAYLOAD_LEN);
+        ingest_meshcore_event_with_mode(
+            &mut river,
+            &MeshCoreEvent::RawDataPush {
+                last_snr_quarter_db: 20,
+                last_rssi_dbm: -70,
+                payload: f.clone(),
+            },
+            Some(1),
+            MeshCoreBridgeMode::Bridge,
+            true,
+            now + Duration::from_secs(3),
+        )
+        .unwrap();
+    }
+    assert_eq!(river.runtime.project_view().roll_call_sorted.len(), 512);
+    assert_eq!(river.runtime.project_view(), pine.runtime.project_view());
+
+    // Also verify `RadioBridgeSession` wires `rf_trickle_listen_window_ms()` (~4,060..9,744 ms on
+    // LongFast) directly into `HubServerState`'s Trickle repair `due_at`!
+    struct DummySerial;
+    impl lantern::ops_hub::MeshSerialIo for DummySerial {
+        fn read_chunk(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+        fn write_all(&mut self, _data: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn is_healthy(&self) -> bool {
+            true
+        }
+    }
+    let pine_self = pine.runtime.state.config.self_id;
+    let slot0 = pine.register_radio_transport(RadioLink::Up);
+    let pine_arc = Arc::new(Mutex::new(pine));
+    let mut mc =
+        MeshCoreTransport::connect_and_init(DummySerial, 1, 0, MeshCoreBridgeMode::Bridge).unwrap();
+    let mut sess = RadioBridgeSession::new(
+        RadioBridgeParams::meshtastic_default(
+            slot0,
+            pine_self,
+            MeshCoreBridgeMode::Bridge,
+            "Lantern".into(),
+            0,
+            60,
+        ),
+        1,
+        now,
+    );
+    let (win_min_ms, _win_max_ms) = sess.rf_trickle_listen_window_ms();
+    assert!(win_min_ms >= 3_800);
+    sess.poll_once(&mut mc, &pine_arc, |_| {}, now);
+
+    // Create 1 new op on Pine so bucket has 1 new diff against River's small-bucket / sub-digest,
+    // feed River's SyncSubDigestV1 at `t_sub`, and confirm it does NOT flush at `t_sub + 1,500 ms`
+    // (old 150..1,150 ms UDP window), only flushing after `>= win_min_ms` (~4,060..9,744 ms)!
+    let t_sub = now + Duration::from_secs(30);
+    let missing_sub = {
+        let mut g = pine_arc.lock().unwrap();
+        let (tx_new, _) = g
+            .runtime
+            .publish_guest_checkin(
+                20_600,
+                WelfareStatus::Help,
+                "ToaWindowCheck".into(),
+                "urgent".into(),
+                |_| Ok(()),
+            )
+            .unwrap();
+        let _ = g.drain_eager_rf_frames_for(slot0, MAX_RAW_PAYLOAD_LEN);
+        let b_idx = lantern_ops::bucket_index(&tx_new.op_hash().unwrap()) as u8;
+        let sub = lantern_ops::compute_sync_sub_digest(&river.runtime.state, 888, b_idx);
+        river.wrap_wire_frame(sub.encode().to_vec())
+    };
+    {
+        let mut g = pine_arc.lock().unwrap();
+        g.ingest_radio_inbound(
+            slot0,
+            lantern::radio_transport::RadioInbound::RawSyncFrame {
+                payload: missing_sub,
+            },
+            true,
+            t_sub,
+        )
+        .unwrap();
+        assert!(
+            g.flush_due_rf_repairs_for(
+                slot0,
+                t_sub + Duration::from_millis(1_500),
+                MAX_RAW_PAYLOAD_LEN,
+                4,
+            )
+            .is_empty(),
+            "ToA-scaled Trickle window ({win_min_ms}ms+) must not expire after 1.5s"
+        );
+        assert!(
+            !g.flush_due_rf_repairs_for(
+                slot0,
+                t_sub + Duration::from_millis(11_000),
+                MAX_RAW_PAYLOAD_LEN,
+                4,
+            )
+            .is_empty(),
+            "ToA-scaled Trickle repair must flush once LongFast listen window elapses"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn stage2_guest_batching_adopt_and_merge_packs_4_guests_per_tx_and_preserves_ownership() {
+    use lantern::lantern_vault::LanternPeerInvite;
+    use lantern_meshcore::meshcore::MAX_RAW_PAYLOAD_LEN;
+
+    let fix = spawn_test_hub("stage2-guest-batch", 500.0).await;
+
+    // 1. Check in 20 distinct Wi-Fi households (capturing browser cookie for household #7!).
+    let mut cookie_7: Option<String> = None;
+    for i in 0..20usize {
+        let (st, hdrs) = post_as(
+            &fix,
+            "/checkin",
+            &format!("csrf={}&handle=Fam{i:02}&status=safe&note=hall", fix.csrf),
+            None,
+        )
+        .await;
+        assert_eq!(st, 303);
+        if i == 7 {
+            cookie_7 = set_cookie_value(&hdrs, "bf_id");
+        }
+    }
+    let cookie_7 = cookie_7.expect("browser cookie for Fam07");
+    {
+        let mut g = fix.state.lock().unwrap();
+        let _ = g.drain_eager_rf_frames(MAX_RAW_PAYLOAD_LEN);
+        let _ = g.drain_eager_udp_txs();
+    }
+
+    // 2. Adopt a peer channel via `lantern1:` invite -> `adopt_and_merge_channel` must use
+    //    `OpsState::build_local_guest_batch_txs` to pack 20 guests into 5 `SignedOpsTxV1`s (4 per tx)!
+    let mut rng = ChaCha20Rng::seed_from_u64(0xBA7C_0020);
+    let inviter_kp = MaskKeypair::generate(&mut rng);
+    let new_cid = [0x5Au8; 16];
+    let new_ferry = [0xA5u8; 32];
+    let invite = LanternPeerInvite::sign(&inviter_kp, "pine-ridge", new_cid, new_ferry).unwrap();
+
+    let (eager_udp, eager_rf, committed_tx_count) = {
+        let mut g = fix.state.lock().unwrap();
+        g.pair_peer_or_invite(&invite).unwrap();
+        let udp = g.drain_eager_udp_txs();
+        let rf = g.drain_eager_rf_frames(MAX_RAW_PAYLOAD_LEN);
+        let cnt = g.runtime.state.committed.op_log.len();
+        (udp, rf, cnt)
+    };
+
+    assert_eq!(
+        committed_tx_count, 5,
+        "20 compact GuestCheckIns must batch 4-per-tx into 5 SignedOpsTxV1s (got {committed_tx_count})"
+    );
+    assert_eq!(eager_udp.len(), 5);
+    assert!(
+        eager_rf.len() <= 10,
+        "batched RF frames ({}) must be drastically smaller than 20 unbatched frames",
+        eager_rf.len()
+    );
+    assert_eq!(roll_rows(&fix).len(), 20);
+
+    // 3. Household #7 (`cookie_7`) updates its status to HELP after channel adoption:
+    //    `new_guest_rows` must recognize `(slot, tx.inc, tx.seq)` from the 4-atom batch tx so
+    //    Fam07 updates its existing slot in place (still 20 rows total, not 21)!
+    let (_, _, home_7) = get_as(&fix, "/", Some(&cookie_7)).await;
+    let guest_csrf = home_7
+        .split("name=csrf value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("guest csrf");
+    let (st_upd, _) = post_as(
+        &fix,
+        "/checkin",
+        &format!("csrf={guest_csrf}&handle=Fam07&status=help&note=medical"),
+        Some(&cookie_7),
+    )
+    .await;
+    assert_eq!(st_upd, 303);
+    let rows_after = roll_rows(&fix);
+    assert_eq!(
+        rows_after.len(),
+        20,
+        "browser cookie ownership must survive 4-atom batched Adopt & Merge"
+    );
+    assert!(rows_after.contains(&("Fam07".to_string(), WelfareStatus::Help)));
+}

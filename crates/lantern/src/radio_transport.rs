@@ -1232,8 +1232,10 @@ impl RadioBridgeSession {
             Ok(ev) => {
                 self.lora_params = transport.lora_radio_params();
                 let status = RadioLink::from(transport.transport_status());
+                let listen_win = self.rf_trickle_listen_window_ms();
                 if let Ok(mut guard) = st.lock() {
                     guard.set_transport_link(self.transport_id, status);
+                    guard.set_rf_trickle_listen_window_ms(self.transport_id, listen_win);
                 }
                 ev
             }
@@ -1263,25 +1265,56 @@ impl RadioBridgeSession {
             });
             for ev in inbound {
                 if let RadioInbound::RawSyncFrame { ref payload } = ev
-                    && let Ok((OpsWireFrame::SyncDigest(ref peer_digest), _)) =
+                    && let Ok((ref frame, _)) =
                         decode_wire_frame_with_auth(payload, auth_mode, mac_key.as_ref())
                 {
-                    let our_digest =
-                        compute_sync_digest(&guard.runtime.state, peer_digest.salt_nonce);
-                    if our_digest.bucket_digests != peer_digest.bucket_digests {
-                        saw_inconsistency = true;
-                        let repair_cnt = compute_repair_ops(&guard.runtime.state, peer_digest)
-                            .len()
-                            + compute_repair_pq_burns(&guard.runtime.state, peer_digest).len();
-                        if repair_cnt > 0 {
-                            newly_scheduled_repairs = Some((peer_digest.salt_nonce, repair_cnt));
+                    match frame {
+                        OpsWireFrame::SyncDigest(peer_digest) => {
+                            let our_digest =
+                                compute_sync_digest(&guard.runtime.state, peer_digest.salt_nonce);
+                            if our_digest.bucket_digests != peer_digest.bucket_digests {
+                                saw_inconsistency = true;
+                                let repair_cnt =
+                                    compute_repair_ops(&guard.runtime.state, peer_digest).len()
+                                        + compute_repair_pq_burns(
+                                            &guard.runtime.state,
+                                            peer_digest,
+                                        )
+                                        .len();
+                                if repair_cnt > 0 {
+                                    newly_scheduled_repairs =
+                                        Some((peer_digest.salt_nonce, repair_cnt));
+                                }
+                            }
                         }
+                        OpsWireFrame::SyncSubDigest(peer_sub) => {
+                            let repair_cnt = lantern_ops::compute_sub_bucket_repair_ops(
+                                &guard.runtime.state,
+                                peer_sub,
+                            )
+                            .len()
+                                + lantern_ops::compute_sub_bucket_repair_pq_burns(
+                                    &guard.runtime.state,
+                                    peer_sub,
+                                )
+                                .len();
+                            if repair_cnt > 0 {
+                                saw_inconsistency = true;
+                                newly_scheduled_repairs = Some((peer_sub.salt_nonce, repair_cnt));
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                if let Ok((_, Some(ack))) =
+                if let Ok((immediate_rf, opt_ack)) =
                     guard.ingest_radio_inbound_with_ack(self.transport_id, ev, true, now)
                 {
-                    pending_dm_acks.push(ack);
+                    for raw_ctrl in immediate_rf {
+                        guard.push_rf_control_to_slot(self.transport_id, raw_ctrl);
+                    }
+                    if let Some(ack) = opt_ack {
+                        pending_dm_acks.push(ack);
+                    }
                 }
             }
             SerialPollOutcome::ReadActive
