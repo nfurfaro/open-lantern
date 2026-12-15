@@ -350,7 +350,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "lantern"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "clap",
@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "lantern-crypto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "curve25519-dalek",
@@ -388,7 +388,7 @@ dependencies = [
 
 [[package]]
 name = "lantern-meshcore"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "thiserror",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "lantern-meshtastic"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "thiserror",
@@ -404,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "lantern-ops"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "flate2",
