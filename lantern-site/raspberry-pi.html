@@ -1,0 +1,723 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Set up a Raspberry Pi — Lantern</title>
+<meta name="description" content="Step-by-step guide: turn a blank Raspberry Pi into an offline Lantern community board with its own Wi-Fi.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Set up a Raspberry Pi — Lantern">
+<meta property="og:description" content="From a blank Raspberry Pi to a working offline community board, one step at a time.">
+<meta property="og:image" content="img/lantern-board.jpg">
+<link rel="icon" type="image/png" href="img/lantern-logo.png">
+<style>
+  :root {
+    --bg: #070a12;
+    --bg-elev: #0e1424;
+    --bg-card: rgba(17, 24, 42, 0.78);
+    --ink: #f8fafc;
+    --ink-soft: #cbd5e1;
+    --ink-mute: #94a3b8;
+    --line: rgba(148, 163, 184, 0.16);
+    --line-bright: rgba(251, 191, 36, 0.38);
+
+    --amber: #f59e0b;
+    --amber-hi: #fbbf24;
+    --coral: #fb7185;
+    --orange: #f97316;
+    --glacier: #38bdf8;
+    --emerald: #34d399;
+    --violet: #a78bfa;
+
+    --font-display: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+    --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+
+    --radius-lg: 22px;
+    --radius-md: 14px;
+    --radius-sm: 9px;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    margin: 0;
+    line-height: 1.6;
+    background:
+      radial-gradient(900px 560px at 14% -4%, rgba(245, 158, 11, 0.18), transparent 62%),
+      radial-gradient(820px 520px at 88% 8%, rgba(56, 189, 248, 0.16), transparent 60%),
+      radial-gradient(760px 520px at 50% 92%, rgba(52, 211, 153, 0.10), transparent 62%),
+      var(--bg);
+    overflow-x: hidden;
+  }
+
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background-image: radial-gradient(rgba(226, 232, 240, 0.06) 1px, transparent 1px);
+    background-size: 28px 28px;
+    mask-image: radial-gradient(ellipse 80% 70% at 50% 25%, #000 35%, transparent 100%);
+    z-index: -1;
+  }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.86em;
+    color: #fde68a;
+    background: rgba(15, 23, 42, 0.85);
+    padding: 1px 6px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.18);
+  }
+
+  .wrap {
+    max-width: 1160px;
+    margin: 0 auto;
+    padding: 0 24px;
+  }
+
+  /* Top Navigation (matches index.html) */
+  .nav {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 22px 0;
+    border-bottom: 1px solid var(--line);
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    text-decoration: none;
+    color: var(--ink);
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    font-size: 1.08rem;
+  }
+
+  .brand-badge {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    background: radial-gradient(circle at 50% 55%, rgba(245, 158, 11, 0.16), transparent 70%), var(--bg-card);
+    border: 1px solid rgba(251, 191, 36, 0.28);
+    box-shadow: 0 0 24px rgba(245, 158, 11, 0.22);
+  }
+  .brand-badge img { width: 28px; height: 28px; display: block; filter: drop-shadow(0 0 6px rgba(251, 191, 36, 0.55)); }
+  .brand-text { display: flex; flex-direction: column; line-height: 1.15; }
+  .brand-name {
+    font-family: var(--font-display);
+    font-size: 1.4rem;
+    letter-spacing: -0.01em;
+  }
+  .brand-sub {
+    font-family: var(--font-mono);
+    font-size: 0.66rem;
+    font-weight: 600;
+    color: var(--ink-mute);
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    margin-top: 2px;
+  }
+
+  .nav-pills {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .nav-pill {
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--ink-soft);
+    text-decoration: none;
+    padding: 7px 13px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(15, 23, 42, 0.55);
+    transition: border-color 0.2s, color 0.2s, transform 0.2s;
+  }
+  .nav-pill:hover {
+    color: var(--ink);
+    border-color: var(--line-bright);
+    transform: translateY(-1px);
+  }
+  .nav-pill.back {
+    border-color: rgba(251, 191, 36, 0.32);
+    color: var(--amber-hi);
+  }
+
+  /* Hero */
+  .hero {
+    padding: 44px 0 28px;
+    max-width: 780px;
+  }
+  .kicker {
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--amber-hi);
+    margin-bottom: 10px;
+    display: block;
+  }
+  h1 {
+    font-family: var(--font-display);
+    font-size: clamp(2rem, 4vw, 3rem);
+    line-height: 1.1;
+    letter-spacing: -0.025em;
+    margin: 0 0 12px;
+  }
+  .lead {
+    color: var(--ink-soft);
+    font-size: 1.03rem;
+    margin: 0;
+    line-height: 1.65;
+  }
+
+  /* Two-column builder layout */
+  .builder {
+    display: grid;
+    grid-template-columns: 1.05fr 0.95fr;
+    gap: 22px;
+    align-items: start;
+  }
+  @media (max-width: 920px) {
+    .builder { grid-template-columns: 1fr; }
+  }
+
+  .panel {
+    background: var(--bg-card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    padding: 24px;
+    backdrop-filter: blur(12px);
+  }
+  .sticky-out {
+    position: sticky;
+    top: 20px;
+  }
+
+  .sec-title {
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--amber-hi);
+    margin: 22px 0 12px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+  }
+  .sec-title:first-child {
+    margin-top: 0;
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  /* Segmented mode buttons */
+  .seg {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  @media (max-width: 520px) {
+    .seg { grid-template-columns: 1fr; }
+  }
+  .seg-btn {
+    appearance: none;
+    border: 1px solid var(--line);
+    background: rgba(7, 10, 18, 0.55);
+    color: var(--ink-soft);
+    padding: 10px 10px;
+    border-radius: var(--radius-sm);
+    font: inherit;
+    font-size: 0.85rem;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: center;
+    transition: border-color 0.15s, background 0.15s, color 0.15s;
+  }
+  .seg-btn small {
+    display: block;
+    font-weight: 400;
+    font-size: 0.72rem;
+    color: var(--ink-mute);
+    margin-top: 2px;
+  }
+  .seg-btn:hover {
+    border-color: var(--line-bright);
+    color: var(--ink);
+  }
+  .seg-btn.active {
+    background: rgba(245, 158, 11, 0.18);
+    border-color: var(--amber);
+    color: var(--ink);
+    box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.25);
+  }
+  .seg-btn.active small { color: var(--amber-hi); }
+
+  /* Form controls */
+  .row-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  @media (max-width: 540px) {
+    .row-2 { grid-template-columns: 1fr; }
+  }
+  .field { margin-bottom: 12px; }
+  label {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 0.84rem;
+    font-weight: 600;
+    color: var(--ink-soft);
+    margin-bottom: 5px;
+  }
+  label .hint {
+    font-weight: 400;
+    font-size: 0.74rem;
+    color: var(--ink-mute);
+  }
+
+  input[type="text"], input[type="number"], select, textarea {
+    width: 100%;
+    background: #060912;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    color: var(--ink);
+    font: inherit;
+    font-size: 0.9rem;
+    padding: 9px 11px;
+    outline: none;
+    transition: border-color 0.15s;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--amber); }
+  textarea {
+    font-family: var(--font-mono);
+    font-size: 0.82rem;
+    resize: vertical;
+    min-height: 64px;
+  }
+
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--amber);
+    cursor: pointer;
+  }
+  .range-val {
+    font-family: var(--font-mono);
+    font-size: 0.82rem;
+    color: var(--amber-hi);
+  }
+
+  .field-error {
+    margin-top: 5px;
+    font-size: 0.78rem;
+    color: var(--coral);
+  }
+
+  .checks {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 18px;
+    margin-top: 6px;
+  }
+  .check {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 0.86rem;
+    color: var(--ink-soft);
+    cursor: pointer;
+    user-select: none;
+  }
+  .check input {
+    accent-color: var(--amber);
+    width: 15px;
+    height: 15px;
+    cursor: pointer;
+  }
+
+  .port-help {
+    margin: -4px 0 14px;
+    background: rgba(56, 189, 248, 0.07);
+    border: 1px solid rgba(56, 189, 248, 0.24);
+    border-radius: var(--radius-sm);
+    padding: 8px 12px;
+    font-size: 0.82rem;
+    color: var(--ink-soft);
+  }
+  .port-help summary {
+    cursor: pointer;
+    font-weight: 600;
+    color: var(--glacier);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .port-help summary::-webkit-details-marker { display: none; }
+  .port-help summary::before { content: "▸"; font-size: 0.78rem; transition: transform 0.15s; }
+  .port-help[open] summary::before { transform: rotate(90deg); }
+  .port-help-body { margin-top: 9px; display: flex; flex-direction: column; gap: 7px; }
+  .port-cmd-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    background: #04070e; border: 1px solid var(--line); border-radius: 7px;
+    padding: 6px 9px; font-family: var(--font-mono); font-size: 0.76rem; color: #fde68a;
+  }
+  .port-cmd-row code { background: transparent; border: 0; padding: 0; font-size: inherit; }
+  .port-mini-copy {
+    appearance: none; border: 1px solid var(--line); background: rgba(30, 41, 59, 0.85);
+    color: var(--ink-soft); font-family: var(--font-mono); font-size: 0.68rem; font-weight: 700;
+    padding: 3px 8px; border-radius: 5px; cursor: pointer; flex-shrink: 0;
+  }
+  .port-mini-copy:hover { border-color: var(--amber); color: var(--ink); }
+
+  .hidden { display: none !important; }
+
+  /* Output side */
+  .out-block { margin-bottom: 16px; }
+  .out-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 6px;
+  }
+  .out-label {
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--glacier);
+  }
+  .copy-btn {
+    appearance: none;
+    border: 1px solid var(--line-bright);
+    background: rgba(245, 158, 11, 0.16);
+    color: var(--amber-hi);
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    font-weight: 700;
+    padding: 5px 12px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+  .copy-btn:hover {
+    background: var(--amber);
+    color: #090d16;
+  }
+
+  pre.cmd {
+    margin: 0;
+    background: #04070e;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    padding: 14px 15px;
+    font-family: var(--font-mono);
+    font-size: 0.8rem;
+    color: #fde68a;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.55;
+  }
+
+  .summary-list {
+    margin: 12px 0 0;
+    padding-left: 18px;
+    color: var(--ink-soft);
+    font-size: 0.86rem;
+  }
+  .summary-list li { margin-bottom: 6px; }
+  .summary-list strong { color: var(--ink); }
+
+  .warn-box {
+    margin-top: 14px;
+    background: rgba(245, 158, 11, 0.10);
+    border: 1px solid rgba(245, 158, 11, 0.34);
+    border-left: 4px solid var(--amber);
+    border-radius: var(--radius-sm);
+    padding: 11px 13px;
+    font-size: 0.83rem;
+    color: var(--ink-soft);
+  }
+  .warn-box strong { color: var(--amber-hi); }
+  .warn-box div + div { margin-top: 6px; }
+
+  /* Footer (matches index.html) */
+  footer {
+    margin-top: 56px;
+    padding: 24px 0 44px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-size: 0.86rem;
+    color: var(--ink-mute);
+  }
+  footer strong { color: var(--ink-soft); }
+  footer a {
+    color: var(--amber-hi);
+    text-decoration: none;
+  }
+  footer a:hover { text-decoration: underline; }
+
+  /* Guide */
+  .wrap { max-width: 860px; }
+  .nav-pill.cta { border-color: rgba(251, 191, 36, 0.32); color: var(--amber-hi); }
+  .step, .setup { background: var(--bg-card); border: 1px solid var(--line); border-radius: var(--radius-lg); padding: 24px; margin-bottom: 18px; }
+  .setup { border-color: var(--line-bright); }
+  .step h2, .setup h2, .more h2 { font-family: var(--font-display); font-size: 1.45rem; line-height: 1.25; margin: 0 0 10px; }
+  .step h2 .n { color: var(--amber-hi); margin-right: 6px; }
+  .step p, .step li, .setup p, .more p, .more li { color: var(--ink-soft); font-size: 0.96rem; }
+  .step p, .setup p { margin: 0 0 12px; }
+  .step ul, .step ol, .more ul { margin: 0 0 12px; padding-left: 22px; }
+  .step li { margin-bottom: 6px; }
+  .step strong, .more strong { color: var(--ink); }
+  .step a, .more a, .lead a { color: var(--amber-hi); }
+  .step pre.cmd { margin-bottom: 14px; }
+  .good { border-left: 4px solid var(--emerald); background: rgba(52, 211, 153, 0.08); border-radius: var(--radius-sm); padding: 10px 13px; font-size: 0.92rem; color: var(--ink-soft); margin-bottom: 4px; }
+  .step .warn-box { margin: 0 0 14px; font-size: 0.92rem; }
+  .more { margin-top: 34px; }
+  .more details { background: var(--bg-card); border: 1px solid var(--line); border-radius: var(--radius-md); padding: 13px 16px; margin-bottom: 10px; }
+  .more summary { cursor: pointer; font-weight: 600; }
+  .more details > :not(summary) { margin: 10px 0 0; }
+  a:focus-visible, button:focus-visible, summary:focus-visible { outline: 2px solid var(--amber-hi); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="nav">
+    <a class="brand" href="index.html">
+      <span class="brand-badge"><img src="img/lantern-glyph.png" alt="" width="28" height="28"></span>
+      <span class="brand-text"><span class="brand-name">Lantern</span><span class="brand-sub">Offline Community Hub</span></span>
+    </a>
+    <nav class="nav-pills" aria-label="Primary navigation">
+      <a class="nav-pill back" href="index.html">&larr; Back to Home</a>
+      <a class="nav-pill" href="deploy.html">Deploy Builder</a>
+      <a class="nav-pill" href="https://github.com/nfurfaro/open-lantern" target="_blank" rel="noopener">GitHub &nearr;</a>
+    </nav>
+  </header>
+
+  <section class="hero">
+    <span class="kicker">Raspberry Pi guide</span>
+    <h1>Set up Lantern on a Raspberry Pi.</h1>
+    <p class="lead">Start with a blank Pi and finish with a Wi-Fi network that opens your community board on any phone. You&rsquo;ll copy and paste a few commands. Do this before you need it: the setup uses the internet, but Lantern doesn&rsquo;t afterwards.</p>
+  </section>
+
+  <div class="setup">
+    <h2>First, two questions</h2>
+    <p>Your answers fill in the install command in step 5.</p>
+    <div class="row-2">
+      <div class="field">
+        <label for="hall">What is your hall called? <span class="hint">up to 20 letters</span></label>
+        <input type="text" id="hall" maxlength="20" placeholder="Pine Ridge" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="radio">Do you have a mesh radio?</label>
+        <select id="radio">
+          <option value="" selected>No, just Wi-Fi</option>
+          <option value="meshcore">Yes, MeshCore</option>
+          <option value="meshtastic">Yes, Meshtastic</option>
+        </select>
+      </div>
+    </div>
+    <p style="margin:0;font-size:0.88rem">No radio? That&rsquo;s fine. You can add one later. Choose the hall name carefully, because it can&rsquo;t be changed after installing.</p>
+  </div>
+
+  <section class="step">
+    <h2><span class="n">1.</span>Gather the parts</h2>
+    <ul>
+      <li><strong>Raspberry Pi 4</strong> with its own USB-C power supply (5&nbsp;V, 3&nbsp;A). This is the model we test on.</li>
+      <li><strong>microSD card or USB drive</strong>, 16&nbsp;GB or larger. Everything on it will be erased.</li>
+      <li><strong>Ethernet cable</strong> from the Pi to your internet router. You need this because the Pi&rsquo;s own Wi-Fi becomes the Lantern network.</li>
+      <li><strong>A computer</strong> to set it up from, and <strong>a phone</strong> to test with.</li>
+      <li>Optional: a MeshCore or Meshtastic radio and a USB cable that carries data. Attach its antenna before giving it power.</li>
+    </ul>
+  </section>
+
+  <section class="step">
+    <h2><span class="n">2.</span>Prepare the card</h2>
+    <p>Install <a href="https://www.raspberrypi.com/software/" target="_blank" rel="noopener">Raspberry Pi Imager</a> on your computer, then choose:</p>
+    <ul>
+      <li><strong>Device:</strong> your Pi model.</li>
+      <li><strong>OS:</strong> Raspberry Pi OS (other), then <strong>Raspberry Pi OS Lite (64-bit)</strong>.</li>
+      <li><strong>Storage:</strong> your card or drive. Check the size, so you don&rsquo;t erase the wrong one.</li>
+    </ul>
+    <p>When it offers to customise the settings, fill in:</p>
+    <ul>
+      <li><strong>Hostname:</strong> <code>lantern-pi</code></li>
+      <li><strong>Country and time zone:</strong> your real ones. The country sets which Wi-Fi channels are legal.</li>
+      <li><strong>Username:</strong> <code>piadmin</code>. Don&rsquo;t use <code>lantern</code>, because the installer needs that name.</li>
+      <li><strong>Password:</strong> long and unique, such as four random words. Anyone on the open Lantern Wi-Fi can reach the Pi&rsquo;s login, so a short one isn&rsquo;t safe.</li>
+      <li><strong>Wi-Fi:</strong> leave it blank.</li>
+      <li><strong>SSH:</strong> on. If you already use SSH keys, choose key-only login. Otherwise use your password.</li>
+    </ul>
+    <p>Write the card, wait for the check to finish, then eject it.</p>
+  </section>
+
+  <section class="step">
+    <h2><span class="n">3.</span>Start the Pi and connect to it</h2>
+    <p>Put in the card, plug in the Ethernet cable, then the power. Give the first start a few minutes.</p>
+    <p>On your computer, open <strong>Terminal</strong> (Mac or Linux) or <strong>PowerShell</strong> (Windows) and run:</p>
+      <div class="out-head"><span class="out-label">On your computer</span><button type="button" class="copy-btn" data-copy-target="cSsh">Copy</button></div>
+      <pre class="cmd" id="cSsh">ssh piadmin@lantern-pi.local</pre>
+    <p>Type <code>yes</code> if it asks whether to continue, then enter your password. Nothing appears while you type it.</p>
+    <p>Now update the Pi. This can take a while, and the Pi restarts at the end:</p>
+      <div class="out-head"><span class="out-label">On the Pi</span><button type="button" class="copy-btn" data-copy-target="cUpd">Copy</button></div>
+      <pre class="cmd" id="cUpd">sudo apt update &amp;&amp; sudo apt full-upgrade -y &amp;&amp; sudo reboot</pre>
+    <div class="good">Wait a minute, then connect again with the same <code>ssh</code> command. You&rsquo;re ready when the line starts with <code>piadmin@lantern-pi</code>.</div>
+  </section>
+
+  <section class="step">
+    <h2><span class="n">4.</span>Download Lantern</h2>
+    <p>Copy all of this and paste it into the Pi&rsquo;s window. It downloads the latest release and checks that it arrived intact.</p>
+      <div class="out-head"><span class="out-label">On the Pi</span><button type="button" class="copy-btn" data-copy-target="cDl">Copy</button></div>
+      <pre class="cmd" id="cDl">mkdir -p ~/lantern &amp;&amp; cd ~/lantern
+SITE=https://github.com/nfurfaro/open-lantern/releases
+VERSION=$(curl -fsSLI -o /dev/null -w '%{url_effective}' $SITE/latest | sed 's|.*/||')
+FILE=lantern-$VERSION-aarch64-unknown-linux-musl.tar.gz
+curl -fLO $SITE/download/$VERSION/$FILE
+curl -fLO $SITE/download/$VERSION/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS &amp;&amp; tar -xzf $FILE --strip-components=1 &amp;&amp; echo "Lantern $VERSION is ready to install"</pre>
+    <div class="good">It should end with <code>is ready to install</code>. If you see <code>FAILED</code>, stop and run it again.</div>
+  </section>
+
+  <section class="step">
+    <h2><span class="n">5.</span>Install it</h2>
+    <p id="radioNote" class="hidden">Plug your radio into the Pi first.</p>
+      <div class="out-head"><span class="out-label">On the Pi</span><button type="button" class="copy-btn" data-copy-target="cInst">Copy</button></div>
+      <pre class="cmd" id="cInst"></pre>
+    <div class="good">It should end with <code>Open Lantern appliance installed!</code> If it shows an error instead, see <a href="#help">If something goes wrong</a>.</div>
+  </section>
+
+  <section class="step">
+    <h2><span class="n">6.</span>Open the board on your phone</h2>
+    <ol>
+      <li>In your phone&rsquo;s Wi-Fi settings, join <strong>Lantern</strong>. It has no password, so your phone may call it insecure.</li>
+      <li>The board should open by itself. If it doesn&rsquo;t, open <code>http://10.0.0.1</code> in your browser.</li>
+      <li>Check in on Roll Call to try it.</li>
+    </ol>
+    <p>Android may warn that there&rsquo;s no internet. Choose <strong>Use this network as is</strong>. That closes the pop-up, so open <code>http://10.0.0.1</code> in your browser to carry on.</p>
+  </section>
+
+  <section class="step">
+    <h2><span class="n">7.</span>Save your Desk PIN</h2>
+    <p>Volunteers use this PIN to post official notices and manage requests. Show the Kit Card that holds it:</p>
+      <div class="out-head"><span class="out-label">On the Pi</span><button type="button" class="copy-btn" data-copy-target="cPin">Copy</button></div>
+      <pre class="cmd" id="cPin">sudo cat /var/lib/lantern/KIT-CARD.txt</pre>
+    <p>Print the card or copy it out, and keep it with the Pi, out of public view. To sign in, open <code>http://10.0.0.1/desk</code>.</p>
+  </section>
+
+  <section class="step">
+    <h2><span class="n">8.</span>Test it like a blackout</h2>
+    <ol>
+      <li>Shut the Pi down with the command below, then unplug its power and the Ethernet cable.</li>
+      <li>Plug in <strong>only the power</strong>, and wait about a minute.</li>
+      <li>Join <strong>Lantern</strong> on your phone. Your check-in should still be there.</li>
+    </ol>
+      <div class="out-head"><span class="out-label">On the Pi</span><button type="button" class="copy-btn" data-copy-target="cOff">Copy</button></div>
+      <pre class="cmd" id="cOff">sudo poweroff</pre>
+    <div class="good">If that works, your kit is ready. In an outage, someone only has to plug it in.</div>
+  </section>
+
+  <section class="more" id="help">
+    <h2>If something goes wrong</h2>
+    <details><summary>My computer can&rsquo;t find lantern-pi.local</summary>
+      <p>Check the Ethernet cable and give the Pi a few more minutes. If it still fails, find the Pi&rsquo;s address in your router&rsquo;s list of devices and use that instead, for example <code>ssh piadmin@192.168.1.50</code>.</p></details>
+    <details><summary>The installer says the hotspot or hub is not running</summary>
+      <p>Restart the Pi with <code>sudo reboot</code> and check again. If there&rsquo;s still no Lantern Wi-Fi, run the command below and <a href="mailto:openlanterninfo@proton.me">send us</a> what it prints.</p>
+      <div><div class="out-head"><span class="out-label">On the Pi</span><button type="button" class="copy-btn" data-copy-target="cLog">Copy</button></div>
+      <pre class="cmd" id="cLog">sudo journalctl -b -u hostapd -u dnsmasq -u lantern --no-pager | tail -60</pre></div></details>
+    <details><summary>The installer says this device already has a hall</summary>
+      <p>Lantern was installed here before under another hall name. Nothing was changed. Run the installer again with the original name.</p></details>
+    <details><summary>The board says the radio isn&rsquo;t connected or isn&rsquo;t answering</summary>
+      <p>Press the radio&rsquo;s reset button once and wait a minute. If that doesn&rsquo;t help, try another USB cable, because some only carry power. A MeshCore radio needs the <strong>Companion USB</strong> firmware.</p></details>
+    <details><summary>Some phones can&rsquo;t join</summary>
+      <p>The Pi&rsquo;s built-in Wi-Fi is small. People report about 8 phones connected at once. Adding <code>--pi-minimal-wifi</code> to the install command and restarting is reported to raise that to about 20. People can take turns, since their posts stay on the board. For a busy shelter, see the Wi-Fi advice in our <a href="https://github.com/nfurfaro/open-lantern/blob/main/docs/reports/LANTERN_HARDWARE_REPORT.html" target="_blank" rel="noopener">hardware guide</a>.</p></details>
+  </section>
+
+  <section class="more">
+    <h2>Later on</h2>
+    <details><summary>Update Lantern</summary>
+      <p>Connect the Ethernet cable and repeat steps 4 and 5 with the same hall name and radio. Your posts and Desk PIN are kept.</p></details>
+    <details><summary>Add a radio</summary>
+      <p>Choose your radio at the top of this page, plug it into the Pi, and repeat step 5 with the same hall name.</p></details>
+    <details><summary>Change the Wi-Fi name, choose your own PIN or link several halls</summary>
+      <p>Use the <a href="deploy.html#pi">Deploy Builder</a>. It has the advanced options.</p></details>
+  </section>
+
+  <footer>
+    <span><strong>Lantern</strong> &mdash; Dual-licensed MIT / Apache-2.0. Zero cloud. Zero tracking.</span>
+    <span><a href="index.html">Home</a> &nbsp;&middot;&nbsp; <a href="mailto:openlanterninfo@proton.me">Contact</a> &nbsp;&middot;&nbsp; <a href="https://github.com/nfurfaro/open-lantern" target="_blank" rel="noopener">GitHub &nearr;</a></span>
+  </footer>
+</div>
+
+<script>
+  const $ = id => document.getElementById(id);
+  const shellQuote = s => `'${String(s).replace(/'/g, `'\\''`)}'`;
+
+  function render() {
+    const hall = $('hall').value.trim() || 'Pine Ridge';
+    const radio = $('radio').value;
+    const lines = ['sudo ~/lantern/appliance/install-appliance.sh', `  --hall-name ${shellQuote(hall)}`];
+    if (radio) lines.push(`  --${radio}-port /dev/ttyLANTERN_RADIO`);
+    $('cInst').textContent = lines.join(' \\\n');
+    $('radioNote').classList.toggle('hidden', !radio);
+  }
+  $('hall').addEventListener('input', render);
+  $('radio').addEventListener('change', render);
+
+  function fallbackCopy(text) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  }
+  document.querySelectorAll('[data-copy-target]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const text = $(btn.dataset.copyTarget).textContent.trim();
+      let ok;
+      try { await navigator.clipboard.writeText(text); ok = true; } catch { ok = fallbackCopy(text); }
+      btn.textContent = ok ? 'Copied!' : 'Select and copy by hand';
+      setTimeout(() => { btn.textContent = 'Copy'; }, 1400);
+    });
+  });
+  render();
+</script>
+</body>
+</html>
