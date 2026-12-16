@@ -1553,51 +1553,88 @@ impl HubServerState {
         }
     }
 
-    /// Authorize `peer` (and optionally record its `petname`) on this Hub's current channel and persist.
-    fn authorize_peer_on_current_channel(
+    /// Winner/granter half of a `D13` 1-tap link: authorize `peer` (recording its `petname`) on
+    /// this Hub's current channel, pin the channel `ferry_secret`, optionally promote to
+    /// `StrictPqMac`, and durably commit all of it in ONE `LNVT1` write.
+    ///
+    /// Transactional (`P4`, `H-01`): every in-RAM mutation is staged against a snapshot of
+    /// `(runtime.state, ferry_secret, petnames)` and fully restored if the vault write fails, so a
+    /// Hub never emits `0x24 HubLinkGrantV1` / `0x28 RosterVouchV1` for state that would vanish on
+    /// reboot. Callers MUST NOT emit any link frame unless this returns `Ok`.
+    ///
+    /// Returns `(newly_added_member_count, committed_ferry_secret)`.
+    fn commit_winner_link_grant(
         &mut self,
         peer: PeerId,
         petname: Option<&str>,
-    ) -> Result<usize, OpsRuntimeError> {
+        promote_strict_pq: bool,
+    ) -> Result<(usize, [u8; 32]), OpsRuntimeError> {
         let cfg = &self.runtime.state.config;
         if self.runtime.state.blocked_latch.contains(&peer) {
             return Err(OpsRuntimeError::Operation(
                 "that Hub ID is blocked on this node".into(),
             ));
         }
+        validate_peer_key_and_prefix8(peer, &cfg.members)?;
         let before = cfg.members.len();
         let mut members = cfg.members.clone();
         let mut coordinators = cfg.coordinators.clone();
         let mut hub_relays = cfg.hub_relays.clone();
-        validate_peer_key_and_prefix8(peer, &members)?;
         members.insert(peer);
         coordinators.insert(peer);
         hub_relays.insert(peer);
         let added = members.len().saturating_sub(before);
-        self.runtime.drive_event_with_persist(
-            OpsEvent::ConfigureRoster {
-                members,
-                coordinators,
-                hub_relays,
-            },
-            |_| Ok(()),
-        )?;
-        if let Some(name) = petname {
-            let clean = truncate_petname(name);
-            if !clean.is_empty() {
-                self.petnames.insert(peer, clean.clone());
-                let fid = self.runtime.flock_id_hex.clone();
-                if let Some(ref mut p) = self.persistence {
-                    p.record_peer_petname(&fid, peer, &clean);
+
+        let prev_state = self.runtime.state.clone();
+        let prev_ferry_secret = self.ferry_secret;
+        let prev_petnames = self.petnames.clone();
+        // Consume the fault hook here so it targets the single combined vault write below rather
+        // than the RAM-only `ConfigureRoster` step.
+        let injected_disk_fail = std::mem::take(&mut self.runtime.inject_disk_fail_next);
+
+        let staged: Result<[u8; 32], OpsRuntimeError> = (|| {
+            self.runtime.drive_event_with_persist(
+                OpsEvent::ConfigureRoster {
+                    members,
+                    coordinators,
+                    hub_relays,
+                },
+                |_| Ok(()),
+            )?;
+            if let Some(name) = petname {
+                let clean = truncate_petname(name);
+                if !clean.is_empty() {
+                    self.petnames.insert(peer, clean);
                 }
             }
+            let ferry = self.effective_ferry_secret();
+            self.ferry_secret = Some(ferry);
+            if promote_strict_pq {
+                self.runtime.state.config.channel_auth_mode = ChannelAuthMode::StrictPqMac;
+            }
+            if injected_disk_fail {
+                return Err(OpsRuntimeError::Persistence(
+                    "WAL persistence failed during winner link grant (disk full or voltage brownout)"
+                        .into(),
+                ));
+            }
+            self.persist_current_channel_with_ferry(ferry)?;
+            Ok(ferry)
+        })();
+
+        match staged {
+            Ok(ferry) => {
+                self.udp_repair_cooldown.clear();
+                self.rf_repair_backoff.clear();
+                Ok((added, ferry))
+            }
+            Err(err) => {
+                self.runtime.state = prev_state;
+                self.ferry_secret = prev_ferry_secret;
+                self.petnames = prev_petnames;
+                Err(err)
+            }
         }
-        if let Some(ref mut p) = self.persistence {
-            p.sync_runtime(&self.runtime)?;
-        }
-        self.udp_repair_cooldown.clear();
-        self.rf_repair_backoff.clear();
-        Ok(added)
     }
 
     fn make_link_grant_nonce(&mut self, peer: PeerId) -> [u8; 8] {
@@ -1737,15 +1774,12 @@ impl HubServerState {
                         .members
                         .iter()
                         .all(|p| *p == self_id || *p == beacon.hub_pk);
-                let _ =
-                    self.authorize_peer_on_current_channel(beacon.hub_pk, Some(&beacon.petname));
+                let (_, ferry) = self.commit_winner_link_grant(
+                    beacon.hub_pk,
+                    Some(&beacon.petname),
+                    can_promote_strict,
+                )?;
                 let cid = self.runtime.state.config.channel_id;
-                let ferry = self.effective_ferry_secret();
-                self.ferry_secret = Some(ferry);
-                if can_promote_strict {
-                    self.runtime.state.config.channel_auth_mode = ChannelAuthMode::StrictPqMac;
-                }
-                self.persist_current_channel_with_ferry(ferry)?;
                 let nonce = self.make_link_grant_nonce(beacon.hub_pk);
                 if let Ok(grant) =
                     HubLinkGrantV1::seal(&self.runtime.local_kp, beacon.hub_pk, cid, ferry, nonce)
@@ -1846,15 +1880,10 @@ impl HubServerState {
                     .members
                     .iter()
                     .all(|p| *p == self_id || *p == peer);
-            self.authorize_peer_on_current_channel(peer, Some(&disc.petname))?;
+            let (_, ferry) =
+                self.commit_winner_link_grant(peer, Some(&disc.petname), can_promote_strict)?;
             self.discovered_hubs.remove(&peer);
             let cid = self.runtime.state.config.channel_id;
-            let ferry = self.effective_ferry_secret();
-            self.ferry_secret = Some(ferry);
-            if can_promote_strict {
-                self.runtime.state.config.channel_auth_mode = ChannelAuthMode::StrictPqMac;
-            }
-            self.persist_current_channel_with_ferry(ferry)?;
             self.has_dynamic_roster_vouches = true;
             self.last_roster_vouch_announce = None;
             let nonce = self.make_link_grant_nonce(peer);
