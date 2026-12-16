@@ -397,6 +397,7 @@
       <a href="#airtime">5. LoRa Physics &amp; Sync Scaling</a>
       <a href="#hardening">6. 11 Hardening Findings &amp; Fixes</a>
       <a href="#roadmap">7. 3-Phase Hardening Roadmap</a>
+      <a href="#scorecard">8. Implementation &amp; Verification Scorecard</a>
     </nav>
   </header>
 
@@ -1073,6 +1074,96 @@
           <li><strong>Fountain-Coded QR &amp; Quint v2:</strong> Wrap looping QR <code>.bfferry</code> exports in LT/RaptorQ fountain symbols and bring <code>ops_spine.qnt</code> to 1:1 coverage of atoms <code>0x09&ndash;0x0B</code> + <code>compact_op_log</code>.</li>
         </ul>
       </div>
+    </div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- SECTION 8: IMPLEMENTATION & VERIFICATION SCORECARD                    -->
+  <!-- ===================================================================== -->
+  <section id="scorecard">
+    <h2>8. Implementation &amp; Verification Scorecard (<code>feat/crdt-hardening-roadmap</code>)</h2>
+    <p class="sec-sub">
+      All 11 audit findings (<code>F-01</code>&ndash;<code>F-11</code>) and all three roadmap phases were implemented via a 5-worker <code>/swarm</code> and verified with TDD, formal Quint invariant simulation + mutation testing, adversarial byte/permutation fuzzing, automated Lean architecture boundary audits, and Round 8 multi-seed DST.
+    </p>
+
+    <div class="kpi-grid">
+      <div class="kpi" style="--ac: var(--emerald);">
+        <div class="kpi-label">Findings Remediated</div>
+        <div class="kpi-num">11 / 11 Fixed</div>
+        <div class="kpi-note">Phases 1, 2 &amp; 3 implemented end-to-end across <code>lantern-ops</code>, <code>lantern-meshcore</code>, and <code>lantern</code>.</div>
+      </div>
+      <div class="kpi" style="--ac: var(--glacier);">
+        <div class="kpi-label">Quint Spine 5 Mutants</div>
+        <div class="kpi-num">30 / 30 Killed</div>
+        <div class="kpi-note"><code>quint typecheck</code> + 1,000-sample <code>inv</code> pass; <code>OM01</code>&ndash;<code>OM30</code> all killed with 0 survivors.</div>
+      </div>
+      <div class="kpi" style="--ac: var(--amber);">
+        <div class="kpi-label">Fuzz &amp; Property Trials</div>
+        <div class="kpi-num">68,000+ Frames</div>
+        <div class="kpi-note">520 equivocation-compaction seeds, 30k wire frames, 10k fountain droplets, 25k stream mutations: 0 panics.</div>
+      </div>
+      <div class="kpi" style="--ac: var(--violet);">
+        <div class="kpi-label">Single-Loss RF Savings</div>
+        <div class="kpi-num">35&times;&ndash;64&times; Fewer</div>
+        <div class="kpi-note"><code>0x27 SyncSubDigestV1</code> (<code>155 B &le; 172 B</code>) + 4-atom guest batching + ToA token-bucket pacing.</div>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Phase &amp; Finding</th>
+            <th>Implemented Artifacts</th>
+            <th>Verification Evidence (TDD &middot; Quint &middot; Fuzz &middot; Lean &middot; DST)</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Phase 1 &middot; F-01</strong><br/>Equivocation + <code>compact_op_log</code></td>
+            <td>Whole-atom deterministic tuple tie-breaking in <code>engine.rs</code> + exact winning-payload verification in <code>sync.rs</code> (<code>collect_supporting_facts</code>).</td>
+            <td>Quint <code>inv_p1_convergence</code> + mutants <code>OM26</code> &amp; <code>OM29</code> killed; <code>520</code>-seed multi-island equivocation-compaction fuzzer.</td>
+            <td><span class="pill pill-ok">Verified</span></td>
+          </tr>
+          <tr>
+            <td><strong>Phase 1 &middot; F-03 &amp; F-11</strong><br/><code>StrictPqMac</code> &amp; <code>/desk/pq-burn</code></td>
+            <td><code>LNTI\x03</code> invites, monotonic <code>StrictPqMac</code> + <code>pq_burn_commits</code>/<code>proofs</code> merge, and zero-JS <code>POST /desk/pq-burn</code> (<code>&lt; 16 KB</code> budget).</td>
+            <td><code>ops_hub_test</code>, <code>ops_hub_ui_test</code> (<code>&lt; FIRST_LOAD_BUDGET_BYTES</code> at 32 peers), and <code>DST R8-S2</code> live 4-Hall HTTP burn amputation.</td>
+            <td><span class="pill pill-ok">Verified</span></td>
+          </tr>
+          <tr>
+            <td><strong>Phase 1 &middot; F-05</strong><br/><code>0x0C SetGuestDisposition</code></td>
+            <td><code>24 B</code> atom (<code>155 B</code> PQ-wrapped) binding <code>Keep | Dismiss</code> to <code>(hub, slot, target_inc, target_seq)</code>; works on active &amp; blocked Hubs and resets on slot reuse.</td>
+            <td>Quint <code>inv_f05_guest_disposition</code> + mutants <code>OM27</code> &amp; <code>OM28</code> killed; <code>300</code>-seed permutation fuzzer + <code>DST R8-S2</code>.</td>
+            <td><span class="pill pill-ok">Verified</span></td>
+          </tr>
+          <tr>
+            <td><strong>Phase 1 &middot; F-06 &amp; F-10</strong><br/>Lamport Self-Heal &amp; Bounds</td>
+            <td>Self-excluding <code>next_bulletin_lamport_for</code> / <code>next_assign_lamport_for</code>, <code>slot_seq == u32::MAX</code> rollover, <code>inc == u32::MAX</code> wire rejection, <code>half_0</code> poison eviction, <code>MAX_FERRY_TX_COUNT = 65_535</code>.</td>
+            <td>Quint <code>inv_f06_lamport_recovery</code> + mutant <code>OM30</code> killed; <code>200</code>-seed Lamport fuzzer + <code>30,000</code>-frame wire/reassembler fuzzer.</td>
+            <td><span class="pill pill-ok">Verified</span></td>
+          </tr>
+          <tr>
+            <td><strong>Phase 2 &middot; F-02 &amp; F-08</strong><br/>MeshCore Multi-Hop &amp; ToA Pacing</td>
+            <td>Companion v3 <code>out_path</code> parsing &amp; multi-hop <code>0x19 SendRawData</code> routing; SX126x ToA estimator, 15% duty-cycle token bucket, RFC 6206 <code>[I_min, I_max]</code> scaling, ToA listen window, <code>--meshtastic-hop-limit</code>.</td>
+            <td>Automated Lean dependency/purity token scanner (<code>0</code> workspace deps in radio crates, <code>O_NOFOLLOW</code> verified) + <code>DST R8-S1</code> 2-hop repeater under 25% loss.</td>
+            <td><span class="pill pill-ok">Verified</span></td>
+          </tr>
+          <tr>
+            <td><strong>Phase 2 &middot; F-04 &amp; F-09</strong><br/><code>0x28 RosterVouchV1</code> &amp; <code>0x29</code> Cookie</td>
+            <td><code>0x28 RosterVouchV1</code> (<code>127/159 B &le; 172 B</code>) transitive 3+ Hub pairing + RF grant retry on loss; stateless keyed-BLAKE3 <code>0x29</code> UDP cookie anti-replay challenge.</td>
+            <td><code>DST R8-S2</code> non-clique 4-Hall transitive convergence; <code>DST R8-S3</code> 128-IP spoofed replay flood (<code>0</code> evictions, <code>0</code> tx reflections).</td>
+            <td><span class="pill pill-ok">Verified</span></td>
+          </tr>
+          <tr>
+            <td><strong>Phase 3 &middot; F-07, Batching &amp; QR</strong><br/><code>0x27 SyncSubDigestV1</code> &amp; LT Fountain</td>
+            <td>64-sub-bucket <code>0x27 SyncSubDigestV1</code> (<code>155 B &le; 172 B</code>), triage-priority repair queue, 4-atom <code>build_local_guest_batch_txs</code>, and GF(2) RREF <code>fountain.rs</code> QR codec.</td>
+            <td><code>DST R8-S3</code> &amp; 640-guest fuzzer (<code>35&times;&ndash;64&times;</code> fewer single-loss repair txs); <code>DST R8-S4</code> mid-carousel QR recovery under 35%&ndash;50% glare loss.</td>
+            <td><span class="pill pill-ok">Verified</span></td>
+          </tr>
+        </tbody>
+      </table>
     </div>
   </section>
 

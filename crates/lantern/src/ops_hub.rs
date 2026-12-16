@@ -1638,6 +1638,23 @@ impl HubServerState {
                 }
             }
             self.discovered_hubs.remove(&beacon.hub_pk);
+            let local_tag = FlockTag::derive(&self.runtime.state.config.channel_id);
+            if beacon.flock_tag != local_tag {
+                let cid = self.runtime.state.config.channel_id;
+                let ferry = self.effective_ferry_secret();
+                let nonce = self.make_link_grant_nonce(beacon.hub_pk);
+                if let Ok(grant) =
+                    HubLinkGrantV1::seal(&self.runtime.local_kp, beacon.hub_pk, cid, ferry, nonce)
+                {
+                    let mut retry_replies = vec![grant.encode().to_vec()];
+                    for vf in self.build_roster_vouch_frames() {
+                        retry_replies.push(vf);
+                    }
+                    let salt = self.beacon_nonce.wrapping_add(1).max(1);
+                    retry_replies.push(self.encode_sync_digest(salt));
+                    return Ok(retry_replies);
+                }
+            }
             return Ok(Vec::new());
         }
 
