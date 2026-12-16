@@ -1,24 +1,26 @@
 //! Standalone Spine 5 (`docs/spec/ops_spine.qnt` -> `lantern-ops::engine`) Quint ITF Conformance
 //! Replay Driver & Dual-Rejection Reference-Monitor Suite.
 //!
-//! Replays the two-island (`east` = `ana`, `west` = `bo`) Quint traces
-//! `../../docs/spec/traces/sample_spine5_ops.itf.json` and
-//! `../../docs/spec/traces/sample_spine5_ops_bulletin.itf.json` step-by-step against real
+//! Replays two-island (`east` = `ana`, `west` = `bo`) Quint traces step-by-step against real
 //! Ed25519-signed `lantern_ops::step` and `lantern_ops::project_view` using
-//! `OpsConfig::quint_spine5`, verifying exact state, effect, and projected-view equivalence at
-//! every step.
+//! `OpsConfig::quint_spine5` (plus `StrictPqMac` and the registered `D14` burn commitments),
+//! verifying exact state, effect, and projected-view equivalence at every step:
+//! - the committed witness corpus `docs/spec/traces/<wit_*>.itf.json` (one counterexample trace per
+//!   `wit_*` in `ops_spine.qnt`, harvested by `scripts/harvest-quint-traces.sh`), and
+//! - any extra traces in `$BF_SPINE5_ITF_DIR` (CI replays fresh random-seed traces this way).
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use lantern_crypto::{MaskKeypair, derive_key};
+use lantern_crypto::{MaskKeypair, derive_key, derive_pq_burn_commit};
 use lantern_ops::{
-    BlobHash, BoardKey, ClearQuarantineAction, ClockBadge, CommittedOpsStore, OpsAlarmReason,
-    OpsAtom, OpsAtomWire, OpsConfig, OpsEffect, OpsEvent, OpsState, PeerId, PostKind,
-    PostLifecycleView, QCode, SignedOpsTxV1, SubjectKey, TrustBadge, WelfareStatus,
-    compute_sync_digest, project_clock, project_view, step as step_ops,
+    BlobHash, BoardKey, ChannelAuthMode, ClearQuarantineAction, ClockBadge, CommittedOpsStore,
+    OpsAlarmReason, OpsAtom, OpsAtomWire, OpsConfig, OpsEffect, OpsEvent, OpsState, PeerId,
+    PostKind, PostLifecycleView, QCode, SignedOpsTxV1, SubjectKey, TrustBadge, WelfareStatus,
+    WireError, compact_op_log, compute_sync_digest, decode_wire_frame_with_auth, project_clock,
+    project_view, seal_pq_auth_frame, step as step_ops,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -27,9 +29,18 @@ use serde_json::Value;
 const OPS_ITF_EFFECTS: &[&str] = &[
     "PersistOpsDelta",
     "BroadcastOpsFrame",
+    "BroadcastPqBurn",
     "SendRepairBatch",
     "EmitOpsAlarm",
 ];
+
+/// `D14` principals with a registered public PQ burn commitment (`ops_spine.qnt` `PQ_BURN_COMMITS`),
+/// paired with the Quint label of their matching cold preimage.
+const QUINT_PQ_BURN_PREIMAGES: &[(&str, &str)] =
+    &[("hub1", "preimage_hub1"), ("hub2", "preimage_hub2")];
+
+/// Symmetric `0x26 PqChannelAuthV1` MAC key shared by the Quint Flock (`D14`, `StrictPqMac`).
+const QUINT_PQ_CHANNEL_MAC_KEY_LABEL: &str = "open-lantern-itf-pq-channel-mac";
 
 const QUINT_SPINE5_CHANNEL_ID: [u8; 16] = *b"bf-ops-spine5-q5";
 const QUINT_MEMBERS: &[&str] = &["ana", "bo", "carol", "dana", "eve"];
@@ -174,13 +185,54 @@ impl QuintOpsKeyBank {
         let coordinators: BTreeSet<PeerId> =
             QUINT_COORDINATORS.iter().map(|n| self.peer(n)).collect();
         let hub_relays: BTreeSet<PeerId> = QUINT_HUB_RELAYS.iter().map(|n| self.peer(n)).collect();
-        OpsConfig::quint_spine5(
+        let mut cfg = OpsConfig::quint_spine5(
             self.peer(self_name),
             QUINT_SPINE5_CHANNEL_ID,
             members,
             coordinators,
             hub_relays,
-        )
+        );
+        // `make_empty_node` starts every Quint island with `strict_pq_mac: true` (`D14`, `PQ-2`).
+        cfg.channel_auth_mode = ChannelAuthMode::StrictPqMac;
+        cfg
+    }
+
+    /// Deterministic 32-byte cold preimage for a Quint preimage label (`"preimage_hub1"`, ...).
+    /// Unregistered labels such as `"wrong_preimage"` derive bytes matching no commitment.
+    fn preimage(&self, label: &str) -> [u8; 32] {
+        derive_key("open-lantern-itf-pq-preimage", &[label.as_bytes()])
+    }
+
+    fn preimage_label(&self, bytes: &[u8; 32]) -> &'static str {
+        ["preimage_hub1", "preimage_hub2", "wrong_preimage"]
+            .into_iter()
+            .find(|l| &self.preimage(l) == bytes)
+            .unwrap_or_else(|| panic!("unknown PQ burn preimage bytes {bytes:02x?}"))
+    }
+
+    fn pq_channel_mac_key(&self) -> [u8; 32] {
+        derive_key(QUINT_PQ_CHANNEL_MAC_KEY_LABEL, &[&QUINT_SPINE5_CHANNEL_ID])
+    }
+
+    /// Fresh Rust node matching Quint `make_empty_node(self_name)`: strict PQ MAC plus the
+    /// write-once `PQ_BURN_COMMITS` registered through the real `RegisterPqBurnCommit` event.
+    fn initial_state(&self, self_name: &str) -> OpsState {
+        let mut st = OpsState::new(self.quint_config(self_name), 100);
+        for &(target, preimage_label) in QUINT_PQ_BURN_PREIMAGES {
+            let target_pid = self.peer(target);
+            let commit =
+                derive_pq_burn_commit(target_pid.as_bytes(), &self.preimage(preimage_label));
+            let (next, effs) = step_ops(
+                &st,
+                OpsEvent::RegisterPqBurnCommit {
+                    peer: target_pid,
+                    commit,
+                },
+            );
+            assert!(effs.is_empty(), "RegisterPqBurnCommit must be effect-free");
+            st = next;
+        }
+        st
     }
 
     /// Sign a Quint `CanonicalOp` into a real Ed25519-signed `SignedOpsTxV1`.
@@ -243,6 +295,14 @@ enum CanonicalAtom {
     ClearGuestQuarantine {
         hub: PeerId,
         slot: u8,
+    },
+    /// `F-05` version-bound `0x0C SetGuestDisposition` (24-byte atom).
+    SetGuestDisposition {
+        action: ClearQuarantineAction,
+        hub: PeerId,
+        slot: u8,
+        target_inc: u32,
+        target_seq: u64,
     },
     SetBulletin {
         lamport: u32,
@@ -310,6 +370,19 @@ impl CanonicalAtom {
                 action: ClearQuarantineAction::Keep,
                 hub_prefix: hub.prefix8(),
                 slot: u16::from(*slot),
+            },
+            Self::SetGuestDisposition {
+                action,
+                hub,
+                slot,
+                target_inc,
+                target_seq,
+            } => OpsAtomWire::SetGuestDisposition {
+                action: *action,
+                hub_prefix: hub.prefix8(),
+                slot: u16::from(*slot),
+                target_inc: *target_inc,
+                target_seq: *target_seq,
             },
             Self::SetBulletin { lamport, msg } => OpsAtomWire::SetBulletin {
                 lamport: *lamport,
@@ -386,12 +459,28 @@ impl CanonicalAtom {
                 lamport: *lamport,
                 msg: body.clone(),
             },
+            OpsAtomWire::SetGuestDisposition {
+                action,
+                hub_prefix,
+                slot,
+                target_inc,
+                target_seq,
+            } => Self::SetGuestDisposition {
+                action: *action,
+                hub: resolve(hub_prefix),
+                slot: u8::try_from(*slot).expect("Quint Spine 5 guest slot fits u8"),
+                target_inc: *target_inc,
+                target_seq: *target_seq,
+            },
+            // Exhaustiveness gate: these wire atoms exist in Rust but are not yet modeled in
+            // `ops_spine.qnt` (Plan 3). No wildcard arm, so any NEW `OpsAtomWire` variant fails to
+            // compile here until it is either modeled or explicitly listed as unmodeled.
             OpsAtomWire::OpenPostV2 { .. }
             | OpsAtomWire::AssignPost { .. }
-            | OpsAtomWire::TeamCheckIn { .. }
-            | OpsAtomWire::SetGuestDisposition { .. } => {
-                unreachable!("Spine 5 ITF traces only contain v1 0x01..=0x08 atoms")
-            }
+            | OpsAtomWire::TeamCheckIn { .. } => panic!(
+                "UNMODELED_ATOM_DRIFT: Rust op_log holds {atom:?}, which ops_spine.qnt does not \
+                 model; extend the Quint spec + CanonicalAtom before replaying it"
+            ),
         }
     }
 }
@@ -427,10 +516,13 @@ impl CanonicalOp {
 struct CanonicalCheckIn {
     inc: u32,
     seq: u64,
+    has_body: bool,
     status: WelfareStatus,
     epoch_day: u32,
     signer: PeerId,
     cleared_by: BTreeSet<PeerId>,
+    ver_cleared_by: BTreeSet<PeerId>,
+    ver_dismissed_by: BTreeSet<PeerId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -463,6 +555,8 @@ struct CanonicalStore {
     board: BTreeMap<BoardKey, CanonicalPostSlot>,
     blob_pins: BTreeMap<BlobHash, BTreeSet<PeerId>>,
     bulletins: BTreeMap<PeerId, CanonicalBulletin>,
+    /// `D14`: verified burn target -> revealed 32-byte preimage.
+    pq_burn_proofs: BTreeMap<PeerId, [u8; 32]>,
     op_log: BTreeSet<CanonicalOp>,
 }
 
@@ -470,21 +564,36 @@ struct CanonicalStore {
 struct CanonicalStaged {
     next_store: CanonicalStore,
     signers_used: BTreeSet<PeerId>,
-    commit_broadcasts: BTreeSet<CanonicalOp>,
+    commit_effects: BTreeSet<CanonicalEffect>,
+}
+
+impl CanonicalStaged {
+    fn commit_broadcasts(&self) -> Vec<&CanonicalOp> {
+        self.commit_effects
+            .iter()
+            .filter_map(|e| match e {
+                CanonicalEffect::BroadcastOpsFrame(op) => Some(op),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CanonicalNode {
     self_id: PeerId,
+    strict_pq_mac: bool,
     committed: CanonicalStore,
     blocked_latch: BTreeSet<PeerId>,
     staged: Option<CanonicalStaged>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum CanonicalEffect {
     PersistOpsDelta,
     BroadcastOpsFrame(CanonicalOp),
+    /// `D14` `0x25 PqBurnRevocationV1` broadcast, identified by its burn target.
+    BroadcastPqBurn(PeerId),
     SendRepairBatch(BTreeSet<CanonicalOp>),
     EmitOpsAlarm(OpsAlarmReason),
 }
@@ -537,10 +646,13 @@ impl CanonicalNode {
                         CanonicalCheckIn {
                             inc: r.inc,
                             seq: r.seq,
+                            has_body: r.has_body,
                             status: r.status,
                             epoch_day: r.epoch_day,
                             signer: r.signer,
                             cleared_by: r.cleared_by.clone(),
+                            ver_cleared_by: r.ver_cleared_by.clone(),
+                            ver_dismissed_by: r.ver_dismissed_by.clone(),
                         },
                     )
                 })
@@ -585,6 +697,7 @@ impl CanonicalNode {
                     )
                 })
                 .collect(),
+            pq_burn_proofs: st.pq_burn_proofs.clone(),
             op_log: st
                 .op_log
                 .values()
@@ -592,24 +705,15 @@ impl CanonicalNode {
                 .collect(),
         };
 
-        let staged = state.staged.as_ref().map(|sd| {
-            let commit_broadcasts = sd
-                .commit_effects
-                .iter()
-                .filter_map(|e| match e {
-                    OpsEffect::BroadcastOpsFrame(tx) => Some(CanonicalOp::from_tx(tx, bank)),
-                    _ => None,
-                })
-                .collect();
-            CanonicalStaged {
-                next_store: to_store(&sd.next_store),
-                signers_used: sd.signers_used.clone(),
-                commit_broadcasts,
-            }
+        let staged = state.staged.as_ref().map(|sd| CanonicalStaged {
+            next_store: to_store(&sd.next_store),
+            signers_used: sd.signers_used.clone(),
+            commit_effects: normalize_rust_effects(&sd.commit_effects, bank),
         });
 
         Self {
             self_id: state.config.self_id,
+            strict_pq_mac: state.config.channel_auth_mode == ChannelAuthMode::StrictPqMac,
             committed: to_store(&state.committed),
             blocked_latch: state.blocked_latch.clone(),
             staged,
@@ -621,10 +725,13 @@ impl CanonicalNode {
         let st = &self.committed;
         let blk = &self.blocked_latch;
 
+        let live = |set: &BTreeSet<PeerId>| set.iter().any(|c| !blk.contains(c));
+        // `ops_spine.qnt` `project_view` (`F-05`): only rows with a check-in body and no live
+        // version-bound dismissal are visible; a live version-bound Keep overrides Hub quarantine.
         let roll_call_view = st
             .roll_call
             .iter()
-            .filter(|(_, rec)| rec.inc > 0)
+            .filter(|(_, rec)| rec.has_body && !live(&rec.ver_dismissed_by))
             .map(|(&subj, rec)| {
                 let trust = match subj {
                     SubjectKey::Member(p) => {
@@ -635,7 +742,9 @@ impl CanonicalNode {
                         }
                     }
                     SubjectKey::Guest { hub, .. } => {
-                        if blk.contains(&hub) && !rec.cleared_by.iter().any(|c| !blk.contains(c)) {
+                        if live(&rec.ver_cleared_by) {
+                            TrustBadge::GuestViaHub
+                        } else if blk.contains(&hub) && !live(&rec.cleared_by) {
                             TrustBadge::Quarantined
                         } else {
                             TrustBadge::GuestViaHub
@@ -875,6 +984,17 @@ fn decode_atom(v: &Value, bank: &QuintOpsKeyBank) -> CanonicalAtom {
             hub: bank.peer(val["hub"].as_str().expect("hub")),
             slot: itf_bigint_u8(&val["slot"]),
         },
+        "AtomSetGuestDisposition" => CanonicalAtom::SetGuestDisposition {
+            action: match itf_tag_name(&val["disp_action"]) {
+                "DispKeep" => ClearQuarantineAction::Keep,
+                "DispDismiss" => ClearQuarantineAction::Dismiss,
+                other => panic!("unknown Quint GuestDispositionAction tag `{other}`"),
+            },
+            hub: bank.peer(val["hub"].as_str().expect("hub")),
+            slot: itf_bigint_u8(&val["slot"]),
+            target_inc: itf_bigint_u32(&val["target_inc"]),
+            target_seq: itf_bigint_u64(&val["target_seq"]),
+        },
         "AtomSetBulletin" => CanonicalAtom::SetBulletin {
             lamport: itf_bigint_u32(&val["lamport"]),
             msg: val["msg"].as_str().expect("msg").to_string(),
@@ -907,13 +1027,13 @@ fn decode_store(v: &Value, bank: &QuintOpsKeyBank) -> CanonicalStore {
             CanonicalCheckIn {
                 inc: itf_bigint_u32(&r["inc"]),
                 seq: itf_bigint_u64(&r["seq"]),
+                has_body: r["has_body"].as_bool().expect("has_body"),
                 status: decode_welfare_status(&r["status"]),
                 epoch_day: itf_bigint_u32(&r["epoch_day"]),
                 signer: bank.peer(r["signer"].as_str().expect("signer")),
-                cleared_by: itf_set_elems(&r["cleared_by"])
-                    .iter()
-                    .map(|p| bank.peer(p.as_str().expect("cleared_by")))
-                    .collect(),
+                cleared_by: decode_peer_set(&r["cleared_by"], bank),
+                ver_cleared_by: decode_peer_set(&r["ver_cleared_by"], bank),
+                ver_dismissed_by: decode_peer_set(&r["ver_dismissed_by"], bank),
             },
         );
     }
@@ -965,6 +1085,16 @@ fn decode_store(v: &Value, bank: &QuintOpsKeyBank) -> CanonicalStore {
         );
     }
 
+    let pq_burn_proofs: BTreeMap<PeerId, [u8; 32]> = itf_map_entries(&v["pq_burn_proofs"])
+        .into_iter()
+        .map(|(t, pre)| {
+            (
+                bank.peer(t.as_str().expect("burn target")),
+                bank.preimage(pre.as_str().expect("burn preimage label")),
+            )
+        })
+        .collect();
+
     let op_log: BTreeSet<CanonicalOp> = itf_set_elems(&v["op_log"])
         .iter()
         .map(|op| decode_op(op, bank))
@@ -978,11 +1108,19 @@ fn decode_store(v: &Value, bank: &QuintOpsKeyBank) -> CanonicalStore {
         board,
         blob_pins,
         bulletins,
+        pq_burn_proofs,
         op_log,
     }
 }
 
-fn decode_effects(v: &Value, bank: &QuintOpsKeyBank) -> Vec<CanonicalEffect> {
+fn decode_peer_set(v: &Value, bank: &QuintOpsKeyBank) -> BTreeSet<PeerId> {
+    itf_set_elems(v)
+        .iter()
+        .map(|p| bank.peer(p.as_str().expect("principal name")))
+        .collect()
+}
+
+fn decode_effects(v: &Value, bank: &QuintOpsKeyBank) -> BTreeSet<CanonicalEffect> {
     itf_set_elems(v)
         .iter()
         .map(|ev| {
@@ -995,6 +1133,9 @@ fn decode_effects(v: &Value, bank: &QuintOpsKeyBank) -> Vec<CanonicalEffect> {
             match tag {
                 "PersistOpsDelta" => CanonicalEffect::PersistOpsDelta,
                 "BroadcastOpsFrame" => CanonicalEffect::BroadcastOpsFrame(decode_op(val, bank)),
+                "BroadcastPqBurn" => {
+                    CanonicalEffect::BroadcastPqBurn(bank.peer(val.as_str().expect("burn target")))
+                }
                 "SendRepairBatch" => CanonicalEffect::SendRepairBatch(
                     itf_set_elems(val)
                         .iter()
@@ -1005,6 +1146,7 @@ fn decode_effects(v: &Value, bank: &QuintOpsKeyBank) -> Vec<CanonicalEffect> {
                     let reason = match val.as_str().expect("alarm string") {
                         "DiskCommitFailed" => OpsAlarmReason::DiskCommitFailed,
                         "EpochSpikeQuarantined" => OpsAlarmReason::EpochSpikeQuarantined,
+                        "PeerRevokedPq" => OpsAlarmReason::PeerRevokedPq,
                         other => panic!("unknown Quint OpsAlarmReason `{other}`"),
                     };
                     CanonicalEffect::EmitOpsAlarm(reason)
@@ -1027,20 +1169,10 @@ fn decode_node(v: &Value, bank: &QuintOpsKeyBank) -> CanonicalNode {
         "StagedOpsNone" => None,
         "StagedOpsDelta" => {
             let sv = &staged_v["value"];
-            let commit_broadcasts = decode_effects(&sv["commit_effects"], bank)
-                .into_iter()
-                .filter_map(|e| match e {
-                    CanonicalEffect::BroadcastOpsFrame(op) => Some(op),
-                    _ => None,
-                })
-                .collect();
             Some(CanonicalStaged {
                 next_store: decode_store(&sv["next_store"], bank),
-                signers_used: itf_set_elems(&sv["signers_used"])
-                    .iter()
-                    .map(|p| bank.peer(p.as_str().expect("signer_used")))
-                    .collect(),
-                commit_broadcasts,
+                signers_used: decode_peer_set(&sv["signers_used"], bank),
+                commit_effects: decode_effects(&sv["commit_effects"], bank),
             })
         }
         other => panic!("unknown Quint StagedOps tag `{other}`"),
@@ -1048,6 +1180,7 @@ fn decode_node(v: &Value, bank: &QuintOpsKeyBank) -> CanonicalNode {
 
     CanonicalNode {
         self_id,
+        strict_pq_mac: v["strict_pq_mac"].as_bool().expect("strict_pq_mac"),
         committed,
         blocked_latch,
         staged,
@@ -1058,22 +1191,208 @@ fn decode_node(v: &Value, bank: &QuintOpsKeyBank) -> CanonicalNode {
 // Transition Inference & Step-by-Step Two-Island Replay Driver
 // ============================================================================
 
+/// Which inferred `lantern_ops::step` transitions a replay exercised (non-vacuity evidence).
+#[derive(Debug, Default)]
+struct ReplayStats {
+    transitions: BTreeMap<&'static str, usize>,
+}
+
+impl ReplayStats {
+    fn hit(&mut self, kind: &'static str) {
+        *self.transitions.entry(kind).or_default() += 1;
+    }
+
+    /// Count each wire atom kind carried by a replayed transaction.
+    fn hit_atoms(&mut self, tx: &SignedOpsTxV1) {
+        for atom in &tx.atoms {
+            self.hit(match atom {
+                OpsAtomWire::MemberCheckIn { .. } => "atom:MemberCheckIn",
+                OpsAtomWire::GuestCheckIn { .. } => "atom:GuestCheckIn",
+                OpsAtomWire::OpenPost { .. } => "atom:OpenPost",
+                OpsAtomWire::MarkAnswered { .. } => "atom:MarkAnswered",
+                OpsAtomWire::ClosePost { .. } => "atom:ClosePost",
+                OpsAtomWire::PinBlob { .. } => "atom:PinBlob",
+                OpsAtomWire::ClearQuarantine { .. } => "atom:ClearQuarantine",
+                OpsAtomWire::SetBulletin { .. } => "atom:SetBulletin",
+                OpsAtomWire::SetGuestDisposition { .. } => "atom:SetGuestDisposition",
+                OpsAtomWire::OpenPostV2 { .. }
+                | OpsAtomWire::AssignPost { .. }
+                | OpsAtomWire::TeamCheckIn { .. } => {
+                    panic!("UNMODELED_ATOM_DRIFT: replayed {atom:?}")
+                }
+            });
+        }
+    }
+
+    fn count(&self, kind: &str) -> usize {
+        self.transitions.get(kind).copied().unwrap_or(0)
+    }
+
+    fn merge(&mut self, other: &Self) {
+        for (k, v) in &other.transitions {
+            *self.transitions.entry(k).or_default() += v;
+        }
+    }
+}
+
 struct NodeStepTarget<'a> {
     label: &'a str,
     step_idx: usize,
     prev_q: &'a CanonicalNode,
     next_q: &'a CanonicalNode,
-    expected_effs: &'a [CanonicalEffect],
+    expected_effs: &'a BTreeSet<CanonicalEffect>,
 }
 
-/// Infer the exact `OpsEvent` that drove `prev -> expected_next` with `expected_effects` on a
-/// single node, execute `lantern_ops::step`, and verify exact state + effect + projection
-/// conformance.
+impl NodeStepTarget<'_> {
+    /// Assert that Rust reached exactly the Quint post-state with exactly the Quint effects.
+    fn assert_conforms(
+        &self,
+        what: &str,
+        post: &OpsState,
+        effs: &BTreeSet<CanonicalEffect>,
+        bank: &QuintOpsKeyBank,
+    ) {
+        let (label, step_idx) = (self.label, self.step_idx);
+        assert_eq!(
+            effs, self.expected_effs,
+            "{label} step {step_idx}: {what} effect mismatch"
+        );
+        let actual = CanonicalNode::from_rust(post, bank);
+        if actual != *self.next_q {
+            panic!(
+                "{label} step {step_idx}: {what} state mismatch (Rust vs Quint):\n{}",
+                describe_node_diff(&actual, self.next_q, bank)
+            );
+        }
+    }
+}
+
+/// Human-readable field-level diff between a Rust-projected node and its Quint counterpart.
+fn describe_node_diff(
+    rust: &CanonicalNode,
+    quint: &CanonicalNode,
+    bank: &QuintOpsKeyBank,
+) -> String {
+    fn store_diff(
+        tag: &str,
+        r: &CanonicalStore,
+        q: &CanonicalStore,
+        bank: &QuintOpsKeyBank,
+        out: &mut Vec<String>,
+    ) {
+        let show_op = |op: &CanonicalOp| {
+            format!(
+                "{}@({},{}) ep{} {:?}",
+                bank.name_of(&op.signer),
+                op.inc,
+                op.seq,
+                op.epoch_day,
+                op.atoms
+            )
+        };
+        for op in r.op_log.difference(&q.op_log) {
+            out.push(format!("{tag}.op_log: Rust-only {}", show_op(op)));
+        }
+        for op in q.op_log.difference(&r.op_log) {
+            out.push(format!("{tag}.op_log: Quint-only {}", show_op(op)));
+        }
+        macro_rules! field {
+            ($f:ident) => {
+                if r.$f != q.$f {
+                    out.push(format!(
+                        "{tag}.{}: Rust {:?} != Quint {:?}",
+                        stringify!($f),
+                        r.$f,
+                        q.$f
+                    ));
+                }
+            };
+        }
+        field!(epoch_floor);
+        field!(local_inc);
+        field!(local_seq);
+        field!(roll_call);
+        field!(board);
+        field!(blob_pins);
+        field!(bulletins);
+        field!(pq_burn_proofs);
+    }
+    let mut out = Vec::new();
+    if rust.blocked_latch != quint.blocked_latch {
+        out.push(format!(
+            "blocked_latch: Rust {:?} != Quint {:?}",
+            rust.blocked_latch, quint.blocked_latch
+        ));
+    }
+    if rust.strict_pq_mac != quint.strict_pq_mac {
+        out.push("strict_pq_mac differs".into());
+    }
+    store_diff(
+        "committed",
+        &rust.committed,
+        &quint.committed,
+        bank,
+        &mut out,
+    );
+    match (&rust.staged, &quint.staged) {
+        (None, None) => {}
+        (Some(r), Some(q)) => {
+            store_diff("staged", &r.next_store, &q.next_store, bank, &mut out);
+            if r.signers_used != q.signers_used {
+                out.push(format!(
+                    "staged.signers_used: Rust {:?} != Quint {:?}",
+                    r.signers_used, q.signers_used
+                ));
+            }
+            if r.commit_effects != q.commit_effects {
+                out.push(format!(
+                    "staged.commit_effects: Rust {:?} != Quint {:?}",
+                    r.commit_effects, q.commit_effects
+                ));
+            }
+        }
+        (r, q) => out.push(format!(
+            "staged: Rust {} != Quint {}",
+            if r.is_some() { "Some" } else { "None" },
+            if q.is_some() { "Some" } else { "None" }
+        )),
+    }
+    out.join("\n")
+}
+
+impl CanonicalNode {
+    /// The store a node would hold after its pending WAL delta commits.
+    fn pending_store(&self) -> &CanonicalStore {
+        self.staged
+            .as_ref()
+            .map_or(&self.committed, |sd| &sd.next_store)
+    }
+}
+
+/// Run a sequence of events through `lantern_ops::step`, unioning their normalized effects.
+fn step_all(
+    cur: &OpsState,
+    events: Vec<OpsEvent>,
+    bank: &QuintOpsKeyBank,
+) -> (OpsState, BTreeSet<CanonicalEffect>) {
+    let mut st = cur.clone();
+    let mut all = BTreeSet::new();
+    for ev in events {
+        let (next, effs) = step_ops(&st, ev);
+        all.extend(normalize_rust_effects(&effs, bank));
+        st = next;
+    }
+    (st, all)
+}
+
+/// Infer the exact `OpsEvent` sequence that drove `prev -> expected_next` with `expected_effects`
+/// on a single node, execute `lantern_ops::step`, and verify exact state + effect conformance.
 fn replay_single_node_step(
     target: &NodeStepTarget<'_>,
     cur_rust: &OpsState,
     peer_rust: &OpsState,
     bank: &QuintOpsKeyBank,
+    stats: &mut ReplayStats,
 ) -> OpsState {
     let label = target.label;
     let step_idx = target.step_idx;
@@ -1081,7 +1400,50 @@ fn replay_single_node_step(
     let next_q = target.next_q;
     let expected_effs = target.expected_effs;
 
-    // 1. BlockPeer (can happen on both east & west simultaneously in Arm 5).
+    // 1. D14 `ReceivePqBurn` (Arm 7b), optionally preceded by an anti-entropy op repair batch on
+    //    the same island (Arm 6 folds `node_receive_batch` then `node_receive_pq_burn` per target).
+    let new_burns: Vec<PeerId> = next_q
+        .pending_store()
+        .pq_burn_proofs
+        .keys()
+        .filter(|t| !prev_q.pending_store().pq_burn_proofs.contains_key(*t))
+        .copied()
+        .collect();
+    if !new_burns.is_empty() {
+        assert!(
+            prev_q.staged.is_none(),
+            "{label} step {step_idx}: Quint only burns from an unstaged island"
+        );
+        let mut events = Vec::new();
+        let new_ops: Vec<SignedOpsTxV1> = next_q
+            .pending_store()
+            .op_log
+            .difference(&prev_q.committed.op_log)
+            .map(|op| bank.materialize_tx(op))
+            .collect();
+        if !new_ops.is_empty() {
+            stats.hit("receive_ops_batch");
+            new_ops.iter().for_each(|tx| stats.hit_atoms(tx));
+            events.push(OpsEvent::ReceiveOpsBatch {
+                carrier: peer_rust.config.self_id,
+                carrier_sig_valid: true,
+                ops: new_ops,
+            });
+        }
+        for t in new_burns {
+            stats.hit("receive_pq_burn");
+            let preimage = next_q.pending_store().pq_burn_proofs[&t];
+            events.push(OpsEvent::ReceivePqBurn {
+                target: t,
+                preimage,
+            });
+        }
+        let (post, effs) = step_all(cur_rust, events, bank);
+        target.assert_conforms("ReceivePqBurn", &post, &effs, bank);
+        return post;
+    }
+
+    // 2. BlockPeer (can happen on both east & west simultaneously in Arm 5 / F2 / Arm 8c).
     if next_q.blocked_latch != prev_q.blocked_latch {
         let added: Vec<PeerId> = next_q
             .blocked_latch
@@ -1093,44 +1455,30 @@ fn replay_single_node_step(
             1,
             "{label} step {step_idx}: expected 1 newly blocked peer"
         );
-        let (post, effs) = step_ops(cur_rust, OpsEvent::BlockPeer { peer: added[0] });
-        assert_eq!(effs, vec![OpsEffect::PersistOpsDelta]);
-        assert_eq!(
-            CanonicalNode::from_rust(&post, bank),
-            *next_q,
-            "{label} step {step_idx}: BlockPeer state mismatch"
-        );
+        stats.hit("block_peer");
+        let (post, effs) = step_all(cur_rust, vec![OpsEvent::BlockPeer { peer: added[0] }], bank);
+        target.assert_conforms("BlockPeer", &post, &effs, bank);
         return post;
     }
 
-    // 2. Staged -> None (DiskCommitOk or DiskCommitFail).
+    // 3. Staged -> None (DiskCommitOk or DiskCommitFail).
     if prev_q.staged.is_some() && next_q.staged.is_none() {
-        let is_fail = expected_effs.iter().any(|e| {
-            matches!(
-                e,
-                CanonicalEffect::EmitOpsAlarm(OpsAlarmReason::DiskCommitFailed)
-            )
-        });
+        let is_fail = expected_effs.contains(&CanonicalEffect::EmitOpsAlarm(
+            OpsAlarmReason::DiskCommitFailed,
+        ));
         let ev = if is_fail {
+            stats.hit("disk_commit_fail");
             OpsEvent::DiskCommitFail
         } else {
+            stats.hit("disk_commit_ok");
             OpsEvent::DiskCommitOk
         };
-        let (post, effs) = step_ops(cur_rust, ev);
-        let actual_effs = normalize_rust_effects(&effs, bank);
-        assert_eq!(
-            actual_effs, expected_effs,
-            "{label} step {step_idx}: DiskCommit effect mismatch"
-        );
-        assert_eq!(
-            CanonicalNode::from_rust(&post, bank),
-            *next_q,
-            "{label} step {step_idx}: DiskCommit state mismatch"
-        );
+        let (post, effs) = step_all(cur_rust, vec![ev], bank);
+        target.assert_conforms("DiskCommit", &post, &effs, bank);
         return post;
     }
 
-    // 3. None -> Staged (AdvanceEpoch, ConfirmEpochJump, RecoverIncarnation, LocalPublishTx, or ReceiveOpsBatch).
+    // 4. None -> Staged (AdvanceEpoch, ConfirmEpochJump, RecoverIncarnation, LocalPublishTx, or ReceiveOpsBatch).
     if prev_q.staged.is_none()
         && let Some(sd) = &next_q.staged
     {
@@ -1145,9 +1493,7 @@ fn replay_single_node_step(
                     confirmed_epoch: sd.next_store.epoch_floor,
                 }
             }
-        } else if !sd.commit_broadcasts.is_empty() {
-            assert_eq!(sd.commit_broadcasts.len(), 1);
-            let op = sd.commit_broadcasts.iter().next().unwrap();
+        } else if let [op] = sd.commit_broadcasts().as_slice() {
             OpsEvent::LocalPublishTx {
                 tx: bank.materialize_tx(op),
             }
@@ -1157,29 +1503,22 @@ fn replay_single_node_step(
         {
             OpsEvent::RecoverIncarnation
         } else {
-            let new_ops: Vec<&CanonicalOp> = sd
+            assert!(
+                sd.commit_effects.is_empty(),
+                "{label} step {step_idx}: unexpected staged commit effects {:?}",
+                sd.commit_effects
+            );
+            let ops_to_send: Vec<SignedOpsTxV1> = sd
                 .next_store
                 .op_log
                 .difference(&prev_q.committed.op_log)
+                .map(|op| bank.materialize_tx(op))
                 .collect();
-            let ops_to_send: Vec<SignedOpsTxV1> = if !new_ops.is_empty() {
-                new_ops.iter().map(|op| bank.materialize_tx(op)).collect()
-            } else {
-                // Duplicate valid op arrived and re-staged an identical store.
-                let dup = prev_q
-                    .committed
-                    .op_log
-                    .iter()
-                    .find(|op| {
-                        sd.signers_used.contains(&op.signer)
-                            && !prev_q.blocked_latch.contains(&op.signer)
-                    })
-                    .unwrap_or_else(|| {
-                        panic!("{label} step {step_idx}: duplicate ReceiveOpsBatch had no matching op in op_log")
-                    });
-                vec![bank.materialize_tx(dup)]
-            };
-
+            assert!(
+                !ops_to_send.is_empty(),
+                "{label} step {step_idx}: Quint staged a ReceiveOpsBatch that adds no op \
+                 (Rust H-5 never stages an unchanged store)"
+            );
             let op_signers: BTreeSet<PeerId> = ops_to_send.iter().map(|tx| tx.signer).collect();
             let carrier = sd
                 .signers_used
@@ -1196,49 +1535,90 @@ fn replay_single_node_step(
             }
         };
 
-        let (post, effs) = step_ops(cur_rust, ev.clone());
-        let actual_effs = normalize_rust_effects(&effs, bank);
-        assert_eq!(
-            actual_effs, expected_effs,
-            "{label} step {step_idx}: staged effect mismatch for {ev:?}"
-        );
-        assert_eq!(
-            CanonicalNode::from_rust(&post, bank),
-            *next_q,
-            "{label} step {step_idx}: staged state mismatch for {ev:?}"
-        );
+        stats.hit(match &ev {
+            OpsEvent::AdvanceEpoch { .. } => "advance_epoch",
+            OpsEvent::ConfirmEpochJump { .. } => "confirm_epoch_jump",
+            OpsEvent::LocalPublishTx { .. } => "local_publish",
+            OpsEvent::RecoverIncarnation => "recover_incarnation",
+            _ => "receive_ops_batch",
+        });
+        match &ev {
+            OpsEvent::ReceiveOpsBatch { ops, .. } => ops.iter().for_each(|tx| stats.hit_atoms(tx)),
+            OpsEvent::LocalPublishTx { tx } => stats.hit_atoms(tx),
+            _ => {}
+        }
+        let (post, effs) = step_all(cur_rust, vec![ev.clone()], bank);
+        target.assert_conforms(&format!("staged {ev:?}"), &post, &effs, bank);
         return post;
     }
 
-    // 4. Unchanged node state: check EpochSpikeQuarantined or SendRepairBatch anti-entropy!
+    // 5. F-01 `node_compact_op_log` (Arm 8a mode 2): unstaged, only `op_log` shrinks.
+    if prev_q.staged.is_none()
+        && next_q.staged.is_none()
+        && next_q.committed.op_log != prev_q.committed.op_log
+    {
+        assert!(
+            next_q.committed.op_log.is_subset(&prev_q.committed.op_log),
+            "{label} step {step_idx}: unstaged op_log change must be a compaction"
+        );
+        assert!(
+            expected_effs.is_empty(),
+            "{label} step {step_idx}: compaction is effect-free"
+        );
+        stats.hit("compact_op_log");
+        let mut post = cur_rust.clone();
+        compact_op_log(&mut post.committed, &post.blocked_latch, &post.config);
+        target.assert_conforms("compact_op_log", &post, &BTreeSet::new(), bank);
+        return post;
+    }
+
+    // 6. Unchanged node state: check EpochSpikeQuarantined or SendRepairBatch anti-entropy!
     assert_eq!(
         *next_q, *prev_q,
         "{label} step {step_idx}: unexpected state transition"
     );
 
-    if expected_effs.iter().any(|e| {
-        matches!(
-            e,
-            CanonicalEffect::EmitOpsAlarm(OpsAlarmReason::EpochSpikeQuarantined)
-        )
-    }) {
+    // Idempotent re-latch: `BlockPeer` of an already-blocked peer still emits `PersistOpsDelta`.
+    if expected_effs.len() == 1 && expected_effs.contains(&CanonicalEffect::PersistOpsDelta) {
+        stats.hit("re_block_peer");
+        let mut post = None;
+        for &peer in &prev_q.blocked_latch {
+            let (p, effs) = step_all(cur_rust, vec![OpsEvent::BlockPeer { peer }], bank);
+            target.assert_conforms("re-BlockPeer", &p, &effs, bank);
+            assert_eq!(
+                &p, cur_rust,
+                "{label} step {step_idx}: re-BlockPeer mutated state"
+            );
+            post = Some(p);
+        }
+        return post.unwrap_or_else(|| {
+            panic!(
+                "{label} step {step_idx}: PersistOpsDelta with no state change and nothing blocked"
+            )
+        });
+    }
+
+    if expected_effs.contains(&CanonicalEffect::EmitOpsAlarm(
+        OpsAlarmReason::EpochSpikeQuarantined,
+    )) {
+        stats.hit("epoch_spike_quarantined");
         let spike_epoch = cur_rust
             .committed
             .epoch_floor
             .saturating_add(cur_rust.config.max_epoch_step_days + 100);
-        let (post, effs) = step_ops(
+        let (post, effs) = step_all(
             cur_rust,
-            OpsEvent::AdvanceEpoch {
+            vec![OpsEvent::AdvanceEpoch {
                 observed_epoch: spike_epoch,
-            },
+            }],
+            bank,
         );
         assert_eq!(
             post, *cur_rust,
             "{label} step {step_idx}: clock spike mutated state"
         );
         assert_eq!(
-            normalize_rust_effects(&effs, bank),
-            expected_effs,
+            &effs, expected_effs,
             "{label} step {step_idx}: clock spike alarm mismatch"
         );
         return post;
@@ -1248,6 +1628,7 @@ fn replay_single_node_step(
         .iter()
         .find(|e| matches!(e, CanonicalEffect::SendRepairBatch(_)))
     {
+        stats.hit("sync_digest_repair");
         // Exercise real 32B salted `SyncDigestV1` anti-entropy against `peer_rust`!
         let salt = (step_idx as u32).wrapping_mul(0x9E37_79B9) ^ 0xBF05_0001;
         let peer_digest = compute_sync_digest(peer_rust, salt);
@@ -1262,16 +1643,22 @@ fn replay_single_node_step(
             post, *cur_rust,
             "{label} step {step_idx}: sync digest mutated state"
         );
-        let sent: BTreeSet<CanonicalOp> = effs
-            .iter()
-            .flat_map(|e| match e {
-                OpsEffect::SendRepairBatch { missing_ops, .. } => missing_ops
-                    .iter()
-                    .map(|tx| CanonicalOp::from_tx(tx, bank))
-                    .collect::<Vec<_>>(),
-                _ => Vec::new(),
-            })
-            .collect();
+        let mut sent = BTreeSet::new();
+        for e in &effs {
+            match e {
+                OpsEffect::SendRepairBatch { missing_ops, .. } => {
+                    sent.extend(missing_ops.iter().map(|tx| CanonicalOp::from_tx(tx, bank)));
+                }
+                // D14 burn repair: Quint models it on the receiving island (Arm 6 fold); the
+                // sender may only relay burns it has itself committed.
+                OpsEffect::BroadcastPqBurn(burn) => assert_eq!(
+                    cur_rust.committed.pq_burn_proofs.get(&burn.target),
+                    Some(&burn.preimage),
+                    "{label} step {step_idx}: repair relayed an uncommitted PQ burn"
+                ),
+                other => panic!("{label} step {step_idx}: unexpected sync effect {other:?}"),
+            }
+        }
         // No blocked peer's op may ever leak in a repair batch (`P6` + `P7`).
         for op in &sent {
             assert!(
@@ -1282,7 +1669,7 @@ fn replay_single_node_step(
         let local_digest = compute_sync_digest(cur_rust, salt);
         if local_digest.bucket_digests == peer_digest.bucket_digests {
             assert!(
-                effs.is_empty(),
+                sent.is_empty(),
                 "{label} step {step_idx}: expected empty repair when bucket digests match"
             );
         }
@@ -1310,34 +1697,96 @@ fn replay_single_node_step(
         return post;
     }
 
+    assert!(
+        expected_effs.is_empty(),
+        "{label} step {step_idx}: unmatched no-op effects {expected_effs:?}"
+    );
+    stats.hit("noop");
     cur_rust.clone()
 }
 
-fn normalize_rust_effects(effs: &[OpsEffect], bank: &QuintOpsKeyBank) -> Vec<CanonicalEffect> {
-    let mut out = Vec::new();
+/// `D14` `StrictPqMac` gate (Arm 7a, `node_receive_batch_pq` with `pq_mac_valid == false`): a
+/// quantum adversary that forges a *valid* Ed25519 signature still cannot inject a bare `0x21`
+/// frame, because `decode_wire_frame_with_auth` rejects it before `step` ever runs; the same
+/// frame sealed under the Flock's `0x26` channel MAC is accepted.
+fn assert_strict_pq_mac_rejects_quantum_forger(state: &OpsState, bank: &QuintOpsKeyBank) {
+    assert_eq!(state.config.channel_auth_mode, ChannelAuthMode::StrictPqMac);
+    let quantum_op = CanonicalOp {
+        signer: bank.peer("ana"),
+        inc: 99,
+        seq: 99,
+        epoch_day: 105,
+        atoms: vec![CanonicalAtom::MemberCheckIn {
+            status: WelfareStatus::Safe,
+        }],
+        author_sig_valid: true,
+    };
+    let bare = bank
+        .materialize_tx(&quantum_op)
+        .encode()
+        .expect("encode quantum-forged tx");
+    let key = bank.pq_channel_mac_key();
+    assert!(
+        matches!(
+            decode_wire_frame_with_auth(&bare, state.config.channel_auth_mode, Some(&key)),
+            Err(WireError::PqChannelAuthRequired)
+        ),
+        "StrictPqMac accepted a bare 0x21 frame from a quantum Ed25519 forger"
+    );
+    let sealed = seal_pq_auth_frame(&key, &bare).expect("seal 0x26 frame");
+    let (_, authed) =
+        decode_wire_frame_with_auth(&sealed, state.config.channel_auth_mode, Some(&key))
+            .expect("valid 0x26 PqChannelAuthV1 frame must decode");
+    assert!(authed, "0x26 frame must report channel authentication");
+    let mut tampered = sealed;
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    assert!(
+        decode_wire_frame_with_auth(&tampered, state.config.channel_auth_mode, Some(&key)).is_err(),
+        "tampered 0x26 MAC must be rejected"
+    );
+}
+
+/// Project Rust effects onto the Quint effect set. Every variant maps explicitly (no wildcard,
+/// no silent drop) except the documented informational `IncarnationAutoBumped` alarm.
+fn normalize_rust_effects(effs: &[OpsEffect], bank: &QuintOpsKeyBank) -> BTreeSet<CanonicalEffect> {
+    let mut out = BTreeSet::new();
     for e in effs {
-        match e {
-            OpsEffect::PersistOpsDelta => out.push(CanonicalEffect::PersistOpsDelta),
+        let canon = match e {
+            OpsEffect::PersistOpsDelta => CanonicalEffect::PersistOpsDelta,
             OpsEffect::BroadcastOpsFrame(tx) => {
-                out.push(CanonicalEffect::BroadcastOpsFrame(CanonicalOp::from_tx(
-                    tx, bank,
-                )));
+                CanonicalEffect::BroadcastOpsFrame(CanonicalOp::from_tx(tx, bank))
             }
-            OpsEffect::SendRepairBatch { missing_ops, .. } => {
-                out.push(CanonicalEffect::SendRepairBatch(
-                    missing_ops
+            OpsEffect::BroadcastPqBurn(burn) => {
+                assert_eq!(
+                    burn.flock_tag,
+                    lantern_ops::FlockTag::derive(&QUINT_SPINE5_CHANNEL_ID),
+                    "BroadcastPqBurn bound to the wrong Flock"
+                );
+                // Only a preimage that verifies against the registered commit may ever be relayed.
+                let label = bank.preimage_label(&burn.preimage);
+                assert!(
+                    QUINT_PQ_BURN_PREIMAGES
                         .iter()
-                        .map(|tx| CanonicalOp::from_tx(tx, bank))
-                        .collect(),
-                ));
+                        .any(|&(t, l)| bank.peer(t) == burn.target && l == label),
+                    "BroadcastPqBurn relayed an unverified preimage `{label}`"
+                );
+                CanonicalEffect::BroadcastPqBurn(burn.target)
             }
+            OpsEffect::SendRepairBatch { missing_ops, .. } => CanonicalEffect::SendRepairBatch(
+                missing_ops
+                    .iter()
+                    .map(|tx| CanonicalOp::from_tx(tx, bank))
+                    .collect(),
+            ),
             OpsEffect::EmitOpsAlarm(OpsAlarmReason::IncarnationAutoBumped) => {
                 // Rust emits an informational `IncarnationAutoBumped` alarm on self-op auto-bump;
                 // `ops_spine.qnt` models the state bump without an extra alarm variant.
+                continue;
             }
-            OpsEffect::EmitOpsAlarm(reason) => out.push(CanonicalEffect::EmitOpsAlarm(*reason)),
-            OpsEffect::BroadcastPqBurn(_) => {}
-        }
+            OpsEffect::EmitOpsAlarm(reason) => CanonicalEffect::EmitOpsAlarm(*reason),
+        };
+        assert!(out.insert(canon), "duplicate Rust effect {e:?} in one step");
     }
     out
 }
@@ -1345,13 +1794,14 @@ fn normalize_rust_effects(effs: &[OpsEffect], bank: &QuintOpsKeyBank) -> Vec<Can
 /// Replay a Quint Spine 5 ITF JSON string step-by-step against `lantern_ops::step` and
 /// `lantern_ops::project_view`, verifying both `east` (`ana`) and `west` (`bo`) states,
 /// effects, and projected views at every step.
-fn replay_spine5_ops_itf_str(raw: &str) -> (Vec<String>, usize) {
+fn replay_spine5_ops_itf_str(raw: &str) -> ReplayOutcome {
     let env: RawItfEnvelope = serde_json::from_str(raw).expect("valid Spine 5 ITF JSON");
     assert!(env.states.len() >= 2, "expected at least 2 states in ITF");
 
     let bank = QuintOpsKeyBank::new();
-    let mut cur_east = OpsState::new(bank.quint_config("ana"), 100);
-    let mut cur_west = OpsState::new(bank.quint_config("bo"), 100);
+    let mut stats = ReplayStats::default();
+    let mut cur_east = bank.initial_state("ana");
+    let mut cur_west = bank.initial_state("bo");
 
     let mut prev_q_east = decode_node(&env.states[0]["east"], &bank);
     let mut prev_q_west = decode_node(&env.states[0]["west"], &bank);
@@ -1376,6 +1826,17 @@ fn replay_spine5_ops_itf_str(raw: &str) -> (Vec<String>, usize) {
     );
 
     for (idx, step_val) in env.states.iter().enumerate().skip(1) {
+        // Arm 7a witness: the strict channel MAC just blocked a quantum forger on East.
+        if itf_flag_flipped(
+            &env.states[idx - 1],
+            step_val,
+            "d14_obs",
+            "seen_quantum_forger_blocked",
+        ) {
+            assert_strict_pq_mac_rejects_quantum_forger(&cur_east, &bank);
+            stats.hit("strict_pq_mac_gate");
+        }
+
         let next_q_east = decode_node(&step_val["east"], &bank);
         let next_q_west = decode_node(&step_val["west"], &bank);
         let eff_q_east = decode_effects(&step_val["east_effects"], &bank);
@@ -1392,6 +1853,7 @@ fn replay_spine5_ops_itf_str(raw: &str) -> (Vec<String>, usize) {
             &cur_east,
             &cur_west,
             &bank,
+            &mut stats,
         );
         let next_rust_west = replay_single_node_step(
             &NodeStepTarget {
@@ -1404,6 +1866,7 @@ fn replay_spine5_ops_itf_str(raw: &str) -> (Vec<String>, usize) {
             &cur_west,
             &cur_east,
             &bank,
+            &mut stats,
         );
 
         assert_eq!(
@@ -1432,16 +1895,44 @@ fn replay_spine5_ops_itf_str(raw: &str) -> (Vec<String>, usize) {
             );
         }
 
+        // C4: an incarnation bump (backup restore or self-op auto-bump) reached committed state.
+        for (cur, next) in [(&cur_east, &next_rust_east), (&cur_west, &next_rust_west)] {
+            if next.committed.local_inc > cur.committed.local_inc {
+                stats.hit("committed_incarnation_bump");
+            }
+        }
+
         cur_east = next_rust_east;
         cur_west = next_rust_west;
         prev_q_east = next_q_east;
         prev_q_west = next_q_west;
     }
 
-    (env.vars, env.states.len())
+    ReplayOutcome {
+        vars: env.vars,
+        states: env.states.len(),
+        stats,
+    }
 }
 
-fn replay_spine5_ops_itf_file(path: &Path) -> (Vec<String>, usize) {
+struct ReplayOutcome {
+    vars: Vec<String>,
+    states: usize,
+    stats: ReplayStats,
+}
+
+/// True when the boolean record field `var.field` flips `false -> true` between two ITF states.
+/// Absent fields (pre-`D14` traces) never flip.
+fn itf_flag_flipped(prev: &Value, next: &Value, var: &str, field: &str) -> bool {
+    let get = |s: &Value| {
+        s.get(var)
+            .and_then(|v| v.get(field))
+            .and_then(Value::as_bool)
+    };
+    get(prev) == Some(false) && get(next) == Some(true)
+}
+
+fn replay_spine5_ops_itf_file(path: &Path) -> ReplayOutcome {
     let raw = std::fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
     replay_spine5_ops_itf_str(&raw)
@@ -1451,7 +1942,7 @@ fn replay_spine5_ops_itf_file(path: &Path) -> (Vec<String>, usize) {
 /// silent-drop, all-or-nothing, and quarantine paths (`P2`, `P4`, `P6`, `C1`–`C3`, `C7`, `F2`).
 fn verify_spine5_dual_rejection_suite() {
     let bank = QuintOpsKeyBank::new();
-    let s0 = OpsState::new(bank.quint_config("ana"), 100);
+    let s0 = bank.initial_state("ana");
 
     let valid_ana_tx = SignedOpsTxV1::sign(
         bank.keypair("ana"),
@@ -1589,6 +2080,54 @@ fn verify_spine5_dual_rejection_suite() {
         assert!(effs.is_empty(), "expected 0 effects for rejected {ev:?}");
     }
 
+    // D14 burn rejections (`OM22`): a wrong preimage, a preimage for a principal with no registered
+    // commitment, and a cross-target preimage never latch, stage, or emit anything.
+    let burn_rejections = [
+        OpsEvent::ReceivePqBurn {
+            target: bank.peer("hub1"),
+            preimage: bank.preimage("wrong_preimage"),
+        },
+        OpsEvent::ReceivePqBurn {
+            target: bank.peer("hub1"),
+            preimage: bank.preimage("preimage_hub2"),
+        },
+        OpsEvent::ReceivePqBurn {
+            target: bank.peer("ana"),
+            preimage: bank.preimage("preimage_hub1"),
+        },
+    ];
+    for ev in &burn_rejections {
+        assert_rejected_unchanged(&s0, ev);
+        let (_, effs) = step_ops(&s0, ev.clone());
+        assert!(effs.is_empty(), "expected 0 effects for rejected {ev:?}");
+    }
+    // A valid burn latches immediately, stages, and only relays the burn after `DiskCommitOk`;
+    // replaying the same burn once committed is a silent no-op.
+    let valid_burn = OpsEvent::ReceivePqBurn {
+        target: bank.peer("hub1"),
+        preimage: bank.preimage("preimage_hub1"),
+    };
+    let (s_burn, burn_effs) = step_ops(&s0, valid_burn.clone());
+    assert_eq!(burn_effs, vec![OpsEffect::PersistOpsDelta]);
+    assert!(s_burn.blocked_latch.contains(&bank.peer("hub1")));
+    let (s_burned, commit_effs) = step_ops(&s_burn, OpsEvent::DiskCommitOk);
+    assert_eq!(
+        normalize_rust_effects(&commit_effs, &bank),
+        BTreeSet::from([
+            CanonicalEffect::BroadcastPqBurn(bank.peer("hub1")),
+            CanonicalEffect::EmitOpsAlarm(OpsAlarmReason::PeerRevokedPq),
+        ])
+    );
+    assert_rejected_unchanged(&s_burned, &valid_burn);
+    let (_, replay_effs) = step_ops(&s_burned, valid_burn);
+    assert!(
+        replay_effs.is_empty(),
+        "replayed committed burn must be silent"
+    );
+
+    // D14 StrictPqMac (`OM24`): a bare 0x21 frame from a quantum Ed25519 forger never decodes.
+    assert_strict_pq_mac_rejects_quantum_forger(&s0, &bank);
+
     // Clock spike quarantine (`> +30d`, `C7`): unchanged state + alarm.
     let spike_ev = OpsEvent::AdvanceEpoch {
         observed_epoch: 250,
@@ -1632,37 +2171,151 @@ fn verify_spine5_dual_rejection_suite() {
     );
 }
 
-#[test]
-fn replay_sample_spine5_ops_itf_and_dual_rejection() {
-    let path = trace_path("sample_spine5_ops.itf.json");
-    let (vars, states) = replay_spine5_ops_itf_file(&path);
-    assert!(vars.contains(&"east".to_string()));
-    assert!(vars.contains(&"west".to_string()));
-    assert!(vars.contains(&"east_effects".to_string()));
-    assert!(vars.contains(&"west_effects".to_string()));
-    assert!(
-        states >= 30,
-        "expected >= 30 states in {}, got {states}",
-        path.display()
-    );
-    verify_spine5_dual_rejection_suite();
+/// Committed witness corpus (`docs/spec/traces/<witness>.itf.json`, harvested by
+/// `scripts/harvest-quint-traces.sh` from `docs/spec/traces/witnesses.tsv`): every `wit_*`
+/// non-vacuity witness of `ops_spine.qnt`, each paired with the Rust transitions its
+/// counterexample trace MUST drive through `lantern_ops::step` (so a replay can never pass
+/// vacuously by skipping the behaviour the witness is about).
+const WITNESS_TRACES: &[(&str, &[&str])] = &[
+    (
+        "wit_c1_ooo_answer_and_close",
+        &["atom:MarkAnswered", "atom:ClosePost"],
+    ),
+    (
+        "wit_c2_hub_cap_and_quarantine",
+        &["atom:GuestCheckIn", "block_peer"],
+    ),
+    (
+        "wit_c3_forged_relay_rejected",
+        &["receive_ops_batch", "atom:MemberCheckIn"],
+    ),
+    (
+        "wit_c4_restore_inc_wins",
+        &["committed_incarnation_bump", "atom:MemberCheckIn"],
+    ),
+    (
+        "wit_c5_slot_reuse_and_anti_zombie",
+        &["atom:OpenPost", "atom:ClosePost"],
+    ),
+    (
+        "wit_c6_member_block_strips_vouches",
+        &["atom:MarkAnswered", "atom:PinBlob", "block_peer"],
+    ),
+    (
+        "wit_c7_dead_clock_sos_and_age",
+        &["advance_epoch", "atom:MemberCheckIn"],
+    ),
+    ("wit_c8_newer_bulletin_wins", &["atom:SetBulletin"]),
+    ("wit_c8_lamport_tie_broken", &["atom:SetBulletin"]),
+    ("wit_c8_clear_hides_bulletin", &["atom:SetBulletin"]),
+    (
+        "wit_c8_block_falls_back",
+        &["atom:SetBulletin", "block_peer"],
+    ),
+    (
+        "wit_c10_clear_quarantine_and_coord_revoke",
+        &["atom:ClearQuarantine", "block_peer"],
+    ),
+    (
+        "wit_d14_pq_burn_and_mac_verified",
+        &["receive_pq_burn", "strict_pq_mac_gate"],
+    ),
+    ("wit_f01_equiv_compacted_sync", &["compact_op_log"]),
+    (
+        "wit_f05_dismiss_revoke_and_reuse",
+        &["atom:SetGuestDisposition"],
+    ),
+    (
+        "wit_f06_lamport_self_healed",
+        &["atom:SetBulletin", "block_peer"],
+    ),
+];
+
+/// Transitions the corpus as a whole must exercise beyond the per-witness requirements.
+const CORPUS_REQUIRED_TRANSITIONS: &[&str] = &[
+    "disk_commit_ok",
+    "disk_commit_fail",
+    "local_publish",
+    "sync_digest_repair",
+];
+
+fn witness_manifest_names() -> BTreeSet<String> {
+    let path = trace_path("witnesses.tsv");
+    let raw = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.split('\t').next().expect("witness column").to_string())
+        .collect()
 }
 
-/// C8 witness counterexample (`not(wit_c8_block_falls_back)`): coordinators pin, race, and
-/// the winning coordinator is blocked so the older live bulletin takes over.
 #[test]
-fn replay_c8_bulletin_block_fallback_itf() {
-    let path = trace_path("sample_spine5_ops_bulletin.itf.json");
-    let (vars, states) = replay_spine5_ops_itf_file(&path);
-    assert!(vars.contains(&"east".to_string()));
-    assert!(vars.contains(&"west".to_string()));
-    assert!(vars.contains(&"east_effects".to_string()));
-    assert!(vars.contains(&"west_effects".to_string()));
-    assert!(
-        states >= 10,
-        "expected >= 10 states in {}, got {states}",
-        path.display()
+fn witness_corpus_matches_spec_and_manifest() {
+    let spec = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/spec/ops_spine.qnt"),
+    )
+    .expect("read ops_spine.qnt");
+    let spec_wits: BTreeSet<String> = spec
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("val wit_"))
+        .map(|rest| {
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            format!("wit_{name}")
+        })
+        .collect();
+    let table: BTreeSet<String> = WITNESS_TRACES
+        .iter()
+        .map(|(w, _)| (*w).to_string())
+        .collect();
+    assert_eq!(
+        table, spec_wits,
+        "WITNESS_TRACES must list exactly the wit_* vals in ops_spine.qnt"
     );
+    assert_eq!(
+        witness_manifest_names(),
+        spec_wits,
+        "docs/spec/traces/witnesses.tsv must list exactly the wit_* vals in ops_spine.qnt"
+    );
+}
+
+#[test]
+fn replay_witness_corpus_against_rust_step() {
+    let mut corpus = ReplayStats::default();
+    for &(wit, required) in WITNESS_TRACES {
+        let path = trace_path(&format!("{wit}.itf.json"));
+        let out = replay_spine5_ops_itf_file(&path);
+        for var in ["east", "west", "east_effects", "west_effects"] {
+            assert!(
+                out.vars.iter().any(|v| v == var),
+                "{wit}: ITF lacks `{var}`"
+            );
+        }
+        assert!(out.states >= 2, "{wit}: expected >= 2 states");
+        for kind in required {
+            assert!(
+                out.stats.count(kind) > 0,
+                "{wit}: replay never exercised `{kind}` (vacuous witness replay); saw {:?}",
+                out.stats.transitions
+            );
+        }
+        corpus.merge(&out.stats);
+    }
+    for kind in CORPUS_REQUIRED_TRANSITIONS {
+        assert!(
+            corpus.count(kind) > 0,
+            "witness corpus never exercised `{kind}`; saw {:?}",
+            corpus.transitions
+        );
+    }
+}
+
+#[test]
+fn spine5_dual_rejection_suite() {
+    verify_spine5_dual_rejection_suite();
 }
 
 #[test]
@@ -1681,7 +2334,12 @@ fn replay_optional_extra_spine5_witness_traces() {
         "BF_SPINE5_ITF_DIR `{dir}` contained no .json traces"
     );
     for path in entries {
-        let (_, states) = replay_spine5_ops_itf_file(&path);
-        assert!(states >= 2, "expected >= 2 states in {}", path.display());
+        eprintln!("replaying {}", path.display());
+        let out = replay_spine5_ops_itf_file(&path);
+        assert!(
+            out.states >= 2,
+            "expected >= 2 states in {}",
+            path.display()
+        );
     }
 }

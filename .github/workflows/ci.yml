@@ -32,6 +32,56 @@ jobs:
       - name: Run workspace clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+  formal-spec-conformance:
+    name: Formal Spec & Conformance (Quint Spine 5)
+    runs-on: ubuntu-latest
+    env:
+      QUINT_VERSION: 0.35.0
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Cache npm (pinned Quint)
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: npm-quint-${{ env.QUINT_VERSION }}
+
+      - name: Install pinned Quint
+        run: |
+          npm install --global "@informalsystems/quint@${QUINT_VERSION}"
+          test "$(quint --version | tail -n 1)" = "$QUINT_VERSION"
+          echo "QUINT_BIN=$(command -v quint)" >> "$GITHUB_ENV"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Typecheck Spine 5 spec
+        run: quint typecheck docs/spec/ops_spine.qnt
+
+      - name: Simulate Spine 5 invariants
+        run: >-
+          quint run --backend=typescript docs/spec/ops_spine.qnt --invariant=inv
+          --max-samples=2000 --max-steps=45 --seed=0x42
+
+      - name: Witness ITF corpus is reproducible
+        run: bash scripts/harvest-quint-traces.sh --check
+
+      - name: Replay 25 fresh random-seed traces against lantern-ops
+        run: |
+          bash scripts/quint-random-itf.sh "$RUNNER_TEMP/itf" 0x100 25
+          BF_SPINE5_ITF_DIR="$RUNNER_TEMP/itf" cargo test -p lantern-ops --test ops_spine_itf
+
+      - name: Spec mutation suite (every mutant killed)
+        run: bash docs/spec/mutate_ops.sh
+
   commit-email-scan:
     name: Commit email scan
     runs-on: ubuntu-latest

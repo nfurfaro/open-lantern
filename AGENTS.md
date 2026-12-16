@@ -41,9 +41,12 @@ Verify `docs/spec/ops_spine.qnt` with `quint`:
 
 ```sh
 quint typecheck docs/spec/ops_spine.qnt
-quint run --backend=typescript docs/spec/ops_spine.qnt --invariant=inv --max-samples=1000 --max-steps=45 --seed=0x42
+quint run --backend=typescript docs/spec/ops_spine.qnt --invariant=inv --max-samples=2000 --max-steps=45 --seed=0x42
+bash scripts/harvest-quint-traces.sh --check   # committed wit_* ITF corpus is reproducible
 bash docs/spec/mutate_ops.sh
 ```
+
+Any change to `ops_spine.qnt` that alters `step` or the state shape changes the seeded traces: rerun `bash scripts/harvest-quint-traces.sh` (raise a witness's seed/budget in `docs/spec/traces/witnesses.tsv` if it reports `[UNREACHED]`) and commit the regenerated `docs/spec/traces/*.itf.json`. For extra Rust conformance, replay fresh seeds with `bash scripts/quint-random-itf.sh /tmp/itf 0x100 25 && BF_SPINE5_ITF_DIR=/tmp/itf cargo test -p lantern-ops --test ops_spine_itf`. The scripts run the pinned Quint `0.35.0` through `npx` (set `QUINT_BIN` to use an installed binary).
 
 ## Key Docs
 

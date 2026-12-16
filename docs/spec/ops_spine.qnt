@@ -163,6 +163,9 @@ module ops_spine {
     bulletins: str -> BulletinRecord,
     pq_burn_proofs: str -> str,
     op_log: Set[SignedCanonicalOp],
+    // Ghost (spec-only, not in Rust): every op ever applied to this store. Unlike `op_log` it is
+    // never compacted, so P1 can compare islands with identical applied HISTORY (`inv_p1_convergence`).
+    applied_log: Set[SignedCanonicalOp],
   }
 
   type StagedOps =
@@ -791,6 +794,7 @@ module ops_spine {
         local_inc: bumped_inc,
         local_seq: bumped_seq,
         op_log: next_log,
+        applied_log: folded.applied_log.union(Set(op)),
       }
     }
 
@@ -957,11 +961,14 @@ module ops_spine {
     pair_gt(a.inc, a.seq, b.inc, b.seq) or
     ((a.inc == b.inc) and (a.seq == b.seq) and (op_id_rank(a.op_id) > op_id_rank(b.op_id)))
 
-  // F-01 + C11: Prune `store.op_log` down to canonical winning transactions per live fact.
-  pure def compact_op_log(store: CommittedOpsStore): CommittedOpsStore = {
-    val all_facts = store.op_log.fold(Set(), (acc, op) => acc.union(op_supporting_facts(store, op)))
+  // F-01 + C11 + P6: Prune `store.op_log` down to canonical winning transactions per live fact.
+  // Ops signed by a `blocked` principal never support a fact, so compaction purges them
+  // (mirrors Rust `lantern_ops::compact_op_log`, which skips `blocked_latch` signers).
+  pure def compact_op_log(store: CommittedOpsStore, blocked: Set[str]): CommittedOpsStore = {
+    val live_ops = store.op_log.filter(op => not(blocked.contains(op.signer)))
+    val all_facts = live_ops.fold(Set(), (acc, op) => acc.union(op_supporting_facts(store, op)))
     val kept_ops = all_facts.fold(Set(), (kept, fk) => {
-      val cands = store.op_log.filter(op => op_supporting_facts(store, op).contains(fk))
+      val cands = live_ops.filter(op => op_supporting_facts(store, op).contains(fk))
       val winners = cands.filter(a => cands.forall(b => (a == b) or op_cand_beats(a, b)))
       kept.union(winners)
     })
@@ -1042,6 +1049,7 @@ module ops_spine {
       bulletins: Map(),
       pq_burn_proofs: Map(),
       op_log: Set(),
+      applied_log: Set(),
     },
     blocked_latch: Set(),
     staged: StagedOpsNone,
@@ -1200,13 +1208,19 @@ module ops_spine {
         val next_store = valid_ops.foldl(node.committed, (acc, op) =>
           apply_canonical_op(node.self_id, node.blocked_latch, acc, op)
         )
-        val used = valid_ops.foldl(Set(carrier), (acc, op) => acc.union(Set(op.signer)))
-        val stg = StagedOpsDelta({
-          next_store: next_store,
-          signers_used: used,
-          commit_effects: Set(),
-        })
-        ({ ...node, staged: stg }, Set(PersistOpsDelta))
+        if (next_store == node.committed) {
+          // H-5: Replaying stale or already-applied ops never stages a WAL commit / fsync
+          // (mirrors Rust `lantern_ops::step` `ReceiveOpsBatch`).
+          (node, Set())
+        } else {
+          val used = valid_ops.foldl(Set(carrier), (acc, op) => acc.union(Set(op.signer)))
+          val stg = StagedOpsDelta({
+            next_store: next_store,
+            signers_used: used,
+            commit_effects: Set(),
+          })
+          ({ ...node, staged: stg }, Set(PersistOpsDelta))
+        }
       }
     }
 
@@ -1242,7 +1256,7 @@ module ops_spine {
     if (node.staged != StagedOpsNone) {
       node
     } else {
-      { ...node, committed: compact_op_log(node.committed) }
+      { ...node, committed: compact_op_log(node.committed, node.blocked_latch) }
     }
 
   // Helper to replay a compacted `op_log` onto a fresh late-joining island (`F-01`, `P1`, `P7`).
@@ -2042,6 +2056,44 @@ module ops_spine {
             d14_obs' = d14_obs,
             hardening_obs' = hardening_obs,
               }
+            },
+            // C8 coordinator bulletin race on East: dana pins `water` (lamport 1) and eve either
+            // supersedes it (`boil`, lamport 2) or ties it (`tie`, lamport 1), in either arrival
+            // order. Pure scheduling bias (every op is also in BULLETIN_OPS for Arm 1) so the
+            // `wit_c8_newer_bulletin_wins` / `wit_c8_lamport_tie_broken` witnesses are sampled.
+            {
+              nondet eve_bul = oneOf(Set(OP_EVE_BULLETIN_BOIL, OP_EVE_BULLETIN_TIE))
+              nondet eve_first = oneOf(Set(true, false))
+              val res =
+                if (eve_first) {
+                  node_receive_batch(east, "dana", true, [eve_bul, OP_DANA_BULLETIN_WATER])
+                } else {
+                  node_receive_batch(east, "dana", true, [OP_DANA_BULLETIN_WATER, eve_bul])
+                }
+              all {
+                east' = res._1,
+                west' = west,
+                east_effects' = res._2,
+                west_effects' = Set(),
+                wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
+                partial_tx_bug_seen' = partial_tx_bug_seen,
+                unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
+                guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
+                help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
+                need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
+                zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
+                forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
+                unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
+                seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
+                seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
+                seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
+                seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
+                seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
+                seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
+                seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+            d14_obs' = d14_obs,
+            hardening_obs' = hardening_obs,
+              }
             }
           }
         },
@@ -2372,18 +2424,22 @@ module ops_spine {
           nondet east_to_west = oneOf(Set(true, false))
           val src = if (east_to_west) east else west
           val dst = if (east_to_west) west else east
-          val missing_set = compute_repair_ops(src, dst.committed.op_log)
+          // P6 + P7: An island never serves anti-entropy repair to a peer it has revoked
+          // (mirrors Rust `ReceiveSyncDigest`, which ignores digests from `blocked_latch` peers).
+          val src_serves = not(src.blocked_latch.contains(dst.self_id))
+          val missing_set = if (src_serves) compute_repair_ops(src, dst.committed.op_log) else Set()
           val repair_list = missing_set.fold([], (acc, op) => acc.append(op))
           val res_ops =
             if (repair_list.length() == 0) (dst, Set())
             else node_receive_batch(dst, src.self_id, true, repair_list)
-          val missing_burns = compute_repair_pq_burns(src, dst.committed.pq_burn_proofs.keys())
+          val missing_burns = if (src_serves) compute_repair_pq_burns(src, dst.committed.pq_burn_proofs.keys()) else Set()
           val res =
             missing_burns.fold(res_ops, (acc, t) => {
               val br = node_receive_pq_burn(acc._1, t, src.committed.pq_burn_proofs.get(t))
               (br._1, acc._2.union(br._2))
             })
-          val true_missing_burns = src.committed.pq_burn_proofs.keys().exclude(dst.committed.pq_burn_proofs.keys())
+          val true_missing_burns =
+            if (src_serves) src.committed.pq_burn_proofs.keys().exclude(dst.committed.pq_burn_proofs.keys()) else Set()
           val sync_missed_burn =
             (true_missing_burns.size() > 0) and
             true_missing_burns.exists(t => not(res._1.blocked_latch.contains(t)))
@@ -2393,8 +2449,8 @@ module ops_spine {
           all {
             east' = if (east_to_west) east else res._1,
             west' = if (east_to_west) res._1 else west,
-            east_effects' = if (east_to_west) Set(SendRepairBatch(missing_set)) else res._2,
-            west_effects' = if (east_to_west) res._2 else Set(SendRepairBatch(missing_set)),
+            east_effects' = if (east_to_west) (if (src_serves) Set(SendRepairBatch(missing_set)) else Set()) else res._2,
+            west_effects' = if (east_to_west) res._2 else (if (src_serves) Set(SendRepairBatch(missing_set)) else Set()),
             wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
             partial_tx_bug_seen' = partial_tx_bug_seen,
             unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
@@ -2840,7 +2896,44 @@ module ops_spine {
   // 2) Compacting `op_log` via `compact_op_log` and syncing its unblocked ops onto a fresh
   //    late-joining island MUST preserve the exact projected view of all unblocked principals
   //    and bulletins (and the full `project_view` whenever `blocked_latch == Set()`).
+  // P1 scope (revoked-principal residue): a row applied BEFORE its author/Hub was revoked stays
+  // in the committed store (shown `TrustQuarantined`, or `TrustGuestViaHub` when a live coordinator
+  // version-bound-Kept it), while an island that only receives it after revocation never applies
+  // it. Once compaction purges revoked signers' ops (Rust `compact_op_log` / `BlockPeer`), two
+  // islands can hold equal op_logs yet differ in that residue, permanently (no repair carries a
+  // revoked signer's op). P1 therefore covers the live-principal view: rows authored by / guests
+  // of unrevoked principals, live blob pins, and the bulletin (matches Rust; see D15 handoff).
+  pure def live_principal_view(v: ProjectedView, blk: Set[str]): ProjectedView = {
+    roll_call_view: v.roll_call_view.keys()
+      .filter(k => match k {
+        | SubjMember(p) => not(blk.contains(p))
+        | SubjGuest(g) => not(blk.contains(g.hub))
+      })
+      .mapBy(k => v.roll_call_view.get(k)),
+    board_view: v.board_view.keys()
+      .filter(k => not(blk.contains(k.author)))
+      .mapBy(k => v.board_view.get(k)),
+    blob_view: v.blob_view.keys()
+      .filter(k => v.blob_view.get(k).active_pinners.size() > 0)
+      .mapBy(k => v.blob_view.get(k)),
+    bulletin: v.bulletin,
+  }
+
   val inv_p1_convergence: bool = {
+    // (a) Same applied history => identical FULL views, whatever the arrival order.
+    val history_eq =
+      if (
+        (east.staged == StagedOpsNone) and
+        (west.staged == StagedOpsNone) and
+        (east.blocked_latch == west.blocked_latch) and
+        (east.committed.epoch_floor == west.committed.epoch_floor) and
+        (east.committed.applied_log == west.committed.applied_log)
+      ) {
+        project_view(east) == project_view(west)
+      } else {
+        true
+      }
+    // (b) Same (possibly compacted) op_log => identical live-principal views.
     val two_island_eq =
       if (
         (east.staged == StagedOpsNone) and
@@ -2849,14 +2942,15 @@ module ops_spine {
         (east.committed.epoch_floor == west.committed.epoch_floor) and
         (east.committed.op_log == west.committed.op_log)
       ) {
-        project_view(east) == project_view(west)
+        live_principal_view(project_view(east), east.blocked_latch) ==
+          live_principal_view(project_view(west), west.blocked_latch)
       } else {
         true
       }
     val compacted_sync_eq =
       if (east.staged == StagedOpsNone) {
         val blk = east.blocked_latch
-        val comp_ops = compact_op_log(east.committed).op_log.filter(op => not(blk.contains(op.signer)))
+        val comp_ops = compact_op_log(east.committed, blk).op_log.filter(op => not(blk.contains(op.signer)))
         val fresh = replay_ops_onto_fresh("bo", blk, east.committed.epoch_floor, comp_ops)
         val ve = project_view(east)
         val vf = project_view(fresh)
@@ -2888,7 +2982,7 @@ module ops_spine {
       } else {
         true
       }
-    two_island_eq and compacted_sync_eq and
+    history_eq and two_island_eq and compacted_sync_eq and
     // C1 + P1: Out-of-order MarkAnswered / ClosePost sentinels are never dropped before OpenPost
     east.committed.op_log.forall(op => op.atoms.foldl(true, (ok, at) => ok and match at {
       | AtomMarkAnswered(a) => {
@@ -3088,11 +3182,13 @@ module ops_spine {
           val vis_ok =
             if (rec.has_body and not(dis_live)) v.roll_call_view.keys().contains(subj)
             else not(v.roll_call_view.keys().contains(subj))
-          val dis_ver_ok = rec.ver_dismissed_by.forall(c =>
+          // Provenance is required for every LIVE disposition mark; a blocked coordinator's mark
+          // never affects any view, and compaction purges revoked signers' ops (`P6`).
+          val dis_ver_ok = rec.ver_dismissed_by.exclude(blk).forall(c =>
             COORDINATORS.contains(c) and
             st.op_log.exists(op => op_has_guest_disp(op, c, DispDismiss, g.hub, g.slot, rec.inc, rec.seq))
           )
-          val clr_ver_ok = rec.ver_cleared_by.forall(c =>
+          val clr_ver_ok = rec.ver_cleared_by.exclude(blk).forall(c =>
             COORDINATORS.contains(c) and
             st.op_log.exists(op => op_has_guest_disp(op, c, DispKeep, g.hub, g.slot, rec.inc, rec.seq))
           )
