@@ -633,3 +633,127 @@ pub fn compact_op_log(
     let keep_set: BTreeSet<OpHash> = best_by_fact.into_values().map(|(_, _, h)| h).collect();
     store.op_log.retain(|h, _| keep_set.contains(h));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codebook::QCode;
+    use crate::engine::{OpsConfig, OpsState};
+    use crate::types::{FlockTag, OpsAtom, WelfareStatus};
+    use lantern_crypto::MaskKeypair;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+
+    #[test]
+    fn sync_digest_lo24_and_sub_bucket_boundary_guards() {
+        let mut rng = ChaCha20Rng::from_seed([0x41; 32]);
+        let ana_kp = MaskKeypair::generate(&mut rng);
+        let ana = PeerId::from_bytes(*ana_kp.public_key().as_bytes());
+        let cfg = OpsConfig::production(
+            ana,
+            [0x55; 16],
+            BTreeSet::from([ana]),
+            BTreeSet::new(),
+            BTreeSet::new(),
+        );
+        let mut state = OpsState::new(cfg.clone(), 100);
+        state.committed.local_seq = 0x0123_4567;
+
+        let tx = state
+            .build_local_tx(
+                &ana_kp,
+                100,
+                &[OpsAtom::MemberCheckIn {
+                    status: WelfareStatus::Safe,
+                    q_code: QCode::NONE,
+                    note: "pine-ridge".into(),
+                }],
+            )
+            .unwrap();
+        let tx_hash = tx.op_hash().unwrap();
+        state.committed.op_log.insert(tx_hash, tx.clone());
+
+        // Populate burns across multiple distinct top-level buckets (including bucket 7).
+        let mut burn_in_7 = None;
+        let mut burn_other = None;
+        for i in 1u8..=200 {
+            let target = PeerId::from_bytes([i; 32]);
+            let preimage = [i.wrapping_mul(17); 32];
+            let bh = pq_burn_op_hash(&cfg.channel_id, target, preimage);
+            let bidx = bucket_index(&bh);
+            if bidx == 7 && burn_in_7.is_none() {
+                burn_in_7 = Some((target, preimage));
+                state.committed.pq_burn_proofs.insert(target, preimage);
+            } else if bidx != 7 && burn_other.is_none() {
+                burn_other = Some((target, preimage, bidx));
+                state.committed.pq_burn_proofs.insert(target, preimage);
+            }
+            if burn_in_7.is_some() && burn_other.is_some() {
+                break;
+            }
+        }
+        let (target7, preimage7) = burn_in_7.expect("must find burn in bucket 7");
+        let (_target_other, _preimage_other, other_bidx) =
+            burn_other.expect("must find burn outside bucket 7");
+
+        let d = compute_sync_digest(&state, 0xDEAD_BEEF);
+        assert_eq!(d.sender_seq_lo24, 0x0023_4567);
+
+        // Out-of-range sub-digest bucket (>= 8) returns all-zero sub-digests.
+        let oob = compute_sync_sub_digest(&state, 0xDEAD_BEEF, 8);
+        assert_eq!(oob.sub_digests, [0u16; 64]);
+
+        // Wrong flock_tag on digest/sub-digest must return empty repairs even when burns/ops exist.
+        let mut empty_peer_digest = SyncDigestV1 {
+            flock_tag: FlockTag::derive(&[0x99; 16]),
+            salt_nonce: 0xDEAD_BEEF,
+            sender_inc: 1,
+            sender_seq_lo24: 0,
+            bucket_digests: [0u16; 8],
+        };
+        assert!(compute_repair_pq_burns(&state, &empty_peer_digest).is_empty());
+        empty_peer_digest.flock_tag = FlockTag::derive(&cfg.channel_id);
+        assert_eq!(compute_repair_pq_burns(&state, &empty_peer_digest).len(), 2);
+
+        // Sub-bucket repair at valid boundary bucket_idx == 7 returns ONLY bucket 7's burn,
+        // while wrong flock_tag or bucket_idx >= 8 (8, 9) returns empty.
+        let mut peer_sub7 = SyncSubDigestV1 {
+            flock_tag: FlockTag::derive(&cfg.channel_id),
+            salt_nonce: 0xDEAD_BEEF,
+            bucket_idx: 7,
+            sub_digests: [0u16; 64],
+        };
+        let burns7 = compute_sub_bucket_repair_pq_burns(&state, &peer_sub7);
+        assert_eq!(burns7.len(), 1);
+        assert_eq!(burns7[0].target, target7);
+        assert_eq!(burns7[0].preimage, preimage7);
+        assert_ne!(other_bidx, 7);
+
+        peer_sub7.flock_tag = FlockTag::derive(&[0x99; 16]);
+        assert!(compute_sub_bucket_repair_pq_burns(&state, &peer_sub7).is_empty());
+        assert!(compute_sub_bucket_repair_ops(&state, &peer_sub7).is_empty());
+
+        for bad_idx in [8u8, 9u8] {
+            let bad_sub = SyncSubDigestV1 {
+                flock_tag: FlockTag::derive(&cfg.channel_id),
+                salt_nonce: 0xDEAD_BEEF,
+                bucket_idx: bad_idx,
+                sub_digests: [0u16; 64],
+            };
+            assert!(compute_sub_bucket_repair_pq_burns(&state, &bad_sub).is_empty());
+            assert!(compute_sub_bucket_repair_ops(&state, &bad_sub).is_empty());
+        }
+
+        let tx_bidx = bucket_index(&tx_hash) as u8;
+        let peer_sub_tx = SyncSubDigestV1 {
+            flock_tag: FlockTag::derive(&cfg.channel_id),
+            salt_nonce: 0xDEAD_BEEF,
+            bucket_idx: tx_bidx,
+            sub_digests: [0u16; 64],
+        };
+        assert_eq!(
+            compute_sub_bucket_repair_ops(&state, &peer_sub_tx),
+            vec![tx]
+        );
+    }
+}

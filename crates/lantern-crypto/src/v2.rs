@@ -318,9 +318,18 @@ mod tests {
         ];
         assert_eq!(&block[..16], &expected_prefix);
 
+        let mut empty_buf: [u8; 0] = [];
+        let empty_tag = seal_siv_v2_in_place(&key, &nonce, b"aad", &mut empty_buf).unwrap();
+        open_siv_v2_in_place(&key, &nonce, b"aad", &mut empty_buf, &empty_tag).unwrap();
+
         let pt = b"open-lantern civic vault payload";
         let mut buf = pt.to_vec();
         let tag = seal_siv_v2_in_place(&key, &nonce, b"aad", &mut buf).unwrap();
+        assert_ne!(
+            &buf[..],
+            pt,
+            "ciphertext must not leave plaintext unencrypted"
+        );
         let mut tampered = buf.clone();
         tampered[0] ^= 1;
         assert_eq!(
@@ -331,5 +340,28 @@ mod tests {
 
         open_siv_v2_in_place(&key, &nonce, b"aad", &mut buf, &tag).unwrap();
         assert_eq!(&buf[..], pt);
+
+        // Multi-block (>64 B) ChaCha20 keystream advancement & counter overflow boundary.
+        let multi_pt = [0x5Au8; 160];
+        let mut multi_buf = multi_pt;
+        let multi_tag = seal_siv_v2_in_place(&key, &nonce, b"aad-multi", &mut multi_buf).unwrap();
+        assert_ne!(&multi_buf[..], &multi_pt[..]);
+        assert_ne!(
+            &multi_buf[0..64],
+            &multi_buf[64..128],
+            "distinct 64-byte ChaCha20 blocks must advance block counter"
+        );
+        assert_ne!(&multi_buf[0..32], &multi_buf[128..160]);
+        open_siv_v2_in_place(&key, &nonce, b"aad-multi", &mut multi_buf, &multi_tag).unwrap();
+        assert_eq!(&multi_buf[..], &multi_pt[..]);
+
+        let mut max_ok = [0xAAu8; 64];
+        chacha20_xor_in_place(&key, &nonce, u32::MAX, &mut max_ok).unwrap();
+        assert_ne!(max_ok, [0xAAu8; 64]);
+        let mut max_overflow = [0xAAu8; 65];
+        assert_eq!(
+            chacha20_xor_in_place(&key, &nonce, u32::MAX, &mut max_overflow),
+            Err(CryptoError::AeadFailure)
+        );
     }
 }

@@ -1218,3 +1218,98 @@ pub enum OpsEffect {
     /// Emit an operational alarm to TUI / CLI / logs.
     EmitOpsAlarm(OpsAlarmReason),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(byte: u8) -> PeerId {
+        PeerId::from_bytes([byte; 32])
+    }
+
+    #[test]
+    fn checkin_record_liveness_and_quarantine_dispositions() {
+        let hub = peer(0x10);
+        let coord_live = peer(0x20);
+        let coord_blocked = peer(0x30);
+
+        let mut rec = CheckInRecord::empty_pre_clear(hub);
+        rec.cleared_by.insert(coord_live);
+        assert!(!rec.has_checkin());
+        rec.has_body = true;
+        assert!(
+            !rec.has_checkin(),
+            "inc == 0 sentinel must not count as checkin"
+        );
+        rec.inc = 1;
+        assert!(rec.has_checkin());
+
+        let mut blocked = BTreeSet::new();
+        assert!(rec.is_cleared_live(&blocked));
+        blocked.insert(coord_live);
+        assert!(!rec.is_cleared_live(&blocked));
+
+        rec.cleared_quarantine = true;
+        assert!(rec.is_cleared_live(&blocked));
+        rec.cleared_quarantine = false;
+        rec.ver_cleared_by.insert(coord_blocked);
+        blocked.insert(coord_blocked);
+        assert!(!rec.is_cleared_live(&blocked));
+        let coord_live2 = peer(0x21);
+        rec.ver_cleared_by.insert(coord_live2);
+        assert!(rec.is_cleared_live(&blocked));
+
+        // Legacy slot-wide dismissal only applies when hub signer itself is blocked.
+        rec.dismissed = true;
+        assert!(!rec.is_dismissed_live(&blocked));
+        blocked.insert(hub);
+        assert!(rec.is_dismissed_live(&blocked));
+
+        rec.dismissed = false;
+        rec.dismissed_by.insert(coord_blocked);
+        assert!(!rec.is_dismissed_live(&blocked));
+        rec.dismissed_by.insert(coord_live2);
+        assert!(rec.is_dismissed_live(&blocked));
+
+        // Version-bound dismissal applies even when hub is unblocked, unless coordinator is blocked.
+        blocked.remove(&hub);
+        assert!(!rec.is_dismissed_live(&blocked));
+        rec.ver_dismissed_by.insert(coord_blocked);
+        assert!(!rec.is_dismissed_live(&blocked));
+        rec.ver_dismissed_by.insert(coord_live2);
+        assert!(rec.is_dismissed_live(&blocked));
+    }
+
+    #[test]
+    fn urgency_task_state_and_geopoint_boundaries() {
+        assert_eq!(Urgency::from_bits(0), Some(Urgency::Standard));
+        assert_eq!(Urgency::from_bits(1), Some(Urgency::Urgent));
+        assert_eq!(Urgency::from_bits(2), Some(Urgency::Emergency));
+        assert_eq!(Urgency::from_bits(3), None);
+        assert_eq!(Urgency::Standard.join_tie(Urgency::Urgent), Urgency::Urgent);
+        assert_eq!(Urgency::Urgent.join_tie(Urgency::Standard), Urgency::Urgent);
+        assert_eq!(
+            Urgency::Emergency.join_tie(Urgency::Urgent),
+            Urgency::Emergency
+        );
+
+        assert_eq!(TaskState::from_bits(0), Some(TaskState::Unassigned));
+        assert_eq!(TaskState::from_bits(1), Some(TaskState::Assigned));
+        assert_eq!(TaskState::from_bits(2), Some(TaskState::Matched));
+        assert_eq!(TaskState::from_bits(3), Some(TaskState::Hold));
+        assert_eq!(TaskState::from_bits(4), Some(TaskState::Done));
+        assert_eq!(TaskState::from_bits(5), None);
+        assert_eq!(TaskState::from_bits(7), None);
+        assert!(TaskState::Unassigned.rank() < TaskState::Assigned.rank());
+        assert!(TaskState::Assigned.rank() < TaskState::Matched.rank());
+        assert!(TaskState::Matched.rank() < TaskState::Hold.rank());
+        assert!(TaskState::Hold.rank() < TaskState::Done.rank());
+
+        assert!(GeoPoint::new(-9_000_000, -18_000_000).is_some());
+        assert!(GeoPoint::new(9_000_000, 18_000_000).is_some());
+        assert!(GeoPoint::new(-9_000_001, 0).is_none());
+        assert!(GeoPoint::new(9_000_001, 0).is_none());
+        assert!(GeoPoint::new(0, -18_000_001).is_none());
+        assert!(GeoPoint::new(0, 18_000_001).is_none());
+    }
+}

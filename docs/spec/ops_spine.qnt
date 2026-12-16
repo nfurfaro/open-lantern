@@ -194,6 +194,8 @@ module ops_spine {
     seen_f01_equiv_compacted_sync: bool,
     seen_f05_dismiss_revoke_and_reuse: bool,
     seen_f06_lamport_self_healed: bool,
+    ever_blocked_east: Set[str],
+    ever_blocked_west: Set[str],
   }
 
   type SupportFactKey =
@@ -333,6 +335,9 @@ module ops_spine {
     else if (id == "eve_bul_rogue_9") 111
     else if (id == "dana_bul_counter_10") 112
     else if (id == "dana_bul_heal") 113
+    else if (id == "eve_close_ana_0_1") 114
+    else if (id == "hub1_bad_pin_fw") 115
+    else if (id == "ana_pin_fw_v2") 116
     else 0
 
   // C8: Deterministic coordinator tie-break for equal Lamport counters. Mirrors Rust's
@@ -1167,11 +1172,11 @@ module ops_spine {
         atoms: atoms,
         author_sig_valid: true,
       }
-      if (not(op_valid_for_node(node.blocked_latch, op))) {
+      if (not(op_valid_for_node(Set(), op))) {
         (node, Set())
       } else {
         val base_store = { ...node.committed, local_seq: next_seq }
-        val next_store = apply_canonical_op(node.self_id, node.blocked_latch, base_store, op)
+        val next_store = apply_canonical_op(node.self_id, Set(), base_store, op)
         val stg = StagedOpsDelta({
           next_store: next_store,
           signers_used: Set(node.self_id),
@@ -1216,7 +1221,7 @@ module ops_spine {
   pure def node_disk_commit_fail(node: NodeState): (NodeState, Set[OpsEffect]) =
     match node.staged {
       | StagedOpsNone => (node, Set())
-      | StagedOpsDelta(_) =>
+      | StagedOpsDelta(sd) =>
           ({ ...node, staged: StagedOpsNone }, Set(EmitOpsAlarm("DiskCommitFailed")))
     }
 
@@ -1317,6 +1322,8 @@ module ops_spine {
       seen_f01_equiv_compacted_sync: false,
       seen_f05_dismiss_revoke_and_reuse: false,
       seen_f06_lamport_self_healed: false,
+      ever_blocked_east: Set(),
+      ever_blocked_west: Set(),
     },
   }
 
@@ -1659,6 +1666,37 @@ module ops_spine {
     author_sig_valid: true,
   }
 
+  // Additional adversarial & single-atom witnesses for expanded mutation coverage (`OM37`–`OM40`).
+  pure val OP_EVE_COORD_CLOSE_ANA: SignedCanonicalOp = {
+    op_id: "eve_close_ana_0_1",
+    signer: "eve",
+    inc: 1,
+    seq: 7,
+    epoch_day: 100,
+    atoms: [AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 })],
+    author_sig_valid: true,
+  }
+
+  pure val OP_HUB1_BAD_PIN_BLOB: SignedCanonicalOp = {
+    op_id: "hub1_bad_pin_fw",
+    signer: "hub1",
+    inc: 1,
+    seq: 9,
+    epoch_day: 100,
+    atoms: [AtomPinBlob({ blob_id: "fw_v2" })],
+    author_sig_valid: true,
+  }
+
+  pure val OP_ANA_PIN_FW_V2: SignedCanonicalOp = {
+    op_id: "ana_pin_fw_v2",
+    signer: "ana",
+    inc: 1,
+    seq: 7,
+    epoch_day: 100,
+    atoms: [AtomPinBlob({ blob_id: "fw_v2" })],
+    author_sig_valid: true,
+  }
+
   pure val BULLETIN_OPS: Set[SignedCanonicalOp] = Set(
     OP_DANA_BULLETIN_WATER,
     OP_EVE_BULLETIN_BOIL,
@@ -1675,11 +1713,14 @@ module ops_spine {
     OP_ANA_NEED_INSULIN,
     OP_BO_ANSWER_ANA_AND_PIN,
     OP_DANA_COORD_CLOSE_ANA,
+    OP_EVE_COORD_CLOSE_ANA,
     OP_ANA_SELF_CLOSE_AND_SAFE,
     OP_ANA_REUSE_SLOT0_SEQ2,
     OP_CAROL_BAD_MIXED_CLOSE_TX,
     OP_FORGED_ANA_SAFE_BY_CARRIER,
     OP_HUB1_SPOOF_MEMBER_ANA,
+    OP_HUB1_BAD_PIN_BLOB,
+    OP_ANA_PIN_FW_V2,
     OP_HUB1_GUEST0_HELP,
     OP_HUB1_GUEST1_SAFE,
     OP_EVE_CLEAR_HUB1_G0,
@@ -1752,7 +1793,7 @@ module ops_spine {
             west' = west,
             east_effects' = res._2,
             west_effects' = Set(),
-            wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
+            wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2) or (res._1.committed != east.committed)),
             partial_tx_bug_seen' = partial_tx_bug_seen,
             unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
             guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
@@ -1770,6 +1811,40 @@ module ops_spine {
             seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
             d14_obs' = d14_obs,
             hardening_obs' = hardening_obs,
+          }
+        },
+        {
+          // F2 + P6: In-flight BlockPeer preemption while a WAL delta is staged!
+          nondet pre_peer = oneOf(Set("bo", "carol", "hub1", "eve"))
+          val r_e = node_block_peer(east, pre_peer)
+          val r_w = node_block_peer(west, pre_peer)
+          all {
+            east' = r_e._1,
+            west' = r_w._1,
+            east_effects' = r_e._2,
+            west_effects' = r_w._2,
+            wal_violation_seen' = wal_violation_seen,
+            partial_tx_bug_seen' = partial_tx_bug_seen,
+            unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
+            guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
+            help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
+            need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
+            zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
+            forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
+            unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
+            seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
+            seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
+            seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
+            seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
+            seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
+            seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
+            seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+            d14_obs' = d14_obs,
+            hardening_obs' = {
+              ...hardening_obs,
+              ever_blocked_east: hardening_obs.ever_blocked_east.union(Set(pre_peer)),
+              ever_blocked_west: hardening_obs.ever_blocked_west.union(Set(pre_peer)),
+            },
           }
         }
       }
@@ -1905,13 +1980,15 @@ module ops_spine {
               }
             },
             {
-              nondet b_op = oneOf(Set(OP_BO_ANSWER_ANA_AND_PIN, OP_ANA_NEED_INSULIN, OP_BO_SAFE_MON, OP_DANA_COORD_CLOSE_ANA))
-              val res = node_receive_batch(east, b_op.signer, true, [b_op])
+              nondet b_op = oneOf(Set(OP_BO_ANSWER_ANA_AND_PIN, OP_ANA_NEED_INSULIN, OP_BO_SAFE_MON, OP_DANA_COORD_CLOSE_ANA, OP_EVE_COORD_CLOSE_ANA))
+              nondet to_east_b = oneOf(Set(true, false))
+              val target_b = if (to_east_b) east else west
+              val res = node_receive_batch(target_b, b_op.signer, true, [b_op])
               all {
-                east' = res._1,
-                west' = west,
-                east_effects' = res._2,
-                west_effects' = Set(),
+                east' = if (to_east_b) res._1 else east,
+                west' = if (to_east_b) west else res._1,
+                east_effects' = if (to_east_b) res._2 else Set(),
+                west_effects' = if (to_east_b) Set() else res._2,
                 wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
                 partial_tx_bug_seen' = partial_tx_bug_seen,
                 unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
@@ -1928,8 +2005,8 @@ module ops_spine {
                 seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
                 seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                 seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-            d14_obs' = d14_obs,
-            hardening_obs' = hardening_obs,
+                d14_obs' = d14_obs,
+                hardening_obs' = hardening_obs,
               }
             },
             // Out-of-order GuestCheckIn vs ClearGuestQuarantine across East (causal) and West (reverse) (`C10`, `C2`, `P1`)
@@ -2282,7 +2359,11 @@ module ops_spine {
             seen_c6_member_block_strips_vouches' = (seen_c6_member_block_strips_vouches or hit_c6),
             seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
             d14_obs' = d14_obs,
-            hardening_obs' = hardening_obs,
+            hardening_obs' = {
+              ...hardening_obs,
+              ever_blocked_east: hardening_obs.ever_blocked_east.union(Set(bad_peer)),
+              ever_blocked_west: hardening_obs.ever_blocked_west.union(Set(bad_peer)),
+            },
           }
         },
 
@@ -2667,7 +2748,11 @@ module ops_spine {
                   seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                   seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
                   d14_obs' = d14_obs,
-                  hardening_obs' = hardening_obs,
+                  hardening_obs' = {
+                    ...hardening_obs,
+                    ever_blocked_east: hardening_obs.ever_blocked_east.union(Set("eve")),
+                    ever_blocked_west: hardening_obs.ever_blocked_west.union(Set("eve")),
+                  },
                 }
               } else if (dana_at_max and east.blocked_latch.contains("eve") and not(east.blocked_latch.contains("dana"))) {
                 val heal_lamp = next_bulletin_lamport_for(east.committed, east.blocked_latch, "dana")
@@ -2793,12 +2878,40 @@ module ops_spine {
             val bk: BoardKey = { author: a, slot: s }
             (vf.board_view.keys().contains(bk) == ve.board_view.keys().contains(bk)) and
             (vf.board_view.keys().contains(bk) implies (vf.board_view.get(bk) == ve.board_view.get(bk)))
-          }))
+          })) and
+          KNOWN_BLOBS.forall(bid => {
+            val east_live = if (ve.blob_view.keys().contains(bid)) ve.blob_view.get(bid).active_pinners else Set()
+            val fresh_live = if (vf.blob_view.keys().contains(bid)) vf.blob_view.get(bid).active_pinners else Set()
+            fresh_live == east_live
+          })
         }
       } else {
         true
       }
-    two_island_eq and compacted_sync_eq
+    two_island_eq and compacted_sync_eq and
+    // C1 + P1: Out-of-order MarkAnswered / ClosePost sentinels are never dropped before OpenPost
+    east.committed.op_log.forall(op => op.atoms.foldl(true, (ok, at) => ok and match at {
+      | AtomMarkAnswered(a) => {
+          val bk: BoardKey = { author: a.target_author, slot: a.slot }
+          east.committed.board.keys().contains(bk) and (
+            pair_gt(east.committed.board.get(bk).slot_inc, east.committed.board.get(bk).slot_seq, a.slot_inc, a.slot_seq) or
+            ((east.committed.board.get(bk).slot_inc == a.slot_inc) and
+             (east.committed.board.get(bk).slot_seq == a.slot_seq) and
+             east.committed.board.get(bk).responders.contains(op.signer))
+          )
+        }
+      | AtomClosePost(c) => {
+          val bk: BoardKey = { author: c.target_author, slot: c.slot }
+          east.committed.board.keys().contains(bk) and (
+            pair_gt(east.committed.board.get(bk).slot_inc, east.committed.board.get(bk).slot_seq, c.slot_inc, c.slot_seq) or
+            ((east.committed.board.get(bk).slot_inc == c.slot_inc) and
+             (east.committed.board.get(bk).slot_seq == c.slot_seq) and
+             (if (op.signer == c.target_author) east.committed.board.get(bk).author_closed
+              else east.committed.board.get(bk).coord_closers.contains(op.signer)))
+          )
+        }
+      | _ => true
+    }))
   }
 
   // P2 + C3: End-to-end author provenance & Guest/Member isolation
@@ -2808,7 +2921,9 @@ module ops_spine {
     east.committed.roll_call.keys().forall(subj => match subj {
       | SubjMember(p) => MEMBERS.contains(p) and (east.committed.roll_call.get(subj).signer == p)
       | SubjGuest(g) => HUB_RELAYS.contains(g.hub) and GUEST_SLOTS.contains(g.slot) and (east.committed.roll_call.get(subj).signer == g.hub)
-    })
+    }) and
+    east.committed.blob_pins.keys().forall(bid => east.committed.blob_pins.get(bid).subseteq(MEMBERS)) and
+    west.committed.blob_pins.keys().forall(bid => west.committed.blob_pins.get(bid).subseteq(MEMBERS))
 
   // P3 + C4: Clockless `(inc, seq)` monotonicity & HELP-first pinning
   val inv_p3_clockless_help_first: bool = {
@@ -2839,9 +2954,35 @@ module ops_spine {
   val inv_p6_revoked_containment: bool = {
     val ve = project_view(east)
     not(unauthorized_close_bug_seen) and
-    // No blocked peer ever remains in an active Answered or active BlobPin pinner set
+    // Permanent revocation latch across DiskCommitFail (`P6`, `F2`)
+    hardening_obs.ever_blocked_east.subseteq(east.blocked_latch) and
+    hardening_obs.ever_blocked_west.subseteq(west.blocked_latch) and
+    // No in-flight staged delta may carry or be signed by a blocked peer (`P6`, `C3`)
+    (match east.staged {
+      | StagedOpsNone => true
+      | StagedOpsDelta(sd) => sd.signers_used.intersect(east.blocked_latch).size() == 0
+    }) and
+    (match west.staged {
+      | StagedOpsNone => true
+      | StagedOpsDelta(sd) => sd.signers_used.intersect(west.blocked_latch).size() == 0
+    }) and
+    // Anti-entropy & broadcast effects never transmit ops signed by a blocked principal (`P6`, `P7`)
+    east_effects.forall(e => match e {
+      | BroadcastOpsFrame(op) => not(east.blocked_latch.contains(op.signer))
+      | SendRepairBatch(ops) => ops.forall(op => not(east.blocked_latch.contains(op.signer)))
+      | _ => true
+    }) and
+    west_effects.forall(e => match e {
+      | BroadcastOpsFrame(op) => not(west.blocked_latch.contains(op.signer))
+      | SendRepairBatch(ops) => ops.forall(op => not(west.blocked_latch.contains(op.signer)))
+      | _ => true
+    }) and
+    // No blocked peer ever remains in an active Answered, Coordinator Close, or active BlobPin pinner set
     ve.board_view.keys().forall(k => match ve.board_view.get(k).lifecycle {
       | LifeAnswered(rs) => rs.intersect(east.blocked_latch).size() == 0
+      | LifeClosed =>
+          east.committed.board.get(k).author_closed or
+          (east.committed.board.get(k).coord_closers.exclude(east.blocked_latch).size() > 0)
       | _ => true
     }) and
     ve.blob_view.keys().forall(bid =>

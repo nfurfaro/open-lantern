@@ -1,0 +1,20 @@
+# Scoped to pure deterministic protocol/crypto crates (run locally, not in CI).
+additional_cargo_args = ["--offline"]
+gitignore = true
+minimum_test_timeout = 60.0
+timeout_multiplier = 3.0
+examine_globs = [
+  "crates/lantern-ops/src/engine.rs",
+  "crates/lantern-ops/src/sync.rs",
+  "crates/lantern-ops/src/wire.rs",
+  "crates/lantern-ops/src/types.rs",
+  "crates/lantern-crypto/src/lib.rs",
+  "crates/lantern-crypto/src/identity.rs",
+  "crates/lantern-crypto/src/kdf.rs",
+  "crates/lantern-crypto/src/v2.rs",
+]
+exclude_re = [
+  "fn fmt\\(",
+  "fn default\\(",
+  "<impl (core::)?fmt::(Debug|Display) for .*>::fmt",
+]

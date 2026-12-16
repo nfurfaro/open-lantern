@@ -158,9 +158,12 @@ mod tests {
         );
 
         let bob = MaskKeypair::generate(&mut rng);
+        let carol = MaskKeypair::generate(&mut rng);
         let s_ab = alice.x25519_ecdh(&bob.public_key()).unwrap();
         let s_ba = bob.x25519_ecdh(&alice.public_key()).unwrap();
+        let s_ac = alice.x25519_ecdh(&carol.public_key()).unwrap();
         assert_eq!(s_ab, s_ba);
         assert_ne!(s_ab, [0u8; 32]);
+        assert_ne!(s_ab, s_ac);
     }
 }
