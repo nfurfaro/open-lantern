@@ -4,12 +4,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lantern::hub_access::{CloseRights, PostOwners, Viewer};
+use lantern::hub_access::{Brightness, CloseRights, Palette, PostOwners, Viewer};
 use lantern::ops_hub::{
     FIRST_LOAD_BUDGET_BYTES, HUB_LOGO_JPG, HUB_STYLESHEET_CSS, HubQueryError, HubStatusView,
-    MAX_ROLL_QUERY_LEN, OVERVIEW_MAX_FILES, OVERVIEW_MAX_POSTS, OVERVIEW_MAX_TILES, PageCtx,
+    MAX_ROLL_QUERY_LEN, OVERVIEW_MAX_NEEDS, OVERVIEW_MAX_OFFERS, OVERVIEW_MAX_TILES, PageCtx,
     RadioLink, RollFilter, gzip_bytes, parse_board_filter, parse_roll_filter,
-    render_hub_index_html, render_needs_offers_radar_svg, render_roll_page_html, render_roll_tile,
+    render_hub_index_html, render_needs_offers_radar_svg, render_roll_page_html, render_roll_row,
+    render_rose_page_html,
 };
 use lantern_ops::{
     BlobHash, BlobPinView, BoardKey, BulletinView, CheckInView, ClockBadge, MAX_BULLETIN_LEN,
@@ -64,7 +65,7 @@ fn guest_ctx<'a>(
             owners,
         },
         desk_enabled: true,
-        theme: lantern::hub_access::HubTheme::Dark,
+        theme: lantern::hub_access::HubTheme::default(),
         telemetry: None,
         outbox_queued: 0,
         now_epoch_secs: 0,
@@ -196,34 +197,47 @@ fn hostile_view(seed: u64, people: usize, posts: usize, files: usize) -> Project
     }
 }
 
-/// Wire bytes of a cold first visit: gzip(page) + gzip(css) + logo + gzip(radar).
-fn first_load_bytes(view: &ProjectedView) -> usize {
+/// Wire bytes of a cold first visit to `/` and to `/rose`: gzip(page) + gzip(css) + logo, plus
+/// gzip(chart) for `/rose`, the only page that shows it.
+fn first_load_bytes(view: &ProjectedView) -> (usize, usize) {
     let (channel, csrf, names, owners) = (
         "x".repeat(32),
         "f".repeat(32),
         BTreeMap::new(),
         PostOwners::default(),
     );
-    let html = render_hub_index_html(&guest_ctx(&channel, &names, &owners, &csrf), view);
-    gzip_bytes(html.as_bytes()).len()
-        + gzip_bytes(HUB_STYLESHEET_CSS.as_bytes()).len()
-        + HUB_LOGO_JPG.len()
-        + gzip_bytes(render_needs_offers_radar_svg(view).as_bytes()).len()
+    let ctx = guest_ctx(&channel, &names, &owners, &csrf);
+    let shared = gzip_bytes(HUB_STYLESHEET_CSS.as_bytes()).len() + HUB_LOGO_JPG.len();
+    let home = render_hub_index_html(&ctx, view);
+    assert!(!home.contains("/radar.svg"), "the chart is only on /rose");
+    let rose = render_rose_page_html(&ctx, view);
+    assert!(rose.contains("/radar.svg?t=light"));
+    (
+        gzip_bytes(home.as_bytes()).len() + shared,
+        gzip_bytes(rose.as_bytes()).len()
+            + shared
+            + gzip_bytes(render_needs_offers_radar_svg(view).as_bytes()).len(),
+    )
 }
 
 #[test]
 fn first_load_fits_budget_for_hostile_busy_shelters_property() {
-    let mut worst = 0usize;
+    let (mut worst_home, mut worst_rose) = (0usize, 0usize);
     for seed in 0..48u64 {
         let view = hostile_view(seed, 400, 600, 40);
-        let bytes = first_load_bytes(&view);
-        worst = worst.max(bytes);
-        assert!(
-            bytes <= FIRST_LOAD_BUDGET_BYTES,
-            "seed {seed}: first load {bytes} B exceeds {FIRST_LOAD_BUDGET_BYTES} B"
-        );
+        let (home, rose) = first_load_bytes(&view);
+        worst_home = worst_home.max(home);
+        worst_rose = worst_rose.max(rose);
+        for (page, bytes) in [("/", home), ("/rose", rose)] {
+            assert!(
+                bytes <= FIRST_LOAD_BUDGET_BYTES,
+                "seed {seed}: first load of {page} is {bytes} B, over {FIRST_LOAD_BUDGET_BYTES} B"
+            );
+        }
     }
-    eprintln!("FIRST_LOAD_WORST_HOSTILE={worst} budget={FIRST_LOAD_BUDGET_BYTES}");
+    eprintln!(
+        "FIRST_LOAD_WORST_HOSTILE home={worst_home} rose={worst_rose} budget={FIRST_LOAD_BUDGET_BYTES}"
+    );
 }
 
 #[test]
@@ -231,20 +245,39 @@ fn overview_caps_each_list_and_links_to_the_rest() {
     let view = hostile_view(7, 400, 600, 40);
     let (names, owners) = (BTreeMap::new(), PostOwners::default());
     let html = render_hub_index_html(&guest_ctx("oak", &names, &owners, "n"), &view);
+    let section = |from: &str, to: &str| -> &str {
+        let a = html
+            .find(from)
+            .unwrap_or_else(|| panic!("no {from:?} in {html}"));
+        let rest = &html[a + from.len()..];
+        &rest[..rest.find(to).unwrap_or(rest.len())]
+    };
+    let rows = |part: &str| part.matches("<div class=\"row").count();
+    let live = |k: PostKind| {
+        view.board_sorted
+            .iter()
+            // Shown until closed; unverified posts stay off the home page.
+            .filter(|p| {
+                p.post_kind == k
+                    && p.lifecycle != PostLifecycleView::Closed
+                    && p.trust != TrustBadge::Quarantined
+            })
+            .count()
+    };
+    let (needs, offers) = (live(PostKind::Need), live(PostKind::Offer));
+    assert!(needs > OVERVIEW_MAX_NEEDS && offers > OVERVIEW_MAX_OFFERS);
+    assert_eq!(rows(section("<h2>Needs ", "<h2>")), OVERVIEW_MAX_NEEDS);
+    assert_eq!(rows(section("<h2>Offers ", "<h2>")), OVERVIEW_MAX_OFFERS);
     assert_eq!(
-        html.matches("<span class=\"rc ").count(),
+        rows(section("<h2>Roll call ", "</main>")),
         OVERVIEW_MAX_TILES
     );
-    assert_eq!(html.matches("<tr data-k=").count(), OVERVIEW_MAX_POSTS);
-    assert!(html.contains("href=/roll>See all 400 people →"), "{html}");
-    assert!(html.contains("href=/board>See all 600 posts →"), "{html}");
-    assert!(html.contains("href=/info>All files →"), "{html}");
-    let shown_files = html
-        .matches("<div class=l>✓ Verified file</div><div><a href=\"/blob/")
-        .count()
-        + html.matches("<div class=l>Unverified</div>").count();
-    assert_eq!(shown_files, OVERVIEW_MAX_FILES);
-    // HELP sorts first, so every visible tile is HELP while more HELP rows exist than fit.
+    assert!(html.contains("<a href=/roll>All 400</a>"), "{html}");
+    assert!(html.contains(&format!("<a href=\"/board?k=need\">See all {needs}</a>")));
+    assert!(html.contains(&format!("<a href=\"/board?k=offer\">See all {offers}</a>")));
+    // Files live on /info only.
+    assert!(!html.contains("/blob/"), "{html}");
+    // HELP sorts first, so every visible row is HELP while more HELP rows exist than fit.
     let helps = view
         .roll_call_sorted
         .iter()
@@ -253,14 +286,20 @@ fn overview_caps_each_list_and_links_to_the_rest() {
     assert!(helps > OVERVIEW_MAX_TILES);
     let visible = &view.roll_call_sorted[..OVERVIEW_MAX_TILES];
     assert!(visible.iter().all(|r| r.help_pinned_top));
+    // The two primary actions come before everything but the notice.
+    let check_in = html
+        .find("href=/checkin>Check in")
+        .expect("check-in button");
+    assert!(check_in < html.find("<h2>").unwrap());
+    assert!(html.contains("href=/ask>Ask or offer"));
     assert!(!html.to_ascii_lowercase().contains("<script"));
 }
 
 #[test]
-fn roll_tile_marks_notes_quarantine_and_escapes() {
+fn roll_row_marks_notes_quarantine_and_escapes() {
     let mut row = CheckInView {
         subject: SubjectKey::Guest {
-            hub: PeerId::from_label("hub"),
+            hub: PeerId::from_label("pine-ridge"),
             slot: 0,
         },
         status: WelfareStatus::Help,
@@ -273,31 +312,34 @@ fn roll_tile_marks_notes_quarantine_and_escapes() {
         inc: 1,
         seq: 1,
     };
-    let hub_peer = PeerId::from_label("hub");
+    let hub_peer = PeerId::from_label("pine-ridge");
     let mut petnames = BTreeMap::new();
     petnames.insert(hub_peer, "Pine Ridge".to_string());
-    let t = render_roll_tile(&row, &petnames);
-    // Everything is visible at once: no <details>, nothing to tap open.
+    let owners = PostOwners::default();
+    // Rendered at another hall, so the row says where the guest checked in.
+    let ctx = guest_ctx("oak", &petnames, &owners, "n");
+    let t = render_roll_row(&row, &ctx, "");
     assert_eq!(
         t,
-        "<div class=\"t h\"><i>Need help</i><b>&lt;b&gt;Ana&lt;/b&gt;</b><p>insulin &quot;low&quot;</p><small>Yesterday · at Pine Ridge</small></div>"
+        "<div class=\"row sos\"><span class=tag>⚠ Needs help</span><b>&lt;b&gt;Ana&lt;/b&gt;</b><span class=meta>insulin &quot;low&quot; · Yesterday · At Pine Ridge</span></div>"
     );
 
     row.note.clear();
     row.status = WelfareStatus::Safe;
-    let safe = render_roll_tile(&row, &petnames);
+    let safe = render_roll_row(&row, &ctx, "<i>x</i>");
     assert!(
-        safe.starts_with("<div class=\"t s\">") && !safe.contains("<p>"),
-        "no empty note: {safe}"
+        safe.starts_with("<div class=\"row\"><span class=tag>Safe</span>")
+            && safe.contains("<span class=meta>Yesterday · At Pine Ridge</span><i>x</i></div>"),
+        "no empty note, actions appended: {safe}"
     );
 
+    row.status = WelfareStatus::Help;
     row.trust = TrustBadge::Quarantined;
-    let q = render_roll_tile(&row, &petnames);
+    let q = render_roll_row(&row, &ctx, "");
     assert!(
-        q.starts_with("<div class=\"t q\">") && q.contains("<i>Unverified</i>"),
-        "{q}"
+        q.starts_with("<div class=\"row\"><span class=tag>Unverified</span>"),
+        "an unverified HELP is not highlighted: {q}"
     );
-    assert!(q.contains("Yesterday · Unverified"), "{q}");
 }
 
 #[test]
@@ -412,17 +454,21 @@ fn roll_page_filters_by_status_and_searches_names_and_notes() {
     let ctx = guest_ctx("oak", &names, &owners, "n");
     let page = |q: &str| render_roll_page_html(&ctx, &view, &parse_roll_filter(q).unwrap());
 
+    let rows = |p: &str| p.matches("<div class=\"row").count();
     let all = page("");
-    assert_eq!(all.matches("<div class=\"t ").count(), 3);
+    assert_eq!(rows(&all), 3);
     assert!(
-        all.contains("class=\"fc on\" href=\"/roll\">All <b>3</b>"),
+        all.contains("<a class=on href=\"/roll\">All 3</a>"),
         "{all}"
     );
 
     let help = page("s=help");
-    assert_eq!(help.matches("<div class=\"t ").count(), 1);
+    assert_eq!(rows(&help), 1);
     assert!(help.contains("<b>John D.</b>"));
-    assert!(help.contains("class=\"fc h on\""), "{help}");
+    assert!(
+        help.contains("<a class=on href=\"/roll?s=help\">Need help 1</a>"),
+        "{help}"
+    );
     assert!(
         help.contains("<input type=hidden name=s value=help>"),
         "{help}"
@@ -431,7 +477,7 @@ fn roll_page_filters_by_status_and_searches_names_and_notes() {
 
     // Case-insensitive across names and notes; chips keep the search text, URL-encoded.
     let john = page("q=JOHN");
-    assert_eq!(john.matches("<div class=\"t ").count(), 2, "{john}");
+    assert_eq!(rows(&john), 2, "{john}");
     assert!(
         john.contains("href=\"/roll?s=safe&amp;q=JOHN\">Safe"),
         "{john}"
@@ -439,7 +485,7 @@ fn roll_page_filters_by_status_and_searches_names_and_notes() {
     assert!(john.contains("value=\"JOHN\""), "{john}");
 
     let both = page("s=safe&q=john");
-    assert_eq!(both.matches("<div class=\"t ").count(), 1);
+    assert_eq!(rows(&both), 1);
     assert!(both.contains("<b>Ana</b>"));
 
     let none = page("q=zz%3Cscript%3E");
@@ -517,11 +563,12 @@ fn rose_page_table_matches_chart_and_explains_codes() {
     let ctx = guest_ctx("oak", &names, &owners, "n");
     let page = render_rose_page_html(&ctx, &view);
     for row in [
-        "<tr><td><a href=\"/board?c=med\">Medical</a><small class=cd>Medicine, first aid, a nurse or doctor, prescriptions</small></td><td>3</td><td>1</td><td><span class=kr>2 short</span></td><td><code>MED</code></td></tr>",
-        "<tr><td><a href=\"/board?c=h2o\">Water</a><small class=cd>Drinking water, filters, containers</small></td><td>1</td><td>1</td><td><span class=ok2>Covered</span></td><td><code>H2O</code></td></tr>",
-        "<tr><td><a href=\"/board?c=pwr\">Power</a><small class=cd>Charging, batteries, generators, fuel</small></td><td>0</td><td>2</td><td><span class=kk>2 spare</span></td><td><code>PWR</code></td></tr>",
-        "<tr><td><a href=\"/board?c=haz\">Hazard</a><small class=cd>Danger to report or fix: gas leak, downed power line, fire, flooding</small></td><td>0</td><td>0</td><td><span class=z>None posted</span></td><td><code>HAZ</code></td></tr>",
-        "<tr><td><a href=\"/board?c=sar\">Search &amp; rescue</a><small class=cd>Someone missing or trapped</small></td>",
+        "<div class=row><div class=cat><a href=\"/board?c=med\"><b>Medical</b></a><b><span class=sh>2 short</span></b></div><span class=meta>3 needs · 1 offer · Medicine, first aid, a nurse or doctor, prescriptions · radio code <code>MED</code></span><div class=bar><i style=\"width:33%\"></i></div></div>",
+        "<div class=row><div class=cat><a href=\"/board?c=h2o\"><b>Water</b></a><b>Covered</b></div><span class=meta>1 need · 1 offer · Drinking water, filters, containers · radio code <code>H2O</code></span><div class=bar><i style=\"width:100%\"></i></div></div>",
+        // Offers only: no bar, since nothing is needed.
+        "<div class=row><div class=cat><a href=\"/board?c=pwr\"><b>Power</b></a><b>2 spare</b></div><span class=meta>0 needs · 2 offers · Charging, batteries, generators, fuel · radio code <code>PWR</code></span></div>",
+        // A closed need counts for nothing, so Comms joins the empty categories.
+        "<p class=hint>Nothing posted yet: shelter, search &amp; rescue, tools, hazard, comms.</p>",
     ] {
         assert!(page.contains(row), "missing {row}: {page}");
     }
@@ -559,19 +606,20 @@ fn rose_page_table_matches_chart_and_explains_codes() {
         "{svg}"
     );
 
-    // The overview's post form uses plain names, triage matrix uses category badges, and the rose links to /rose.
+    // The post form uses plain names; the home page tags posts by name; the menu links to /rose.
+    let ask = lantern::ops_hub::render_ask_page_html(&ctx);
+    assert!(
+        ask.contains("<option value=h2o>Water</option>")
+            && ask.contains("<option value=none>Other</option>")
+            && !ask.contains(">H2O</option>"),
+        "{ask}"
+    );
     let home = render_hub_index_html(&ctx, &view);
     assert!(
-        home.contains("<option value=h2o>Water</option>")
-            && home.contains("<option value=none>Other</option>"),
+        home.contains("<span class=tag>Medical · <a href=/matches>Match found</a></span>"),
         "{home}"
     );
-    assert!(
-        !home.contains(">H2O</option>") && !home.contains(">Gen</option>"),
-        "{home}"
-    );
-    assert!(home.contains("<span class=catb>MEDICAL</span>"), "{home}");
-    assert!(home.contains("<a class=rcard href=/rose>"), "{home}");
+    assert!(lantern::ops_hub::render_menu_page_html(&ctx).contains("<a href=/rose>"));
 }
 
 fn board_view(board: Vec<PostView>) -> ProjectedView {
@@ -643,7 +691,7 @@ fn most_needed_is_the_category_furthest_short_with_deterministic_ties() {
 }
 
 #[test]
-fn header_shows_most_needed_tile_and_board_filters_by_category() {
+fn home_counts_link_to_filters_and_board_filters_by_category() {
     use PostKind::{Need, Offer};
     use PostLifecycleView::Open;
     use lantern::ops_hub::render_full_board_html;
@@ -656,88 +704,68 @@ fn header_shows_most_needed_tile_and_board_filters_by_category() {
     let (names, owners) = (BTreeMap::new(), PostOwners::default());
     let ctx = guest_ctx("oak", &names, &owners, "n");
     let home = render_hub_index_html(&ctx, &v);
-    // Order inside switchboard KPI row: Need Help, Open Needs, Checked Safe, Ready Offers.
     let at = |needle: &str| {
         home.find(needle)
             .unwrap_or_else(|| panic!("{needle}: {home}"))
     };
+    // Each count opens the matching filtered list, people before posts.
     assert!(
-        at("Need Help</span>") < at("Open Needs</span>")
-            && at("Open Needs</span>") < at("Checked Safe</span>")
-            && at("Checked Safe</span>") < at("Ready Offers</span>")
+        at("<a href=\"/roll?s=help\"><b>0</b>need help</a>")
+            < at("<a href=\"/roll?s=safe\"><b>0</b>safe</a>")
+            && at("<a href=\"/roll?s=safe\">") < at("<a href=\"/board?k=need\"><b>")
+            && at("<a href=\"/board?k=need\"><b>")
+                < at("<a href=\"/board?k=offer\"><b>1</b>offers</a>")
     );
-    assert!(at("<a class=\"ch inf\" href=/info>") < at("<nav class=kp"));
-    assert!(
-        !home.contains("<a class=\"k i\""),
-        "info tile moved out of the stat bar"
-    );
+    // Nobody needs help, so the count is not highlighted.
+    assert!(!home.contains("class=hot"), "{home}");
 
     let page = render_full_board_html(&ctx, &v, parse_board_filter("k=need&c=sar").unwrap());
-    assert_eq!(page.matches("<div class=l>NEED").count(), 2, "{page}");
+    assert_eq!(page.matches("<div class=\"row").count(), 2, "{page}");
     assert!(
-        !page.contains("<div class=l>OFFER") && !page.contains("· Medical"),
+        !page.contains("<span class=tag>Offer") && !page.contains(">Medical<"),
         "{page}"
     );
     assert!(
         page.contains("<b>Search &amp; rescue</b>: Someone missing or trapped"),
         "{page}"
     );
-    assert!(page.contains("NEED · Search &amp; rescue"), "{page}");
+    assert!(
+        page.contains("<span class=tag>Search &amp; rescue"),
+        "{page}"
+    );
     assert_no_bare_amp(&page);
     assert_no_bare_amp(&home);
-    assert!(
-        page.contains("class=\"fc h on\" href=\"/board?k=need&amp;c=sar\">Needs <b>2</b>"),
-        "{page}"
-    );
-    assert!(
-        page.contains("href=\"/board?c=sar\">All <b>3</b>"),
-        "{page}"
-    );
-    assert!(
-        page.contains("<a class=\"fc\" href=\"/board?k=need\">Any category <b>3</b></a>"),
-        "{page}"
-    );
-    assert!(
-        page.contains(
-            "<a class=\"fc on\" href=\"/board?k=need&amp;c=sar\">Search &amp; rescue <b>2</b></a>"
-        ),
-        "{page}"
-    );
-    assert!(
-        page.contains("<a class=\"fc zc\" href=\"/board?k=need&amp;c=other\">Other <b>0</b></a>"),
-        "{page}"
-    );
-    assert!(
-        page.contains("<p class=rs>2 of 4 posts · <a href=/board>Clear</a></p>"),
-        "{page}"
-    );
+    // Kind chips keep the category; counts follow the other filters.
+    for needle in [
+        "<a class=on href=\"/board?k=need&amp;c=sar\">Needs 2</a>",
+        "<a href=\"/board?c=sar\">All 3</a>",
+        "<a href=\"/board?k=offer&amp;c=sar\">Offers 1</a>",
+        // The category picker keeps the kind and counts within it.
+        "<input type=hidden name=k value=need>",
+        "<option value=\"\">Any category (3)</option>",
+        "<option value=sar selected>Search &amp; rescue (2)</option>",
+        "<option value=med>Medical (1)</option>",
+        "<option value=other>Other (0)</option>",
+        "<p class=hint>2 of 4 posts · <a href=/board>Clear</a></p>",
+    ] {
+        assert!(page.contains(needle), "missing {needle}: {page}");
+    }
 
     let nothing = render_hub_index_html(&ctx, &board_view(Vec::new()));
-    assert!(
-        nothing.contains("<span>Open Needs</span><b>0</b>"),
-        "{nothing}"
-    );
+    assert!(nothing.contains("<b>0</b>open needs"), "{nothing}");
+    assert!(nothing.contains("No needs posted yet."), "{nothing}");
 }
 
 #[test]
-fn stat_tile_classes_never_collide_with_layout_classes() {
-    // `.w` is the page-width wrapper (margin:auto + padding); a stat tile carrying it shrinks
-    // and drifts inside its grid column.
+fn need_help_count_is_highlighted_only_when_someone_needs_help() {
     let (names, owners) = (BTreeMap::new(), PostOwners::default());
     let ctx = guest_ctx("oak", &names, &owners, "n");
     let html = render_hub_index_html(&ctx, &hostile_view(3, 20, 40, 2));
-    let nav = &html[html.find("<nav class=kp").unwrap()..];
+    let nav = &html[html.find("<nav class=cnt").unwrap()..];
     let nav = &nav[..nav.find("</nav>").unwrap()];
-    for class_attr in nav
-        .split("class=\"")
-        .skip(1)
-        .map(|c| &c[..c.find('"').unwrap()])
-    {
-        assert!(
-            !class_attr.split(' ').any(|c| c == "w"),
-            "tile class {class_attr:?}"
-        );
-    }
+    assert_eq!(nav.matches("<a ").count(), 4, "{nav}");
+    assert_eq!(nav.matches("class=hot").count(), 1, "{nav}");
+    assert!(nav.contains("<a class=hot href=\"/roll?s=help\">"), "{nav}");
 }
 
 #[test]
@@ -875,19 +903,16 @@ fn roll_and_board_search_tolerate_typos_and_rank_best_first() {
         "{nw}"
     );
     assert!(
-        nw.contains("href=\"/board?c=h2o&amp;q=need%20water\">Water <b>1</b>"),
+        nw.contains("<option value=h2o>Water (1)</option>")
+            && nw.contains("<option value=pwr>Power (0)</option>")
+            && nw.contains("<a href=\"/board?k=offer&amp;q=need%20water\">Offers 0</a>"),
         "{nw}"
     );
-    assert!(
-        nw.contains("class=\"fc zc\" href=\"/board?c=pwr&amp;q=need%20water\">Power <b>0</b>"),
-        "{nw}"
-    );
-    // The search box keeps the chosen kind and category.
+    // Search and category are one form, which keeps the chosen kind.
     let kept = render_full_board_html(&ctx, &v, parse_board_filter("k=need&c=haz").unwrap());
     assert!(
-        kept.contains(
-            "<input type=hidden name=k value=\"need\"><input type=hidden name=c value=\"haz\">"
-        ),
+        kept.contains("<input type=hidden name=k value=need><label>Category")
+            && kept.contains("<option value=haz selected>Hazard (1)</option>"),
         "{kept}"
     );
 
@@ -896,7 +921,7 @@ fn roll_and_board_search_tolerate_typos_and_rank_best_first() {
 }
 
 #[test]
-fn wp3_lantern_warm_light_mode_and_shift_summary_are_zero_js() {
+fn themes_reach_every_page_and_shift_summary_is_zero_js() {
     use lantern::hub_access::HubTheme;
     use lantern::ops_hub::render_shift_summary_html;
     use lantern_ops::{GeoPoint, TaskState, TeamKey, TeamView, Urgency};
@@ -934,51 +959,128 @@ fn wp3_lantern_warm_light_mode_and_shift_summary_are_zero_js() {
 
     let (names, owners) = (BTreeMap::new(), PostOwners::default());
     let mut ctx = guest_ctx("cedar-creek", &names, &owners, "n");
-    let dark_home = render_hub_index_html(&ctx, &view);
+    // Cabin light is the stylesheet's default, so it needs no class on <html>.
+    let home = render_hub_index_html(&ctx, &view);
     assert!(
-        dark_home.contains("aria-label=\"Switch to Daylight mode\">☀</a>")
-            && !dark_home.contains("/map.svg")
+        home.starts_with("<!doctype html><html lang=en-CA><meta"),
+        "{home}"
     );
-    assert!(
-        dark_home.contains("Check In")
-            && dark_home.contains("Post Need or Offer")
-            && dark_home.contains("<option value=away>Evac / Left Area</option>")
-    );
-    assert!(dark_home.contains("Emergency") && dark_home.contains("Engine 1"));
-    assert!(dark_home.contains("SAR Team 2 · 4 people"));
-    assert!(!dark_home.to_ascii_lowercase().contains("<script"));
-    assert_no_bare_amp(&dark_home);
+    assert!(home.contains("<meta name=color-scheme content=light>"));
+    assert!(home.contains("href=/checkin>Check in") && home.contains("href=/ask>Ask or offer"));
+    assert!(!home.contains("/map.svg") && !home.contains("/radar.svg"));
+    assert!(home.contains("Emergency") && home.contains("Engine 1"));
+    assert!(home.contains("SAR Team 2 · 4 people"));
+    assert!(!home.to_ascii_lowercase().contains("<script"));
+    assert_no_bare_amp(&home);
 
-    ctx.theme = HubTheme::Light;
-    let light_home = render_hub_index_html(&ctx, &view);
+    // Leaving the area is one of the three check-in choices.
+    let checkin = lantern::ops_hub::render_checkin_page_html(&ctx);
+    assert!(checkin.contains("name=status value=away"), "{checkin}");
     assert!(
-        light_home.contains("class=light")
-            && light_home.contains("aria-label=\"Switch to Night mode\">☾</a>")
-            && light_home.contains("/radar.svg?t=light")
+        checkin.contains("name=status value=safe checked"),
+        "{checkin}"
     );
-    let light_svg = lantern::ops_hub::render_needs_offers_radar_svg_themed(&view, HubTheme::Light);
+
+    // Every other palette and brightness is a class on <html>, on every page.
+    for (theme, class) in [
+        (
+            HubTheme::new(Palette::Cabin, Brightness::Dark),
+            "<html lang=en-CA class=\"cabin dark\">",
+        ),
+        (
+            HubTheme::new(Palette::Lantern, Brightness::Light),
+            "<html lang=en-CA class=lantern>",
+        ),
+        (
+            HubTheme::new(Palette::Lantern, Brightness::Dark),
+            "<html lang=en-CA class=\"lantern dark\">",
+        ),
+        (
+            HubTheme::new(Palette::Maple, Brightness::Light),
+            "<html lang=en-CA class=maple>",
+        ),
+        (
+            HubTheme::new(Palette::Maple, Brightness::Dark),
+            "<html lang=en-CA class=\"maple dark\">",
+        ),
+    ] {
+        ctx.theme = theme;
+        let pages = [
+            render_hub_index_html(&ctx, &view),
+            lantern::ops_hub::render_menu_page_html(&ctx),
+            lantern::ops_hub::render_checkin_page_html(&ctx),
+            lantern::ops_hub::render_ask_page_html(&ctx),
+            lantern::ops_hub::render_rose_page_html(&ctx, &view),
+            lantern::ops_hub::render_matches_html(&ctx, &view),
+            render_roll_page_html(&ctx, &view, &RollFilter::default()),
+            lantern::ops_hub::render_info_page_html(&ctx, &view, None),
+        ];
+        for page in &pages {
+            assert!(page.contains(class), "{theme:?}: {page}");
+            assert!(page.contains(&format!(
+                "<meta name=color-scheme content={}>",
+                theme.brightness.as_str()
+            )));
+        }
+        // The menu marks the current palette and brightness.
+        let menu = &pages[1];
+        assert!(menu.contains(&format!(
+            "<a class=on aria-current=true href=\"/theme?p={}\">",
+            theme.palette.as_str()
+        )));
+        assert!(menu.contains(&format!(
+            "<a class=on aria-current=true href=\"/theme?m={}\">",
+            theme.brightness.as_str()
+        )));
+        assert_eq!(menu.matches("aria-current=true").count(), 2);
+        // The chart follows brightness only.
+        assert!(pages[4].contains(&format!("/radar.svg?t={}", theme.brightness.as_str())));
+    }
+    let light_svg =
+        lantern::ops_hub::render_needs_offers_radar_svg_themed(&view, Brightness::Light);
     assert!(light_svg.contains("fill=\"#f1ece4\""));
-    assert!(lantern::ops_hub::render_rose_page_html(&ctx, &view).contains("class=light"));
-    assert!(lantern::ops_hub::render_matches_html(&ctx, &view).contains("class=light"));
-    assert!(
-        lantern::ops_hub::render_roll_page_html(&ctx, &view, &RollFilter::default())
-            .contains("class=light")
-    );
-    assert!(lantern::ops_hub::render_info_page_html(&ctx, &view, None).contains("class=light"));
 
     let summary = render_shift_summary_html(&ctx, &view);
-    assert!(summary.contains("Shift Summary · cedar-creek"));
+    assert!(summary.contains("Shift sheet · cedar-creek"));
     assert!(summary.contains("SAR Team 2") && summary.contains("Engine 1"));
     assert!(!summary.to_ascii_lowercase().contains("<script"));
     assert_no_bare_amp(&summary);
 
     let guide = lantern::ops_hub::render_guide_page_html(&ctx, &view);
-    assert!(dark_home.contains("href=/guide"));
-    assert!(guide.contains("Quickstart Guide · cedar-creek"));
+    assert!(lantern::ops_hub::render_menu_page_html(&ctx).contains("href=/guide"));
+    assert!(guide.contains("Quickstart · cedar-creek"));
     assert!(guide.contains("NEED H2O 20L drinking water"));
     assert!(guide.contains("SAFE all good at home"));
     assert!(!guide.to_ascii_lowercase().contains("<script"));
     assert_no_bare_amp(&guide);
+}
+
+#[test]
+fn theme_query_changes_only_what_it_names_and_rejects_unknown_values() {
+    use lantern::hub_access::HubTheme;
+    use lantern::ops_hub::parse_theme_query;
+    let cur = HubTheme::new(Palette::Maple, Brightness::Dark);
+    assert_eq!(parse_theme_query("", cur), Ok(cur));
+    assert_eq!(
+        parse_theme_query("p=cabin", cur),
+        Ok(HubTheme::new(Palette::Cabin, Brightness::Dark))
+    );
+    assert_eq!(
+        parse_theme_query("m=light", cur),
+        Ok(HubTheme::new(Palette::Maple, Brightness::Light))
+    );
+    assert_eq!(
+        parse_theme_query("p=lantern&m=light", cur),
+        Ok(HubTheme::new(Palette::Lantern, Brightness::Light))
+    );
+    assert_eq!(
+        parse_theme_query("p=sepia", cur),
+        Err(HubQueryError::UnknownPalette("sepia".into()))
+    );
+    assert_eq!(
+        parse_theme_query("m=dim", cur),
+        Err(HubQueryError::UnknownBrightness("dim".into()))
+    );
 }
 
 #[test]
@@ -1031,7 +1133,7 @@ fn stage1_f11_desk_emergency_pq_revoke_form_zero_js_and_budget() {
             owners: &owners,
         },
         desk_enabled: true,
-        theme: HubTheme::Dark,
+        theme: HubTheme::default(),
         telemetry: None,
         outbox_queued: 0,
         now_epoch_secs: 0,
