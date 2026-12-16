@@ -1427,24 +1427,26 @@ impl OpsPersistence for LanternVaultPersistence {
         guest_rows_text: &str,
         post_closers_text: &str,
     ) -> Result<(), OpsRuntimeError> {
+        // Stage on a copy and swap only after the sealed write succeeds, so a failed write never
+        // leaves the removed old channel or a half-applied adopted channel in `self.vault` for the
+        // next unrelated save to flush (`P4`, `H-01`).
+        let mut staged = self.vault.clone();
         let new_fid = &new_runtime.flock_id_hex;
-        let old_pq_commits = self
-            .vault
+        let old_pq_commits = staged
             .channels
             .get(old_flock_id_hex)
             .map(|c| c.pq_burn_commits_hex.clone())
             .unwrap_or_default();
-        let old_auth_mode = self
-            .vault
+        let old_auth_mode = staged
             .channels
             .get(old_flock_id_hex)
             .map(|c| c.channel_auth_mode)
             .unwrap_or(ChannelAuthMode::HybridOptional);
         if old_flock_id_hex != new_fid {
-            self.vault.channels.remove(old_flock_id_hex);
+            staged.channels.remove(old_flock_id_hex);
         }
-        self.vault.save_pending_ops(new_fid, &new_runtime.state)?;
-        if let Some(ch) = self.vault.channels.get_mut(new_fid) {
+        staged.save_pending_ops(new_fid, &new_runtime.state)?;
+        if let Some(ch) = staged.channels.get_mut(new_fid) {
             ch.name = new_runtime.channel_name.clone();
             ch.ferry_secret_hex = Some(hex::encode(ferry_secret));
             ch.guest_rows_text = guest_rows_text.to_string();
@@ -1465,13 +1467,9 @@ impl OpsPersistence for LanternVaultPersistence {
             }
         }
         let mut rng = OsRng;
-        save_lantern_vault_with_session_key(
-            &self.vault_path,
-            &self.session_key,
-            &self.vault,
-            &mut rng,
-        )
-        .map_err(|e| OpsRuntimeError::Persistence(e.to_string()))?;
+        save_lantern_vault_with_session_key(&self.vault_path, &self.session_key, &staged, &mut rng)
+            .map_err(|e| OpsRuntimeError::Persistence(e.to_string()))?;
+        self.vault = staged;
         Ok(())
     }
 }
