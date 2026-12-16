@@ -1,0 +1,475 @@
+//! `D15` lineage-bound roster revocation + `D16` durable vouch edges (pure core).
+//!
+//! Cast (neutral placeholders): `north` is the local node; `east` and `west` are Desk-anchored
+//! coordinator Hubs; `mallory` is a sockpuppet key minted by a stolen `east`; `south` is a Hub
+//! that only `east` vouched for.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
+
+use lantern_crypto::{MaskKeypair, derive_key, derive_pq_burn_commit};
+use lantern_ops::{
+    MAX_ROSTER_VOUCHES_PER_VOUCHER, OpsAtom, OpsAtomWire, OpsConfig, OpsEffect, OpsEvent, OpsState,
+    PeerId, QCode, RosterVouchV1, SignedOpsTxV1, TrustBadge, WelfareStatus, compute_sync_digest,
+    open_snapshot, project_view, seal_committed_snapshot, step,
+};
+
+const CH: [u8; 16] = *b"pine-ridge-lin01";
+const DAY: u32 = 20_650;
+
+struct Cast {
+    north: PeerId,
+    east_kp: MaskKeypair,
+    east: PeerId,
+    west_kp: MaskKeypair,
+    west: PeerId,
+    mallory_kp: MaskKeypair,
+    mallory: PeerId,
+    south_kp: MaskKeypair,
+    south: PeerId,
+    east_preimage: [u8; 32],
+}
+
+fn kp(label: &str) -> (MaskKeypair, PeerId) {
+    let kp = MaskKeypair::from_seed(derive_key("pine-ridge-d15-kp", &[label.as_bytes()]));
+    let id = PeerId::from(kp.public_key());
+    (kp, id)
+}
+
+impl Cast {
+    fn new() -> Self {
+        let (_, north) = kp("north");
+        let (east_kp, east) = kp("east");
+        let (west_kp, west) = kp("west");
+        let (mallory_kp, mallory) = kp("mallory");
+        let (south_kp, south) = kp("south");
+        Self {
+            north,
+            east_kp,
+            east,
+            west_kp,
+            west,
+            mallory_kp,
+            mallory,
+            south_kp,
+            south,
+            east_preimage: derive_key("pine-ridge-d15-burn", &[b"east"]),
+        }
+    }
+
+    /// `north`'s anchors: itself, `east`, `west` (all coordinator Hubs). `east` has a PQ commit.
+    fn north_state(&self) -> OpsState {
+        let anchors = BTreeSet::from([self.north, self.east, self.west]);
+        let cfg = OpsConfig::production(self.north, CH, anchors.clone(), anchors.clone(), anchors);
+        let mut st = OpsState::new(cfg, DAY);
+        st.config.pq_burn_commits.insert(
+            self.east,
+            derive_pq_burn_commit(self.east.as_bytes(), &self.east_preimage),
+        );
+        st
+    }
+
+    fn vouch(&self, by: &MaskKeypair, peer: PeerId, is_coord: bool) -> RosterVouchV1 {
+        RosterVouchV1::sign(by, &CH, peer, is_coord, is_coord, None).unwrap()
+    }
+}
+
+fn commit(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
+    let (s1, mut eff) = step(state, event);
+    if s1.staged.is_some() {
+        assert!(eff.contains(&OpsEffect::PersistOpsDelta));
+        let (s2, eff2) = step(&s1, OpsEvent::DiskCommitOk);
+        eff.extend(eff2);
+        return (s2, eff);
+    }
+    (s1, eff)
+}
+
+fn apply_all(mut st: OpsState, events: &[OpsEvent]) -> OpsState {
+    for ev in events {
+        st = commit(&st, ev.clone()).0;
+    }
+    st
+}
+
+fn checkin(kp: &MaskKeypair, seq: u64, status: WelfareStatus) -> SignedOpsTxV1 {
+    let atoms = [OpsAtom::MemberCheckIn {
+        status,
+        q_code: QCode::Med,
+        note: "pine ridge".into(),
+    }];
+    let wire: Vec<OpsAtomWire> = atoms.iter().map(OpsAtomWire::from).collect();
+    SignedOpsTxV1::sign(kp, &CH, 1, seq, DAY, wire).unwrap()
+}
+
+fn batch(carrier: PeerId, tx: SignedOpsTxV1) -> OpsEvent {
+    OpsEvent::ReceiveOpsBatch {
+        carrier,
+        carrier_sig_valid: true,
+        ops: vec![tx],
+    }
+}
+
+fn burn_east(c: &Cast) -> OpsEvent {
+    OpsEvent::ReceivePqBurn {
+        target: c.east,
+        preimage: c.east_preimage,
+    }
+}
+
+/// Observable outcome that must agree across replicas / arrival orders (`P1`): the projected
+/// view minus quarantined residue, and the set of live principals.
+///
+/// Two things are deliberately excluded, both inherited unchanged from `BlockPeer` (`C6`):
+/// * a revoked peer's row that was applied *before* the revocation stays visible as
+///   `Quarantined`, while one arriving *after* is never applied, so quarantined residue depends
+///   on arrival order (asserted separately: it is always `Quarantined` and never pinned);
+/// * the raw revoked set: a vouch rejected because its voucher was already burned leaves the peer
+///   *unknown* rather than *revoked*; both mean "not live".
+fn observable(st: &OpsState) -> (Vec<lantern_ops::CheckInView>, BTreeSet<PeerId>) {
+    let eff = st.effective_roster();
+    let live: BTreeSet<PeerId> = eff
+        .members
+        .iter()
+        .chain(eff.hub_relays.iter())
+        .filter(|p| eff.is_live_principal(p))
+        .copied()
+        .collect();
+    let view = project_view(st);
+    for row in &view.roll_call_sorted {
+        if let lantern_ops::SubjectKey::Member(p) = row.subject
+            && !eff.is_live_principal(&p)
+        {
+            assert_eq!(
+                row.trust,
+                TrustBadge::Quarantined,
+                "revoked residue must be quarantined"
+            );
+            assert!(!row.help_pinned_top, "revoked residue must never pin HELP");
+        }
+    }
+    let rows = view
+        .roll_call_sorted
+        .into_iter()
+        .filter(|r| r.trust != TrustBadge::Quarantined)
+        .collect();
+    (rows, live)
+}
+
+#[test]
+fn d15_vouch_grants_transitive_membership_without_touching_anchors() {
+    let c = Cast::new();
+    let st = c.north_state();
+    let anchors_before = st.config.clone();
+    let (st, eff) = commit(
+        &st,
+        OpsEvent::ReceiveRosterVouch {
+            vouch: c.vouch(&c.east_kp, c.mallory, true),
+        },
+    );
+    assert!(
+        eff.contains(&OpsEffect::PersistOpsDelta),
+        "P4: vouch must be WAL-gated"
+    );
+    assert_eq!(
+        st.config, anchors_before,
+        "D15: anchors are never mutated by a vouch"
+    );
+    let roster = st.effective_roster();
+    assert!(roster.is_live_principal(&c.mallory));
+    assert!(roster.is_live_coordinator(&c.mallory));
+
+    // Mallory's op is now accepted.
+    let st = commit(
+        &st,
+        batch(c.east, checkin(&c.mallory_kp, 1, WelfareStatus::Safe)),
+    )
+    .0;
+    assert_eq!(st.committed.op_log.len(), 1);
+}
+
+#[test]
+fn d15_unverified_or_wrong_channel_vouch_is_rejected() {
+    let c = Cast::new();
+    let st = c.north_state();
+    // Mallory (not a coordinator) cannot vouch for South.
+    let (st1, eff) = step(
+        &st,
+        OpsEvent::ReceiveRosterVouch {
+            vouch: c.vouch(&c.mallory_kp, c.south, true),
+        },
+    );
+    assert!(eff.is_empty());
+    assert_eq!(st1, st);
+    // East's vouch for another channel.
+    let other =
+        RosterVouchV1::sign(&c.east_kp, b"cedar-hollow-x01", c.south, true, true, None).unwrap();
+    let (st2, eff) = step(&st, OpsEvent::ReceiveRosterVouch { vouch: other });
+    assert!(eff.is_empty());
+    assert_eq!(st2, st);
+}
+
+fn sockpuppet_setup(c: &Cast) -> Vec<OpsEvent> {
+    vec![
+        // Stolen East mints Mallory; South is vouched by East AND West.
+        OpsEvent::ReceiveRosterVouch {
+            vouch: c.vouch(&c.east_kp, c.mallory, true),
+        },
+        OpsEvent::ReceiveRosterVouch {
+            vouch: c.vouch(&c.east_kp, c.south, true),
+        },
+        OpsEvent::ReceiveRosterVouch {
+            vouch: c.vouch(&c.west_kp, c.south, true),
+        },
+        batch(c.east, checkin(&c.mallory_kp, 1, WelfareStatus::Help)),
+        batch(c.west, checkin(&c.south_kp, 1, WelfareStatus::Safe)),
+    ]
+}
+
+#[test]
+fn d15_burning_voucher_strips_sole_vouched_sockpuppet_but_keeps_co_vouched_peer() {
+    let c = Cast::new();
+    let st = apply_all(c.north_state(), &sockpuppet_setup(&c));
+    assert!(st.effective_roster().is_live_principal(&c.mallory));
+    assert_eq!(st.committed.op_log.len(), 2);
+
+    let st = commit(&st, burn_east(&c)).0;
+    let roster = st.effective_roster();
+    assert!(roster.revoked.contains(&c.east));
+    assert!(
+        roster.revoked.contains(&c.mallory),
+        "D15: Mallory's only lineage ran through burned East"
+    );
+    assert!(
+        roster.is_live_principal(&c.south),
+        "D15: South keeps West's independent lineage"
+    );
+    assert!(roster.is_live_principal(&c.west));
+
+    // Mallory's HELP row is quarantined (not pinned), South stays Verified.
+    let view = project_view(&st);
+    let row = |p: PeerId| {
+        view.roll_call_sorted
+            .iter()
+            .find(|r| r.subject == lantern_ops::SubjectKey::Member(p))
+            .map(|r| (r.trust, r.help_pinned_top))
+    };
+    assert!(matches!(
+        row(c.mallory),
+        None | Some((TrustBadge::Quarantined, false))
+    ));
+    assert_eq!(row(c.south), Some((TrustBadge::Verified, false)));
+
+    // Mallory's ops are compacted away and excluded from anti-entropy; new ones are rejected.
+    assert!(
+        st.committed
+            .op_log
+            .values()
+            .all(|tx| tx.signer != c.mallory)
+    );
+    let (after, eff) = step(
+        &st,
+        batch(c.west, checkin(&c.mallory_kp, 2, WelfareStatus::Help)),
+    );
+    assert!(eff.is_empty());
+    assert_eq!(after, st);
+    // Mallory can no longer vouch either (she was a coordinator via East).
+    let (after, eff) = step(
+        &st,
+        OpsEvent::ReceiveRosterVouch {
+            vouch: c.vouch(&c.mallory_kp, c.north, true),
+        },
+    );
+    assert!(eff.is_empty());
+    assert_eq!(after, st);
+}
+
+#[test]
+fn d15_block_peer_strips_lineage_like_pq_burn() {
+    let c = Cast::new();
+    let st = apply_all(c.north_state(), &sockpuppet_setup(&c));
+    let st = commit(&st, OpsEvent::BlockPeer { peer: c.east }).0;
+    let roster = st.effective_roster();
+    assert!(roster.revoked.contains(&c.mallory));
+    assert!(roster.is_live_principal(&c.south));
+    assert!(
+        st.committed
+            .op_log
+            .values()
+            .all(|tx| tx.signer != c.mallory),
+        "D15: BlockPeer must compact ops of peers whose only lineage ran through the blocked key"
+    );
+    assert!(st.committed.op_log.values().any(|tx| tx.signer == c.south));
+}
+
+/// Every permutation of `[vouch(E->M), Mallory's op, burn(E)]` (plus a re-delivery of Mallory's
+/// op to model post-vouch anti-entropy repair, `P7`) yields the same view, live set, revoked set
+/// and sync digest (`P1`).
+#[test]
+fn d15_all_six_arrival_orders_converge() {
+    let c = Cast::new();
+    let events = [
+        OpsEvent::ReceiveRosterVouch {
+            vouch: c.vouch(&c.east_kp, c.mallory, true),
+        },
+        batch(c.east, checkin(&c.mallory_kp, 1, WelfareStatus::Help)),
+        burn_east(&c),
+    ];
+    let perms: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let mut outcomes = Vec::new();
+    for p in perms {
+        let mut seq: Vec<OpsEvent> = p.iter().map(|&i| events[i].clone()).collect();
+        seq.push(events[1].clone()); // anti-entropy re-delivery
+        let st = apply_all(c.north_state(), &seq);
+        assert!(
+            !st.effective_roster().is_live_principal(&c.mallory),
+            "Mallory must end not-live for order {p:?}"
+        );
+        assert!(
+            st.committed
+                .op_log
+                .values()
+                .all(|tx| tx.signer != c.mallory),
+            "Mallory's op must not survive for order {p:?}"
+        );
+        outcomes.push((observable(&st), compute_sync_digest(&st, 7), p));
+    }
+    for (o, d, p) in &outcomes[1..] {
+        assert_eq!(
+            o, &outcomes[0].0,
+            "P1: view/roster diverged for order {p:?}"
+        );
+        assert_eq!(
+            d, &outcomes[0].1,
+            "P1: sync digest diverged for order {p:?}"
+        );
+    }
+}
+
+/// Without a burn, the vouch arriving after Mallory's op still converges once anti-entropy
+/// re-delivers the op (`P7`).
+#[test]
+fn d15_op_before_vouch_converges_after_repair() {
+    let c = Cast::new();
+    let op = batch(c.east, checkin(&c.mallory_kp, 1, WelfareStatus::Help));
+    let vouch = OpsEvent::ReceiveRosterVouch {
+        vouch: c.vouch(&c.east_kp, c.mallory, true),
+    };
+    let a = apply_all(c.north_state(), &[vouch.clone(), op.clone()]);
+    let b = apply_all(c.north_state(), &[op.clone(), vouch.clone()]);
+    assert_eq!(
+        b.committed.op_log.len(),
+        0,
+        "unknown signer dropped before its vouch"
+    );
+    let b = apply_all(b, &[op]);
+    assert_eq!(observable(&a), observable(&b));
+    assert_eq!(a.committed, b.committed);
+}
+
+#[test]
+fn d15_revocation_does_not_latch_desk_reanchor_restores() {
+    let c = Cast::new();
+    let st = apply_all(c.north_state(), &sockpuppet_setup(&c));
+    let st = commit(&st, burn_east(&c)).0;
+    assert!(st.effective_roster().revoked.contains(&c.mallory));
+    let mut members = st.config.members.clone();
+    members.insert(c.mallory);
+    let st = commit(
+        &st,
+        OpsEvent::ConfigureRoster {
+            members,
+            coordinators: st.config.coordinators.clone(),
+            hub_relays: st.config.hub_relays.clone(),
+        },
+    )
+    .0;
+    let roster = st.effective_roster();
+    assert!(
+        roster.is_live_principal(&c.mallory),
+        "Desk re-anchor restores Mallory"
+    );
+    assert!(
+        roster.revoked.contains(&c.east),
+        "blocked_latch still latches East"
+    );
+}
+
+#[test]
+fn d15_join_is_idempotent_and_commutative() {
+    let c = Cast::new();
+    let v1 = OpsEvent::ReceiveRosterVouch {
+        vouch: c.vouch(&c.east_kp, c.south, false),
+    };
+    let v2 = OpsEvent::ReceiveRosterVouch {
+        vouch: c.vouch(&c.west_kp, c.south, true),
+    };
+    let v3 = OpsEvent::ReceiveRosterVouch {
+        vouch: c.vouch(&c.east_kp, c.south, true),
+    };
+    let ab = apply_all(c.north_state(), &[v1.clone(), v2.clone(), v3.clone()]);
+    let ba = apply_all(c.north_state(), &[v3.clone(), v2.clone(), v1.clone()]);
+    assert_eq!(ab.committed.roster_vouches, ba.committed.roster_vouches);
+    // Duplicate delivery: no WAL write.
+    let (_, eff) = step(&ab, v2);
+    assert!(
+        eff.is_empty(),
+        "duplicate vouch must not stage a WAL commit"
+    );
+}
+
+#[test]
+fn d15_per_voucher_edges_are_bounded_by_deterministic_top_k() {
+    let c = Cast::new();
+    let mut fwd = c.north_state();
+    let mut rev = c.north_state();
+    let n = MAX_ROSTER_VOUCHES_PER_VOUCHER + 8;
+    let vouches: Vec<OpsEvent> = (0..n)
+        .map(|i| OpsEvent::ReceiveRosterVouch {
+            vouch: c.vouch(&c.east_kp, kp(&format!("flood-{i}")).1, false),
+        })
+        .collect();
+    for v in &vouches {
+        fwd = commit(&fwd, v.clone()).0;
+    }
+    for v in vouches.iter().rev() {
+        rev = commit(&rev, v.clone()).0;
+    }
+    assert_eq!(
+        fwd.committed.roster_vouches[&c.east].len(),
+        MAX_ROSTER_VOUCHES_PER_VOUCHER
+    );
+    assert_eq!(fwd.committed.roster_vouches, rev.committed.roster_vouches);
+}
+
+#[test]
+fn d16_edges_survive_snapshot_round_trip_and_old_snapshots_load() {
+    let c = Cast::new();
+    let st = apply_all(c.north_state(), &sockpuppet_setup(&c));
+    let secret = [7u8; 32];
+    let sealed = seal_committed_snapshot(&st.committed, &st.blocked_latch, &secret).unwrap();
+    let reopened = open_snapshot(&sealed, &secret, st.config.clone()).unwrap();
+    assert_eq!(
+        reopened.committed.roster_vouches,
+        st.committed.roster_vouches
+    );
+    assert_eq!(reopened.effective_roster(), st.effective_roster());
+
+    // Pre-D16 snapshot (no `roster_vouches` key) still deserializes, with no edges.
+    let mut json = serde_json_value(&st.committed);
+    json.as_object_mut().unwrap().remove("roster_vouches");
+    let old: lantern_ops::CommittedOpsStore = serde_json::from_value(json).unwrap();
+    assert!(old.roster_vouches.is_empty());
+}
+
+fn serde_json_value(store: &lantern_ops::CommittedOpsStore) -> serde_json::Value {
+    serde_json::to_value(store).unwrap()
+}

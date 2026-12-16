@@ -45,8 +45,9 @@ pub fn bucket_contribution(salt_nonce: u32, op_hash: &OpHash) -> u16 {
 /// committed transactions in `state.committed.op_log`.
 pub fn compute_sync_digest(state: &OpsState, salt_nonce: u32) -> SyncDigestV1 {
     let mut bucket_digests = [0u16; 8];
+    let revoked = state.revoked_set();
     for (op_hash, tx) in &state.committed.op_log {
-        if state.blocked_latch.contains(&tx.signer) {
+        if revoked.contains(&tx.signer) {
             continue;
         }
         let idx = bucket_index(op_hash);
@@ -86,8 +87,9 @@ pub fn compute_repair_ops(state: &OpsState, peer_digest: &SyncDigestV1) -> Vec<S
     }
 
     let mut out = Vec::new();
+    let revoked = state.revoked_set();
     for (op_hash, tx) in &state.committed.op_log {
-        if state.blocked_latch.contains(&tx.signer) {
+        if revoked.contains(&tx.signer) {
             continue;
         }
         if diff_bucket[bucket_index(op_hash)] {
@@ -146,8 +148,9 @@ pub fn compute_sync_sub_digest(
     let mut sub_digests = [0u16; 64];
     let target_bucket = usize::from(bucket_idx);
     if target_bucket < 8 {
+        let revoked = state.revoked_set();
         for (op_hash, tx) in &state.committed.op_log {
-            if state.blocked_latch.contains(&tx.signer) {
+            if revoked.contains(&tx.signer) {
                 continue;
             }
             if bucket_index(op_hash) == target_bucket {
@@ -196,8 +199,9 @@ pub fn compute_sub_bucket_repair_ops(
 
     let target_bucket = usize::from(sub_digest.bucket_idx);
     let mut out = Vec::new();
+    let revoked = state.revoked_set();
     for (op_hash, tx) in &state.committed.op_log {
-        if state.blocked_latch.contains(&tx.signer) {
+        if revoked.contains(&tx.signer) {
             continue;
         }
         if bucket_index(op_hash) == target_bucket && diff_sub[sub_bucket_index(op_hash)] {

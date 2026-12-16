@@ -4864,8 +4864,10 @@ fn stage2_f04_transitive_4hub_one_tap_link_and_roster_vouch_convergence() {
             h.runtime.state.config.channel_auth_mode,
             ChannelAuthMode::StrictPqMac
         );
+        // D15: transitively vouched Hubs live in the effective roster, not the Desk anchors.
         assert_eq!(
-            h.runtime.state.config.members, expected_members,
+            h.runtime.state.effective_roster().members,
+            expected_members,
             "Hub {idx} failed transitive 0x28 RosterVouchV1 convergence"
         );
         assert_eq!(

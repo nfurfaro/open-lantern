@@ -3,12 +3,16 @@
 //! All transitions are pure: `step(&OpsState, OpsEvent) -> (OpsState, Vec<OpsEffect>)`.
 //! Zero `HashMap`/`HashSet`, zero wall-clock calls, zero ambient RNG.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use lantern_crypto::{MaskKeypair, verify_pq_burn_preimage};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::roster::{
+    EffectiveRoster, RosterVouchEdges, compute_effective_roster, join_roster_vouch,
+};
 use crate::sync::{compact_op_log, compute_repair_ops, compute_repair_pq_burns, resolve_prefix8};
 use crate::types::{
     BlobHash, BlobPinEntry, BlobPinRecord, BlobPinView, BoardKey, BulletinRecord, BulletinView,
@@ -159,6 +163,10 @@ pub struct CommittedOpsStore {
     /// Verified public 32-byte PQ burn preimage proofs replicated across islands (`D14`).
     #[serde(default)]
     pub pq_burn_proofs: BTreeMap<PeerId, [u8; 32]>,
+    /// Verified signed `0x28 RosterVouchV1` lineage edges (`D15`, `D16`). `#[serde(default)]`
+    /// loads pre-`D16` snapshots with no edges; older builds ignore the field.
+    #[serde(default)]
+    pub roster_vouches: RosterVouchEdges,
     pub op_log: BTreeMap<OpHash, SignedOpsTxV1>,
 }
 
@@ -175,6 +183,7 @@ impl CommittedOpsStore {
             bulletins: BTreeMap::new(),
             teams: BTreeMap::new(),
             pq_burn_proofs: BTreeMap::new(),
+            roster_vouches: BTreeMap::new(),
             op_log: BTreeMap::new(),
         }
     }
@@ -208,11 +217,41 @@ impl OpsState {
         }
     }
 
+    /// `D15` effective roster over the committed lineage edges.
+    pub fn effective_roster(&self) -> EffectiveRoster {
+        compute_effective_roster(
+            &self.config,
+            &self.committed.roster_vouches,
+            &self.blocked_latch,
+        )
+    }
+
+    /// `(effective config, revoked set)` used wherever the engine previously consulted
+    /// `(config, blocked_latch)` for trust (`D15`). Borrows when there are no lineage edges.
+    pub(crate) fn lineage(&self) -> (Cow<'_, OpsConfig>, Cow<'_, BTreeSet<PeerId>>) {
+        if self.committed.roster_vouches.is_empty() {
+            return (
+                Cow::Borrowed(&self.config),
+                Cow::Borrowed(&self.blocked_latch),
+            );
+        }
+        let eff = self.effective_roster();
+        (
+            Cow::Owned(eff.apply_to(&self.config)),
+            Cow::Owned(eff.revoked),
+        )
+    }
+
+    /// `D15` revocation filter: `blocked_latch` ∪ vouched peers with no live lineage.
+    pub fn revoked_set(&self) -> Cow<'_, BTreeSet<PeerId>> {
+        self.lineage().1
+    }
+
     /// Select the next bounded guest slot for `hub`, protecting active non-dismissed `Help` rows (`C2`).
     pub fn select_guest_slot(&self, hub: PeerId) -> u16 {
         select_hub_guest_slot_live(
             &self.committed,
-            &self.blocked_latch,
+            &self.revoked_set(),
             hub,
             self.config.max_guests_per_hub,
         )
@@ -222,7 +261,7 @@ impl OpsState {
     pub fn select_post_slot(&self, author: PeerId) -> (u8, u32, u32) {
         select_author_post_slot(
             &self.committed,
-            &self.blocked_latch,
+            &self.revoked_set(),
             author,
             self.config.max_post_slots,
         )
@@ -275,10 +314,11 @@ impl OpsState {
     /// new `(inc, seq + 1)` transaction overwrites `author`'s own register on every replica,
     /// eliminating contagious `u32::MAX` self-pinning after `BlockPeer(rogue)`.
     pub fn next_bulletin_lamport_for(&self, author: PeerId) -> Result<u32, WireError> {
+        let revoked = self.revoked_set();
         self.committed
             .bulletins
             .iter()
-            .filter(|(coord, _)| **coord != author && !self.blocked_latch.contains(coord))
+            .filter(|(coord, _)| **coord != author && !revoked.contains(coord))
             .map(|(_, rec)| rec.lamport)
             .max()
             .unwrap_or(0)
@@ -1525,7 +1565,8 @@ fn apply_validated_tx(
 /// and Blob Pins accounting for `blocked_latch` (`P3`, `C1`, `C2`, `C6`, `C7`).
 pub fn project_view(state: &OpsState) -> ProjectedView {
     let st = &state.committed;
-    let blk = &state.blocked_latch;
+    let revoked = state.revoked_set();
+    let blk: &BTreeSet<PeerId> = &revoked;
 
     let mut roll_call_view = BTreeMap::new();
     for (&subj, rec) in &st.roll_call {
@@ -1796,6 +1837,31 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
             (next, Vec::new())
         }
 
+        // D15 + D16 + P4: join a verified roster vouch into the grow-only lineage edge set and
+        // stage it for durable commit. Anchors (`config`) are never touched.
+        OpsEvent::ReceiveRosterVouch { vouch } => {
+            if state.staged.is_some() {
+                return (state.clone(), Vec::new());
+            }
+            let Ok(Some(edges)) = join_roster_vouch(
+                &state.config,
+                &state.committed.roster_vouches,
+                &state.blocked_latch,
+                &vouch,
+            ) else {
+                return (state.clone(), Vec::new());
+            };
+            let mut next_store = state.committed.clone();
+            next_store.roster_vouches = edges;
+            let mut next = state.clone();
+            next.staged = Some(StagedOpsDelta {
+                next_store,
+                signers_used: BTreeSet::new(),
+                commit_effects: Vec::new(),
+            });
+            (next, vec![OpsEffect::PersistOpsDelta])
+        }
+
         // P6 + C2 + C6 + F2: BlockPeer preempts immediately into `blocked_latch`, survives
         // `DiskCommitFail`, cancels any staged delta signed/carried by `peer`, and emits
         // `PersistOpsDelta` so the shell flushes `blocked_latch` durably before any power loss.
@@ -1808,7 +1874,16 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
                 next.staged = None;
             }
             if next.config.compact_op_log {
-                next.committed.op_log.retain(|_, tx| tx.signer != peer);
+                // `D15`: also drop ops of peers whose only lineage ran through `peer`.
+                let revoked = next.revoked_set().into_owned();
+                next.committed
+                    .op_log
+                    .retain(|_, tx| !revoked.contains(&tx.signer));
+                if let Some(sd) = &mut next.staged {
+                    sd.next_store
+                        .op_log
+                        .retain(|_, tx| !revoked.contains(&tx.signer));
+                }
             }
             (next, vec![OpsEffect::PersistOpsDelta])
         }
@@ -1838,10 +1913,14 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
                 next.staged = None;
             }
             let burn_frame = PqBurnRevocationV1::new(&state.config.channel_id, target, preimage);
+            // `D15`: the burn also revokes peers whose only lineage ran through `target`.
+            let revoked = next.revoked_set().into_owned();
             if let Some(sd) = &mut next.staged {
                 sd.next_store.pq_burn_proofs.insert(target, preimage);
                 if next.config.compact_op_log {
-                    sd.next_store.op_log.retain(|_, tx| tx.signer != target);
+                    sd.next_store
+                        .op_log
+                        .retain(|_, tx| !revoked.contains(&tx.signer));
                 }
                 sd.commit_effects
                     .push(OpsEffect::BroadcastPqBurn(burn_frame));
@@ -1851,7 +1930,9 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
                 let mut next_store = next.committed.clone();
                 next_store.pq_burn_proofs.insert(target, preimage);
                 if next.config.compact_op_log {
-                    next_store.op_log.retain(|_, tx| tx.signer != target);
+                    next_store
+                        .op_log
+                        .retain(|_, tx| !revoked.contains(&tx.signer));
                 }
                 next.staged = Some(StagedOpsDelta {
                     next_store,
@@ -1941,23 +2022,17 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
             {
                 return (state.clone(), Vec::new());
             }
-            let Some((op_hash, resolved_atoms)) =
-                validate_and_resolve_tx(&state.config, &state.blocked_latch, &tx)
+            let (eff_cfg, revoked) = state.lineage();
+            let Some((op_hash, resolved_atoms)) = validate_and_resolve_tx(&eff_cfg, &revoked, &tx)
             else {
                 return (state.clone(), Vec::new());
             };
 
             let mut next_store = state.committed.clone();
             next_store.local_seq = expected_seq;
-            apply_validated_tx(
-                &state.config,
-                &mut next_store,
-                op_hash,
-                &tx,
-                &resolved_atoms,
-            );
+            apply_validated_tx(&eff_cfg, &mut next_store, op_hash, &tx, &resolved_atoms);
             if state.config.compact_op_log {
-                compact_op_log(&mut next_store, &state.blocked_latch, &state.config);
+                compact_op_log(&mut next_store, &revoked, &eff_cfg);
             }
 
             let mut signers_used = BTreeSet::new();
@@ -1977,19 +2052,18 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
             carrier_sig_valid,
             ops,
         } => {
+            let (eff_cfg, revoked) = state.lineage();
             if state.staged.is_some()
                 || !carrier_sig_valid
-                || !state.config.is_known_principal(&carrier)
-                || state.blocked_latch.contains(&carrier)
+                || !eff_cfg.is_known_principal(&carrier)
+                || revoked.contains(&carrier)
             {
                 return (state.clone(), Vec::new());
             }
 
             let mut valid_batch = Vec::new();
             for tx in ops {
-                if let Some((op_hash, atoms)) =
-                    validate_and_resolve_tx(&state.config, &state.blocked_latch, &tx)
-                {
+                if let Some((op_hash, atoms)) = validate_and_resolve_tx(&eff_cfg, &revoked, &tx) {
                     valid_batch.push((op_hash, tx, atoms));
                 }
             }
@@ -2004,12 +2078,12 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
 
             for (op_hash, tx, atoms) in valid_batch {
                 signers_used.insert(tx.signer);
-                if apply_validated_tx(&state.config, &mut next_store, op_hash, &tx, &atoms) {
+                if apply_validated_tx(&eff_cfg, &mut next_store, op_hash, &tx, &atoms) {
                     auto_bumped = true;
                 }
             }
             if state.config.compact_op_log {
-                compact_op_log(&mut next_store, &state.blocked_latch, &state.config);
+                compact_op_log(&mut next_store, &revoked, &eff_cfg);
             }
             // H-5: Do not stage a WAL commit / fsync when replaying stale or already-applied ops
             // produces an identical committed store.
@@ -2034,9 +2108,10 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
 
         // P7 + C4: Anti-entropy digest comparison & remote self-watermark auto-bump.
         OpsEvent::ReceiveSyncDigest { peer, digest } => {
+            let (eff_cfg, revoked) = state.lineage();
             if state.staged.is_some()
-                || !state.config.is_known_principal(&peer)
-                || state.blocked_latch.contains(&peer)
+                || !eff_cfg.is_known_principal(&peer)
+                || revoked.contains(&peer)
                 || digest.flock_tag != FlockTag::derive(&state.config.channel_id)
             {
                 return (state.clone(), Vec::new());

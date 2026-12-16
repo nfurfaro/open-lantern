@@ -1102,8 +1102,10 @@ async fn dst_r8_s2_transitive_4hub_1tap_strict_pq_mac_lnti_v3_and_live_http_desk
             ChannelAuthMode::StrictPqMac,
             "F-03: Hall {idx} must preserve/promote StrictPqMac without downgrade"
         );
+        // D15: transitively vouched Halls live in the effective roster, not the Desk anchors.
         assert_eq!(
-            g.runtime.state.config.members, expected_members,
+            g.runtime.state.effective_roster().members,
+            expected_members,
             "F-04: Hall {idx} failed transitive 4-Hub 0x28 RosterVouchV1 convergence"
         );
         // F-03 + F-04: `Pine West`'s `pq_burn_commit` MUST have propagated transitively via `0x28` to `Pine North`!

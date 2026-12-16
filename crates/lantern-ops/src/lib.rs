@@ -13,6 +13,7 @@
 pub mod codebook;
 pub mod engine;
 pub mod fountain;
+pub mod roster;
 pub mod snapshot;
 pub mod sync;
 pub mod types;
@@ -30,6 +31,10 @@ pub use fountain::{
     FountainDecoder, FountainDropletV1, FountainEncoder, FountainError, MAX_FOUNTAIN_BUNDLE_LEN,
     MAX_FOUNTAIN_CHUNK_SIZE, MAX_FOUNTAIN_DROPLET_LEN, derive_soliton_degree,
     derive_soliton_indices, fountain_bundle_tag4, fountain_chunk_count,
+};
+pub use roster::{
+    EffectiveRoster, MAX_ROSTER_VOUCHES_PER_VOUCHER, RosterVouchEdges, VouchRejection,
+    compute_effective_roster,
 };
 pub use snapshot::{
     MAX_SNAPSHOT_PAYLOAD_LEN, SNAPSHOT_HEADER_LEN, SNAPSHOT_MAC_LEN, SNAPSHOT_MAGIC, SnapshotError,

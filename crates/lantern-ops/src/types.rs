@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::codebook::QCode;
-use crate::wire::{PqBurnRevocationV1, SignedOpsTxV1, SyncDigestV1, WireError};
+use crate::wire::{PqBurnRevocationV1, RosterVouchV1, SignedOpsTxV1, SyncDigestV1, WireError};
 
 /// Domain-separation context for `FlockTag([u8; 4])`.
 pub const DOMAIN_V2_OPS_FLOCK: &str = "blackfeather-v2-ops-flock";
@@ -1175,6 +1175,10 @@ pub enum OpsEvent {
     },
     /// Register a public 32-byte PQ burn commitment for `peer` (write-once per `PeerId`, `D14`).
     RegisterPqBurnCommit { peer: PeerId, commit: [u8; 32] },
+    /// Join an inbound `0x28 RosterVouchV1` into the grow-only lineage edge set (`D15`, `D16`).
+    /// Verified in-core against the live effective coordinators; staged through
+    /// `PersistOpsDelta` (`P4`). Never mutates the configured anchors.
+    ReceiveRosterVouch { vouch: RosterVouchV1 },
     /// Bump local incarnation `+ 1` and reset `local_seq = 0` on backup restore (`C4`).
     RecoverIncarnation,
     /// Immediately latch `peer` into `blocked_latch`, surviving `DiskCommitFail` (`P6`, `C2`, `C6`).

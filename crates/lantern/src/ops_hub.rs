@@ -357,12 +357,13 @@ pub enum LinkOutcome {
 /// Outcome of processing an inbound `0x28 RosterVouchV1` endorsement (`F-04`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RosterVouchOutcome {
-    /// Endorsement verified against an unblocked coordinator, newly updated local `OpsConfig`,
-    /// persisted to vault, and produced a `0x26`-wrapped (or bare) `0x28` frame for relay.
+    /// Verified against a live effective coordinator and newly joined into the WAL-committed
+    /// lineage edge set (`D15`, `D16`); carries the ORIGINAL signed vouch (`0x26`-wrapped or
+    /// bare) for byte-for-byte relay.
     NewlyApplied(Vec<u8>),
-    /// Endorsement verified against an unblocked coordinator, and `peer_pk` was already authorized.
+    /// Verified, and this exact `(voucher, peer)` edge was already stored.
     AlreadyKnownVerified,
-    /// Endorsement failed channel `flock_tag`, blocked-latch, or coordinator signature check.
+    /// Failed channel `flock_tag`, blocked-latch, or live-coordinator signature check.
     Rejected,
 }
 
@@ -476,7 +477,6 @@ pub struct HubServerState {
     rf_trickle_windows_ms: BTreeMap<usize, (u64, u64)>,
     /// Verified or locally signed `0x28 RosterVouchV1` endorsements cached for active channel
     /// peers so 3+ Hub ad-hoc 1-tap links converge transitively (`F-04`).
-    known_roster_vouches: BTreeMap<PeerId, RosterVouchV1>,
     /// Set `true` when peers join dynamically via 1-tap `Link & Sync`, `lantern1:` invite, or
     /// `0x28 RosterVouchV1` so transitive vouch re-announcements stay silent on static fleets.
     has_dynamic_roster_vouches: bool,
@@ -701,7 +701,6 @@ impl HubServerState {
             udp_cookie_secret,
             sent_sub_digests: VecDeque::new(),
             rf_trickle_windows_ms: BTreeMap::new(),
-            known_roster_vouches: BTreeMap::new(),
             has_dynamic_roster_vouches: false,
             last_roster_vouch_announce: None,
             sub_digest_awaiting_reply: [false; 8],
@@ -1427,7 +1426,11 @@ impl HubServerState {
                         }
                         OpsWireFrame::SignedTx(tx) => {
                             let unknown_pq_peer = pq_auth
-                                && !self.runtime.state.config.is_known_principal(&tx.signer)
+                                && !self
+                                    .runtime
+                                    .state
+                                    .effective_roster()
+                                    .is_live_principal(&tx.signer)
                                 && !self.runtime.state.blocked_latch.contains(&tx.signer);
                             self.record_overheard_rf_tx_for(transport_id, &tx, now);
                             let bridge_copy = tx.clone();
@@ -1443,11 +1446,10 @@ impl HubServerState {
                             }
                         }
                         OpsWireFrame::TxHalf(half) => {
-                            let cfg = &self.runtime.state.config;
-                            let blk = &self.runtime.state.blocked_latch;
-                            let res = self.half_reassembler.push_half_authorized(half, |p| {
-                                cfg.is_known_principal(p) && !blk.contains(p)
-                            });
+                            let eff = self.runtime.state.effective_roster();
+                            let res = self
+                                .half_reassembler
+                                .push_half_authorized(half, |p| eff.is_live_principal(p));
                             if let Ok(Some(tx)) = res {
                                 self.record_overheard_rf_tx_for(transport_id, &tx, now);
                                 let bridge_copy = tx.clone();
@@ -1660,11 +1662,11 @@ impl HubServerState {
     /// inviting the newcomer to adopt and merge into the active mesh.
     fn is_established_multi_hub_mesh(&self, excluding_peer: PeerId) -> bool {
         let self_id = self.runtime.state.config.self_id;
-        let blk = &self.runtime.state.blocked_latch;
-        self.runtime.state.config.members.iter().any(|&p| {
+        let eff = self.runtime.state.effective_roster();
+        eff.members.iter().any(|&p| {
             p != self_id
                 && p != excluding_peer
-                && !blk.contains(&p)
+                && !eff.revoked.contains(&p)
                 && !self.pending_link_approvals.contains_key(&p)
         })
     }
@@ -1687,7 +1689,12 @@ impl HubServerState {
         }
         self.prune_link_tables(now);
 
-        if self.runtime.state.config.members.contains(&beacon.hub_pk) {
+        if self
+            .runtime
+            .state
+            .effective_roster()
+            .is_live_principal(&beacon.hub_pk)
+        {
             let clean = truncate_petname(&beacon.petname);
             if !clean.is_empty()
                 && self.petnames.get(&beacon.hub_pk).map(String::as_str) != Some(&clean)
@@ -1945,7 +1952,12 @@ impl HubServerState {
         };
         if self.is_established_multi_hub_mesh(sender_pk)
             || (new_cid == self.runtime.state.config.channel_id
-                && self.runtime.state.config.members.contains(&sender_pk))
+                && self
+                    .runtime
+                    .state
+                    .effective_roster()
+                    .members
+                    .contains(&sender_pk))
         {
             return Ok(Vec::new());
         }
@@ -2437,7 +2449,6 @@ impl HubServerState {
         self.trickle_repairs.clear();
         self.sent_sub_digests.clear();
         self.sub_digest_awaiting_reply = [false; 8];
-        self.known_roster_vouches.clear();
         self.last_roster_vouch_announce = None;
         self.has_dynamic_roster_vouches = true;
         for tx in resigned_txs {
@@ -2714,7 +2725,7 @@ impl HubServerState {
         dedup_multi_hub_echoes_with_guest_rows(
             &raw,
             self.runtime.state.config.self_id,
-            &self.runtime.state.config.hub_relays,
+            &self.runtime.state.effective_roster().hub_relays,
             &self.post_owners,
             Some(&self.guest_rows),
         )
@@ -2823,42 +2834,53 @@ impl HubServerState {
         Ok(false)
     }
 
-    /// Build `0x26`-wrapped (or bare) `0x28 RosterVouchV1` endorsement frames for all currently
-    /// authorized, unblocked channel peers (`F-04`), including this Hub's own public
-    /// `pq_burn_commit` (`peer_pk == self_id`) when registered so linked peers learn burn commits.
+    /// Build `0x26`-wrapped (or bare) `0x28 RosterVouchV1` frames (`F-04`, `D15`):
+    ///
+    /// 1. fresh vouches signed by this Hub for its own **anchors** only (configured roster,
+    ///    including this Hub itself when it has a public `pq_burn_commit`), and
+    /// 2. every stored lineage edge for a peer this Hub does not anchor, relayed byte-for-byte
+    ///    with its original voucher's signature (never re-signed), while voucher and peer are live.
     pub fn build_roster_vouch_frames(&self) -> Vec<Vec<u8>> {
         let cfg = &self.runtime.state.config;
-        let blk = &self.runtime.state.blocked_latch;
+        let eff = self.runtime.state.effective_roster();
         let self_id = cfg.self_id;
-        if !cfg.coordinators.contains(&self_id) || blk.contains(&self_id) {
-            return self
-                .known_roster_vouches
-                .iter()
-                .filter(|(p, _)| !blk.contains(p))
-                .map(|(_, v)| self.wrap_wire_frame(v.encode()))
-                .collect();
-        }
-        let peers: BTreeSet<PeerId> = cfg
+        let anchors: BTreeSet<PeerId> = cfg
             .members
             .iter()
             .chain(cfg.coordinators.iter())
             .chain(cfg.hub_relays.iter())
             .copied()
-            .filter(|p| !blk.contains(p) && (*p != self_id || cfg.pq_burn_commits.contains_key(p)))
             .collect();
-        let mut out = Vec::with_capacity(peers.len());
-        for peer_pk in peers {
-            let is_coord = cfg.coordinators.contains(&peer_pk);
-            let is_hub = cfg.hub_relays.contains(&peer_pk);
-            let commit = cfg.pq_burn_commits.get(&peer_pk).copied();
-            if let Ok(vouch) = RosterVouchV1::sign(
-                &self.runtime.local_kp,
-                &cfg.channel_id,
-                peer_pk,
-                is_coord,
-                is_hub,
-                commit,
-            ) {
+        let mut out = Vec::new();
+        if eff.is_live_coordinator(&self_id) {
+            for &peer_pk in anchors
+                .iter()
+                .filter(|p| !eff.revoked.contains(p))
+                .filter(|p| **p != self_id || cfg.pq_burn_commits.contains_key(p))
+            {
+                let is_coord = cfg.coordinators.contains(&peer_pk);
+                let is_hub = cfg.hub_relays.contains(&peer_pk);
+                let commit = cfg.pq_burn_commits.get(&peer_pk).copied();
+                if let Ok(vouch) = RosterVouchV1::sign(
+                    &self.runtime.local_kp,
+                    &cfg.channel_id,
+                    peer_pk,
+                    is_coord,
+                    is_hub,
+                    commit,
+                ) {
+                    out.push(self.wrap_wire_frame(vouch.encode()));
+                }
+            }
+        }
+        for (voucher, edges) in &self.runtime.state.committed.roster_vouches {
+            if *voucher == self_id || eff.revoked.contains(voucher) {
+                continue;
+            }
+            for (peer, vouch) in edges {
+                if anchors.contains(peer) || eff.revoked.contains(peer) {
+                    continue;
+                }
                 out.push(self.wrap_wire_frame(vouch.encode()));
             }
         }
@@ -2867,7 +2889,9 @@ impl HubServerState {
 
     fn maybe_catchup_roster_vouches(&mut self, now: Instant) -> Vec<Vec<u8>> {
         const ROSTER_VOUCH_ANNOUNCE_COOLDOWN: Duration = Duration::from_secs(30);
-        if !self.has_dynamic_roster_vouches || self.runtime.state.config.members.len() <= 2 {
+        if !self.has_dynamic_roster_vouches
+            || self.runtime.state.effective_roster().members.len() <= 2
+        {
             return Vec::new();
         }
         if self
@@ -2895,121 +2919,75 @@ impl HubServerState {
         self.build_roster_vouch_frames()
     }
 
-    /// Verify and apply an inbound `0x28 RosterVouchV1` (`F-04`) against currently unblocked
-    /// channel coordinators, persisting newly endorsed peers (and optional `pq_burn_commit`s)
-    /// into `OpsConfig` and the `LNVT1` vault.
+    /// Verify and join an inbound `0x28 RosterVouchV1` (`F-04`) into the pure-core lineage edge
+    /// set (`D15`) through the `P4` WAL gate (`D16`). The configured anchors are never touched.
+    ///
+    /// A newly stored vouch is returned for relay **byte-for-byte with its original signature**:
+    /// re-signing would replace East's lineage with this Hub's and defeat `D15` revocation.
     pub fn ingest_roster_vouch(
         &mut self,
         vouch: RosterVouchV1,
         now: Instant,
     ) -> Result<RosterVouchOutcome, OpsRuntimeError> {
-        let cid = self.runtime.state.config.channel_id;
-        if vouch.flock_tag != FlockTag::derive(&cid) {
-            return Ok(RosterVouchOutcome::Rejected);
-        }
-        let blk = &self.runtime.state.blocked_latch;
-        if blk.contains(&vouch.peer_pk) {
-            return Ok(RosterVouchOutcome::Rejected);
-        }
-        let coords = &self.runtime.state.config.coordinators;
-        let Ok(voucher_pk) = vouch.verify_against_coordinators(&cid, coords, blk) else {
+        let before = self.runtime.state.committed.roster_vouches.clone();
+        let fid = self.runtime.flock_id_hex.clone();
+        let persistence = &mut self.persistence;
+        self.runtime.drive_event_with_persist(
+            OpsEvent::ReceiveRosterVouch {
+                vouch: vouch.clone(),
+            },
+            |pending| {
+                if let Some(p) = persistence.as_mut() {
+                    p.save_pending_ops(&fid, pending)?;
+                }
+                Ok(())
+            },
+        )?;
+        let stored_by = |edges: &lantern_ops::RosterVouchEdges| {
+            edges.iter().find_map(|(voucher, out)| {
+                (voucher.prefix8() == vouch.voucher_prefix8
+                    && out.get(&vouch.peer_pk) == Some(&vouch))
+                .then_some(*voucher)
+            })
+        };
+        let Some(voucher_pk) = stored_by(&self.runtime.state.committed.roster_vouches) else {
             return Ok(RosterVouchOutcome::Rejected);
         };
+        let newly_stored = stored_by(&before).is_none();
+
         self.pending_link_approvals.remove(&voucher_pk);
         self.pending_link_approvals.remove(&vouch.peer_pk);
-
         self.has_dynamic_roster_vouches = true;
-        let cfg = &self.runtime.state.config;
-        let was_member = cfg.members.contains(&vouch.peer_pk);
-        let was_coord = cfg.coordinators.contains(&vouch.peer_pk);
-        let was_hub = cfg.hub_relays.contains(&vouch.peer_pk);
-        let had_commit = cfg.pq_burn_commits.contains_key(&vouch.peer_pk);
-
-        let need_member = !was_member;
-        let need_coord = vouch.is_coord && !was_coord;
-        let need_hub = vouch.is_hub && !was_hub;
-        let need_commit = vouch.pq_burn_commit.is_some() && !had_commit;
-
-        self.known_roster_vouches
-            .entry(vouch.peer_pk)
-            .or_insert_with(|| vouch.clone());
-
-        if !(need_member || need_coord || need_hub || need_commit) {
+        if !newly_stored {
             return Ok(RosterVouchOutcome::AlreadyKnownVerified);
         }
 
-        let mut members = cfg.members.clone();
-        let mut coordinators = cfg.coordinators.clone();
-        let mut hub_relays = cfg.hub_relays.clone();
-        if !was_member {
-            validate_peer_key_and_prefix8(vouch.peer_pk, &members)?;
-            members.insert(vouch.peer_pk);
-        }
-        if vouch.is_coord {
-            coordinators.insert(vouch.peer_pk);
-        }
-        if vouch.is_hub {
-            hub_relays.insert(vouch.peer_pk);
-        }
-        self.runtime.drive_event_with_persist(
-            OpsEvent::ConfigureRoster {
-                members,
-                coordinators,
-                hub_relays,
-            },
-            |_| Ok(()),
-        )?;
-        if let Some(commit) = vouch.pq_burn_commit {
-            let _ = self.runtime.drive_event_with_persist(
+        if let Some(commit) = vouch.pq_burn_commit
+            && !self
+                .runtime
+                .state
+                .config
+                .pq_burn_commits
+                .contains_key(&vouch.peer_pk)
+        {
+            self.runtime.drive_event_with_persist(
                 OpsEvent::RegisterPqBurnCommit {
                     peer: vouch.peer_pk,
                     commit,
                 },
                 |_| Ok(()),
-            );
-        }
-        if let Some(ref mut p) = self.persistence {
-            p.sync_runtime(&self.runtime)?;
+            )?;
+            if let Some(ref mut p) = self.persistence {
+                p.sync_runtime(&self.runtime)?;
+            }
         }
         self.discovered_hubs.remove(&vouch.peer_pk);
         self.udp_repair_cooldown.clear();
         self.rf_repair_backoff.clear();
         self.last_roster_vouch_announce = None;
         self.link.note_heard(now);
-
-        let self_id = self.runtime.state.config.self_id;
-        let relay_vouch = if self.runtime.state.config.coordinators.contains(&self_id)
-            && !self.runtime.state.blocked_latch.contains(&self_id)
-        {
-            let commit = self
-                .runtime
-                .state
-                .config
-                .pq_burn_commits
-                .get(&vouch.peer_pk)
-                .copied();
-            RosterVouchV1::sign(
-                &self.runtime.local_kp,
-                &cid,
-                vouch.peer_pk,
-                self.runtime
-                    .state
-                    .config
-                    .coordinators
-                    .contains(&vouch.peer_pk),
-                self.runtime
-                    .state
-                    .config
-                    .hub_relays
-                    .contains(&vouch.peer_pk),
-                commit,
-            )
-            .unwrap_or(vouch)
-        } else {
-            vouch
-        };
         Ok(RosterVouchOutcome::NewlyApplied(
-            self.wrap_wire_frame(relay_vouch.encode()),
+            self.wrap_wire_frame(vouch.encode()),
         ))
     }
 
@@ -7080,12 +7058,12 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
     let theme = req.cookies.theme;
     let req_csrf = session_csrf_token(state, &req.cookies, viewer);
     let remote_peers: Vec<PeerId> = {
-        let cfg = &state.runtime.state.config;
-        let blk = &state.runtime.state.blocked_latch;
-        cfg.members
+        let self_id = state.runtime.state.config.self_id;
+        let eff = state.runtime.state.effective_roster();
+        eff.members
             .iter()
             .copied()
-            .filter(|p| *p != cfg.self_id && !blk.contains(p))
+            .filter(|p| *p != self_id && !eff.revoked.contains(p))
             .collect()
     };
 
@@ -7805,7 +7783,7 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                     .any(|c| !state.runtime.state.blocked_latch.contains(c));
             let self_id = state.runtime.state.config.self_id;
             let Ok(next_lamport) =
-                rec.next_assign_lamport_for(self_id, &state.runtime.state.blocked_latch)
+                rec.next_assign_lamport_for(self_id, &state.runtime.state.revoked_set())
             else {
                 return HttpResponse::html_error(
                     "400 Bad Request",
@@ -7936,12 +7914,12 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
 
             let self_id = state.runtime.state.config.self_id;
             let Ok(need_lamport) =
-                need_rec.next_assign_lamport_for(self_id, &state.runtime.state.blocked_latch)
+                need_rec.next_assign_lamport_for(self_id, &state.runtime.state.revoked_set())
             else {
                 return HttpResponse::html_error("400 Bad Request", "Need counter overflow.");
             };
             let Ok(offer_lamport) =
-                offer_rec.next_assign_lamport_for(self_id, &state.runtime.state.blocked_latch)
+                offer_rec.next_assign_lamport_for(self_id, &state.runtime.state.revoked_set())
             else {
                 return HttpResponse::html_error("400 Bad Request", "Offer counter overflow.");
             };
@@ -10740,7 +10718,11 @@ pub fn ingest_meshcore_event_with_mode(
                     }
                     OpsWireFrame::SignedTx(tx) => {
                         let unknown_pq_peer = pq_auth
-                            && !state.runtime.state.config.is_known_principal(&tx.signer)
+                            && !state
+                                .runtime
+                                .state
+                                .effective_roster()
+                                .is_live_principal(&tx.signer)
                             && !state.runtime.state.blocked_latch.contains(&tx.signer);
                         record_overheard_rf_tx(state, &tx, now);
                         let bridge_copy = tx.clone();
@@ -10751,11 +10733,10 @@ pub fn ingest_meshcore_event_with_mode(
                         }
                     }
                     OpsWireFrame::TxHalf(half) => {
-                        let cfg = &state.runtime.state.config;
-                        let blk = &state.runtime.state.blocked_latch;
-                        let res = state.half_reassembler.push_half_authorized(half, |p| {
-                            cfg.is_known_principal(p) && !blk.contains(p)
-                        });
+                        let eff = state.runtime.state.effective_roster();
+                        let res = state
+                            .half_reassembler
+                            .push_half_authorized(half, |p| eff.is_live_principal(p));
                         if let Ok(Some(tx)) = res {
                             record_overheard_rf_tx(state, &tx, now);
                             let bridge_copy = tx.clone();
@@ -11363,7 +11344,11 @@ pub fn ingest_udp_datagram(
         }
         OpsWireFrame::SignedTx(tx) => {
             let unknown_pq_peer = pq_authenticated
-                && !state.runtime.state.config.is_known_principal(&tx.signer)
+                && !state
+                    .runtime
+                    .state
+                    .effective_roster()
+                    .is_live_principal(&tx.signer)
                 && !state.runtime.state.blocked_latch.contains(&tx.signer);
             absorb_and_relay_udp_tx(state, peer_table, src, tx, reply_salt, now, &mut outbound)?;
             if unknown_pq_peer && peer_table.is_known(src, now) {
@@ -11373,11 +11358,10 @@ pub fn ingest_udp_datagram(
             }
         }
         OpsWireFrame::TxHalf(half) => {
-            let cfg = &state.runtime.state.config;
-            let blk = &state.runtime.state.blocked_latch;
+            let eff = state.runtime.state.effective_roster();
             let res = state
                 .half_reassembler
-                .push_half_authorized(half, |p| cfg.is_known_principal(p) && !blk.contains(p));
+                .push_half_authorized(half, |p| eff.is_live_principal(p));
             if let Ok(Some(tx)) = res {
                 absorb_and_relay_udp_tx(
                     state,
@@ -11393,8 +11377,11 @@ pub fn ingest_udp_datagram(
         OpsWireFrame::HubBeacon(beacon) => {
             let pk = beacon.hub_pk;
             let replies = state.ingest_hub_beacon(beacon, Some(src), now)?;
-            if state.runtime.state.config.members.contains(&pk)
-                && !state.runtime.state.blocked_latch.contains(&pk)
+            if state
+                .runtime
+                .state
+                .effective_roster()
+                .is_live_principal(&pk)
             {
                 peer_table.touch(src, now);
             }
@@ -11505,11 +11492,9 @@ fn absorb_and_relay_udp_tx(
         return Ok(());
     };
     let is_verified_roster_tx = {
-        let cfg = &state.runtime.state.config;
-        let blk = &state.runtime.state.blocked_latch;
-        cfg.is_known_principal(&tx.signer)
-            && !blk.contains(&tx.signer)
-            && tx.verify(&cfg.channel_id).is_ok()
+        let eff = state.runtime.state.effective_roster();
+        eff.is_live_principal(&tx.signer)
+            && tx.verify(&state.runtime.state.config.channel_id).is_ok()
     };
     if !is_verified_roster_tx {
         return Ok(());
