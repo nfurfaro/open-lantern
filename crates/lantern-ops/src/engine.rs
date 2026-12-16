@@ -19,7 +19,9 @@ use crate::types::{
     PostLifecycleView, PostSlotRecord, PostView, ProjectedView, SubjectKey, TaskState,
     TeamCheckInRecord, TeamKey, TeamView, TrustBadge, Urgency, WelfareStatus,
 };
-use crate::wire::{OpsAtomWire, PqBurnRevocationV1, SignedOpsTxV1, WireError};
+use crate::wire::{
+    OpsAtomWire, PqBurnRevocationV1, SIGNED_TX_MAX_ATOMS_BYTES, SignedOpsTxV1, WireError,
+};
 
 mod serde_entry_btree {
     use super::*;
@@ -266,20 +268,28 @@ impl OpsState {
         self.build_local_tx(hub_keypair, epoch_day, &[atom])
     }
 
-    /// Next bulletin Lamport counter: one above the highest counter held by any unblocked
-    /// coordinator, so a new bulletin supersedes every bulletin this node has seen (`C8`).
+    /// Self-excluding next bulletin Lamport counter for `author`: one above the highest counter
+    /// held by any OTHER unblocked coordinator (`F-06`, `C8`, `C9`, `P1`).
     ///
-    /// Blocked coordinators are excluded so a revoked key cannot pin the counter at `u32::MAX`.
-    pub fn next_bulletin_lamport(&self) -> Result<u32, WireError> {
+    /// Excluding `author` as well as `blocked_latch` is 100% order-independent because `author`'s
+    /// new `(inc, seq + 1)` transaction overwrites `author`'s own register on every replica,
+    /// eliminating contagious `u32::MAX` self-pinning after `BlockPeer(rogue)`.
+    pub fn next_bulletin_lamport_for(&self, author: PeerId) -> Result<u32, WireError> {
         self.committed
             .bulletins
             .iter()
-            .filter(|(author, _)| !self.blocked_latch.contains(author))
+            .filter(|(coord, _)| **coord != author && !self.blocked_latch.contains(coord))
             .map(|(_, rec)| rec.lamport)
             .max()
             .unwrap_or(0)
             .checked_add(1)
             .ok_or(WireError::InvalidBulletinLamport)
+    }
+
+    /// Next bulletin Lamport counter for `self.config.self_id`: delegates to
+    /// [`Self::next_bulletin_lamport_for`] (`C8`, `F-06`).
+    pub fn next_bulletin_lamport(&self) -> Result<u32, WireError> {
+        self.next_bulletin_lamport_for(self.config.self_id)
     }
 
     /// Sign a coordinator `SetBulletin` tx at the next Lamport counter (`C8`).
@@ -291,11 +301,71 @@ impl OpsState {
         epoch_day: u32,
         body: String,
     ) -> Result<SignedOpsTxV1, WireError> {
+        let author = PeerId::from(keypair.public_key());
         let atom = OpsAtom::SetBulletin {
-            lamport: self.next_bulletin_lamport()?,
+            lamport: self.next_bulletin_lamport_for(author)?,
             body,
         };
         self.build_local_tx(keypair, epoch_day, &[atom])
+    }
+
+    /// Pack up to [`MAX_TX_ATOMS`] (`4`) `GuestCheckIn` atoms per [`SignedOpsTxV1`] whenever
+    /// their encoded atom bytes fit within [`SIGNED_TX_MAX_ATOMS_BYTES`] (`126 B`), assigning
+    /// sequential `(start_inc, start_seq + k)` coordinates (`P4`).
+    pub fn build_local_guest_batch_txs(
+        keypair: &MaskKeypair,
+        channel_id: &[u8; 16],
+        start_inc: u32,
+        start_seq: u64,
+        epoch_day: u32,
+        guests: &[(u16, WelfareStatus, String, String)],
+    ) -> Result<Vec<SignedOpsTxV1>, WireError> {
+        if guests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut batch: Vec<OpsAtomWire> = Vec::with_capacity(MAX_TX_ATOMS);
+        let mut batch_bytes = 0usize;
+        let mut cur_seq = start_seq;
+        let mut scratch = Vec::with_capacity(64);
+
+        for (slot, status, handle, note) in guests {
+            let atom = OpsAtomWire::GuestCheckIn {
+                slot: *slot,
+                status: *status,
+                handle: handle.clone(),
+                note: note.clone(),
+            };
+            scratch.clear();
+            atom.encode_into(&mut scratch)?;
+            let atom_len = scratch.len();
+
+            if !batch.is_empty()
+                && (batch.len() >= MAX_TX_ATOMS
+                    || batch_bytes + atom_len > SIGNED_TX_MAX_ATOMS_BYTES)
+            {
+                let tx = SignedOpsTxV1::sign(
+                    keypair,
+                    channel_id,
+                    start_inc,
+                    cur_seq,
+                    epoch_day,
+                    std::mem::take(&mut batch),
+                )?;
+                out.push(tx);
+                cur_seq = cur_seq.checked_add(1).ok_or(WireError::InvalidSequence)?;
+                batch_bytes = 0;
+            }
+            batch.push(atom);
+            batch_bytes += atom_len;
+        }
+
+        if !batch.is_empty() {
+            let tx =
+                SignedOpsTxV1::sign(keypair, channel_id, start_inc, cur_seq, epoch_day, batch)?;
+            out.push(tx);
+        }
+        Ok(out)
     }
 }
 
@@ -440,8 +510,11 @@ pub fn select_author_post_slot(
             slot: chosen,
         })
         .unwrap_or(&empty);
-    let next_inc = store.local_inc.max(crec.slot_inc).max(1);
+    let mut next_inc = store.local_inc.max(crec.slot_inc).max(1);
     let next_seq = if next_inc > crec.slot_inc {
+        1
+    } else if crec.slot_seq == u32::MAX {
+        next_inc = crec.slot_inc.saturating_add(1);
         1
     } else {
         crec.slot_seq.saturating_add(1).max(1)
@@ -689,11 +762,34 @@ fn resolve_and_authorize_atom(
                 sector: sector.clone(),
             })
         }
+        OpsAtomWire::SetGuestDisposition {
+            action,
+            hub_prefix,
+            slot,
+            target_inc,
+            target_seq,
+        } => {
+            if !config.coordinators.contains(&signer)
+                || *slot > MAX_WIRE_GUEST_SLOT
+                || *target_inc == 0
+                || *target_seq == 0
+            {
+                return None;
+            }
+            let hub = resolve_prefix8(&config.hub_relays, hub_prefix)?;
+            Some(OpsAtom::SetGuestDisposition {
+                action: *action,
+                hub,
+                slot: *slot,
+                target_inc: *target_inc,
+                target_seq: *target_seq,
+            })
+        }
     }
 }
 
 /// Validate an entire `SignedOpsTxV1` all-or-nothing (`P2`, `P4`, `P6`, `C3`):
-/// verifies inner Ed25519 signature, known unblocked principal, positive `(inc, seq)`,
+/// verifies inner Ed25519 signature, known unblocked principal, positive `(inc < u32::MAX, seq)`,
 /// `1..=4` atoms, and authorization of EVERY atom before mutating a single field.
 fn validate_and_resolve_tx(
     config: &OpsConfig,
@@ -703,7 +799,12 @@ fn validate_and_resolve_tx(
     if !config.is_known_principal(&tx.signer) || blocked.contains(&tx.signer) {
         return None;
     }
-    if tx.inc == 0 || tx.seq == 0 || tx.atoms.is_empty() || tx.atoms.len() > MAX_TX_ATOMS {
+    if tx.inc == 0
+        || tx.inc == u32::MAX
+        || tx.seq == 0
+        || tx.atoms.is_empty()
+        || tx.atoms.len() > MAX_TX_ATOMS
+    {
         return None;
     }
     tx.verify(&config.channel_id).ok()?;
@@ -732,6 +833,7 @@ fn apply_atom(
             let incoming = CheckInRecord {
                 inc: tx.inc,
                 seq: tx.seq,
+                has_body: true,
                 status: *status,
                 q_code: *q_code,
                 handle: String::new(),
@@ -742,6 +844,8 @@ fn apply_atom(
                 dismissed: false,
                 cleared_by: BTreeSet::new(),
                 dismissed_by: BTreeSet::new(),
+                ver_cleared_by: BTreeSet::new(),
+                ver_dismissed_by: BTreeSet::new(),
             };
             match store.roll_call.get(&subj) {
                 None => {
@@ -751,25 +855,27 @@ fn apply_atom(
                     if pair_gt_u64(incoming.inc, incoming.seq, cur.inc, cur.seq) {
                         store.roll_call.insert(subj, incoming);
                     } else if incoming.inc == cur.inc && incoming.seq == cur.seq {
-                        let merged = CheckInRecord {
-                            inc: cur.inc,
-                            seq: cur.seq,
-                            status: cur.status.join_tie(incoming.status),
-                            q_code: cur.q_code.max(incoming.q_code),
-                            handle: cur.handle.clone(),
-                            note: if incoming.note > cur.note {
-                                incoming.note
-                            } else {
-                                cur.note.clone()
-                            },
-                            epoch_day: cur.epoch_day.max(incoming.epoch_day),
-                            signer: cur.signer,
-                            cleared_quarantine: cur.cleared_quarantine,
-                            dismissed: cur.dismissed,
-                            cleared_by: cur.cleared_by.clone(),
-                            dismissed_by: cur.dismissed_by.clone(),
-                        };
-                        store.roll_call.insert(subj, merged);
+                        // F-01: Whole-atom deterministic tuple tie-break (zero Franken-record field tearing).
+                        let replace_body = !cur.has_body
+                            || (status.rank(), *q_code, note.as_str(), tx.epoch_day)
+                                > (
+                                    cur.status.rank(),
+                                    cur.q_code,
+                                    cur.note.as_str(),
+                                    cur.epoch_day,
+                                );
+                        if replace_body {
+                            let merged = CheckInRecord {
+                                cleared_quarantine: cur.cleared_quarantine,
+                                dismissed: cur.dismissed,
+                                cleared_by: cur.cleared_by.clone(),
+                                dismissed_by: cur.dismissed_by.clone(),
+                                ver_cleared_by: cur.ver_cleared_by.clone(),
+                                ver_dismissed_by: cur.ver_dismissed_by.clone(),
+                                ..incoming
+                            };
+                            store.roll_call.insert(subj, merged);
+                        }
                     }
                 }
             }
@@ -787,6 +893,7 @@ fn apply_atom(
             let mut incoming = CheckInRecord {
                 inc: tx.inc,
                 seq: tx.seq,
+                has_body: true,
                 status: *status,
                 q_code: crate::codebook::QCode::NONE,
                 handle: handle.clone(),
@@ -797,45 +904,40 @@ fn apply_atom(
                 dismissed: false,
                 cleared_by: BTreeSet::new(),
                 dismissed_by: BTreeSet::new(),
+                ver_cleared_by: BTreeSet::new(),
+                ver_dismissed_by: BTreeSet::new(),
             };
             match store.roll_call.get(&subj) {
                 None => {
                     store.roll_call.insert(subj, incoming);
                 }
                 Some(cur) => {
-                    // P1 + C2: Preserve monotone coordinator `cleared_by` / `dismissed_by` sets
-                    // across out-of-order `GuestCheckIn` arrivals so `[ClearQuarantine, GuestCheckIn]`
-                    // and `[GuestCheckIn, ClearQuarantine]` converge identically!
+                    // P1 + C2 + C10: Preserve legacy slot-wide `0x07` `cleared_by` / `dismissed_by` sets.
                     incoming.cleared_quarantine = cur.cleared_quarantine;
                     incoming.dismissed = cur.dismissed;
                     incoming.cleared_by = cur.cleared_by.clone();
                     incoming.dismissed_by = cur.dismissed_by.clone();
                     if pair_gt_u64(incoming.inc, incoming.seq, cur.inc, cur.seq) {
+                        // F-05: Strictly newer `(inc', seq') > (cur.inc, cur.seq)` resets
+                        // version-bound `ver_cleared_by` and `ver_dismissed_by` to empty so
+                        // future occupants of `(hub, slot)` are NEVER poisoned!
                         store.roll_call.insert(subj, incoming);
                     } else if incoming.inc == cur.inc && incoming.seq == cur.seq {
-                        let merged = CheckInRecord {
-                            inc: cur.inc,
-                            seq: cur.seq,
-                            status: cur.status.join_tie(incoming.status),
-                            q_code: cur.q_code,
-                            handle: if incoming.handle > cur.handle {
-                                incoming.handle
-                            } else {
-                                cur.handle.clone()
-                            },
-                            note: if incoming.note > cur.note {
-                                incoming.note
-                            } else {
-                                cur.note.clone()
-                            },
-                            epoch_day: cur.epoch_day.max(incoming.epoch_day),
-                            signer: cur.signer,
-                            cleared_quarantine: incoming.cleared_quarantine,
-                            dismissed: incoming.dismissed,
-                            cleared_by: incoming.cleared_by,
-                            dismissed_by: incoming.dismissed_by,
-                        };
-                        store.roll_call.insert(subj, merged);
+                        // F-01 + F-05: Whole-atom tuple tie-break on body fields while joining
+                        // cleanly with any pre-staged `0x0C SetGuestDisposition` (`!cur.has_body`).
+                        incoming.ver_cleared_by = cur.ver_cleared_by.clone();
+                        incoming.ver_dismissed_by = cur.ver_dismissed_by.clone();
+                        let replace_body = !cur.has_body
+                            || (status.rank(), handle.as_str(), note.as_str(), tx.epoch_day)
+                                > (
+                                    cur.status.rank(),
+                                    cur.handle.as_str(),
+                                    cur.note.as_str(),
+                                    cur.epoch_day,
+                                );
+                        if replace_body {
+                            store.roll_call.insert(subj, incoming);
+                        }
                     }
                 }
             }
@@ -883,48 +985,53 @@ fn apply_atom(
                     },
                 );
             } else {
-                // Equal `(slot_inc, slot_seq)`: join with any pre-arrived `MarkAnswered` / `ClosePost` / `AssignPost`!
-                let merged_kind = if cur.has_open_body {
-                    cur.post_kind.join_tie(*post_kind)
-                } else {
-                    *post_kind
-                };
-                let merged_q = if cur.has_open_body {
-                    cur.q_code.max(*q_code)
-                } else {
-                    *q_code
-                };
-                let merged_epoch = if cur.has_open_body {
-                    cur.epoch_day.max(tx.epoch_day)
-                } else {
-                    tx.epoch_day
-                };
-                let merged_body = if cur.has_open_body && cur.body >= *body {
-                    cur.body
-                } else {
-                    body.clone()
-                };
-                store.board.insert(
-                    bkey,
-                    PostSlotRecord {
-                        slot_inc: cur.slot_inc,
-                        slot_seq: cur.slot_seq,
-                        has_open_body: true,
-                        post_kind: merged_kind,
-                        q_code: merged_q,
-                        body: merged_body,
-                        epoch_day: merged_epoch,
-                        responders: cur.responders,
-                        author_closed: cur.author_closed,
-                        coord_closers: cur.coord_closers,
-                        urgency: cur.urgency,
-                        confirmed: cur.confirmed,
-                        place: cur.place,
-                        contact: cur.contact,
-                        geo: cur.geo,
-                        assignments: cur.assignments,
-                    },
+                // F-01: Equal `(slot_inc, slot_seq)` whole-atom body comparison while keeping
+                // monotonic `responders`, `author_closed`, `coord_closers`, and `assignments`.
+                let incoming_tuple = (
+                    post_kind.rank(),
+                    Urgency::Standard.to_bits(),
+                    false,
+                    *q_code,
+                    body.as_str(),
+                    "",
+                    "",
+                    None::<crate::types::GeoPoint>,
+                    tx.epoch_day,
                 );
+                let cur_tuple = (
+                    cur.post_kind.rank(),
+                    cur.urgency.to_bits(),
+                    cur.confirmed,
+                    cur.q_code,
+                    cur.body.as_str(),
+                    cur.place.as_str(),
+                    cur.contact.as_str(),
+                    cur.geo,
+                    cur.epoch_day,
+                );
+                if !cur.has_open_body || incoming_tuple > cur_tuple {
+                    store.board.insert(
+                        bkey,
+                        PostSlotRecord {
+                            slot_inc: cur.slot_inc,
+                            slot_seq: cur.slot_seq,
+                            has_open_body: true,
+                            post_kind: *post_kind,
+                            q_code: *q_code,
+                            body: body.clone(),
+                            epoch_day: tx.epoch_day,
+                            responders: cur.responders,
+                            author_closed: cur.author_closed,
+                            coord_closers: cur.coord_closers,
+                            urgency: Urgency::Standard,
+                            confirmed: false,
+                            place: String::new(),
+                            contact: String::new(),
+                            geo: None,
+                            assignments: cur.assignments,
+                        },
+                    );
+                }
             }
         }
         OpsAtom::MarkAnswered {
@@ -1072,16 +1179,20 @@ fn apply_atom(
                 hub: *hub,
                 slot: *slot,
             };
-            // P1 + C2 + C6: Pre-stage `(inc = 0, seq = 0)` sentinel when `ClearQuarantine` arrives
-            // ahead of `GuestCheckIn`, and record coordinator identity in `cleared_by` / `dismissed_by`
-            // so out-of-order delivery converges identically AND `BlockPeer(coord)` revokes rogue clears!
+            // P1 + C2 + C6 + F-05: Pre-stage `(inc = 0, seq = 0)` sentinel when `ClearQuarantine`
+            // arrives ahead of `GuestCheckIn`, and record coordinator identity in `cleared_by`
+            // ONLY on `Keep` and `dismissed_by` ONLY on `Dismiss`.
             let cur = store
                 .roll_call
                 .entry(subj)
                 .or_insert_with(|| CheckInRecord::empty_pre_clear(*hub));
-            cur.cleared_by.insert(tx.signer);
-            if *action == ClearQuarantineAction::Dismiss {
-                cur.dismissed_by.insert(tx.signer);
+            match action {
+                ClearQuarantineAction::Keep => {
+                    cur.cleared_by.insert(tx.signer);
+                }
+                ClearQuarantineAction::Dismiss => {
+                    cur.dismissed_by.insert(tx.signer);
+                }
             }
         }
         OpsAtom::SetBulletin { lamport, body } => {
@@ -1125,6 +1236,7 @@ fn apply_atom(
                 author: tx.signer,
                 slot: *slot,
             };
+            let incoming_confirmed_eff = *confirmed && config.coordinators.contains(&tx.signer);
             let cur = store
                 .board
                 .get(&bkey)
@@ -1148,7 +1260,7 @@ fn apply_atom(
                         author_closed: false,
                         coord_closers: BTreeSet::new(),
                         urgency: *urgency,
-                        confirmed: *confirmed,
+                        confirmed: incoming_confirmed_eff,
                         place: place.clone(),
                         contact: contact.clone(),
                         geo: *geo,
@@ -1156,69 +1268,53 @@ fn apply_atom(
                     },
                 );
             } else {
-                let merged_kind = if cur.has_open_body {
-                    cur.post_kind.join_tie(*post_kind)
-                } else {
-                    *post_kind
-                };
-                let merged_q = if cur.has_open_body {
-                    cur.q_code.max(*q_code)
-                } else {
-                    *q_code
-                };
-                let merged_epoch = if cur.has_open_body {
-                    cur.epoch_day.max(tx.epoch_day)
-                } else {
-                    tx.epoch_day
-                };
-                let merged_body = if cur.has_open_body && cur.body >= *body {
-                    cur.body
-                } else {
-                    body.clone()
-                };
-                let merged_urgency = if cur.has_open_body {
-                    cur.urgency.join_tie(*urgency)
-                } else {
-                    *urgency
-                };
-                let merged_confirmed = cur.confirmed || *confirmed;
-                let merged_place = if cur.has_open_body && cur.place >= *place {
-                    cur.place
-                } else {
-                    place.clone()
-                };
-                let merged_contact = if cur.has_open_body && cur.contact >= *contact {
-                    cur.contact
-                } else {
-                    contact.clone()
-                };
-                let merged_geo = match (cur.geo, *geo) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                };
-                store.board.insert(
-                    bkey,
-                    PostSlotRecord {
-                        slot_inc: cur.slot_inc,
-                        slot_seq: cur.slot_seq,
-                        has_open_body: true,
-                        post_kind: merged_kind,
-                        q_code: merged_q,
-                        body: merged_body,
-                        epoch_day: merged_epoch,
-                        responders: cur.responders,
-                        author_closed: cur.author_closed,
-                        coord_closers: cur.coord_closers,
-                        urgency: merged_urgency,
-                        confirmed: merged_confirmed,
-                        place: merged_place,
-                        contact: merged_contact,
-                        geo: merged_geo,
-                        assignments: cur.assignments,
-                    },
+                // F-01: Whole-atom tuple tie-break on body fields while preserving monotonic
+                // `responders`, `author_closed`, `coord_closers`, and `assignments`.
+                let incoming_tuple = (
+                    post_kind.rank(),
+                    urgency.to_bits(),
+                    incoming_confirmed_eff,
+                    *q_code,
+                    body.as_str(),
+                    place.as_str(),
+                    contact.as_str(),
+                    *geo,
+                    tx.epoch_day,
                 );
+                let cur_tuple = (
+                    cur.post_kind.rank(),
+                    cur.urgency.to_bits(),
+                    cur.confirmed,
+                    cur.q_code,
+                    cur.body.as_str(),
+                    cur.place.as_str(),
+                    cur.contact.as_str(),
+                    cur.geo,
+                    cur.epoch_day,
+                );
+                if !cur.has_open_body || incoming_tuple > cur_tuple {
+                    store.board.insert(
+                        bkey,
+                        PostSlotRecord {
+                            slot_inc: cur.slot_inc,
+                            slot_seq: cur.slot_seq,
+                            has_open_body: true,
+                            post_kind: *post_kind,
+                            q_code: *q_code,
+                            body: body.clone(),
+                            epoch_day: tx.epoch_day,
+                            responders: cur.responders,
+                            author_closed: cur.author_closed,
+                            coord_closers: cur.coord_closers,
+                            urgency: *urgency,
+                            confirmed: incoming_confirmed_eff,
+                            place: place.clone(),
+                            contact: contact.clone(),
+                            geo: *geo,
+                            assignments: cur.assignments,
+                        },
+                    );
+                }
             }
         }
         OpsAtom::AssignPost {
@@ -1270,7 +1366,14 @@ fn apply_atom(
                         incoming.state.rank(),
                         incoming.confirmed,
                         &incoming.unit,
-                    ) > (prev.lamport, prev.state.rank(), prev.confirmed, &prev.unit)
+                        incoming.epoch_day,
+                    ) > (
+                        prev.lamport,
+                        prev.state.rank(),
+                        prev.confirmed,
+                        &prev.unit,
+                        prev.epoch_day,
+                    )
                 }
                 Some(_) => false,
             };
@@ -1314,34 +1417,80 @@ fn apply_atom(
                     if pair_gt_u64(incoming.inc, incoming.seq, cur.inc, cur.seq) {
                         store.teams.insert(tkey, incoming);
                     } else if incoming.inc == cur.inc && incoming.seq == cur.seq {
-                        let merged = TeamCheckInRecord {
-                            inc: cur.inc,
-                            seq: cur.seq,
-                            status: cur.status.join_tie(incoming.status),
-                            active_in_field: cur.active_in_field || incoming.active_in_field,
-                            headcount: cur.headcount.max(incoming.headcount),
-                            interval_mins: cur.interval_mins.max(incoming.interval_mins),
-                            geo: match (cur.geo, incoming.geo) {
-                                (Some(a), Some(b)) => Some(a.max(b)),
-                                (Some(a), None) => Some(a),
-                                (None, Some(b)) => Some(b),
-                                (None, None) => None,
-                            },
-                            callsign: if incoming.callsign > cur.callsign {
-                                incoming.callsign
-                            } else {
-                                cur.callsign.clone()
-                            },
-                            sector: if incoming.sector > cur.sector {
-                                incoming.sector
-                            } else {
-                                cur.sector.clone()
-                            },
-                            epoch_day: cur.epoch_day.max(incoming.epoch_day),
-                            signer: cur.signer,
-                        };
-                        store.teams.insert(tkey, merged);
+                        // F-01: Whole-atom deterministic tuple comparison (zero Franken-record field tearing).
+                        let incoming_tuple = (
+                            status.rank(),
+                            *active_in_field,
+                            *headcount,
+                            *interval_mins,
+                            *geo,
+                            callsign.as_str(),
+                            sector.as_str(),
+                            tx.epoch_day,
+                        );
+                        let cur_tuple = (
+                            cur.status.rank(),
+                            cur.active_in_field,
+                            cur.headcount,
+                            cur.interval_mins,
+                            cur.geo,
+                            cur.callsign.as_str(),
+                            cur.sector.as_str(),
+                            cur.epoch_day,
+                        );
+                        if incoming_tuple > cur_tuple {
+                            store.teams.insert(tkey, incoming);
+                        }
                     }
+                }
+            }
+        }
+        OpsAtom::SetGuestDisposition {
+            action,
+            hub,
+            slot,
+            target_inc,
+            target_seq,
+        } => {
+            let subj = SubjectKey::Guest {
+                hub: *hub,
+                slot: *slot,
+            };
+            let cur = store
+                .roll_call
+                .entry(subj)
+                .or_insert_with(|| CheckInRecord::empty_pre_clear(*hub));
+            if cur.inc > 0 && pair_lt_u64(*target_inc, *target_seq, cur.inc, cur.seq) {
+                // Stale disposition targeting an already-superseded occupant of `(hub, slot)`.
+                return;
+            }
+            if pair_gt_u64(*target_inc, *target_seq, cur.inc, cur.seq) {
+                // Pre-stage a non-rendering placeholder at `(target_inc, target_seq)` so
+                // out-of-order `[SetGuestDisposition, GuestCheckIn]` converges identically (`P1`).
+                *cur = CheckInRecord {
+                    inc: *target_inc,
+                    seq: *target_seq,
+                    has_body: false,
+                    status: WelfareStatus::Safe,
+                    q_code: crate::codebook::QCode::NONE,
+                    handle: String::new(),
+                    note: String::new(),
+                    epoch_day: 0,
+                    signer: *hub,
+                    cleared_quarantine: cur.cleared_quarantine,
+                    dismissed: cur.dismissed,
+                    cleared_by: cur.cleared_by.clone(),
+                    dismissed_by: cur.dismissed_by.clone(),
+                    ver_cleared_by: BTreeSet::new(),
+                    ver_dismissed_by: BTreeSet::new(),
+                };
+            }
+            match action {
+                ClearQuarantineAction::Keep => {
+                    cur.ver_cleared_by.insert(tx.signer);
+                }
+                ClearQuarantineAction::Dismiss => {
+                    cur.ver_dismissed_by.insert(tx.signer);
                 }
             }
         }

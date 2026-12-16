@@ -6,7 +6,7 @@
 //! - [`SignedOpsTxV1`] (`ver_kind = 0x21`): `114 + M` bytes (`M <= 126B`, hard-capped `<= 240B`).
 //! - `.bfferry` bundles: `16B random_salt || DEFLATE+SIV_ciphertext || 16B SIV` (zero cleartext, zero magic header).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 
 use flate2::Compression;
@@ -55,10 +55,26 @@ pub const OPS_TAG_HUB_LINK_GRANT_V1: u8 = 0x24;
 pub const OPS_TAG_PQ_BURN_V1: u8 = 0x25;
 /// Wire `ver_kind` tag for 16-byte symmetric PQ-PSK channel MAC envelope (`0x26`, `17B` overhead, `D14`).
 pub const OPS_TAG_PQ_AUTH_V1: u8 = 0x26;
+/// Wire `ver_kind` tag for 64-sub-bucket anti-entropy drill-down digest (`0x27`, exact `138B` bare / `155B` PQ-wrapped).
+pub const OPS_TAG_SYNC_SUB_DIGEST_V1: u8 = 0x27;
+/// Wire `ver_kind` tag for coordinator transitive roster vouch (`0x28`, `110B` or `142B` bare / `127B` or `159B` PQ-wrapped).
+pub const OPS_TAG_ROSTER_VOUCH_V1: u8 = 0x28;
 /// Version byte for [`PqBurnRevocationV1`].
 pub const PQ_BURN_V1_VERSION: u8 = 0x01;
 /// Exact bare wire length of [`PqBurnRevocationV1`] (`1B tag + 1B ver + 4B flock_tag + 32B target + 32B preimage = 70B`).
 pub const PQ_BURN_V1_LEN: usize = 1 + 1 + 4 + 32 + 32;
+/// Exact bare wire length of [`SyncSubDigestV1`] (`1B tag + 4B flock_tag + 4B salt_nonce + 1B bucket_idx + 128B sub_digests = 138B`).
+pub const SYNC_SUB_DIGEST_V1_LEN: usize = 1 + 4 + 4 + 1 + 64 * 2;
+/// Minimum bare wire length of [`RosterVouchV1`] (`1B + 4B + 8B + 32B + 1B + 64B = 110B`).
+pub const ROSTER_VOUCH_V1_MIN_LEN: usize = 1 + 4 + 8 + 32 + 1 + 64;
+/// Maximum bare wire length of [`RosterVouchV1`] with 32-byte PQ burn commitment (`110B + 32B = 142B`).
+pub const ROSTER_VOUCH_V1_MAX_LEN: usize = ROSTER_VOUCH_V1_MIN_LEN + 32;
+/// Flag bit 0 on [`RosterVouchV1`]: carries 32-byte `pq_burn_commit`.
+pub const ROSTER_VOUCH_FLAG_HAS_PQ_COMMIT: u8 = 0x01;
+/// Flag bit 1 on [`RosterVouchV1`]: vouched principal is a Coordinator (`config.coordinators`).
+pub const ROSTER_VOUCH_FLAG_IS_COORD: u8 = 0x02;
+/// Flag bit 2 on [`RosterVouchV1`]: vouched principal is a Shelter Hub relay (`config.hub_relays`).
+pub const ROSTER_VOUCH_FLAG_IS_HUB: u8 = 0x04;
 /// Outer byte overhead of `0x26 PqChannelAuthV1` (`1B tag + 16B BLAKE3 keyed MAC = 17B`).
 pub const PQ_AUTH_OVERHEAD_LEN: usize = 1 + AEAD_TAG_LEN;
 /// Maximum number of PQ burn proofs carried in a `.lantern-sync` / `.bfferry` bundle trailer.
@@ -73,6 +89,8 @@ pub const DOMAIN_V2_OPS_HUB_BEACON: &str = "lantern-v2-hub-beacon";
 pub const DOMAIN_V2_OPS_HUB_LINK_GRANT: &str = "lantern-v2-hub-link-grant";
 /// Domain separation string for 2-word Short Authentication String (SAS) match words.
 pub const DOMAIN_V2_OPS_HUB_SAS: &str = "lantern-v2-sas";
+/// Domain separation string for signing [`RosterVouchV1`] bound to `channel_id` (`0x28`).
+pub const DOMAIN_V2_OPS_ROSTER_VOUCH: &str = "lantern-v1-ops-roster-vouch";
 
 const _: () = assert!(
     1 + 4 + 32 + 1 + 1 + MAX_HUB_PETNAME_LEN + 4 + 64 <= 172,
@@ -89,6 +107,14 @@ const _: () = assert!(
 const _: () = assert!(
     SYNC_DIGEST_V1_LEN + PQ_AUTH_OVERHEAD_LEN <= 172,
     "0x26-wrapped SyncDigestV1 must fit a single 172B LoRa frame"
+);
+const _: () = assert!(
+    SYNC_SUB_DIGEST_V1_LEN + PQ_AUTH_OVERHEAD_LEN <= 172,
+    "0x26-wrapped SyncSubDigestV1 (155B) must fit a single 172B LoRa frame"
+);
+const _: () = assert!(
+    ROSTER_VOUCH_V1_MAX_LEN + PQ_AUTH_OVERHEAD_LEN <= 172,
+    "0x26-wrapped RosterVouchV1 (159B) must fit a single 172B LoRa frame"
 );
 const _: () = assert!(
     RAW_HALF_HEADER_LEN + SIGNED_TX_MAX_LEN.div_ceil(2) + PQ_AUTH_OVERHEAD_LEN <= 172,
@@ -136,9 +162,19 @@ pub const ATOM_TAG_OPEN_POST_V2: u8 = 0x09;
 pub const ATOM_TAG_ASSIGN_POST: u8 = 0x0A;
 /// Atom tag for `TeamCheckIn` (`0x0B`): field team accountability, headcount, interval, sector, geo.
 pub const ATOM_TAG_TEAM_CHECKIN: u8 = 0x0B;
+/// Atom tag for version-bound coordinator `SetGuestDisposition` (`0x0C`, fixed `24 B`).
+pub const ATOM_TAG_GUEST_DISPOSITION_V2: u8 = 0x0C;
+/// Exact encoded byte length of a `0x0C SetGuestDisposition` atom (`1 + 1 + 8 + 2 + 4 + 8 = 24 B`).
+pub const GUEST_DISPOSITION_V2_ATOM_LEN: usize = 1 + 1 + 8 + 2 + 4 + 8;
 
 /// Highest field-team slot index accepted on the wire (`DEFAULT_MAX_TEAMS_PER_HUB - 1`).
 pub const MAX_WIRE_TEAM_SLOT: u8 = DEFAULT_MAX_TEAMS_PER_HUB - 1;
+
+const _: () = assert!(
+    SIGNED_TX_HEADER_LEN + GUEST_DISPOSITION_V2_ATOM_LEN + SIGNED_TX_SIG_LEN + PQ_AUTH_OVERHEAD_LEN
+        <= 172,
+    "0x26-wrapped single-atom SetGuestDisposition tx (155B) must fit one 172B LoRa frame"
+);
 
 const _: () = assert!(
     SIGNED_TX_HEADER_LEN
@@ -186,8 +222,8 @@ const _: () = assert!(
 pub const FERRY_SALT_LEN: usize = 16;
 /// SIV authentication tag length appended to encrypted `.bfferry` bundles (`16B`).
 pub const FERRY_TAG_LEN: usize = 16;
-/// Maximum number of transactions in a single `.lantern-sync` / `.bfferry` bundle.
-pub const MAX_FERRY_TX_COUNT: usize = 16_384;
+/// Maximum number of transactions in a single `.lantern-sync` / `.bfferry` bundle (`u16::MAX`).
+pub const MAX_FERRY_TX_COUNT: usize = 65_535;
 /// Hard decompression ceiling (`4 MiB`) against zip-bomb ferry inputs.
 pub const MAX_FERRY_DECOMPRESSED_LEN: usize = 4 * 1024 * 1024;
 
@@ -353,6 +389,279 @@ impl SyncDigestV1 {
     }
 }
 
+mod serde_u16_64 {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(arr: &[u16; 64], serializer: S) -> Result<S::Ok, S::Error> {
+        arr.as_slice().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u16; 64], D::Error> {
+        let v = Vec::<u16>::deserialize(deserializer)?;
+        if v.len() != 64 {
+            return Err(serde::de::Error::custom(
+                "sub_digests must have 64 u16 elements",
+            ));
+        }
+        let mut out = [0u16; 64];
+        out.copy_from_slice(&v);
+        Ok(out)
+    }
+}
+
+/// Fixed `138B` 64-sub-bucket drill-down anti-entropy sync digest (`ver_kind = 0x27`, `155B` inside `0x26 <= 172B`).
+///
+/// Layout:
+/// `[0x27 (1B) | flock_tag (4B) | salt_nonce (4B LE) | bucket_idx (1B: 0..=7) | sub_digests ([u16; 64] = 128B LE)]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncSubDigestV1 {
+    pub flock_tag: FlockTag,
+    pub salt_nonce: u32,
+    pub bucket_idx: u8,
+    #[serde(with = "serde_u16_64")]
+    pub sub_digests: [u16; 64],
+}
+
+impl SyncSubDigestV1 {
+    /// Encode into exact `138`-byte little-endian wire layout.
+    pub fn encode(&self) -> [u8; SYNC_SUB_DIGEST_V1_LEN] {
+        let mut buf = [0u8; SYNC_SUB_DIGEST_V1_LEN];
+        buf[0] = OPS_TAG_SYNC_SUB_DIGEST_V1;
+        buf[1..5].copy_from_slice(self.flock_tag.as_bytes());
+        buf[5..9].copy_from_slice(&self.salt_nonce.to_le_bytes());
+        buf[9] = self.bucket_idx;
+        for (i, &val) in self.sub_digests.iter().enumerate() {
+            let off = 10 + i * 2;
+            buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+        }
+        buf
+    }
+
+    /// Decode from an exact `138`-byte slice, validating `bucket_idx in 0..=7`.
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        if bytes.is_empty() {
+            return Err(WireError::EmptyFrame);
+        }
+        if bytes[0] != OPS_TAG_SYNC_SUB_DIGEST_V1 {
+            return Err(WireError::UnsupportedOpsVersion(bytes[0]));
+        }
+        if bytes.len() != SYNC_SUB_DIGEST_V1_LEN {
+            return Err(WireError::InvalidLength {
+                expected: SYNC_SUB_DIGEST_V1_LEN,
+                actual: bytes.len(),
+            });
+        }
+        let bucket_idx = bytes[9];
+        if bucket_idx > 7 {
+            return Err(WireError::SlotOutOfBounds {
+                slot: u16::from(bucket_idx),
+                max: 7,
+            });
+        }
+        let mut flock_tag = [0u8; 4];
+        flock_tag.copy_from_slice(&bytes[1..5]);
+        let salt_nonce = u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
+        let mut sub_digests = [0u16; 64];
+        for (i, slot) in sub_digests.iter_mut().enumerate() {
+            let off = 10 + i * 2;
+            *slot = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+        }
+        Ok(Self {
+            flock_tag: FlockTag::from_bytes(flock_tag),
+            salt_nonce,
+            bucket_idx,
+            sub_digests,
+        })
+    }
+}
+
+/// Coordinator-signed transitive roster endorsement (`ver_kind = 0x28`, `110B` or `142B` bare,
+/// `127B` or `159B` wrapped in `0x26 PqChannelAuthV1 <= 172B`, `F-04`).
+///
+/// Layout:
+/// `[0x28 (1B) | flock_tag (4B) | voucher_prefix8 (8B) | peer_pk (32B) | flags (1B: bit0=has_pq_commit, bit1=is_coord, bit2=is_hub) | opt_pq_commit (0 or 32B) | Ed25519 sig (64B)]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterVouchV1 {
+    pub flock_tag: FlockTag,
+    pub voucher_prefix8: [u8; 8],
+    pub peer_pk: PeerId,
+    pub is_coord: bool,
+    pub is_hub: bool,
+    pub pq_burn_commit: Option<[u8; 32]>,
+    #[serde(with = "serde_sig64")]
+    pub sig: [u8; 64],
+}
+
+impl RosterVouchV1 {
+    fn flags_byte(&self) -> u8 {
+        let mut flags = 0u8;
+        if self.pq_burn_commit.is_some() {
+            flags |= ROSTER_VOUCH_FLAG_HAS_PQ_COMMIT;
+        }
+        if self.is_coord {
+            flags |= ROSTER_VOUCH_FLAG_IS_COORD;
+        }
+        if self.is_hub {
+            flags |= ROSTER_VOUCH_FLAG_IS_HUB;
+        }
+        flags
+    }
+
+    fn encode_unsigned(&self) -> Vec<u8> {
+        let cap = if self.pq_burn_commit.is_some() {
+            ROSTER_VOUCH_V1_MAX_LEN - SIGNED_TX_SIG_LEN
+        } else {
+            ROSTER_VOUCH_V1_MIN_LEN - SIGNED_TX_SIG_LEN
+        };
+        let mut out = Vec::with_capacity(cap);
+        out.push(OPS_TAG_ROSTER_VOUCH_V1);
+        out.extend_from_slice(self.flock_tag.as_bytes());
+        out.extend_from_slice(&self.voucher_prefix8);
+        out.extend_from_slice(self.peer_pk.as_bytes());
+        out.push(self.flags_byte());
+        if let Some(commit) = &self.pq_burn_commit {
+            out.extend_from_slice(commit);
+        }
+        out
+    }
+
+    fn sig_message(channel_id: &[u8; 16], voucher_pk: PeerId, unsigned: &[u8]) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(16 + 32 + unsigned.len());
+        msg.extend_from_slice(channel_id);
+        msg.extend_from_slice(voucher_pk.as_bytes());
+        msg.extend_from_slice(unsigned);
+        msg
+    }
+
+    /// Sign a `0x28 RosterVouchV1` under [`DOMAIN_V2_OPS_ROSTER_VOUCH`] bound to `channel_id`.
+    pub fn sign(
+        voucher_kp: &MaskKeypair,
+        channel_id: &[u8; 16],
+        peer_pk: PeerId,
+        is_coord: bool,
+        is_hub: bool,
+        pq_burn_commit: Option<[u8; 32]>,
+    ) -> Result<Self, WireError> {
+        peer_pk
+            .to_mask_public_key()
+            .map_err(|_| WireError::InvalidPublicKey)?;
+        let voucher_pk = PeerId::from(voucher_kp.public_key());
+        let mut vouch = Self {
+            flock_tag: FlockTag::derive(channel_id),
+            voucher_prefix8: voucher_pk.prefix8(),
+            peer_pk,
+            is_coord,
+            is_hub,
+            pq_burn_commit,
+            sig: [0u8; 64],
+        };
+        let unsigned = vouch.encode_unsigned();
+        let msg = Self::sig_message(channel_id, voucher_pk, &unsigned);
+        vouch.sig = sign_domain_v2(voucher_kp, DOMAIN_V2_OPS_ROSTER_VOUCH, &msg);
+        Ok(vouch)
+    }
+
+    /// Verify Ed25519 signature, channel binding, and canonical public keys against `voucher_pk`.
+    pub fn verify(&self, channel_id: &[u8; 16], voucher_pk: PeerId) -> Result<(), WireError> {
+        if self.flock_tag != FlockTag::derive(channel_id)
+            || self.voucher_prefix8 != voucher_pk.prefix8()
+        {
+            return Err(WireError::InvalidSignature);
+        }
+        self.peer_pk
+            .to_mask_public_key()
+            .map_err(|_| WireError::InvalidPublicKey)?;
+        let voucher_mpk = voucher_pk
+            .to_mask_public_key()
+            .map_err(|_| WireError::InvalidPublicKey)?;
+        let unsigned = self.encode_unsigned();
+        let msg = Self::sig_message(channel_id, voucher_pk, &unsigned);
+        verify_domain_v2(&voucher_mpk, DOMAIN_V2_OPS_ROSTER_VOUCH, &msg, &self.sig)
+            .map_err(|_| WireError::InvalidSignature)
+    }
+
+    /// Resolve `voucher_prefix8` against currently unblocked `coordinators` and verify the vouch,
+    /// returning the authenticated coordinator [`PeerId`].
+    pub fn verify_against_coordinators(
+        &self,
+        channel_id: &[u8; 16],
+        coordinators: &BTreeSet<PeerId>,
+        blocked: &BTreeSet<PeerId>,
+    ) -> Result<PeerId, WireError> {
+        for &coord in coordinators {
+            if blocked.contains(&coord) || coord.prefix8() != self.voucher_prefix8 {
+                continue;
+            }
+            if self.verify(channel_id, coord).is_ok() {
+                return Ok(coord);
+            }
+        }
+        Err(WireError::InvalidSignature)
+    }
+
+    /// Encode into `110` or `142` canonical wire bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = self.encode_unsigned();
+        out.extend_from_slice(&self.sig);
+        out
+    }
+
+    /// Decode a `0x28 RosterVouchV1` frame (call [`Self::verify`] or [`Self::verify_against_coordinators`] before trusting).
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        if bytes.is_empty() {
+            return Err(WireError::EmptyFrame);
+        }
+        if bytes[0] != OPS_TAG_ROSTER_VOUCH_V1 {
+            return Err(WireError::UnsupportedOpsVersion(bytes[0]));
+        }
+        if bytes.len() < ROSTER_VOUCH_V1_MIN_LEN {
+            return Err(WireError::TxTruncated {
+                actual: bytes.len(),
+            });
+        }
+        let flags = bytes[45];
+        if flags & !0x07 != 0 {
+            return Err(WireError::InvalidFlags(flags));
+        }
+        let has_pq_commit = (flags & ROSTER_VOUCH_FLAG_HAS_PQ_COMMIT) != 0;
+        let expected_len = if has_pq_commit {
+            ROSTER_VOUCH_V1_MAX_LEN
+        } else {
+            ROSTER_VOUCH_V1_MIN_LEN
+        };
+        if bytes.len() != expected_len {
+            return Err(WireError::InvalidLength {
+                expected: expected_len,
+                actual: bytes.len(),
+            });
+        }
+        let mut flock_tag = [0u8; 4];
+        flock_tag.copy_from_slice(&bytes[1..5]);
+        let mut voucher_prefix8 = [0u8; 8];
+        voucher_prefix8.copy_from_slice(&bytes[5..13]);
+        let mut peer_pk = [0u8; 32];
+        peer_pk.copy_from_slice(&bytes[13..45]);
+        let (pq_burn_commit, sig_off) = if has_pq_commit {
+            let mut commit = [0u8; 32];
+            commit.copy_from_slice(&bytes[46..78]);
+            (Some(commit), 78usize)
+        } else {
+            (None, 46usize)
+        };
+        let mut sig = [0u8; 64];
+        sig.copy_from_slice(&bytes[sig_off..sig_off + 64]);
+        Ok(Self {
+            flock_tag: FlockTag::from_bytes(flock_tag),
+            voucher_prefix8,
+            peer_pk: PeerId::from_bytes(peer_pk),
+            is_coord: (flags & ROSTER_VOUCH_FLAG_IS_COORD) != 0,
+            is_hub: (flags & ROSTER_VOUCH_FLAG_IS_HUB) != 0,
+            pq_burn_commit,
+            sig,
+        })
+    }
+}
+
 /// Compact wire-level representation of an atomic operation (`0x01..=0x07`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OpsAtomWire {
@@ -435,6 +744,13 @@ pub enum OpsAtomWire {
         geo: Option<GeoPoint>,
         callsign: String,
         sector: String,
+    },
+    SetGuestDisposition {
+        action: ClearQuarantineAction,
+        hub_prefix: [u8; 8],
+        slot: u16,
+        target_inc: u32,
+        target_seq: u64,
     },
 }
 
@@ -580,6 +896,19 @@ impl From<&OpsAtom> for OpsAtomWire {
                 geo: *geo,
                 callsign: callsign.clone(),
                 sector: sector.clone(),
+            },
+            OpsAtom::SetGuestDisposition {
+                action,
+                hub,
+                slot,
+                target_inc,
+                target_seq,
+            } => Self::SetGuestDisposition {
+                action: *action,
+                hub_prefix: hub.prefix8(),
+                slot: *slot,
+                target_inc: *target_inc,
+                target_seq: *target_seq,
             },
         }
     }
@@ -902,6 +1231,29 @@ impl OpsAtomWire {
                 out.extend_from_slice(cb);
                 out.push(sb.len() as u8);
                 out.extend_from_slice(sb);
+            }
+            Self::SetGuestDisposition {
+                action,
+                hub_prefix,
+                slot,
+                target_inc,
+                target_seq,
+            } => {
+                if *slot > MAX_WIRE_GUEST_SLOT {
+                    return Err(WireError::SlotOutOfBounds {
+                        slot: *slot,
+                        max: MAX_WIRE_GUEST_SLOT,
+                    });
+                }
+                if *target_inc == 0 || *target_seq == 0 {
+                    return Err(WireError::InvalidSequence);
+                }
+                out.push(ATOM_TAG_GUEST_DISPOSITION_V2);
+                out.push(action.to_byte());
+                out.extend_from_slice(hub_prefix);
+                out.extend_from_slice(&slot.to_le_bytes());
+                out.extend_from_slice(&target_inc.to_le_bytes());
+                out.extend_from_slice(&target_seq.to_le_bytes());
             }
         }
         Ok(())
@@ -1276,6 +1628,33 @@ impl OpsAtomWire {
                     sector,
                 })
             }
+            ATOM_TAG_GUEST_DISPOSITION_V2 => {
+                let b = take(23, cursor)?;
+                let action = ClearQuarantineAction::from_byte(b[0])
+                    .ok_or(WireError::InvalidClearAction(b[0]))?;
+                let mut hub_prefix = [0u8; 8];
+                hub_prefix.copy_from_slice(&b[1..9]);
+                let slot = u16::from_le_bytes([b[9], b[10]]);
+                if slot > MAX_WIRE_GUEST_SLOT {
+                    return Err(WireError::SlotOutOfBounds {
+                        slot,
+                        max: MAX_WIRE_GUEST_SLOT,
+                    });
+                }
+                let target_inc = u32::from_le_bytes([b[11], b[12], b[13], b[14]]);
+                let target_seq =
+                    u64::from_le_bytes([b[15], b[16], b[17], b[18], b[19], b[20], b[21], b[22]]);
+                if target_inc == 0 || target_seq == 0 {
+                    return Err(WireError::InvalidSequence);
+                }
+                Ok(Self::SetGuestDisposition {
+                    action,
+                    hub_prefix,
+                    slot,
+                    target_inc,
+                    target_seq,
+                })
+            }
             other => Err(WireError::UnknownAtomTag(other)),
         }
     }
@@ -1302,7 +1681,7 @@ impl SignedOpsTxV1 {
         epoch_day: u32,
         atoms: &[OpsAtomWire],
     ) -> Result<Vec<u8>, WireError> {
-        if inc == 0 || seq == 0 {
+        if inc == 0 || inc == u32::MAX || seq == 0 {
             return Err(WireError::InvalidSequence);
         }
         if atoms.is_empty() || atoms.len() > MAX_TX_ATOMS {
@@ -1420,7 +1799,7 @@ impl SignedOpsTxV1 {
         let seq = u64::from_le_bytes([
             bytes[37], bytes[38], bytes[39], bytes[40], bytes[41], bytes[42], bytes[43], bytes[44],
         ]);
-        if inc == 0 || seq == 0 {
+        if inc == 0 || inc == u32::MAX || seq == 0 {
             return Err(WireError::InvalidSequence);
         }
         let epoch_day = u32::from_le_bytes([bytes[45], bytes[46], bytes[47], bytes[48]]);
@@ -1546,11 +1925,19 @@ impl OpsTxHalfV1 {
         })
     }
 
-    /// Inspect the 50-byte `SignedOpsTxV1` header carried inside `half_idx == 0` BEFORE allocating
-    /// a reassembly slot, returning `Some(signer)` iff the header tag, `(inc, seq)`, and `atom_count`
-    /// are wire-valid.
+    /// Inspect the `SignedOpsTxV1` header and complete/partial atom framing carried inside
+    /// `half_idx == 0` BEFORE allocating a reassembly slot, returning `Some(signer)` iff the
+    /// header tag, canonical signer key, `(inc < u32::MAX, seq)`, `atom_count`, and atom prefix
+    /// inside `half_0` are wire-valid (`F-10`).
     pub fn peek_half0_signer(&self) -> Option<PeerId> {
-        if self.half_idx != 0 || self.data.len() < SIGNED_TX_HEADER_LEN {
+        let total = usize::from(self.total_len);
+        let min_tx_len = SIGNED_TX_HEADER_LEN + 2 + SIGNED_TX_SIG_LEN;
+        if self.half_idx != 0
+            || total < min_tx_len
+            || total > SIGNED_TX_MAX_LEN
+            || self.data.len() != Self::expected_half_len(total, 0)
+            || self.data.len() < SIGNED_TX_HEADER_LEN
+        {
             return None;
         }
         if self.data[0] != OPS_TAG_SIGNED_TX_V1 {
@@ -1558,6 +1945,8 @@ impl OpsTxHalfV1 {
         }
         let mut pk = [0u8; 32];
         pk.copy_from_slice(&self.data[1..33]);
+        let signer = PeerId(pk);
+        signer.to_mask_public_key().ok()?;
         let inc = u32::from_le_bytes([self.data[33], self.data[34], self.data[35], self.data[36]]);
         let seq = u64::from_le_bytes([
             self.data[37],
@@ -1570,10 +1959,255 @@ impl OpsTxHalfV1 {
             self.data[44],
         ]);
         let atom_count = self.data[49];
-        if inc == 0 || seq == 0 || atom_count == 0 || usize::from(atom_count) > MAX_TX_ATOMS {
+        if inc == 0
+            || inc == u32::MAX
+            || seq == 0
+            || atom_count == 0
+            || usize::from(atom_count) > MAX_TX_ATOMS
+        {
             return None;
         }
-        Some(PeerId(pk))
+
+        let total_atoms_len = total - SIGNED_TX_HEADER_LEN - SIGNED_TX_SIG_LEN;
+        let avail_atoms_end = self.data.len().min(SIGNED_TX_HEADER_LEN + total_atoms_len);
+        let h0_atoms = &self.data[SIGNED_TX_HEADER_LEN..avail_atoms_end];
+        let all_atoms_in_h0 = self.data.len() >= SIGNED_TX_HEADER_LEN + total_atoms_len;
+        let total_atoms = usize::from(atom_count);
+
+        let mut cursor = 0usize;
+        for idx in 0..total_atoms {
+            let start = cursor;
+            match OpsAtomWire::decode_from(h0_atoms, &mut cursor) {
+                Ok(_) => {
+                    if idx + 1 == total_atoms {
+                        if cursor != total_atoms_len {
+                            return None;
+                        }
+                    } else if cursor >= total_atoms_len {
+                        return None;
+                    }
+                }
+                Err(WireError::TxTruncated { .. }) if !all_atoms_in_h0 => {
+                    let rem = &h0_atoms[start..];
+                    let budget = total_atoms_len.checked_sub(start)?;
+                    let atoms_left = total_atoms - idx;
+                    if !validate_partial_atom_prefix(rem, budget, atoms_left) {
+                        return None;
+                    }
+                    break;
+                }
+                Err(_) => return None,
+            }
+        }
+        Some(signer)
+    }
+}
+
+fn validate_partial_atom_prefix(rem: &[u8], budget: usize, atoms_left: usize) -> bool {
+    // Every valid atom is at least 4 bytes (`0x01 MemberCheckIn` with empty note).
+    let Some(other_min) = atoms_left.checked_sub(1).and_then(|n| n.checked_mul(4)) else {
+        return false;
+    };
+    if budget < other_min + 4 {
+        return false;
+    }
+    let atom_budget = budget - other_min;
+    if rem.is_empty() {
+        return true;
+    }
+    let check_exact = |exact: usize| -> bool {
+        if atoms_left == 1 {
+            exact == atom_budget
+        } else {
+            exact <= atom_budget
+        }
+    };
+    match rem[0] {
+        ATOM_TAG_MEMBER_CHECKIN => {
+            if rem.len() >= 2 && WelfareStatus::from_byte(rem[1]).is_none() {
+                return false;
+            }
+            if rem.len() >= 4 {
+                let nlen = usize::from(rem[3]);
+                if nlen > MAX_MEMBER_NOTE_LEN || !check_exact(4 + nlen) {
+                    return false;
+                }
+            }
+            true
+        }
+        ATOM_TAG_GUEST_CHECKIN => {
+            if atom_budget < 7 {
+                return false;
+            }
+            if rem.len() >= 3 && u16::from_le_bytes([rem[1], rem[2]]) > MAX_WIRE_GUEST_SLOT {
+                return false;
+            }
+            if rem.len() >= 4 && WelfareStatus::from_byte(rem[3]).is_none() {
+                return false;
+            }
+            if rem.len() >= 5 {
+                let hlen = usize::from(rem[4]);
+                if hlen == 0 || hlen > MAX_GUEST_HANDLE_LEN || 6 + hlen > atom_budget {
+                    return false;
+                }
+                if rem.len() >= 6 + hlen {
+                    let mlen = usize::from(rem[5 + hlen]);
+                    if mlen > MAX_GUEST_NOTE_LEN || !check_exact(6 + hlen + mlen) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        ATOM_TAG_OPEN_POST => {
+            if atom_budget < 12 {
+                return false;
+            }
+            if rem.len() >= 6 && u32::from_le_bytes([rem[2], rem[3], rem[4], rem[5]]) == 0 {
+                return false;
+            }
+            if rem.len() >= 10 && u32::from_le_bytes([rem[6], rem[7], rem[8], rem[9]]) == 0 {
+                return false;
+            }
+            if rem.len() >= 12 {
+                let blen = usize::from(rem[11]);
+                if blen > MAX_POST_BODY_LEN || !check_exact(12 + blen) {
+                    return false;
+                }
+            }
+            true
+        }
+        ATOM_TAG_MARK_ANSWERED | ATOM_TAG_CLOSE_POST => {
+            if !check_exact(18) {
+                return false;
+            }
+            if rem.len() >= 10 && rem[9] > MAX_WIRE_POST_SLOT {
+                return false;
+            }
+            if rem.len() >= 14 && u32::from_le_bytes([rem[10], rem[11], rem[12], rem[13]]) == 0 {
+                return false;
+            }
+            true
+        }
+        ATOM_TAG_PIN_BLOB => {
+            if atom_budget < 40 {
+                return false;
+            }
+            if rem.len() >= 39 {
+                let flen = usize::from(rem[38]);
+                if flen == 0 || flen > MAX_BLOB_FILENAME_LEN || !check_exact(39 + flen) {
+                    return false;
+                }
+            }
+            true
+        }
+        ATOM_TAG_CLEAR_QUARANTINE => {
+            if !check_exact(12) {
+                return false;
+            }
+            if rem.len() >= 2 && ClearQuarantineAction::from_byte(rem[1]).is_none() {
+                return false;
+            }
+            true
+        }
+        ATOM_TAG_SET_BULLETIN => {
+            if atom_budget < 6 {
+                return false;
+            }
+            if rem.len() >= 5 && u32::from_le_bytes([rem[1], rem[2], rem[3], rem[4]]) == 0 {
+                return false;
+            }
+            if rem.len() >= 6 {
+                let blen = usize::from(rem[5]);
+                if blen > MAX_BULLETIN_LEN || !check_exact(6 + blen) {
+                    return false;
+                }
+            }
+            true
+        }
+        ATOM_TAG_OPEN_POST_V2 => {
+            if atom_budget < 14 {
+                return false;
+            }
+            if rem.len() >= 6 && u32::from_le_bytes([rem[2], rem[3], rem[4], rem[5]]) == 0 {
+                return false;
+            }
+            if rem.len() >= 10 && u32::from_le_bytes([rem[6], rem[7], rem[8], rem[9]]) == 0 {
+                return false;
+            }
+            if rem.len() >= 12 {
+                let flags = rem[11];
+                if flags & !0x1F != 0 || Urgency::from_bits(flags & 0x03).is_none() {
+                    return false;
+                }
+                let min_v2 = 14
+                    + if (flags & 0x08) != 0 { 8 } else { 0 }
+                    + if (flags & 0x10) != 0 { 2 } else { 0 };
+                if atom_budget < min_v2 {
+                    return false;
+                }
+            }
+            true
+        }
+        ATOM_TAG_ASSIGN_POST => {
+            if atom_budget < 24 {
+                return false;
+            }
+            if rem.len() >= 10 && rem[9] > MAX_WIRE_POST_SLOT {
+                return false;
+            }
+            if rem.len() >= 14 && u32::from_le_bytes([rem[10], rem[11], rem[12], rem[13]]) == 0 {
+                return false;
+            }
+            if rem.len() >= 18 && u32::from_le_bytes([rem[14], rem[15], rem[16], rem[17]]) == 0 {
+                return false;
+            }
+            if rem.len() >= 22 && u32::from_le_bytes([rem[18], rem[19], rem[20], rem[21]]) == 0 {
+                return false;
+            }
+            if rem.len() >= 23
+                && ((rem[22] & !0x0F) != 0 || TaskState::from_bits(rem[22] & 0x07).is_none())
+            {
+                return false;
+            }
+            if rem.len() >= 24 {
+                let ulen = usize::from(rem[23]);
+                if ulen > MAX_ASSIGNED_UNIT_LEN || !check_exact(24 + ulen) {
+                    return false;
+                }
+            }
+            true
+        }
+        ATOM_TAG_TEAM_CHECKIN => {
+            if atom_budget < 8 {
+                return false;
+            }
+            if rem.len() >= 2 && rem[1] > MAX_WIRE_TEAM_SLOT {
+                return false;
+            }
+            if rem.len() >= 3
+                && ((rem[2] & !0x0F) != 0 || WelfareStatus::from_byte(rem[2] & 0x03).is_none())
+            {
+                return false;
+            }
+            true
+        }
+        ATOM_TAG_GUEST_DISPOSITION_V2 => {
+            if !check_exact(24) {
+                return false;
+            }
+            if rem.len() >= 2 && ClearQuarantineAction::from_byte(rem[1]).is_none() {
+                return false;
+            }
+            if rem.len() >= 12 && u16::from_le_bytes([rem[10], rem[11]]) > MAX_WIRE_GUEST_SLOT {
+                return false;
+            }
+            if rem.len() >= 16 && u32::from_le_bytes([rem[12], rem[13], rem[14], rem[15]]) == 0 {
+                return false;
+            }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -1776,8 +2410,15 @@ impl OpsHalfReassembler {
                     return Ok(Some(tx));
                 }
                 Err(err) => {
-                    // H-4: Preserve validated `half_0` if a forged `half_1` fails hash/decode/auth.
-                    if slot.signer.is_some() && slot.h0.is_some() {
+                    // H-4 + F-10: Preserve validated `half_0` ONLY on `HalfHashMismatch` (when a
+                    // garbage unauthenticated `half_1` fails the 48-bit `op_tag6` check). Once
+                    // `OpHash(h0 || h1)[..6] == op_tag6` matches and `SignedOpsTxV1::decode` or
+                    // signer authorization fails, `(h0, h1)` itself is malformed — evict the slot
+                    // immediately instead of pinning a poisoned `h0` forever!
+                    if err == WireError::HalfHashMismatch
+                        && slot.signer.is_some()
+                        && slot.h0.is_some()
+                    {
                         slot.h1 = None;
                     } else {
                         self.slots.remove(&half.op_tag6);
@@ -2343,10 +2984,12 @@ pub enum OpsWireFrame {
     HubBeacon(HubBeaconV1),
     HubLinkGrant(HubLinkGrantV1),
     PqBurn(PqBurnRevocationV1),
+    SyncSubDigest(SyncSubDigestV1),
+    RosterVouch(RosterVouchV1),
 }
 
 impl OpsWireFrame {
-    /// Decode any bare v1 ops wire frame (`0x20`, `0x21`, `0x22`, `0x23`, `0x24`, or `0x25`).
+    /// Decode any bare v1 ops wire frame (`0x20`..=`0x25`, `0x27`, or `0x28`).
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         let &tag = bytes.first().ok_or(WireError::EmptyFrame)?;
         match tag {
@@ -2356,6 +2999,8 @@ impl OpsWireFrame {
             OPS_TAG_HUB_BEACON_V1 => Ok(Self::HubBeacon(HubBeaconV1::decode(bytes)?)),
             OPS_TAG_HUB_LINK_GRANT_V1 => Ok(Self::HubLinkGrant(HubLinkGrantV1::decode(bytes)?)),
             OPS_TAG_PQ_BURN_V1 => Ok(Self::PqBurn(PqBurnRevocationV1::decode(bytes)?)),
+            OPS_TAG_SYNC_SUB_DIGEST_V1 => Ok(Self::SyncSubDigest(SyncSubDigestV1::decode(bytes)?)),
+            OPS_TAG_ROSTER_VOUCH_V1 => Ok(Self::RosterVouch(RosterVouchV1::decode(bytes)?)),
             other => Err(WireError::UnsupportedOpsVersion(other)),
         }
     }
@@ -2369,6 +3014,16 @@ impl OpsWireFrame {
             Self::HubBeacon(b) => b.encode(),
             Self::HubLinkGrant(g) => Ok(g.encode().to_vec()),
             Self::PqBurn(b) => Ok(b.encode().to_vec()),
+            Self::SyncSubDigest(sd) => {
+                if sd.bucket_idx > 7 {
+                    return Err(WireError::SlotOutOfBounds {
+                        slot: u16::from(sd.bucket_idx),
+                        max: 7,
+                    });
+                }
+                Ok(sd.encode().to_vec())
+            }
+            Self::RosterVouch(rv) => Ok(rv.encode()),
         }
     }
 }

@@ -1,0 +1,1190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Open Lantern Spine 5 CRDT Review — Distributed Systems Lineage, Uniqueness &amp; Protocol Hardening</title>
+<style>
+  :root {
+    --bg: #14110f;
+    --bg-grad: radial-gradient(1080px 560px at 50% -10%, rgba(245,158,11,0.14), transparent 65%),
+               radial-gradient(720px 460px at 94% 14%, rgba(56,189,248,0.08), transparent 62%),
+               radial-gradient(640px 420px at 6% 78%, rgba(74,222,128,0.05), transparent 60%);
+    --surface: #1d1815;
+    --surface-2: #26201c;
+    --surface-3: #302823;
+    --border: rgba(255,235,210,0.11);
+    --border-hi: rgba(255,235,210,0.24);
+    --text: #f7f1e8;
+    --muted: #b5a797;
+    --amber: #f59e0b;
+    --amber-soft: #fbbf24;
+    --orange: #f97316;
+    --orange-soft: #fdba74;
+    --glacier: #38bdf8;
+    --glacier-soft: #7dd3fc;
+    --emerald: #4ade80;
+    --emerald-soft: #86efac;
+    --rose: #fb7185;
+    --violet: #a78bfa;
+    --radius: 16px;
+    --font-display: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+    --font-body: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body {
+    background: var(--bg);
+    background-image: var(--bg-grad);
+    background-attachment: fixed;
+    color: var(--text);
+    font-family: var(--font-body);
+    font-size: 15px;
+    line-height: 1.62;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 38px 24px 96px; }
+
+  header {
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 28px;
+    margin-bottom: 32px;
+  }
+  .kicker {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.11em;
+    text-transform: uppercase;
+    color: var(--amber-soft);
+    margin-bottom: 10px;
+  }
+  h1 {
+    font-family: var(--font-display);
+    font-size: clamp(28px, 4.1vw, 44px);
+    line-height: 1.12;
+    letter-spacing: -0.02em;
+    margin-bottom: 14px;
+  }
+  .lead {
+    color: var(--muted);
+    font-size: 16.5px;
+    max-width: 940px;
+  }
+  .lead strong { color: var(--text); }
+
+  .toc {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 20px;
+  }
+  .toc a {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--muted);
+    text-decoration: none;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    padding: 5px 11px;
+    border-radius: 999px;
+    transition: border-color 0.15s, color 0.15s;
+  }
+  .toc a:hover {
+    color: var(--amber-soft);
+    border-color: var(--border-hi);
+  }
+
+  h2 {
+    font-family: var(--font-display);
+    font-size: 25px;
+    letter-spacing: -0.01em;
+    margin: 50px 0 8px;
+  }
+  h3 {
+    font-family: var(--font-display);
+    font-size: 18px;
+    margin-bottom: 7px;
+    color: var(--text);
+  }
+  .sec-sub {
+    color: var(--muted);
+    font-size: 14.5px;
+    margin-bottom: 20px;
+    max-width: 910px;
+  }
+  .sec-sub strong { color: var(--text); }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    background: var(--surface-2);
+    padding: 2px 6px;
+    border-radius: 5px;
+    color: var(--text);
+    border: 1px solid rgba(255,235,210,0.07);
+  }
+  pre {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.52;
+    background: #120f0d;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 13px 15px;
+    overflow-x: auto;
+    color: #eadfd2;
+    margin: 10px 0;
+  }
+
+  /* Claim callout */
+  .claim-quote {
+    background: linear-gradient(135deg, rgba(245,158,11,0.11), rgba(56,189,248,0.06));
+    border: 1px solid var(--border-hi);
+    border-left: 4px solid var(--amber);
+    border-radius: var(--radius);
+    padding: 18px 22px;
+    margin-bottom: 24px;
+  }
+  .claim-quote blockquote {
+    font-family: var(--font-display);
+    font-size: 18px;
+    color: var(--text);
+    margin-bottom: 8px;
+  }
+  .claim-quote p {
+    font-size: 13.5px;
+    color: var(--muted);
+  }
+  .claim-quote p strong { color: var(--amber-soft); }
+
+  /* KPIs */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 14px;
+    margin-bottom: 26px;
+  }
+  @media (max-width: 920px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 520px) { .kpi-grid { grid-template-columns: 1fr; } }
+
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-top: 3px solid var(--ac, var(--amber));
+    border-radius: 14px;
+    padding: 16px 18px;
+    box-shadow: 0 10px 26px rgba(0,0,0,0.22);
+  }
+  .kpi-num {
+    font-family: var(--font-display);
+    font-size: 27px;
+    font-weight: 700;
+    line-height: 1.15;
+    color: var(--text);
+    margin-bottom: 4px;
+  }
+  .kpi-label {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: var(--amber-soft);
+    margin-bottom: 6px;
+  }
+  .kpi-note {
+    font-size: 12.5px;
+    color: var(--muted);
+    line-height: 1.46;
+  }
+
+  /* Grids & Cards */
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-bottom: 22px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 22px; }
+  @media (max-width: 880px) { .grid-2, .grid-3 { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--ac, var(--amber));
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    box-shadow: 0 8px 22px rgba(0,0,0,0.18);
+  }
+  .card p, .card li { font-size: 13.5px; color: var(--muted); }
+  .card ul { padding-left: 18px; margin-top: 8px; }
+  .card li { margin-bottom: 6px; }
+  .card li strong, .card p strong { color: var(--text); }
+
+  /* Diagram panel */
+  .diagram-panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 22px;
+    margin-bottom: 24px;
+    box-shadow: 0 14px 36px rgba(0,0,0,0.28);
+  }
+  .diagram-panel svg {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+  .caption {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 12.8px;
+    display: flex;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  /* Pills */
+  .pill {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    padding: 2px 9px;
+    border-radius: 999px;
+    vertical-align: middle;
+  }
+  .pill-crit { background: rgba(251,113,133,0.16); color: var(--rose); border: 1px solid rgba(251,113,133,0.42); }
+  .pill-high { background: rgba(249,115,22,0.16); color: var(--orange-soft); border: 1px solid rgba(249,115,22,0.42); }
+  .pill-med  { background: rgba(245,158,11,0.16); color: var(--amber-soft); border: 1px solid rgba(245,158,11,0.40); }
+  .pill-ok   { background: rgba(74,222,128,0.14); color: var(--emerald-soft); border: 1px solid rgba(74,222,128,0.38); }
+  .pill-sky  { background: rgba(56,189,248,0.15); color: var(--glacier-soft); border: 1px solid rgba(56,189,248,0.38); }
+  .pill-vio  { background: rgba(167,139,250,0.16); color: var(--violet); border: 1px solid rgba(167,139,250,0.40); }
+
+  /* Tables */
+  .table-wrap {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow-x: auto;
+    margin-bottom: 24px;
+    box-shadow: 0 10px 28px rgba(0,0,0,0.22);
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.2px;
+    min-width: 760px;
+  }
+  th {
+    text-align: left;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--amber-soft);
+    background: var(--surface-2);
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border-hi);
+  }
+  td {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+    color: var(--muted);
+    vertical-align: top;
+  }
+  tr:last-child td { border-bottom: none; }
+  td strong { color: var(--text); }
+  tr:hover td { background: rgba(255,235,210,0.02); }
+
+  /* Finding cards */
+  .filter-bar {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
+  }
+  .filter-btn {
+    background: var(--surface);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    padding: 6px 13px;
+    border-radius: 999px;
+    cursor: pointer;
+  }
+  .filter-btn.active, .filter-btn:hover {
+    color: var(--text);
+    border-color: var(--amber);
+    background: var(--surface-2);
+  }
+
+  .finding {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--sev, var(--amber));
+    border-radius: var(--radius);
+    padding: 20px 22px;
+    margin-bottom: 16px;
+    box-shadow: 0 10px 26px rgba(0,0,0,0.20);
+  }
+  .finding-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .finding-title {
+    font-family: var(--font-display);
+    font-size: 18px;
+    color: var(--text);
+    line-height: 1.3;
+  }
+  .finding-meta {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--glacier-soft);
+    margin-bottom: 10px;
+  }
+  .finding-body p {
+    font-size: 13.8px;
+    color: var(--muted);
+    margin-bottom: 9px;
+  }
+  .finding-body p strong { color: var(--text); }
+  .fix-box {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 11px 14px;
+    margin-top: 10px;
+    font-size: 13.2px;
+    color: var(--muted);
+  }
+  .fix-box strong { color: var(--emerald-soft); }
+
+  footer {
+    margin-top: 56px;
+    padding-top: 22px;
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 12.5px;
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div class="kicker">Open Lantern &middot; Spine 5 (<code>lantern-ops</code>) Architectural &amp; Security Review</div>
+    <h1>Leaderless, Clockless &amp; Sub-172-Byte:<br/>Placing Open Lantern&rsquo;s CRDT in Distributed Systems</h1>
+    <p class="lead">
+      A four-scout research audit evaluating Open Lantern&rsquo;s <strong>Spine 5 CRDT</strong> across classical distributed consensus, Byzantine CRDT theory, local-first P2P protocols (SSB, Nostr, Willow, Briar, Iroh), and crisis radio mesh stacks (Serval/Rhizome, Reticulum/LXMF, stock Meshtastic &amp; MeshCore)&mdash;paired with a line-by-line Rust &amp; Quint hardening audit.
+    </p>
+    <nav class="toc" aria-label="Sections">
+      <a href="#verdict">1. Executive Verdict &amp; Taxonomy</a>
+      <a href="#landscape">2. Distributed Landscape &amp; CALM</a>
+      <a href="#lineage">3. Protocol Genealogy (1978&ndash;2024)</a>
+      <a href="#uniqueness">4. Borrowed vs. Reinvented vs. Novel</a>
+      <a href="#airtime">5. LoRa Physics &amp; Sync Scaling</a>
+      <a href="#hardening">6. 11 Hardening Findings &amp; Fixes</a>
+      <a href="#roadmap">7. 3-Phase Hardening Roadmap</a>
+      <a href="#scorecard">8. Implementation &amp; Verification Scorecard</a>
+    </nav>
+  </header>
+
+  <!-- ===================================================================== -->
+  <!-- SECTION 1: EXECUTIVE VERDICT                                          -->
+  <!-- ===================================================================== -->
+  <section id="verdict">
+    <div class="claim-quote">
+      <blockquote>
+        &ldquo;Pure CRDT: Leaderless &amp; Clockless &mdash; No central server, no Raft leader, no wall-clock ordering. Logical <code>(inc, seq)</code> and Lamport counters guarantee convergence across arbitrary partitions (<code>P1&ndash;P7</code>, <code>C4</code>, <code>C7</code>).&rdquo;
+      </blockquote>
+      <p>
+        <strong>Audit Verdict: Architecturally Substantiated&mdash;with one academic naming nuance and one critical compaction edge-case bug.</strong> In the strict taxonomy of Baquero, Almeida &amp; Shoker (2014/2017), &ldquo;Pure CRDT&rdquo; denotes a causal-broadcast PO-Log CmRDT requiring global causal stability to prune. Open Lantern is actually something better suited to hostile disaster radio: a <strong>Pure Functional, Byzantine-Tolerant Authenticated &delta;-State Join-Semilattice (&delta;-CvRDT)</strong> whose delta-mutators travel on the wire as detachable, author-signed canonical facts (<code>SignedOpsTxV1</code>).
+      </p>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi" style="--ac: var(--emerald);">
+        <div class="kpi-label">Taxonomic Class</div>
+        <div class="kpi-num">BEC &delta;-CvRDT</div>
+        <div class="kpi-note"> Strictly <strong>AP / PA-EL</strong>. Zero quorums, zero causal DAG head-of-line blocking, zero tombstones, and pure <code>step(state, event)</code> core.</div>
+      </div>
+      <div class="kpi" style="--ac: var(--glacier);">
+        <div class="kpi-label">LoRa MTU Envelope</div>
+        <div class="kpi-num">&le; 172 Bytes</div>
+        <div class="kpi-note"><code>131 B</code> of Ed25519 + <code>0x26</code> PQ-MAC armor per tx, fitting check-ins in <strong>1 frame</strong> and max posts in <strong>2 stateless halves</strong> on stock radios.</div>
+      </div>
+      <div class="kpi" style="--ac: var(--amber);">
+        <div class="kpi-label">Biggest Reinvention</div>
+        <div class="kpi-num">8-Bucket XOR</div>
+        <div class="kpi-note"><code>SyncDigestV1</code> (<code>32 B</code>) dumps <strong>1/8th of <code>op_log</code></strong> on a 1-op miss and 100% at &ge;17 diffs. Sub-buckets or <strong>Rateless IBLT</strong> cut RF repair by <strong>58&times;&ndash;100&times;</strong>.</div>
+      </div>
+      <div class="kpi" style="--ac: var(--rose);">
+        <div class="kpi-label">Audit Findings</div>
+        <div class="kpi-num">2 Crit &middot; 6 High</div>
+        <div class="kpi-note">Uncovered an equivocation + <code>compact_op_log</code> split-brain bug, MeshCore 0-hop raw sync drop of <code>out_path</code>, and 1-tap 3-hub non-transitivity.</div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card" style="--ac: var(--emerald);">
+        <span class="pill pill-ok">Why &ldquo;Not Baquero Pure Op-CRDT&rdquo; Is a Strength</span>
+        <h3>Zero Causal Stability or Vector-Clock Fragility</h3>
+        <p>Baquero et al.&rsquo;s (2014) <em>Pure Op-Based CRDTs</em> send bare effectors over <strong>Tagged Reliable Causal Broadcast (TRCB)</strong> and cannot prune operations until <em>every node in the network</em> acknowledges causal delivery&mdash;impossible when a ridge shelter goes dark for 96 hours.</p>
+        <ul>
+          <li><strong>Self-sufficient coordinates:</strong> Every <code>SignedOpsTxV1</code> carries explicit lattice coordinates (<code>(inc, seq)</code>, <code>(slot_inc, slot_seq)</code>, <code>lamport</code>) so packets apply in <strong>any order</strong> (<code>ClosePost</code> before <code>OpenPost</code> creates a sentinel at <code>engine.rs:982</code>).</li>
+          <li><strong>Unilateral local compaction:</strong> <code>compact_op_log</code> (<code>sync.rs:356</code>) prunes superseded txs locally down to &le;1 witness per live <code>SupportFactKey</code> without consulting offline peers.</li>
+        </ul>
+      </div>
+      <div class="card" style="--ac: var(--amber);">
+        <span class="pill pill-sky">Is Open Lantern Unique?</span>
+        <h3>Yes &mdash; In Its Domain Synthesis Under 172B Physics</h3>
+        <p>No individual primitive in Lantern is alien to distributed systems literature, yet <strong>no existing open-source protocol occupies Lantern&rsquo;s exact intersection</strong>:</p>
+        <ul>
+          <li><strong>Fixes SSB/Hypercore&rsquo;s disaster flaw:</strong> Restoring an old backup never forks/bricks an identity (<code>(inc, seq)</code> + self-refuting auto-bump, <code>C4</code>).</li>
+          <li><strong>Fixes Nostr/Willow/Rhizome&rsquo;s clock flaw:</strong> Dead-RTC Raspberry Pis booting in <code>1970</code> never lose emergencies to newer wall-clock timestamps (<code>C7</code>).</li>
+          <li><strong>Unique life-safety + PQ synthesis:</strong> Welfare-priority slot eviction (<code>HELP</code> never evicted by <code>Safe</code> spam), retroactive read-time revocation (<code>\ blocked_latch</code>), and single-frame <code>32 B</code> hash-burn PQ revocation (<code>D14</code>) over <em>unmodified</em> stock Meshtastic &amp; MeshCore radios.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- SECTION 2: DISTRIBUTED SYSTEMS LANDSCAPE & CALM                       -->
+  <!-- ===================================================================== -->
+  <section id="landscape">
+    <h2>2. Placing Lantern in the Distributed Systems Landscape</h2>
+    <p class="sec-sub">
+      Under <strong>CAP / PACELC</strong>, quorum consensus engines (Raft, Paxos, Tendermint) are <strong>PC/EC</strong>: a 3-hall town split into 3 isolated valleys drops every hall to <code>1/3 &lt; quorum</code>, halting writes precisely when check-ins are life-critical. General-purpose CRDTs (Automerge, Yjs, Loro) are <strong>PA/EL</strong>, but assume trusted peers (no BFT) and multi-kilobyte reliable streams. Open Lantern occupies the <strong>Byzantine Eventual Consistency (BEC, Kleppmann 2020/2022) + Ultra-Low-MTU DTN</strong> quadrant.
+    </p>
+
+    <div class="diagram-panel">
+      <svg viewBox="0 0 1040 470" role="img" aria-label="2D Protocol Space mapping Wire MTU Requirement vs Partition and Byzantine Fault Tolerance">
+        <defs>
+          <linearGradient id="quadHi" x1="0" y1="1" x2="1" y2="0">
+            <stop offset="0%" stop-color="rgba(245,158,11,0.03)" />
+            <stop offset="100%" stop-color="rgba(74,222,128,0.13)" />
+          </linearGradient>
+        </defs>
+        <!-- Background grid -->
+        <rect x="76" y="28" width="930" height="380" rx="12" fill="#161210" stroke="rgba(255,235,210,0.13)" />
+        <!-- Target Quadrant highlight (Top Right: Sub-200B RF + Arbitrary Partition & BFT) -->
+        <rect x="541" y="28" width="465" height="190" rx="10" fill="url(#quadHi)" stroke="rgba(245,158,11,0.32)" stroke-dasharray="5,5" />
+        <text x="990" y="50" text-anchor="end" fill="#fbbf24" font-family="ui-monospace, monospace" font-size="11" font-weight="700">TARGET ZONE: &le;200B LORA MTU + ARBITRARY PARTITIONS + BFT</text>
+
+        <!-- Midlines -->
+        <line x1="541" y1="28" x2="541" y2="408" stroke="rgba(255,235,210,0.12)" stroke-dasharray="4,4" />
+        <line x1="76" y1="218" x2="1006" y2="218" stroke="rgba(255,235,210,0.12)" stroke-dasharray="4,4" />
+
+        <!-- Axes labels -->
+        <text x="541" y="446" text-anchor="middle" fill="#f7f1e8" font-family="ui-monospace, monospace" font-size="12" font-weight="700">PARTITION SURVIVABILITY, CLOCK INDEPENDENCE &amp; BYZANTINE CONTAINMENT &rarr;</text>
+        <text x="92" y="430" fill="#b5a797" font-family="ui-monospace, monospace" font-size="10.5">&larr; Quorum / Synchrony / Trusted Clocks</text>
+        <text x="1004" y="430" text-anchor="end" fill="#86efac" font-family="ui-monospace, monospace" font-size="10.5">1-Node Island Liveness + Clockless BFT &rarr;</text>
+
+        <g transform="translate(26, 218) rotate(-90)">
+          <text x="0" y="0" text-anchor="middle" fill="#f7f1e8" font-family="ui-monospace, monospace" font-size="12" font-weight="700">RADIO WIRE EFFICIENCY (&uarr; SUB-172B LORA)</text>
+        </g>
+        <text x="68" y="54" text-anchor="end" fill="#86efac" font-family="ui-monospace, monospace" font-size="10">&le;172B</text>
+        <text x="68" y="138" text-anchor="end" fill="#b5a797" font-family="ui-monospace, monospace" font-size="10">~500B</text>
+        <text x="68" y="295" text-anchor="end" fill="#b5a797" font-family="ui-monospace, monospace" font-size="10">4&ndash;64KB</text>
+        <text x="68" y="392" text-anchor="end" fill="#b5a797" font-family="ui-monospace, monospace" font-size="10">TCP/QUIC</text>
+
+        <!-- Bottom-Left: Quorum Consensus -->
+        <g transform="translate(175, 355)">
+          <circle cx="0" cy="0" r="8" fill="#fb7185" />
+          <text x="14" y="4" fill="#f7f1e8" font-size="12.5" font-weight="600">Raft / Paxos / VR</text>
+          <text x="14" y="19" fill="#b5a797" font-size="11">CP leader &gt;N/2 quorum; halts on split</text>
+        </g>
+        <g transform="translate(310, 310)">
+          <circle cx="0" cy="0" r="8" fill="#fb7185" />
+          <text x="14" y="4" fill="#f7f1e8" font-size="12.5" font-weight="600">Tendermint / CometBFT</text>
+          <text x="14" y="19" fill="#b5a797" font-size="11">BFT &gt;2N/3 quorum; halts in isolated valleys</text>
+        </g>
+
+        <!-- Bottom-Mid: CFT Document CRDTs -->
+        <g transform="translate(455, 352)">
+          <circle cx="0" cy="0" r="8" fill="#a78bfa" />
+          <text x="14" y="4" fill="#f7f1e8" font-size="12.5" font-weight="600">Automerge / Yjs / Loro / DT</text>
+          <text x="14" y="19" fill="#b5a797" font-size="11">AP rich-doc CRDTs; tombstones, causal HoL, no BFT</text>
+        </g>
+
+        <!-- Bottom-Right: P2P Local-First Over IP/Bluetooth -->
+        <g transform="translate(575, 292)">
+          <circle cx="0" cy="0" r="8" fill="#38bdf8" />
+          <text x="14" y="4" fill="#f7f1e8" font-size="12.5" font-weight="600">SSB / Hypercore / Bamboo</text>
+          <text x="14" y="19" fill="#b5a797" font-size="11">Signed hash-chains; backup-restore bricks feed</text>
+        </g>
+        <g transform="translate(595, 242)">
+          <circle cx="0" cy="0" r="8" fill="#38bdf8" />
+          <text x="14" y="4" fill="#f7f1e8" font-size="12.5" font-weight="600">Nostr (NIP-33) / Willow / Iroh</text>
+          <text x="14" y="19" fill="#b5a797" font-size="11">Signed slot/path stores; wall-clock LWW vulnerability</text>
+        </g>
+        <g transform="translate(780, 345)">
+          <circle cx="0" cy="0" r="8" fill="#38bdf8" />
+          <text x="14" y="4" fill="#f7f1e8" font-size="12.5" font-weight="600">Briar (BTP / BSP)</text>
+          <text x="14" y="19" fill="#b5a797" font-size="11">Gold-standard BFT DAG over Tor/Wi-Fi/BT/USB; no LoRa</text>
+        </g>
+        <g transform="translate(755, 286)">
+          <circle cx="0" cy="0" r="8" fill="#fdba74" />
+          <text x="14" y="4" fill="#f7f1e8" font-size="12.5" font-weight="600">Serval Project / Rhizome</text>
+          <text x="14" y="19" fill="#b5a797" font-size="11">Humanitarian bundles; heuristic SQLite eviction diverges</text>
+        </g>
+
+        <!-- Top-Left: Stock Radio Built-ins -->
+        <g transform="translate(215, 86)">
+          <circle cx="0" cy="0" r="8" fill="#fdba74" />
+          <text x="14" y="4" fill="#f7f1e8" font-size="12.5" font-weight="600">Meshtastic S&amp;F / MeshCore Room</text>
+          <text x="14" y="19" fill="#b5a797" font-size="11">&le;233B LoRa; single-node FIFO replay, no multi-hall CRDT</text>
+        </g>
+        <g transform="translate(245, 165)">
+          <circle cx="0" cy="0" r="8" fill="#fdba74" />
+          <text x="14" y="4" fill="#f7f1e8" font-size="12.5" font-weight="600">RFC 9171 DTN Bundle Protocol v7</text>
+          <text x="14" y="19" fill="#b5a797" font-size="11">115&ndash;250B CBOR+BPSec headers blow 172B LoRa budget</text>
+        </g>
+
+        <!-- Top-Right: Reticulum & Open Lantern -->
+        <g transform="translate(650, 148)">
+          <circle cx="0" cy="0" r="9" fill="#4ade80" />
+          <text x="15" y="4" fill="#f7f1e8" font-size="13" font-weight="600">Reticulum / LXMF</text>
+          <text x="15" y="19" fill="#b5a797" font-size="11">500B MTU encrypted mesh + inbox store; requires RNode flash</text>
+        </g>
+
+        <!-- Open Lantern Star Node -->
+        <g transform="translate(800, 78)">
+          <circle cx="0" cy="0" r="18" fill="rgba(245,158,11,0.22)" stroke="#fbbf24" stroke-width="2" />
+          <circle cx="0" cy="0" r="8" fill="#f59e0b" />
+          <text x="24" y="-2" fill="#fbbf24" font-family="Georgia, serif" font-size="15.5" font-weight="700">Open Lantern (Spine 5)</text>
+          <text x="24" y="14" fill="#f7f1e8" font-size="11.5">&le;172B stock LoRa &middot; Clockless (inc,seq)</text>
+          <text x="24" y="28" fill="#86efac" font-size="11">BEC &delta;-CvRDT + PQ Burn + \blocked_latch</text>
+        </g>
+      </svg>
+      <div class="caption">
+        <span>Figure 1 &mdash; Protocol design-space comparison across physical MTU budget (vertical) and Byzantine/partition/clock resilience (horizontal).</span>
+        <span>Sources: Spine 5 <code>ops_ledger.md</code>, Kleppmann (2022), Qvist (RNS), Meyer (Willow).</span>
+      </div>
+    </div>
+
+    <h3>The CALM Theorem Audit: How Lantern Handles Four Non-Monotonic Edges</h3>
+    <p class="sec-sub">
+      By the <strong>CALM Theorem</strong> (Hellerstein 2010; Ameloot, Neven &amp; Van den Bussche 2013), a distributed state machine has a coordination-free implementation <em>if and only if</em> it is logically monotonic. Every practical application eventually hits non-monotonic operations (closing posts, revoking stolen keys, evicting full tables, matching scarce supplies). Here is how <code>lantern-ops</code> negotiates all four without consensus:
+    </p>
+
+    <div class="grid-2">
+      <div class="card" style="--ac: var(--emerald);">
+        <span class="pill pill-ok">Edge 1 &middot; Monotonic Lattice Inflation</span>
+        <h3>Post Closure &amp; Anti-Zombie Deletion (<code>C1</code>, <code>C5</code>)</h3>
+        <p>Set removal is non-monotonic (causing deleted items to resurrect from stale USB sticks). Within generation <code>(slot_inc, slot_seq)</code>, Lantern encodes lifecycle as an inflationary 3-point join-semilattice:</p>
+        <p><code>Open &sqsubset; Answered(BTreeSet&lt;PeerId&gt;) &sqsubset; Closed</code></p>
+        <p>Reusing a closed slot increments <code>(slot_inc, slot_seq + 1)</code>, turning the live slot record itself into a <strong>zero-tombstone O(1) anti-zombie floor</strong>.</p>
+      </div>
+      <div class="card" style="--ac: var(--glacier);">
+        <span class="pill pill-sky">Edge 2 &middot; Stratified Read-Time Negation</span>
+        <h3>Retroactive Key Revocation (<code>\ blocked_latch</code>, <code>C6</code>, <code>C9</code>)</h3>
+        <p>When <code>BlockPeer(Bo)</code> fires, an <code>Answered({Bo})</code> post reverts backward to <code>Open</code>, and Bo&rsquo;s winning Official Notice disappears to resurface Dana&rsquo;s older notice. How without breaking convergence?</p>
+        <p>At the storage layer, <code>blocked_latch</code> and vouch sets are 100% grow-only (<strong>G-Sets</strong>). All set subtraction (<code>\ blocked_latch</code>) is isolated in a pure read-time projection (<code>project_view</code>, <code>engine.rs:1374</code>)&mdash;achieving quiescent Strong Eventual Consistency (<code>P1</code>).</p>
+      </div>
+      <div class="card" style="--ac: var(--amber);">
+        <span class="pill pill-med">Edge 3 &middot; Single-Writer Quota Partitioning</span>
+        <h3>Bounded Memory Without LRU Divergence (<code>C2</code>, <code>C11</code>)</h3>
+        <p>Arrival-order FIFO/LRU eviction breaks <code>P1</code> convergence because replicas see packets in different orders (<code>D2</code>). Lantern partitions capacity strictly per signing key: only <code>author</code> allocates <code>(author, 0..128)</code> post watermarks, and only <code>hub</code> allocates <code>(hub, 0..1024)</code> guest slots (evicting non-<code>HELP</code> before <code>HELP</code>). For multi-key <code>blob_pins</code>, <code>top_K(32)</code> over <code>(inc, seq, hash)</code> is a pure semilattice truncation operator.</p>
+      </div>
+      <div class="card" style="--ac: var(--violet);">
+        <span class="pill pill-vio">Edge 4 &middot; The Hard CALM Boundary</span>
+        <h3>Need &harr; Offer Matching (<code>0x0A AssignPost</code>)</h3>
+        <p>Exclusive resource locking (&ldquo;assign 1 generator <code>Offer X</code> to <em>at most one</em> shelter <code>Need</code> across a severed ridge&rdquo;) is <strong>provably non-monotonic</strong> (isomorphic to double-spend prevention). Lantern&rsquo;s <code>/match-claim</code> writes Lamport-ordered <code>TaskState::Matched</code> registers on both posts: if two partitioned desks double-book <code>Offer X</code>, <code>Offer X</code> resolves to one winner on heal while the losing <code>Need</code> stays visibly badged for human volunteer re-triage rather than halting blackout dispatch.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- SECTION 3: INTELLECTUAL GENEALOGY                                     -->
+  <!-- ===================================================================== -->
+  <section id="lineage">
+    <h2>3. Intellectual Genealogy: Which Ideas Does Lantern Borrow?</h2>
+    <p class="sec-sub">
+      Every mechanism in <code>lantern-ops</code> descends from battle-tested distributed systems, routing, cryptographic multicast, and local-first literature&mdash;deliberately adapted to survive dead RTC clocks, backup restores, and <code>172 B</code> LoRa frames.
+    </p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Lantern Mechanism</th>
+            <th>Primary Lineage &amp; Prior Art</th>
+            <th>What Lantern Borrowed</th>
+            <th>How Lantern Adapted / Diverged</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong><code>(incarnation, seq)</code> &amp; Self-Refuting Auto-Bump (<code>C4</code>)</strong></td>
+            <td><strong>Radia Perlman (SIGCOMM 1983)</strong> IS-IS self-stabilizing router seq numbers; <strong>SWIM (Das, Gupta &amp; Motivala 2002)</strong> / Serf incarnation numbers; <strong>VR (Oki &amp; Liskov 1988)</strong> epochs</td>
+            <td>When an amnesiac/restored node hears its own older state echoed at a higher counter than it remembers, it jumps to <code>rem_inc + 1</code> to outrank its own ghost without wall clocks.</td>
+            <td>Extends SWIM&rsquo;s 1D suspicion refutation into a <strong>2D Ed25519-authenticated tuple</strong> <code>(inc: u32, seq: u64)</code> where only the private-key holder can advance its own incarnation across backup restores.</td>
+          </tr>
+          <tr>
+            <td><strong>Per-Principal Registers Without Hash-Chains (<code>D2</code>)</strong></td>
+            <td><strong>Secure Scuttlebutt (SSB, Tarr 2015)</strong>; <strong>Hypercore</strong>; <strong>P2Panda / Bamboo</strong> Lipmaa skiplinks</td>
+            <td>Per-author cryptographic identity and monotonic sequence numbers.</td>
+            <td><strong>Drops <code>prev_hash</code> log chaining.</strong> In SSB, restoring an old backup creates a cryptographic fork that permanently bricks the user&rsquo;s feed. Lantern sacrifices automatic fork/equivocation fraud proofs to guarantee unbrickable disaster recovery.</td>
+          </tr>
+          <tr>
+            <td><strong>Untrusted Carriers + Overwritable <code>(author, slot)</code> Tables (<code>C3</code>, <code>C5</code>)</strong></td>
+            <td><strong>Nostr (NIP-01 &amp; NIP-33</strong> addressable events <code>(pubkey, kind, d-tag)</code>); <strong>Earthstar &amp; Willow Protocol</strong> (Meyer 2023)</td>
+            <td>Relays/data-mules re-carry self-signed author records; bounded addressable slots overwrite old versions so storage stays finite.</td>
+            <td><strong>Eliminates Unix timestamp LWW.</strong> Nostr and Willow rely on wall-clock timestamps (vulnerable to 1970 dead-RTC drops and future-timestamp slot bricking). Lantern uses clockless <code>(slot_inc, slot_seq)</code> + multi-party <code>Answered/Closed</code> joins on one slot.</td>
+          </tr>
+          <tr>
+            <td><strong>Clockless Bulletins vs. HLC (<code>C7</code>, <code>C8</code>)</strong></td>
+            <td><strong>Lamport Clocks (Lamport 1978)</strong>; rejects <strong>Hybrid Logical Clocks (Kulkarni et al. 2014)</strong></td>
+            <td><code>lamport = max_seen + 1</code> with deterministic <code>PeerId</code> tie-breaking for total causal ordering across coordinators.</td>
+            <td>Rightly avoids HLC: without CockroachDB-style max-offset node kill-switches (impossible offline), one future-drifted RTC in an HLC mesh <strong>contagiously poisons every peer&rsquo;s clock</strong>. Lantern quarantines <code>epoch_day</code> to advisory UI badges (<code>+30d</code> jump gate).</td>
+          </tr>
+          <tr>
+            <td><strong>Crisis Store-and-Forward + Data Mules (<code>.bfferry</code>, <code>PinBlob</code>)</strong></td>
+            <td><strong>Serval Project / Rhizome</strong> (Gardner-Stephen 2010); <strong>Briar BTP/BSP</strong> (<code>RemovableDrivePlugin</code>)</td>
+            <td>Opportunistic sync of emergency status and verified files across Wi-Fi, radio, and physical USB sneaker-net.</td>
+            <td>Replaces Rhizome&rsquo;s divergent local SQLite eviction with convergent per-principal watermarks, and replaces Briar&rsquo;s <em>pairwise</em> BTP USB streams with <strong>1-to-N channel-encrypted white-noise <code>.bfferry</code> snapshots</strong>.</td>
+          </tr>
+          <tr>
+            <td><strong>Polite Multicast Anti-Entropy (<code>D6</code>)</strong></td>
+            <td><strong>IETF RFC 6206 Trickle</strong> (Levis et al., 6LoWPAN / RPL wireless sensor meshes)</td>
+            <td>Periodic consistency summaries + randomized polite-listen window to suppress redundant duplicate broadcasts when multiple peers hear a mismatch.</td>
+            <td>Packs summary into a constant <code>32 B</code> <code>SyncDigestV1</code> (<code>49 B</code> PQ-MAC&rsquo;d). <em>Note: omits RFC 6206&rsquo;s exponential <code>[I_min, I_max]</code> interval doubling and under-sizes RF listen delay (see Finding 8).</em></td>
+          </tr>
+          <tr>
+            <td><strong><code>0x25</code> 32B PQ Burn + <code>0x26</code> 16B PQ-PSK MAC (<code>D14</code>)</strong></td>
+            <td><strong>Lamport One-Time Signatures (1979)</strong>; <strong>Guy Fawkes Protocol</strong> (Anderson et al. 1998); <strong>TESLA (RFC 4082)</strong></td>
+            <td>Authenticating broadcast control actions using symmetric hashes/preimages that resist Shor&rsquo;s quantum algorithm.</td>
+            <td>TESLA requires synchronized clocks for delayed key disclosure (violating <code>C7</code>). Full Lamport OTS takes <code>8&ndash;16 KiB</code>. Lantern exploits the fact that <strong>revocation is a unary 1-bit predicate</strong>, shrinking quantum-safe key burn to <strong>1 preimage (<code>32 B</code>, <code>87 B</code> wrapped frame)</strong>!</td>
+          </tr>
+          <tr>
+            <td><strong>Stock-Radio Over-the-Top Framing (<code>D12</code>)</strong></td>
+            <td>Contrasted with <strong>Reticulum / LXMF</strong> (Qvist, <code>500 B</code> RNode KISS TNC) &amp; <strong>Meshtastic / MeshCore</strong></td>
+            <td>Uses stock Meshtastic Managed Flood (<code>PRIVATE_APP 256</code> on <code>ch1</code>) and stock MeshCore Companion USB serial framing.</td>
+            <td>Accepts a harsh <code>&le;172 B</code> MTU instead of Reticulum&rsquo;s <code>500 B</code> custom-firmware MTU so <strong>any neighbor with an unmodified handheld or phone browser participates on day zero</strong>.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- SECTION 4: BORROWED VS REINVENTED VS NOVEL                            -->
+  <!-- ===================================================================== -->
+  <section id="uniqueness">
+    <h2>4. Honest Audit: Where Are We Reinventing Battle-Tested Systems?</h2>
+    <p class="sec-sub">
+      Separating clean architectural borrowings and genuine domain breakthroughs from subsystems where established algorithms outperform Lantern&rsquo;s custom implementation.
+    </p>
+
+    <div class="grid-3">
+      <div class="card" style="--ac: var(--glacier);">
+        <span class="pill pill-sky">1 &middot; Clean Direct Borrowings</span>
+        <h3>Standing on Proven Shoulders</h3>
+        <ul>
+          <li><strong>Detached inner signatures over untrusted carriers (<code>C3</code>):</strong> Proven in Nostr, Willow, and Briar. Re-sealing <code>SignedOpsTxV1</code> into forward-secret links or <code>.bfferry</code> sticks without trusting relays is rock-solid.</li>
+          <li><strong>Pure functional core + WAL gate (<code>P4</code>):</strong> Elm/Redux/Event-Sourcing <code>step(state, event) -&gt; (state', effects)</code> with <code>PersistOpsDelta</code> before RF TX eliminates crash-emission races (classic Raft/Paxos persistence discipline).</li>
+          <li><strong>Content-addressed BLAKE3 shelf (<code>/blob/&lt;blake3&gt;</code>):</strong> Clean control/data separation (syncing 32B hashes on LoRa, serving verified bytes on Wi-Fi) with deferred IP sync explicitly slated for <code>iroh-blobs</code> (<code>D6</code>).</li>
+          <li><strong>2-Word SAS Hub Pairing (<code>AMBER SPRUCE</code>, <code>D13</code>):</strong> Classic ZRTP / Bluetooth Numeric Comparison UX over RF discovery beacons.</li>
+        </ul>
+      </div>
+
+      <div class="card" style="--ac: var(--orange);">
+        <span class="pill pill-high">2 &middot; Reinventions to Upgrade</span>
+        <h3>Where Established Math Wins</h3>
+        <ul>
+          <li><strong><code>SyncDigestV1</code> 8-Bucket 16-bit XOR Set Reconciliation (<code>sync.rs:24</code>):</strong> Custom 8-bucket XOR dumps <strong><code>N/8</code> full txs</strong> on a 1-op miss and <strong>100% of <code>op_log</code></strong> once &ge;17 ops differ (Coupon Collector ceiling). <strong>Rateless IBLT (RIBLT, Yang et al. SIGCOMM 2024)</strong> reconciles <code>d</code> differences in <code>~1.35 &times; d</code> coded 12B symbols with <em>zero</em> round-trips; a 2-stage sub-bucket digest cuts single-miss LoRa traffic by <strong>58&times;</strong>.</li>
+          <li><strong>Truncated Trickle Timer (<code>ops_hub.rs:10108</code>):</strong> Implements flat jitter + <code>150..1150 ms</code> listen instead of full <strong>RFC 6206</strong> exponential <code>[I_min, I_max]</code> doubling and ToA-scaled listen windows, wasting idle duty cycle and colliding on <code>1.62 s</code> <code>LongFast</code> frames.</li>
+          <li><strong>Monolithic QR Carousel (<code>ops_ledger.md:86</code>):</strong> Looping raw DEFLATE <code>.bfferry</code> slices over camera QR stalls if one frame glares; battle-tested air-gap wallets use <strong>Fountain Codes (<code>UR</code> / LT / RaptorQ)</strong>.</li>
+          <li><strong>Custom Binary Wire &amp; Proto3 Codecs (<code>2,588</code> + <code>566</code> LoC):</strong> Hand-rolled instead of <code>postcard</code>/<code>prost</code>&mdash;<em>justified</em> by zero-dep supply-chain isolation and compile-time <code>&le;172 B</code> assertions, but requires strict fuzz/Quint parity.</li>
+        </ul>
+      </div>
+
+      <div class="card" style="--ac: var(--emerald);">
+        <span class="pill pill-ok">3 &middot; Genuinely Novel Synthesis</span>
+        <h3>Where Lantern Advances the Art</h3>
+        <ul>
+          <li><strong>Unbrickable Clockless <code>(inc, seq)</code> Registers (<code>C4</code> + <code>C7</code>):</strong> Simultaneously defeats SSB/Hypercore&rsquo;s backup-restore feed bricking <em>and</em> Nostr/Willow/HLC&rsquo;s dead-RTC &amp; future-clock poisoning.</li>
+          <li><strong>Life-Safety Priority CRDT Slot Allocators (<code>C2</code>, <code>C5</code>, <code>D8</code>, <code>D9</code>):</strong> Baking triage semantics (<code>Confirmed &gt; Emergency &gt; Urgent &gt; Standard &gt; Offer</code>; <code>HELP</code> immune to unkeyed channel <code>SAFE</code> overwrites and <code>Safe</code> floods) directly into convergent slot reuse has no equivalent in generic CRDTs.</li>
+          <li><strong>Retroactive Read-Time Revocation (<code>\ blocked_latch</code>, <code>C6</code>, <code>C9</code>, <code>C10</code>):</strong> Unwinding a stolen phone&rsquo;s false <code>Answered</code>, <code>Closed</code>, <code>ClearQuarantine</code>, <code>PinBlob</code>, and <code>SetBulletin</code> actions purely at projection time without a causal Hash-DAG.</li>
+          <li><strong>Sub-172B Post-Quantum Burn &amp; Perimeter MAC (<code>D14</code>):</strong> Fitting quantum-resistant channel authentication (<code>+17 B</code>) and cold-paper key amputation (<code>87 B</code>) into 1 LoRa frame where NIST PQ signatures need 5&ndash;50 frames.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- SECTION 5: LORA AIRTIME PHYSICS & ANTI-ENTROPY SCALING                -->
+  <!-- ===================================================================== -->
+  <section id="airtime">
+    <h2>5. Physical LoRa Airtime Math &amp; The <code>D8</code> Scaling Cliff</h2>
+    <p class="sec-sub">
+      Decision <code>D8</code> widened capacity to <strong><code>1,024</code> guests/hub</strong> (up to <code>4,096</code> via <code>--max-guests</code>) and <strong><code>128</code> posts/member</strong> across up to <strong><code>32</code> fleet halls</strong>. Using exact Semtech SX1262 physical-layer equations (16-symbol preamble, <code>CR = 4/5</code>, explicit header, CRC, <code>+22 B</code> Meshtastic mesh+proto wrapper, <code>+17 B</code> <code>0x26 StrictPqMac</code>), steady-state eager push is effortless&mdash;but <strong>cold-join catch-up and 8-bucket single-loss repair hit severe RF physics walls</strong>.
+    </p>
+
+    <div class="diagram-panel">
+      <svg viewBox="0 0 1040 300" role="img" aria-label="LoRa repair amplification comparison for 1 missing operation in a 1,152-op shelter state">
+        <rect x="0" y="0" width="1040" height="300" rx="12" fill="#161210" />
+        <text x="28" y="34" fill="#fbbf24" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">SINGLE DROPPED LORA PACKET (d = 1 DIFF OUT OF N = 1,152 OPS) &mdash; 1-HOP LONGFAST REPAIR AIRTIME</text>
+
+        <!-- Bar 1: Current 8-bucket dump -->
+        <text x="28" y="76" fill="#f7f1e8" font-size="13.5" font-weight="600">Current: 8-Bucket XOR Dump (sync.rs:64)</text>
+        <text x="28" y="94" fill="#b5a797" font-size="11.5">1 bucket differs &rarr; blasts N/8 = 144 full txs (~175 LoRa frames, ~27 KB)</text>
+        <rect x="370" y="60" width="540" height="38" rx="7" fill="rgba(251,113,133,0.24)" stroke="#fb7185" stroke-width="1.5" />
+        <text x="922" y="84" fill="#fb7185" font-family="ui-monospace, monospace" font-size="13" font-weight="700">276.0 sec (4.6 min continuous TX!)</text>
+
+        <!-- Bar 2: d >= 17 ops partition heal -->
+        <text x="28" y="146" fill="#f7f1e8" font-size="13.5" font-weight="600">Current after 15-min Outage (d = 18 diffs)</text>
+        <text x="28" y="164" fill="#b5a797" font-size="11.5">Coupon Collector hits all 8/8 buckets &rarr; dumps 100% of op_log (1,404 frames!)</text>
+        <rect x="370" y="130" width="635" height="38" rx="7" fill="rgba(249,115,22,0.25)" stroke="#f97316" stroke-width="1.5" />
+        <text x="992" y="154" text-anchor="end" fill="#fed7aa" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700">2,186 sec (36.4 min 1-hop / ~8.5 hr 3-hop!)</text>
+
+        <!-- Bar 3: Proposed 2-Stage 64-Sub-Bucket -->
+        <text x="28" y="216" fill="#f7f1e8" font-size="13.5" font-weight="600">Hardened A: 2-Stage 64-Sub-Bucket (0x27, &le;155B)</text>
+        <text x="28" y="234" fill="#b5a797" font-size="11.5">1 sub-digest frame + ~2.25 txs/sub-bucket (~3.5 frames total)</text>
+        <rect x="370" y="200" width="18" height="38" rx="5" fill="rgba(56,189,248,0.32)" stroke="#38bdf8" stroke-width="1.5" />
+        <text x="398" y="224" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="13" font-weight="700">5.3 sec (52&times; faster)</text>
+
+        <!-- Bar 4: Rateless IBLT -->
+        <text x="28" y="272" fill="#f7f1e8" font-size="13.5" font-weight="600">Hardened B: Rateless IBLT Coded Beacon (RIBLT)</text>
+        <text x="28" y="289" fill="#b5a797" font-size="11.5">1 coded 172B frame peels exact missing OpHash (up to d &le; 8) &rarr; sends 1 tx</text>
+        <rect x="370" y="256" width="9" height="34" rx="4" fill="rgba(74,222,128,0.35)" stroke="#4ade80" stroke-width="1.5" />
+        <text x="390" y="278" fill="#86efac" font-family="ui-monospace, monospace" font-size="13" font-weight="700">2.4 sec (115&times; faster, 0 extra RTTs)</text>
+      </svg>
+      <div class="caption">
+        <span>Figure 2 &mdash; Write-amplification of 8-bucket <code>SyncDigestV1</code> vs. 2-stage sub-bucket drill-down and Rateless IBLT at <code>D8</code> shelter capacity (1,024 guests + 128 posts).</span>
+        <span>SX1262 <code>LongFast</code> (SF11/250kHz): <code>1.624 s</code> per 1-frame check-in, <code>3.002 s</code> per 2-half <code>OpenPostV2</code>.</span>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Operating Regime / Legal Cap</th>
+            <th>1-Frame Check-In ToA</th>
+            <th>500 Guests + 128 Posts (<code>756</code> frames)</th>
+            <th>1,024 Guests + 128 Posts (<code>1,404</code> frames)</th>
+            <th>Field Engineering Implication</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Meshtastic <code>LongFast</code> (1-Hop 100% TX Floor)</strong><br/><code>SF11 / 250 kHz</code> (~1.07 kbps)</td>
+            <td><code>1.624 s</code><br/>(<code>0x20</code>: <code>0.764 s</code>)</td>
+            <td><strong><code>19.9 min</code></strong><br/>(100% key-down)</td>
+            <td><strong><code>36.4 min</code></strong><br/>(100% key-down)</td>
+            <td>Absolute 0-loss physics floor; impossible in shared multi-hop meshes.</td>
+          </tr>
+          <tr>
+            <td><strong>Meshtastic <code>LongFast</code> (3-Hop Valley Mesh)</strong><br/>Healthy <code>&lt;25% ChUtil</code> + 20% retry</td>
+            <td><code>~4.9 s</code> net mesh time</td>
+            <td><strong><code>4.0 &ndash; 5.3 hours</code></strong></td>
+            <td><strong><code>7.3 &ndash; 9.7 hours</code></strong></td>
+            <td><strong>Triggers <code>D8</code> flip condition:</strong> hits Meshtastic <code>ChUtil &gt; 25%</code> throttling; urgent <code>HELP</code> must sort ahead of <code>Safe</code>!</td>
+          </tr>
+          <tr>
+            <td><strong>Meshtastic <code>MediumFast</code> (3-Hop Mesh)</strong><br/><code>SF9 / 250 kHz</code> (~3.52 kbps, <code>&lt;25% ChUtil</code>)</td>
+            <td><code>0.488 s</code> 1-hop<br/>(<code>~1.5 s</code> 3-hop)</td>
+            <td><strong><code>1.2 &ndash; 1.6 hours</code></strong></td>
+            <td><strong><code>2.2 &ndash; 2.9 hours</code></strong></td>
+            <td><strong>3.3&times; faster:</strong> recommended town preset when shelters exceed 300 guests over LoRa.</td>
+          </tr>
+          <tr>
+            <td><strong>EU868 <code>10%</code> Duty Band (<code>869.525 MHz</code>)</strong><br/><code>360 s/hr</code> legal TX cap per node</td>
+            <td><code>1.624 s</code> (<code>LF</code>)<br/><code>0.488 s</code> (<code>MF</code>)</td>
+            <td><strong><code>3.3 hr</code></strong> (<code>LF</code>)<br/><strong><code>1.0 hr</code></strong> (<code>MF</code>)</td>
+            <td><strong><code>6.1 hr</code></strong> (<code>LF</code>)<br/><strong><code>1.8 hr</code></strong> (<code>MF</code>)</td>
+            <td>Requires shell-side airtime token-bucket limiter capped &le;8&ndash;10% duty cycle.</td>
+          </tr>
+          <tr>
+            <td><strong>EU868 <code>1%</code> Duty Band (<code>868.1 MHz</code>)</strong><br/><code>36 s/hr</code> legal TX cap per node</td>
+            <td><code>1.624 s</code> (<code>LF</code>)</td>
+            <td><strong><code>33.2 hours</code></strong> (<code>LF</code>)</td>
+            <td><strong><code>60.7 hours</code> (2.5d!)</strong></td>
+            <td>Cold full-state LoRa sync physically unviable; bootstrap cold halls via <code>.lantern-sync</code> USB or Wi-Fi/HaLow.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- SECTION 6: 11 CONCRETE HARDENING FINDINGS                             -->
+  <!-- ===================================================================== -->
+  <section id="hardening">
+    <h2>6. Protocol &amp; Implementation Hardening Findings</h2>
+    <p class="sec-sub">
+      Audited directly against <code>crates/lantern-ops</code>, <code>crates/lantern</code>, <code>crates/lantern-meshcore</code>, and <code>docs/spec/ops_spine.qnt</code>. Every finding below includes exact <code>file:line</code> locations and drop-in fixes preserving <code>AGENTS.md</code> deterministic-core and <code>&le;172 B</code> MTU invariants.
+    </p>
+
+    <!-- Diagram for Finding 1 -->
+    <div class="diagram-panel">
+      <svg viewBox="0 0 1040 245" role="img" aria-label="Trace of Finding 1: Equivocation plus compact_op_log permanent split-brain">
+        <rect x="0" y="0" width="1040" height="245" rx="12" fill="#161210" />
+        <text x="24" y="30" fill="#fb7185" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">FINDING F-01 WITNESS TRACE &mdash; POST-COMPACTION EQUIVOCATION SPLIT-BRAIN (VIOLATES P1, P3, P7)</text>
+
+        <!-- Step 1 -->
+        <rect x="24" y="50" width="230" height="172" rx="10" fill="#1d1815" stroke="rgba(251,113,133,0.4)" />
+        <text x="38" y="74" fill="#fbbf24" font-family="ui-monospace, monospace" font-size="11" font-weight="700">1. SAME-(INC,SEQ) EQUIVOCATION</text>
+        <text x="38" y="96" fill="#f7f1e8" font-size="12">Signer signs two txs at (1, 1):</text>
+        <text x="38" y="118" fill="#86efac" font-family="ui-monospace, monospace" font-size="11.5">tx1: HELP, hash = 0x10..</text>
+        <text x="38" y="138" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="11.5">tx2: SAFE, hash = 0xF0..</text>
+        <text x="38" y="164" fill="#b5a797" font-size="11.5">(Also affects OpenPost Need/Offer</text>
+        <text x="38" y="180" fill="#b5a797" font-size="11.5">and SetBulletin high/low lamport!)</text>
+
+        <!-- Arrow -->
+        <text x="266" y="138" fill="#fbbf24" font-size="20">&rarr;</text>
+
+        <!-- Step 2 -->
+        <rect x="288" y="50" width="235" height="172" rx="10" fill="#1d1815" stroke="rgba(255,235,210,0.2)" />
+        <text x="302" y="74" fill="#fbbf24" font-family="ui-monospace, monospace" font-size="11" font-weight="700">2. HUB A FOLD (engine.rs:754)</text>
+        <text x="302" y="96" fill="#f7f1e8" font-size="12">Hub A receives tx1 &amp; tx2:</text>
+        <text x="302" y="118" fill="#86efac" font-family="ui-monospace, monospace" font-size="11.5">status = Help.join_tie(Safe)</text>
+        <text x="302" y="138" fill="#86efac" font-family="ui-monospace, monospace" font-size="11.5">       = HELP (pinned top!)</text>
+        <text x="302" y="166" fill="#b5a797" font-size="11.5">Unmodeled in Quint because</text>
+        <text x="302" y="182" fill="#b5a797" font-size="11.5">quint_spine5 sets compact=false.</text>
+
+        <text x="534" y="138" fill="#fbbf24" font-size="20">&rarr;</text>
+
+        <!-- Step 3 -->
+        <rect x="556" y="50" width="225" height="172" rx="10" fill="#1d1815" stroke="rgba(249,115,22,0.45)" />
+        <text x="570" y="74" fill="#fdba74" font-family="ui-monospace, monospace" font-size="11" font-weight="700">3. COMPACT (sync.rs:369)</text>
+        <text x="570" y="96" fill="#f7f1e8" font-size="12">Scores both by (inc,seq,hash):</text>
+        <text x="570" y="118" fill="#fb7185" font-family="ui-monospace, monospace" font-size="11.5">(1,1,0xF0) &gt; (1,1,0x10)</text>
+        <text x="570" y="140" fill="#fb7185" font-size="12" font-weight="600">Prunes tx1 (HELP)!</text>
+        <text x="570" y="160" fill="#f7f1e8" font-size="12">Retains only tx2 (SAFE) in</text>
+        <text x="570" y="178" fill="#f7f1e8" font-size="12">Hub A&rsquo;s committed.op_log.</text>
+
+        <text x="792" y="138" fill="#fbbf24" font-size="20">&rarr;</text>
+
+        <!-- Step 4 -->
+        <rect x="814" y="50" width="202" height="172" rx="10" fill="rgba(251,113,133,0.10)" stroke="#fb7185" stroke-width="1.5" />
+        <text x="828" y="74" fill="#fb7185" font-family="ui-monospace, monospace" font-size="11" font-weight="700">4. PERMANENT SPLIT-BRAIN</text>
+        <text x="828" y="98" fill="#f7f1e8" font-size="12">Hub B syncs from Hub A,</text>
+        <text x="828" y="115" fill="#f7f1e8" font-size="12">receiving only tx2:</text>
+        <text x="828" y="138" fill="#86efac" font-family="ui-monospace, monospace" font-size="11.5">Hub A view: HELP</text>
+        <text x="828" y="156" fill="#fb7185" font-family="ui-monospace, monospace" font-size="11.5">Hub B view: SAFE</text>
+        <text x="828" y="180" fill="#fbbf24" font-size="11.5" font-weight="600">All 8 SyncDigestV1 buckets</text>
+        <text x="828" y="196" fill="#fbbf24" font-size="11.5" font-weight="600">match 100% forever!</text>
+      </svg>
+    </div>
+
+    <div class="filter-bar" role="toolbar" aria-label="Filter findings by severity">
+      <button class="filter-btn active" onclick="filterFindings('all', this)">All Findings (11)</button>
+      <button class="filter-btn" onclick="filterFindings('crit', this)">Critical (2)</button>
+      <button class="filter-btn" onclick="filterFindings('high', this)">High (6)</button>
+      <button class="filter-btn" onclick="filterFindings('med', this)">Medium (3)</button>
+    </div>
+
+    <!-- F-01 -->
+    <div class="finding" data-sev="crit" style="--sev: var(--rose);">
+      <div class="finding-head">
+        <div class="finding-title">F-01 &middot; <code>compact_op_log</code> Evicts Winning Equivocation State (<code>Help</code> / <code>Need</code> / High-Lamport Bulletin), Breaking <code>P1</code> &amp; <code>P7</code></div>
+        <span class="pill pill-crit">Critical &middot; Core CRDT</span>
+      </div>
+      <div class="finding-meta">crates/lantern-ops/src/sync.rs:169-385 &middot; crates/lantern-ops/src/engine.rs:127, 750-770, 812-836, 883-925, 1098-1102, 1264-1274</div>
+      <div class="finding-body">
+        <p><strong>Root Cause:</strong> When two distinct transactions share the same <code>(inc, seq)</code> (or <code>(slot_inc, slot_seq)</code>), <code>apply_atom</code> merges <code>CheckInRecord</code>, <code>PostSlotRecord</code>, and <code>TeamCheckInRecord</code> <em>componentwise</em> (<code>Help &gt; Safe</code>, <code>Need &gt; Offer</code>, string <code>max</code>) and orders <code>SetBulletin</code> / <code>AssignPost</code> / <code>PinBlob</code> by payload tuple (e.g. <code>(lamport, body, epoch_day)</code>). However, <code>compact_op_log</code> checks only <code>rec.inc == tx.inc &amp;&amp; rec.seq == tx.seq</code> and keeps <strong>a single transaction</strong> ranked by <code>(tx.inc, tx.seq, op_hash)</code>&mdash;discarding the lower-<code>op_hash</code> tx that contributed <code>Status::Help</code> or <code>lamport = 5</code>! Late-joining or partitioned peers receive only the surviving <code>Status::Safe</code> / <code>lamport = 1</code> tx, leaving identical <code>op_log</code> digests across permanently diverged views. Missed by Quint because <code>OpsConfig::quint_spine5</code> sets <code>compact_op_log: false</code>.</p>
+        <div class="fix-box"><strong>Remediation:</strong> Replace componentwise &ldquo;Franken-record&rdquo; merging on equal-version single-author atoms with a <strong>whole-record deterministic winner</strong> ordered by <code>(safety_priority_tuple, op_hash)</code> (e.g. <code>(status.rank(), q_code, op_hash)</code> for check-ins; <code>(lamport, body, epoch_day, op_hash)</code> for bulletins), store or match that exact winner key inside <code>compact_op_log</code> so the single retained <code>SignedOpsTxV1</code> always reproduces 100% of committed register state, and enable <code>compact_op_log</code> in <code>ops_spine.qnt</code>.</div>
+      </div>
+    </div>
+
+    <!-- F-02 -->
+    <div class="finding" data-sev="crit" style="--sev: var(--rose);">
+      <div class="finding-head">
+        <div class="finding-title">F-02 &middot; MeshCore Binary CRDT Sync (<code>0x19 CMD_SEND_RAW_DATA</code>) Drops Learned Repeater <code>out_path</code> and Transmits Zero-Hop Only</div>
+        <span class="pill pill-crit">Critical &middot; LoRa Transport</span>
+      </div>
+      <div class="finding-meta">crates/lantern-meshcore/src/meshcore.rs:301-325 &middot; crates/lantern/src/radio_transport.rs:369-386</div>
+      <div class="finding-body">
+        <p><strong>Root Cause:</strong> In MeshCore&rsquo;s Companion protocol, <code>CMD_SEND_RAW_DATA (0x19)</code> emits <code>PAYLOAD_TYPE_RAW_CUSTOM (0x0F)</code> using <code>ROUTE_TYPE_DIRECT</code>&mdash;stock MeshCore Repeaters <strong>never flood raw custom packets when <code>path_len == 0</code></strong>. While <code>meshcore.rs:308</code> explicitly documents in a comment that <code>RESP_CODE_CONTACT / PUSH_CODE_NEW_ADVERT</code> carries <code>body[34] = out_path_len</code> and <code>body[35..99] = out_path (64B)</code> learned from flood adverts, the parser discards bytes <code>34..99</code> and <code>MeshCoreTransport::send_raw_sync</code> hardcodes <code>path: Vec::new()</code>. Citizen text DMs and <code>#lantern</code> messages traverse repeaters, <strong>but Hub-to-Hub binary CRDT sync (<code>0x20&ndash;0x26</code>) silently fails across any MeshCore repeater hop</strong>.</p>
+        <div class="fix-box"><strong>Remediation:</strong> Parse <code>out_path_len</code> and <code>out_path</code> in <code>MeshCoreEvent::Contact</code>, cache learned repeater paths per peer Hub radio key (refreshed by periodic <code>SendSelfAdvert { flood: true }</code>), and emit directed <code>SendRawData { path, payload }</code> to each known peer path while keeping a 0-hop broadcast for adjacent discovery.</div>
+      </div>
+    </div>
+
+    <!-- F-03 -->
+    <div class="finding" data-sev="high" style="--sev: var(--orange);">
+      <div class="finding-head">
+        <div class="finding-title">F-03 &middot; <code>adopt_and_merge_channel</code> Silently Downgrades <code>StrictPqMac</code> to <code>HybridOptional</code> and Wipes PQ Burn State</div>
+        <span class="pill pill-high">High &middot; D14 PQ Security</span>
+      </div>
+      <div class="finding-meta">crates/lantern/src/ops_hub.rs:1775-1790, 2006-2014 &middot; crates/lantern/src/lantern_vault.rs:377, 1207-1242</div>
+      <div class="finding-body">
+        <p><strong>Root Cause:</strong> Violates <code>D14</code> invariant <code>PQ-2</code> (no silent downgrade). When a Hub adopts a peer channel via 1-tap <code>Link &amp; Sync</code> or <code>lantern1:</code> invite, <code>adopt_and_merge_channel</code> constructs <code>new_cfg = OpsConfig::production(...)</code>&mdash;which defaults to <code>ChannelAuthMode::HybridOptional</code> and empty <code>pq_burn_commits</code>&mdash;copies only slot capacities, and instantiates a fresh <code>OpsState::new</code> that drops <code>pq_burn_proofs</code>. Furthermore, <code>LNTI\x03</code> (carrying <code>pq_burn_commits</code> in invites, specified in <code>PQ_BURN_AND_CHANNEL_MAC.md</code> &sect;3.2) is unimplemented.</p>
+        <div class="fix-box"><strong>Remediation:</strong> Preserve <code>StrictPqMac</code> monotonically across <code>adopt_and_merge_channel</code> (and default 1-tap <code>HubLinkGrantV1</code>-paired channels to <code>StrictPqMac</code> since both sides share the 256-bit <code>ferry_secret</code>), merge <code>old_cfg.pq_burn_commits</code> + verified <code>pq_burn_proofs</code>, and add <code>LNTI\x03</code> burn-commitment fields to <code>LanternPeerInvite</code>.</div>
+      </div>
+    </div>
+
+    <!-- F-04 -->
+    <div class="finding" data-sev="high" style="--sev: var(--orange);">
+      <div class="finding-head">
+        <div class="finding-title">F-04 &middot; 1-Tap <code>HubLinkGrantV1</code> (<code>0x24</code>) Is Non-Transitive for &ge;3 Hubs, Causing Partial Mesh Deafness &amp; Endless Repair Storms</div>
+        <span class="pill pill-high">High &middot; Multi-Hall Sync</span>
+      </div>
+      <div class="finding-meta">crates/lantern-ops/src/wire.rs:1984-2055 &middot; crates/lantern/src/ops_hub.rs:1480-1565, 1619-1637</div>
+      <div class="finding-body">
+        <p><strong>Root Cause:</strong> <code>HubLinkGrantV1</code> encrypts only <code>(channel_id || ferry_secret)</code> (<code>48 B</code>) with zero roster <code>PeerId</code>s. If Hall A and Hall B are linked (<code>{A, B}</code>), and Hall A later 1-tap links ad-hoc Hall C (with A as <code>deterministic_link_winner</code>): A&rsquo;s roster becomes <code>{A, B, C}</code>, C&rsquo;s roster becomes <code>{A, C}</code>, and B&rsquo;s roster stays <code>{A, B}</code>. B drops all C-signed ops (<code>!is_known_principal</code>); C drops all B-signed ops; meanwhile A commits both into <code>A.op_log</code>, so <strong>A&rsquo;s <code>SyncDigestV1</code> buckets permanently mismatch both B and C</strong>, triggering recurring RF/UDP repair bursts every cooldown cycle forever.</p>
+        <div class="fix-box"><strong>Remediation:</strong> Add a compact coordinator-signed, <code>0x26</code>-wrapped <code>RosterEndorseV1</code> atom/frame (<code>~135 B &le; 172 B</code>: endorser sig + new peer <code>32 B</code> pubkey + optional <code>32 B</code> <code>pq_burn_commit</code>) so linking Hall C onto <code>channel_id</code> transitively converges <code>{A, B, C}</code> across all linked halls.</div>
+      </div>
+    </div>
+
+    <!-- F-05 -->
+    <div class="finding" data-sev="high" style="--sev: var(--orange);">
+      <div class="finding-head">
+        <div class="finding-title">F-05 &middot; Desk <code>[Dismiss]</code> Silently No-Ops on Active Hubs While Poisoning Future Guest Slot Reuse</div>
+        <span class="pill pill-high">High &middot; C2 / C10 Logic</span>
+      </div>
+      <div class="finding-meta">crates/lantern-ops/src/types.rs:581-590 &middot; crates/lantern-ops/src/engine.rs:806-811, 1079-1083 &middot; crates/lantern/src/ops_hub.rs:3227, 7717</div>
+      <div class="finding-body">
+        <p><strong>Root Cause:</strong> Three interacting bugs: (1) <code>/desk</code> renders a <code>[Dismiss]</code> button on every guest row and commits <code>ClearQuarantine { action: Dismiss, hub, slot }</code> with flash banner <em>&ldquo;&check; Roll Call updated&rdquo;</em>&mdash;yet <code>CheckInRecord::is_dismissed_live</code> (<code>types.rs:588</code>) requires <code>blocked.contains(&amp;self.signer)</code>! On any active unblocked Hub, <code>is_dismissed_live</code> is <code>false</code>, so spam/duplicate <code>HELP</code> rows stay pinned on Roll Call. (2) <code>engine.rs:1079</code> adds <code>tx.signer</code> to <em>both</em> <code>cleared_by</code> and <code>dismissed_by</code> on <code>Dismiss</code>. (3) When a new family later reuses <code>(hub, slot)</code> at higher <code>(inc, seq)</code>, <code>engine.rs:806-811</code> <strong>copies old <code>cleared_by</code> and <code>dismissed_by</code> onto the new guest</strong>&mdash;both pre-clearing future forged rows if that Hub is later stolen, and hiding innocent future occupants!</p>
+        <div class="fix-box"><strong>Remediation:</strong> (1) Scope <code>ClearQuarantine</code> to a specific <code>(hub, slot, target_inc, target_seq)</code> (resetting <code>cleared_by</code>/<code>dismissed_by</code> when <code>incoming.(inc, seq) &gt; cur.(inc, seq)</code>, except when matching a pre-staged version). (2) Do not insert into <code>cleared_by</code> when <code>action == Dismiss</code>. (3) For active local Desk dismissal, retire/resolve the local guest row directly (or allow coordinator <code>Dismiss</code> scoped to exact <code>(hub, slot, inc, seq)</code> so future slot reuse at <code>seq + 1</code> is never black-holed).</div>
+      </div>
+    </div>
+
+    <!-- F-06 -->
+    <div class="finding" data-sev="high" style="--sev: var(--orange);">
+      <div class="finding-head">
+        <div class="finding-title">F-06 &middot; Contagious Lamport Inflation Survives <code>BlockPeer</code>, Permanently Wedging Bulletins &amp; Match Assignments</div>
+        <span class="pill pill-high">High &middot; BFT Liveness</span>
+      </div>
+      <div class="finding-meta">crates/lantern-ops/src/engine.rs:269-299, 590-599, 1084-1107 &middot; crates/lantern/src/ops_hub.rs:7055-7068, 7191-7205</div>
+      <div class="finding-body">
+        <p><strong>Root Cause:</strong> While <code>next_bulletin_lamport()</code> rightly excludes <code>blocked_latch</code> authors, ingress validation allows any unblocked coordinator to jump straight to <code>lamport = u32::MAX - 1</code>. If <strong>one honest coordinator</strong> posts or clears a notice at <code>/desk</code> <em>before</em> the compromised peer is identified and blocked, <code>next_bulletin_lamport()</code> signs <strong><code>lamport = u32::MAX</code> into the honest coordinator&rsquo;s own unblocked register</strong>. Subsequent <code>BlockPeer(rogue)</code> strips the attacker, <strong>but the honest coordinator&rsquo;s <code>u32::MAX</code> remains live</strong>&mdash;causing <code>checked_add(1)</code> to return <code>Err(InvalidBulletinLamport)</code> forever across the entire Flock unless the honest Hub key is also burned! Identical overflow exists in <code>AssignPost</code>.</p>
+        <div class="fix-box"><strong>Remediation:</strong> Enforce a maximum causal step bound on ingress (e.g. reject <code>lamport &gt; max_unblocked_lamport.saturating_add(1024)</code> and cap wire <code>lamport &le; u32::MAX - 1024</code>), and allow the unblocked holder of the current maximum <code>lamport</code> register to reset their own register&rsquo;s <code>lamport</code> downward via a strictly higher <code>(inc, seq + 1)</code> transaction.</div>
+      </div>
+    </div>
+
+    <!-- F-07 -->
+    <div class="finding" data-sev="high" style="--sev: var(--orange);">
+      <div class="finding-head">
+        <div class="finding-title">F-07 &middot; 8-Bucket Repair Amplification, Nullified <code>rotate_left</code>, Pseudorandom Repair Order &amp; <code>16,384</code>-Op Ferry Cliff</div>
+        <span class="pill pill-high">High &middot; Sync &amp; Scale</span>
+      </div>
+      <div class="finding-meta">crates/lantern-ops/src/sync.rs:24-91 &middot; crates/lantern-ops/src/wire.rs:190, 2419 &middot; crates/lantern/src/ops_hub.rs:958, 1158-1190, 2372</div>
+      <div class="finding-body">
+        <p><strong>Root Cause:</strong> (1) <code>ops_hub.rs:1158</code> calls <code>repairs.rotate_left(salt % len)</code> for fairness, then immediately inserts all repairs into <code>trickle_repairs: BTreeMap&lt;OpHash, _&gt;</code>, which flushes in static <code>OpHash</code> order&mdash;<strong>completely nullifying <code>rotate_left</code></strong> and forcing urgent <code>PqBurn</code>, <code>SetBulletin</code>, and <code>HELP</code> ops with high <code>OpHash</code> bytes to wait hours behind hundreds of <code>Safe</code> check-ins on cold LoRa catch-up! (2) <code>MAX_FERRY_TX_COUNT = 16_384</code> fails with <code>500 FerryTooLarge</code> on a valid 20-hall &times; 1,024-guest <code>--init-fleet</code> deployment (<code>20,480</code> ops).</p>
+        <div class="fix-box"><strong>Remediation:</strong> (1) Order <code>trickle_repairs</code> by <code>(triage_priority_tier, salted_rank)</code> so <code>PqBurn &gt; Bulletin &gt; HELP &gt; Emergency Need &gt; Team &gt; Safe/Offer</code> always transmit in the first 60 seconds, and cap speculative per-digest RF emissions to <code>4&ndash;8</code> txs before re-sampling on the next salted digest. (2) Add 2-stage <code>0x27 SyncSubDigestV1</code> (or RIBLT) and widen <code>MAX_FERRY_TX_COUNT</code> to <code>65,535</code> (or <code>u32</code>). (3) Pack 3&ndash;4 Hub-signed <code>GuestCheckIn</code> atoms per <code>SignedOpsTxV1</code> (<code>MAX_TX_ATOMS = 4</code> already supported!) to cut cold-join airtime by <strong>~45%</strong>.</div>
+      </div>
+    </div>
+
+    <!-- F-08 -->
+    <div class="finding" data-sev="high" style="--sev: var(--orange);">
+      <div class="finding-head">
+        <div class="finding-title">F-08 &middot; Companion UART Burst Overflows LoRa <code>txQueue</code> &amp; <code>150..1,150ms</code> Trickle Listen Fails on <code>1,624ms</code> <code>LongFast</code> Frames</div>
+        <span class="pill pill-high">High &middot; RF Physics</span>
+      </div>
+      <div class="finding-meta">crates/lantern/src/radio_transport.rs:776, 997-1019 &middot; crates/lantern/src/ops_hub.rs:10108-10128</div>
+      <div class="finding-body">
+        <p><strong>Root Cause:</strong> (1) <code>RadioBridgeSession::poll_once</code> wakes every <code>25 ms</code> and pushes up to 4 txs at <code>65&ndash;100 ms</code> UART pacing (<code>10&ndash;15 pkt/s</code>) into a LoRa radio transmitting at <code>0.62 pkt/s</code> (<code>LongFast</code>). Any bucket repair &gt;32 frames silently overflows Meshtastic&rsquo;s 16&ndash;32 packet firmware <code>txQueue</code> in <code>&lt;4 seconds</code> while burning <code>rf_repair_backoff</code> attempts. (2) <code>trickle_listen_delay</code> picks <code>150..1,150 ms</code>&mdash;shorter than <strong>one single 1-hop <code>LongFast</code> frame (<code>1,624 ms</code>)</strong>&mdash;so peer Hubs never finish receiving an overhear packet before their own listen window expires and collides on-air. (3) Meshtastic sync hardcodes <code>hop_limit = 3</code> (<code>radio_transport.rs:776</code>).</p>
+        <div class="fix-box"><strong>Remediation:</strong> Gate <code>RadioBridgeSession</code> TX behind a Time-on-Air token-bucket (computed from <code>(SF, BW, CR)</code> capped at <code>&le;10&ndash;15%</code> duty cycle, or <code>0.8% / 8%</code> in EU868), scale RF Trickle listen windows to <code>2.5&times;&ndash;6&times;</code> single-frame ToA (<code>4&ndash;10 s</code> on <code>LongFast</code>) with RFC 6206 exponential idle doubling up to <code>600 s</code>, and expose <code>--meshtastic-hop-limit</code>.</div>
+      </div>
+    </div>
+
+    <!-- F-09 -->
+    <div class="finding" data-sev="med" style="--sev: var(--amber);">
+      <div class="finding-head">
+        <div class="finding-title">F-09 &middot; Stateless <code>49 B</code> <code>0x26(SyncDigestV1)</code> UDP Replay Evicts <code>UdpPeerTable</code> &amp; Triggers 100&times;&ndash;1000&times; Amplification</div>
+        <span class="pill pill-med">Medium-High &middot; LAN / HaLow UDP</span>
+      </div>
+      <div class="finding-meta">crates/lantern/src/ops_hub.rs:9880-9903, 10417-10466</div>
+      <div class="finding-body">
+        <p><strong>Root Cause:</strong> <code>0x26 PqChannelAuthV1</code> has no timestamp/nonce replay window. In <code>ingest_udp_datagram</code>, any packet with <code>pq_authenticated == true</code> calls <code>peer_table.touch(src, now)</code> and blasts all differing buckets&rsquo; ops back to <code>src</code>. A local Wi-Fi eavesdropper who records <strong>one</strong> <code>49 B</code> <code>0x26(SyncDigestV1)</code> packet and replays it from 64 spoofed UDP <code>SocketAddr</code>s evicts all legitimate dynamic peer Halls from <code>UdpPeerTable</code> (<code>MAX_UDP_PEERS = 64</code>) and reflects hundreds of kilobytes per 49-byte packet to victim IPs.</p>
+        <div class="fix-box"><strong>Remediation:</strong> Require a stateless 2-way cookie echo (<code>BLAKE3_keyed(secret, src_ip_port || minute_slot)</code>) before inserting an unknown UDP <code>SocketAddr</code> into <code>UdpPeerTable</code> or transmitting multi-packet bucket repairs to an unverified address.</div>
+      </div>
+    </div>
+
+    <!-- F-10 -->
+    <div class="finding" data-sev="med" style="--sev: var(--amber);">
+      <div class="finding-head">
+        <div class="finding-title">F-10 &middot; Spoofed-Signer <code>half_0</code> Reassembly Eviction &amp; <code>u32::MAX</code> Born-Closed / Self-Equivocation Traps</div>
+        <span class="pill pill-med">Medium &middot; Wire &amp; Bounds</span>
+      </div>
+      <div class="finding-meta">crates/lantern-ops/src/wire.rs:1552-1577, 1682-1690, 1780-1785 &middot; crates/lantern-ops/src/engine.rs:443-449, 1362-1366</div>
+      <div class="finding-body">
+        <p><strong>Root Cause:</strong> (1) Because Ed25519 signatures sit in <code>half_1</code>, <code>peek_half0_signer</code> trusts the unverified <code>signer</code> bytes in <code>half_0[1..33]</code>; on <code>HybridOptional</code> channels (or by one compromised key), 4 bogus <code>half_0</code> frames naming a coordinator&rsquo;s public key evict all <code>MAX_HALF_SLOTS_PER_SIGNER = 4</code> real pending <code>half_0</code> frames of that coordinator, and malformed <code>half_0</code> bytes stay pinned when <code>decode</code> fails (<code>slot.h1 = None</code>). (2) In <code>select_author_post_slot</code> (<code>engine.rs:444</code>), if a <code>Closed</code> slot reaches <code>slot_seq == u32::MAX</code> while <code>local_inc &le; slot_inc</code>, <code>saturating_add(1)</code> reuses <code>(slot_inc, u32::MAX)</code>, hitting the equal-version join that preserves <code>author_closed = true</code>&mdash;making new posts <strong>born Closed</strong>. (3) Wire txs with <code>inc == u32::MAX</code> saturate <code>local_inc</code> while resetting <code>local_seq = 0</code>.</p>
+        <div class="fix-box"><strong>Remediation:</strong> Validate partial atom framing inside <code>peek_half0_signer</code> and drop the slot if <code>half_0</code> prefix decoding fails; bump <code>next_inc = crec.slot_inc + 1, next_seq = 1</code> whenever <code>crec.slot_seq == u32::MAX</code>; and reject wire transactions with <code>inc == u32::MAX</code> (reserving <code>u32::MAX</code> for local saturation headroom).</div>
+      </div>
+    </div>
+
+    <!-- F-11 -->
+    <div class="finding" data-sev="med" style="--sev: var(--amber);">
+      <div class="finding-head">
+        <div class="finding-title">F-11 &middot; Missing <code>/desk</code> Emergency PQ Burn Route Promised on Printed <code>BURN-CODES.txt</code> + Quint Spine 5 Spec Drift</div>
+        <span class="pill pill-med">Medium &middot; Ops UX &amp; Formal Spec</span>
+      </div>
+      <div class="finding-meta">crates/lantern/src/lantern_vault.rs:735-737 &middot; crates/lantern/src/ops_hub.rs:2312-2333 &middot; docs/spec/ops_spine.qnt</div>
+      <div class="finding-body">
+        <p><strong>Root Cause:</strong> (1) Printed <code>BURN-CODES.txt</code> instructs shelter staff: <em>&ldquo;or paste into /desk -&gt; Emergency PQ Revoke&rdquo;</em>, and <code>HubServerState::trigger_local_pq_burn</code> exists at <code>ops_hub.rs:2312</code>&mdash;<strong>yet no <code>/desk</code> HTML form or <code>POST /desk/pq-burn</code> handler is wired up</strong>! Worse, running CLI <code>lantern --pq-burn</code> against a live Hub fails on <code>VaultFileLock</code>, forcing staff to shut down the shelter Wi-Fi portal during an active emergency just to revoke a stolen Hub. (2) <code>ops_spine.qnt</code> currently omits <code>0x09 OpenPostV2</code>, <code>0x0A AssignPost</code>, <code>0x0B TeamCheckIn</code>, <code>ClearQuarantine::Dismiss</code>, <code>BlobPin top_K</code>, and <code>compact_op_log</code>&mdash;the exact gap where <strong>F-01</strong> and <strong>F-05</strong> hid.</p>
+        <div class="fix-box"><strong>Remediation:</strong> Wire a CSRF-protected <code>POST /desk/pq-burn</code> endpoint + form on <code>/desk</code> invoking <code>trigger_local_pq_burn</code> live without portal downtime, and extend <code>ops_spine.qnt</code> + <code>mutate_ops.sh</code> to model <code>compact_op_log</code>, versioned <code>Dismiss</code> across slot reuse, and <code>AssignPost</code> Lamport bounds.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- SECTION 7: PRIORITIZED 3-PHASE HARDENING ROADMAP                      -->
+  <!-- ===================================================================== -->
+  <section id="roadmap">
+    <h2>7. Recommended 3-Phase Hardening Roadmap</h2>
+    <p class="sec-sub">
+      Ordered by risk-reduction per line of code while preserving zero-JS <code>&lt;16 KB</code> Hub pages, pure deterministic <code>lantern-ops</code> boundaries, and <code>&le;172 B</code> single-frame LoRa compatibility.
+    </p>
+
+    <div class="grid-3">
+      <div class="card" style="--ac: var(--rose);">
+        <span class="pill pill-crit">Phase 1 &middot; Immediate (~180 LoC)</span>
+        <h3>Correctness &amp; Security Hotfixes</h3>
+        <ul>
+          <li><strong>Fix F-01:</strong> Unify equal-version tie-breaking and <code>compact_op_log</code> on whole-tx <code>(safety_tuple, OpHash)</code>; add equivocation-compaction DST &amp; Quint mutant.</li>
+          <li><strong>Fix F-03 &amp; F-11:</strong> Preserve <code>StrictPqMac</code> + <code>pq_burn_commits</code>/<code>proofs</code> in <code>adopt_and_merge_channel</code>, and wire live <code>POST /desk/pq-burn</code> UI.</li>
+          <li><strong>Fix F-05:</strong> Version-bind <code>ClearQuarantine</code> / reset <code>cleared_by</code> &amp; <code>dismissed_by</code> on guest slot rotation, and fix active-Hub Desk dismissal.</li>
+          <li><strong>Fix F-06 &amp; F-10:</strong> Bound ingress Lamport step jumps + fix <code>u32::MAX</code> slot/incarnation saturation.</li>
+        </ul>
+      </div>
+
+      <div class="card" style="--ac: var(--orange);">
+        <span class="pill pill-high">Phase 2 &middot; RF &amp; Fleet (~280 LoC)</span>
+        <h3>Multi-Hop LoRa &amp; Transitive Pairing</h3>
+        <ul>
+          <li><strong>Fix F-02:</strong> Parse MeshCore <code>RESP_CODE_CONTACT</code> <code>out_path</code> and route <code>0x19 SendRawData</code> across Repeaters multi-hop.</li>
+          <li><strong>Fix F-04:</strong> Add 1-frame <code>RosterEndorseV1</code> so 1-tap <code>Link &amp; Sync</code> converges transitively across 3+ ad-hoc Halls.</li>
+          <li><strong>Fix F-08:</strong> Add ToA token-bucket RF pacing (preventing UART <code>txQueue</code> drops), scale RF Trickle listen to <code>4&ndash;10 s</code> + <code>[I_min, I_max]</code> backoff, and prioritize <code>PqBurn &gt; Bulletin &gt; HELP</code> in <code>trickle_repairs</code>.</li>
+          <li><strong>Fix F-09:</strong> Add stateless UDP cookie echo before <code>UdpPeerTable</code> insertion &amp; raise <code>MAX_FERRY_TX_COUNT</code> to <code>65,535</code>.</li>
+        </ul>
+      </div>
+
+      <div class="card" style="--ac: var(--emerald);">
+        <span class="pill pill-ok">Phase 3 &middot; Next-Gen Scale (~350 LoC)</span>
+        <h3>O(d) Set Reconciliation &amp; Spec Parity</h3>
+        <ul>
+          <li><strong>Upgrade <code>SyncDigestV1</code> (F-07):</strong> Add <code>0x27 SyncSubDigestV1</code> (64 sub-buckets in 1 LoRa frame, <strong>52&times;</strong> less single-loss traffic) or a <strong>Rateless IBLT (RIBLT)</strong> coded <code>OpHash</code> stream (<strong>100&times;</strong> less traffic, 0 extra RTTs).</li>
+          <li><strong>4-Atom Guest Batching:</strong> Co-pack up to 4 Hub-signed <code>GuestCheckIn</code> atoms into 1 <code>SignedOpsTxV1</code> during cold catch-up (<strong>~45%</strong> airtime savings, zero wire changes).</li>
+          <li><strong>Fountain-Coded QR &amp; Quint v2:</strong> Wrap looping QR <code>.bfferry</code> exports in LT/RaptorQ fountain symbols and bring <code>ops_spine.qnt</code> to 1:1 coverage of atoms <code>0x09&ndash;0x0B</code> + <code>compact_op_log</code>.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- SECTION 8: IMPLEMENTATION & VERIFICATION SCORECARD                    -->
+  <!-- ===================================================================== -->
+  <section id="scorecard">
+    <h2>8. Implementation &amp; Verification Scorecard (<code>feat/crdt-hardening-roadmap</code>)</h2>
+    <p class="sec-sub">
+      All 11 audit findings (<code>F-01</code>&ndash;<code>F-11</code>) and all three roadmap phases were implemented via a 5-worker <code>/swarm</code> and verified with TDD, formal Quint invariant simulation + mutation testing, adversarial byte/permutation fuzzing, automated Lean architecture boundary audits, and Round 8 multi-seed DST.
+    </p>
+
+    <div class="kpi-grid">
+      <div class="kpi" style="--ac: var(--emerald);">
+        <div class="kpi-label">Findings Remediated</div>
+        <div class="kpi-num">11 / 11 Fixed</div>
+        <div class="kpi-note">Phases 1, 2 &amp; 3 implemented end-to-end across <code>lantern-ops</code>, <code>lantern-meshcore</code>, and <code>lantern</code>.</div>
+      </div>
+      <div class="kpi" style="--ac: var(--glacier);">
+        <div class="kpi-label">Quint Spine 5 Mutants</div>
+        <div class="kpi-num">30 / 30 Killed</div>
+        <div class="kpi-note"><code>quint typecheck</code> + 1,000-sample <code>inv</code> pass; <code>OM01</code>&ndash;<code>OM30</code> all killed with 0 survivors.</div>
+      </div>
+      <div class="kpi" style="--ac: var(--amber);">
+        <div class="kpi-label">Fuzz &amp; Property Trials</div>
+        <div class="kpi-num">68,000+ Frames</div>
+        <div class="kpi-note">520 equivocation-compaction seeds, 30k wire frames, 10k fountain droplets, 25k stream mutations: 0 panics.</div>
+      </div>
+      <div class="kpi" style="--ac: var(--violet);">
+        <div class="kpi-label">Single-Loss RF Savings</div>
+        <div class="kpi-num">35&times;&ndash;64&times; Fewer</div>
+        <div class="kpi-note"><code>0x27 SyncSubDigestV1</code> (<code>155 B &le; 172 B</code>) + 4-atom guest batching + ToA token-bucket pacing.</div>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Phase &amp; Finding</th>
+            <th>Implemented Artifacts</th>
+            <th>Verification Evidence (TDD &middot; Quint &middot; Fuzz &middot; Lean &middot; DST)</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Phase 1 &middot; F-01</strong><br/>Equivocation + <code>compact_op_log</code></td>
+            <td>Whole-atom deterministic tuple tie-breaking in <code>engine.rs</code> + exact winning-payload verification in <code>sync.rs</code> (<code>collect_supporting_facts</code>).</td>
+            <td>Quint <code>inv_p1_convergence</code> + mutants <code>OM26</code> &amp; <code>OM29</code> killed; <code>520</code>-seed multi-island equivocation-compaction fuzzer.</td>
+            <td><span class="pill pill-ok">Verified</span></td>
+          </tr>
+          <tr>
+            <td><strong>Phase 1 &middot; F-03 &amp; F-11</strong><br/><code>StrictPqMac</code> &amp; <code>/desk/pq-burn</code></td>
+            <td><code>LNTI\x03</code> invites, monotonic <code>StrictPqMac</code> + <code>pq_burn_commits</code>/<code>proofs</code> merge, and zero-JS <code>POST /desk/pq-burn</code> (<code>&lt; 16 KB</code> budget).</td>
+            <td><code>ops_hub_test</code>, <code>ops_hub_ui_test</code> (<code>&lt; FIRST_LOAD_BUDGET_BYTES</code> at 32 peers), and <code>DST R8-S2</code> live 4-Hall HTTP burn amputation.</td>
+            <td><span class="pill pill-ok">Verified</span></td>
+          </tr>
+          <tr>
+            <td><strong>Phase 1 &middot; F-05</strong><br/><code>0x0C SetGuestDisposition</code></td>
+            <td><code>24 B</code> atom (<code>155 B</code> PQ-wrapped) binding <code>Keep | Dismiss</code> to <code>(hub, slot, target_inc, target_seq)</code>; works on active &amp; blocked Hubs and resets on slot reuse.</td>
+            <td>Quint <code>inv_f05_guest_disposition</code> + mutants <code>OM27</code> &amp; <code>OM28</code> killed; <code>300</code>-seed permutation fuzzer + <code>DST R8-S2</code>.</td>
+            <td><span class="pill pill-ok">Verified</span></td>
+          </tr>
+          <tr>
+            <td><strong>Phase 1 &middot; F-06 &amp; F-10</strong><br/>Lamport Self-Heal &amp; Bounds</td>
+            <td>Self-excluding <code>next_bulletin_lamport_for</code> / <code>next_assign_lamport_for</code>, <code>slot_seq == u32::MAX</code> rollover, <code>inc == u32::MAX</code> wire rejection, <code>half_0</code> poison eviction, <code>MAX_FERRY_TX_COUNT = 65_535</code>.</td>
+            <td>Quint <code>inv_f06_lamport_recovery</code> + mutant <code>OM30</code> killed; <code>200</code>-seed Lamport fuzzer + <code>30,000</code>-frame wire/reassembler fuzzer.</td>
+            <td><span class="pill pill-ok">Verified</span></td>
+          </tr>
+          <tr>
+            <td><strong>Phase 2 &middot; F-02 &amp; F-08</strong><br/>MeshCore Multi-Hop &amp; ToA Pacing</td>
+            <td>Companion v3 <code>out_path</code> parsing &amp; multi-hop <code>0x19 SendRawData</code> routing; SX126x ToA estimator, 15% duty-cycle token bucket, RFC 6206 <code>[I_min, I_max]</code> scaling, ToA listen window, <code>--meshtastic-hop-limit</code>.</td>
+            <td>Automated Lean dependency/purity token scanner (<code>0</code> workspace deps in radio crates, <code>O_NOFOLLOW</code> verified) + <code>DST R8-S1</code> 2-hop repeater under 25% loss.</td>
+            <td><span class="pill pill-ok">Verified</span></td>
+          </tr>
+          <tr>
+            <td><strong>Phase 2 &middot; F-04 &amp; F-09</strong><br/><code>0x28 RosterVouchV1</code> &amp; <code>0x29</code> Cookie</td>
+            <td><code>0x28 RosterVouchV1</code> (<code>127/159 B &le; 172 B</code>) transitive 3+ Hub pairing + RF grant retry on loss; stateless keyed-BLAKE3 <code>0x29</code> UDP cookie anti-replay challenge.</td>
+            <td><code>DST R8-S2</code> non-clique 4-Hall transitive convergence; <code>DST R8-S3</code> 128-IP spoofed replay flood (<code>0</code> evictions, <code>0</code> tx reflections).</td>
+            <td><span class="pill pill-ok">Verified</span></td>
+          </tr>
+          <tr>
+            <td><strong>Phase 3 &middot; F-07, Batching &amp; QR</strong><br/><code>0x27 SyncSubDigestV1</code> &amp; LT Fountain</td>
+            <td>64-sub-bucket <code>0x27 SyncSubDigestV1</code> (<code>155 B &le; 172 B</code>), triage-priority repair queue, 4-atom <code>build_local_guest_batch_txs</code>, and GF(2) RREF <code>fountain.rs</code> QR codec.</td>
+            <td><code>DST R8-S3</code> &amp; 640-guest fuzzer (<code>35&times;&ndash;64&times;</code> fewer single-loss repair txs); <code>DST R8-S4</code> mid-carousel QR recovery under 35%&ndash;50% glare loss.</td>
+            <td><span class="pill pill-ok">Verified</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    <span>Open Lantern Spine 5 CRDT Review &middot; Generated from parallel 4-scout distributed systems &amp; codebase audit</span>
+    <span>Workspace: <code>crates/lantern-ops</code> &middot; <code>crates/lantern</code> &middot; <code>docs/spec/ops_spine.qnt</code></span>
+  </footer>
+
+</div>
+
+<script>
+  function filterFindings(sev, btn) {
+    var buttons = document.querySelectorAll('.filter-btn');
+    for (var i = 0; i < buttons.length; i++) buttons[i].classList.remove('active');
+    btn.classList.add('active');
+    var cards = document.querySelectorAll('.finding');
+    for (var j = 0; j < cards.length; j++) {
+      var c = cards[j];
+      c.style.display = (sev === 'all' || c.getAttribute('data-sev') === sev) ? '' : 'none';
+    }
+  }
+</script>
+</body>
+</html>

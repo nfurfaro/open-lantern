@@ -388,7 +388,8 @@ impl CanonicalAtom {
             },
             OpsAtomWire::OpenPostV2 { .. }
             | OpsAtomWire::AssignPost { .. }
-            | OpsAtomWire::TeamCheckIn { .. } => {
+            | OpsAtomWire::TeamCheckIn { .. }
+            | OpsAtomWire::SetGuestDisposition { .. } => {
                 unreachable!("Spine 5 ITF traces only contain v1 0x01..=0x08 atoms")
             }
         }

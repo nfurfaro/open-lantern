@@ -209,6 +209,7 @@ pub enum MeshCoreEvent {
         public_key: [u8; 32],
         node_type: u8,
         name: String,
+        out_path: Option<Vec<u8>>,
     },
     /// Asynchronous `PUSH_CODE_ADVERT` (`0x80`) notifying that a contact with `public_key` advertised.
     Advert {
@@ -305,9 +306,21 @@ impl MeshCoreEvent {
                 let public_key: [u8; 32] = body[0..32].try_into().unwrap();
                 let node_type = body[32];
                 // Companion v3 RESP_CODE_CONTACT / PUSH_CODE_NEW_ADVERT layout (after opcode):
-                // [0..32]=pubkey, [32]=type, [33]=flags, [34]=out_path_len, [35..99]=out_path(64B),
+                // [0..32]=pubkey, [32]=type, [33]=flags, [34]=out_path_len (0xFF/-1 = flood/unknown,
+                // 0..=64 = directed repeater path byte count), [35..99]=out_path(64B),
                 // [99..131]=adv_name(32B, NUL-terminated).
-                let name_slice = if body.len() > 99 {
+                let out_path = if body.len() >= 99 {
+                    let raw_len = body[34];
+                    if (1..=64).contains(&raw_len) {
+                        let len = usize::from(raw_len);
+                        Some(body[35..35 + len].to_vec())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let name_slice = if body.len() >= 99 {
                     &body[99..body.len().min(131)]
                 } else {
                     &body[33..]
@@ -321,6 +334,7 @@ impl MeshCoreEvent {
                     public_key,
                     node_type,
                     name,
+                    out_path,
                 })
             }
             PUSH_CODE_ADVERT => {
@@ -793,7 +807,7 @@ mod tests {
         new_adv.extend_from_slice(&[0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6]);
         new_adv.extend_from_slice(&[0x00u8; 26]); // rest of 32B pk
         new_adv.push(1); // node_type
-        new_adv.extend_from_slice(&[0u8; 66]); // flags + out_path_len + out_path(64)
+        new_adv.extend_from_slice(&[0u8; 66]); // flags + out_path_len(0) + out_path(64)
         let mut name_buf = [0u8; 32];
         name_buf[..8].copy_from_slice(b"Ranger-1");
         new_adv.extend_from_slice(&name_buf);
@@ -803,12 +817,90 @@ mod tests {
                 public_key,
                 node_type,
                 name,
+                out_path,
             } => {
                 assert_eq!(&public_key[..6], &[0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6]);
                 assert_eq!(node_type, 1);
                 assert_eq!(name, "Ranger-1");
+                assert_eq!(out_path, None);
             }
             other => panic!("expected Contact from PUSH_CODE_NEW_ADVERT, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn contact_and_new_advert_parse_v3_repeater_out_path_and_handle_flood_or_short_frames() {
+        let pk = [0x33u8; 32];
+
+        // 1. Companion v3 RESP_CODE_CONTACT with a 3-hop directed repeater path [0xAA, 0xBB, 0xCC].
+        let mut v3_directed = vec![RESP_CODE_CONTACT];
+        v3_directed.extend_from_slice(&pk); // body[0..32]
+        v3_directed.push(1); // body[32] = node_type
+        v3_directed.push(0); // body[33] = flags
+        v3_directed.push(3); // body[34] = out_path_len (3 repeater hops)
+        let mut path_buf = [0x99u8; 64];
+        path_buf[..3].copy_from_slice(&[0xAA, 0xBB, 0xCC]);
+        v3_directed.extend_from_slice(&path_buf); // body[35..99]
+        let mut name_buf = [0u8; 32];
+        name_buf[..10].copy_from_slice(b"Pine Ridge");
+        v3_directed.extend_from_slice(&name_buf); // body[99..131]
+        assert_eq!(
+            MeshCoreEvent::from_payload(&v3_directed).unwrap(),
+            MeshCoreEvent::Contact {
+                public_key: pk,
+                node_type: 1,
+                name: "Pine Ridge".into(),
+                out_path: Some(vec![0xAA, 0xBB, 0xCC]),
+            }
+        );
+
+        // 2. Maximum 64-hop directed repeater path with body.len() == 99 (no trailing name bytes).
+        let mut v3_max_path = vec![PUSH_CODE_NEW_ADVERT];
+        v3_max_path.extend_from_slice(&pk);
+        v3_max_path.push(2);
+        v3_max_path.push(0);
+        v3_max_path.push(64);
+        let full_64: Vec<u8> = (1u8..=64u8).collect();
+        v3_max_path.extend_from_slice(&full_64);
+        assert_eq!(
+            MeshCoreEvent::from_payload(&v3_max_path).unwrap(),
+            MeshCoreEvent::Contact {
+                public_key: pk,
+                node_type: 2,
+                name: String::new(),
+                out_path: Some(full_64),
+            }
+        );
+
+        // 3. Unknown/flood path (`out_path_len == 0xFF` / `-1i8`) and out-of-bounds (`65`) yield `None`.
+        for raw_len in [0u8, 0xFFu8, 65u8] {
+            let mut v3_flood = v3_directed.clone();
+            v3_flood[1 + 34] = raw_len;
+            assert_eq!(
+                MeshCoreEvent::from_payload(&v3_flood).unwrap(),
+                MeshCoreEvent::Contact {
+                    public_key: pk,
+                    node_type: 1,
+                    name: "Pine Ridge".into(),
+                    out_path: None,
+                },
+                "raw_len={raw_len:#x} must map to out_path=None"
+            );
+        }
+
+        // 4. Short legacy frame (`body.len() < 99`) parses legacy name and sets `out_path = None`.
+        let mut short_contact = vec![RESP_CODE_CONTACT];
+        short_contact.extend_from_slice(&pk);
+        short_contact.push(1);
+        short_contact.extend_from_slice(b"OakHall\0");
+        assert_eq!(
+            MeshCoreEvent::from_payload(&short_contact).unwrap(),
+            MeshCoreEvent::Contact {
+                public_key: pk,
+                node_type: 1,
+                name: "OakHall".into(),
+                out_path: None,
+            }
+        );
     }
 }

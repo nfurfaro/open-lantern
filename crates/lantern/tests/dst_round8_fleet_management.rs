@@ -278,14 +278,38 @@ fn run_pairwise_udp_anti_entropy(
     .unwrap();
     for (_dest, payload) in replies_j {
         frames_sent += 1;
-        let _ = ingest_udp_datagram(
+        if let Ok(follow_i) = ingest_udp_datagram(
             &mut hubs[i].state,
             &mut hubs[i].udp_peers,
             addr_j,
             &payload,
             salt.wrapping_add(5),
             now,
-        );
+        ) {
+            for (_dest2, payload2) in follow_i {
+                frames_sent += 1;
+                if let Ok(follow_j) = ingest_udp_datagram(
+                    &mut hubs[j].state,
+                    &mut hubs[j].udp_peers,
+                    addr_i,
+                    &payload2,
+                    salt.wrapping_add(7),
+                    now,
+                ) {
+                    for (_dest3, payload3) in follow_j {
+                        frames_sent += 1;
+                        let _ = ingest_udp_datagram(
+                            &mut hubs[i].state,
+                            &mut hubs[i].udp_peers,
+                            addr_j,
+                            &payload3,
+                            salt.wrapping_add(11),
+                            now,
+                        );
+                    }
+                }
+            }
+        }
     }
     let digest_j = hubs[j].state.encode_sync_digest(salt.wrapping_add(17));
     let replies_i = ingest_udp_datagram(
@@ -299,14 +323,38 @@ fn run_pairwise_udp_anti_entropy(
     .unwrap();
     for (_dest, payload) in replies_i {
         frames_sent += 1;
-        let _ = ingest_udp_datagram(
+        if let Ok(follow_j) = ingest_udp_datagram(
             &mut hubs[j].state,
             &mut hubs[j].udp_peers,
             addr_i,
             &payload,
             salt.wrapping_add(23),
             now,
-        );
+        ) {
+            for (_dest2, payload2) in follow_j {
+                frames_sent += 1;
+                if let Ok(follow_i) = ingest_udp_datagram(
+                    &mut hubs[i].state,
+                    &mut hubs[i].udp_peers,
+                    addr_j,
+                    &payload2,
+                    salt.wrapping_add(29),
+                    now,
+                ) {
+                    for (_dest3, payload3) in follow_i {
+                        frames_sent += 1;
+                        let _ = ingest_udp_datagram(
+                            &mut hubs[j].state,
+                            &mut hubs[j].udp_peers,
+                            addr_i,
+                            &payload3,
+                            salt.wrapping_add(31),
+                            now,
+                        );
+                    }
+                }
+            }
+        }
     }
     frames_sent
 }
@@ -1170,15 +1218,49 @@ fn dst_r8_s3_mid_flight_adopt_merge_concurrent_revocation_pq_burn_loss_and_wal_f
             if let Ok(replies) = replies {
                 for (_dest, payload) in replies {
                     if !rng.gen_bool(0.30) {
-                        let hs = &mut pair[src];
-                        let _ = ingest_udp_datagram(
-                            &mut hs.state,
-                            &mut hs.udp_peers,
-                            dst_addr,
-                            &payload,
-                            salt + 200 + src as u32,
-                            now,
-                        );
+                        let follow = {
+                            let hs = &mut pair[src];
+                            ingest_udp_datagram(
+                                &mut hs.state,
+                                &mut hs.udp_peers,
+                                dst_addr,
+                                &payload,
+                                salt + 200 + src as u32,
+                                now,
+                            )
+                        };
+                        if let Ok(follow) = follow {
+                            for (_dest2, payload2) in follow {
+                                if !rng.gen_bool(0.30) {
+                                    let follow2 = {
+                                        let hd = &mut pair[dst];
+                                        ingest_udp_datagram(
+                                            &mut hd.state,
+                                            &mut hd.udp_peers,
+                                            src_addr,
+                                            &payload2,
+                                            salt + 300 + dst as u32,
+                                            now,
+                                        )
+                                    };
+                                    if let Ok(follow2) = follow2 {
+                                        for (_dest3, payload3) in follow2 {
+                                            if !rng.gen_bool(0.30) {
+                                                let hs = &mut pair[src];
+                                                let _ = ingest_udp_datagram(
+                                                    &mut hs.state,
+                                                    &mut hs.udp_peers,
+                                                    dst_addr,
+                                                    &payload3,
+                                                    salt + 400 + src as u32,
+                                                    now,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1646,7 +1728,7 @@ fn dst_r8_s5_fleet_scale_stress_32_hubs_power_cuts_dead_rtc_and_compaction() {
     //    (ring + chord edges: each hub talks to +1, +5, +13 mod 32).
     let offsets = [1usize, 5, 13];
     let mut converged_round = None;
-    for round in 0..20u32 {
+    for round in 0..36u32 {
         let salt = 12_000 + round * 37;
         for i in 0..32usize {
             let off = offsets[(round as usize + i) % offsets.len()];
@@ -1656,30 +1738,41 @@ fn dst_r8_s5_fleet_scale_stress_32_hubs_power_cuts_dead_rtc_and_compaction() {
             }
             let dig = hubs[i].state.encode_sync_digest(salt + i as u32);
             let addr_i = hubs[i].udp_addr;
-            let addr_j = hubs[j].udp_addr;
-            let replies = {
-                let hj = &mut hubs[j];
-                ingest_udp_datagram(
-                    &mut hj.state,
-                    &mut hj.udp_peers,
-                    addr_i,
-                    &dig,
-                    salt + 100 + j as u32,
-                    now,
-                )
-            };
-            if let Ok(replies) = replies {
-                for (_dest, payload) in replies {
-                    if !rng.gen_bool(0.25) {
-                        let hi = &mut hubs[i];
-                        let _ = ingest_udp_datagram(
-                            &mut hi.state,
-                            &mut hi.udp_peers,
-                            addr_j,
-                            &payload,
-                            salt + 200 + i as u32,
+            let mut queue: Vec<(usize, usize, SocketAddr, Vec<u8>, u32)> =
+                vec![(i, j, addr_i, dig, salt + 100 + j as u32)];
+            for leg in 0..6u32 {
+                if queue.is_empty() {
+                    break;
+                }
+                let batch = std::mem::take(&mut queue);
+                for (sender_idx, recv_idx, sender_addr, pkt, r_salt) in batch {
+                    if leg > 0 && rng.gen_bool(0.25) {
+                        continue;
+                    }
+                    let replies = {
+                        let hr = &mut hubs[recv_idx];
+                        ingest_udp_datagram(
+                            &mut hr.state,
+                            &mut hr.udp_peers,
+                            sender_addr,
+                            &pkt,
+                            r_salt,
                             now,
-                        );
+                        )
+                    };
+                    if let Ok(replies) = replies {
+                        let recv_addr = hubs[recv_idx].udp_addr;
+                        for (dest, reply_pkt) in replies {
+                            if dest == hubs[sender_idx].udp_addr {
+                                queue.push((
+                                    recv_idx,
+                                    sender_idx,
+                                    recv_addr,
+                                    reply_pkt,
+                                    r_salt.wrapping_add(100 + leg * 17),
+                                ));
+                            }
+                        }
                     }
                 }
             }

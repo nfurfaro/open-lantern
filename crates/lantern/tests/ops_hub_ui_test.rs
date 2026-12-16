@@ -980,3 +980,83 @@ fn wp3_lantern_warm_light_mode_and_shift_summary_are_zero_js() {
     assert!(!guide.to_ascii_lowercase().contains("<script"));
     assert_no_bare_amp(&guide);
 }
+
+#[test]
+fn stage1_f11_desk_emergency_pq_revoke_form_zero_js_and_budget() {
+    use lantern::hub_access::HubTheme;
+    use lantern::ops_hub::{DeskNotice, DiscoveredHub, parse_desk_notice, render_desk_page_html};
+    use lantern_ops::FlockTag;
+
+    assert_eq!(
+        parse_desk_notice("ok=pq_burn").unwrap(),
+        DeskNotice::PqBurned
+    );
+    assert_eq!(
+        parse_desk_notice("e=pq_burn").unwrap(),
+        DeskNotice::PqBurnInvalid
+    );
+
+    let view = hostile_view(42, 40, 40, 10);
+    let mut names = BTreeMap::new();
+    let mut remote_peers = Vec::new();
+    for i in 0..31usize {
+        let p = PeerId::from_label(&format!("pine-ridge-peer-{i}"));
+        names.insert(p, format!("Pine Hall {i:02}"));
+        remote_peers.push(p);
+    }
+    let mut discovered = Vec::new();
+    for i in 0..16usize {
+        let p = PeerId::from_label(&format!("pine-ridge-disc-{i}"));
+        discovered.push(DiscoveredHub {
+            hub_pk: p,
+            petname: format!("Ridge {i:02}"),
+            flock_tag: FlockTag([0xAA, 0xBB, 0xCC, i as u8]),
+            has_ops: true,
+            peer_count: 0,
+            last_heard: std::time::Instant::now(),
+            udp_addr: None,
+            approved_by_local_desk: i % 2 == 0,
+        });
+    }
+    let owners = PostOwners::default();
+    let ctx = PageCtx {
+        channel_name: "pine-ridge",
+        petnames: &names,
+        csrf_nonce: &"f".repeat(32),
+        status: status(),
+        rights: CloseRights {
+            viewer: Viewer::Desk,
+            hub_id: PeerId::from_label("pine-ridge-main"),
+            hub_is_coordinator: true,
+            owners: &owners,
+        },
+        desk_enabled: true,
+        theme: HubTheme::Dark,
+        telemetry: None,
+        outbox_queued: 0,
+        now_epoch_secs: 0,
+        has_map_tiles: true,
+        coordinator_name: Some("Dana"),
+        remote_peers: &remote_peers,
+        discovered_hubs: &discovered,
+    };
+
+    for notice in [
+        DeskNotice::None,
+        DeskNotice::PqBurned,
+        DeskNotice::PqBurnInvalid,
+    ] {
+        let html = render_desk_page_html(&ctx, &view, notice);
+        assert!(html.contains("action=/desk/pq-burn"), "{html}");
+        assert!(html.contains("Emergency PQ Revoke"), "{html}");
+        assert!(!html.to_ascii_lowercase().contains("<script"));
+        assert_no_bare_amp(&html);
+        let wire_bytes = gzip_bytes(html.as_bytes()).len()
+            + gzip_bytes(HUB_STYLESHEET_CSS.as_bytes()).len()
+            + HUB_LOGO_JPG.len();
+        assert!(
+            wire_bytes < FIRST_LOAD_BUDGET_BYTES,
+            "maximally populated /desk first-load wire size {wire_bytes} B must stay < {FIRST_LOAD_BUDGET_BYTES} B"
+        );
+    }
+}

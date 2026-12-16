@@ -24,6 +24,11 @@ module ops_spine {
   pure val KNOWN_BLOBS: Set[str] = Set("map_v1", "fw_v2")
 
   pure val MAX_EPOCH_STEP_DAYS: int = 30
+  pure val MAX_LAMPORT: int = 10
+
+  type GuestDispositionAction =
+    | DispKeep
+    | DispDismiss
 
   type WelfareStatus =
     | StatusHelp
@@ -55,10 +60,13 @@ module ops_spine {
   type CheckInRecord = {
     inc: int,
     seq: int,
+    has_body: bool,
     status: WelfareStatus,
     epoch_day: int,
     signer: str,
     cleared_by: Set[str],
+    ver_cleared_by: Set[str],
+    ver_dismissed_by: Set[str],
   }
 
   type CheckInView = {
@@ -119,6 +127,13 @@ module ops_spine {
     | AtomClosePost({ target_author: str, slot: int, slot_inc: int, slot_seq: int })
     | AtomPinBlob({ blob_id: str })
     | AtomClearGuestQuarantine({ hub: str, slot: int })
+    | AtomSetGuestDisposition({
+        disp_action: GuestDispositionAction,
+        hub: str,
+        slot: int,
+        target_inc: int,
+        target_seq: int,
+      })
     | AtomSetBulletin({ lamport: int, msg: str })
 
   type SignedCanonicalOp = {
@@ -173,6 +188,25 @@ module ops_spine {
     seen_pq_burn_replicated: bool,
     seen_quantum_forger_blocked: bool,
   }
+
+  type HardeningObservers = {
+    lamport_self_pin_bug_seen: bool,
+    seen_f01_equiv_compacted_sync: bool,
+    seen_f05_dismiss_revoke_and_reuse: bool,
+    seen_f06_lamport_self_healed: bool,
+  }
+
+  type SupportFactKey =
+    | FactMemberCheckIn(str)
+    | FactGuestCheckIn({ hub: str, slot: int })
+    | FactQuarantineClear({ hub: str, slot: int, coord: str })
+    | FactGuestVerClear({ hub: str, slot: int, coord: str })
+    | FactGuestVerDismiss({ hub: str, slot: int, coord: str })
+    | FactBoardOpen(BoardKey)
+    | FactBoardAnswered({ author: str, slot: int, responder: str })
+    | FactBoardClosed({ author: str, slot: int, closer: str })
+    | FactBlobPin({ blob_id: str, pinner: str })
+    | FactBulletin(str)
 
   // D14: Public registered 32-byte PQ burn commitments (write-once per principal)
   // and their matching offline cold preimages (never stored in online field vaults).
@@ -229,6 +263,78 @@ module ops_spine {
   pure def join_kind_tie(a: PostKind, b: PostKind): PostKind =
     if (kind_rank(a) >= kind_rank(b)) a else b
 
+  // F-01: Whole-record deterministic equivocation tie-breakers at equal `(inc, seq)` / `(slot_inc, slot_seq)`.
+  pure def checkin_equiv_beats(st1: WelfareStatus, ep1: int, st2: WelfareStatus, ep2: int): bool =
+    (status_rank(st1) > status_rank(st2)) or
+    ((status_rank(st1) == status_rank(st2)) and (ep1 > ep2))
+
+  pure def post_equiv_beats(
+    k1: PostKind, q1: int, e1: int,
+    k2: PostKind, q2: int, e2: int
+  ): bool =
+    (kind_rank(k1) > kind_rank(k2)) or
+    ((kind_rank(k1) == kind_rank(k2)) and (
+      (q1 > q2) or ((q1 == q2) and (e1 > e2))
+    ))
+
+  // Lexicographic rank over bounded bulletin messages for equal-`(inc, seq)` whole-record join (`F-01`, `C8`).
+  pure def bulletin_msg_rank(m: str): int =
+    if (m == "") 0
+    else if (m == "all_clear") 1
+    else if (m == "boil") 2
+    else if (m == "calm") 3
+    else if (m == "evac") 4
+    else if (m == "fake") 5
+    else if (m == "rogue") 6
+    else if (m == "tie") 7
+    else if (m == "water") 8
+    else 9
+
+  pure def bulletin_equiv_beats(l1: int, m1: str, l2: int, m2: str): bool =
+    (l1 > l2) or ((l1 == l2) and (bulletin_msg_rank(m1) > bulletin_msg_rank(m2)))
+
+  // Deterministic content-addressed `OpHash` rank for `compact_op_log` tie-breaking (`F-01`, `C11`).
+  pure def op_id_rank(id: str): int =
+    if (id == "ana_safe_1") 1
+    else if (id == "ana_safe_3") 2
+    else if (id == "ana_inc2_help_0") 3
+    else if (id == "bo_safe_mon") 4
+    else if (id == "ana_need_0_1") 5
+    else if (id == "bo_ans_and_pin") 6
+    else if (id == "dana_close_ana_0_1") 7
+    else if (id == "ana_close_0_1") 8
+    else if (id == "ana_reuse_0_2") 9
+    else if (id == "carol_bad_tx") 10
+    else if (id == "forged_ana_safe") 11
+    else if (id == "hub1_spoof_ana") 12
+    else if (id == "hub1_g0_help") 13
+    else if (id == "hub1_g1_safe") 14
+    else if (id == "eve_clear_hub1_g0") 15
+    else if (id == "dana_bulletin_water") 16
+    else if (id == "eve_bulletin_boil") 17
+    else if (id == "eve_bulletin_tie") 18
+    else if (id == "dana_bulletin_clear") 19
+    else if (id == "carol_forged_bulletin") 20
+    else if (id == "hub1_rot_safe") 21
+    else if (id == "bo_local_post") 22
+    else if (id == "ana_post_restore_sos") 23
+    else if (id == "ana_local_sos") 24
+    else if (id == "quantum_forged_ana_safe") 25
+    else if (id == "ana_eq_help_low") 101
+    else if (id == "ana_eq_safe_high") 102
+    else if (id == "dana_eq_bul_hi_low") 103
+    else if (id == "dana_eq_bul_lo_high") 104
+    else if (id == "hub2_g0_s1") 105
+    else if (id == "eve_dis_h2_g0_s1") 106
+    else if (id == "hub2_g1_s1") 107
+    else if (id == "dana_dis_h2_g1_s1") 108
+    else if (id == "hub2_g1_s3_reuse") 109
+    else if (id == "dana_keep_h2_g0_s1") 110
+    else if (id == "eve_bul_rogue_9") 111
+    else if (id == "dana_bul_counter_10") 112
+    else if (id == "dana_bul_heal") 113
+    else 0
+
   // C8: Deterministic coordinator tie-break for equal Lamport counters. Mirrors Rust's
   // `PeerId` byte order for the conformance key bank (asserted in `ops_spine_itf.rs`).
   pure def coord_rank(c: str): int =
@@ -263,14 +369,18 @@ module ops_spine {
     val st = node.committed
     val blk = node.blocked_latch
 
-    val rc_keys = st.roll_call.keys().filter(subj => st.roll_call.get(subj).inc > 0)
+    val rc_keys = st.roll_call.keys().filter(subj => {
+      val r = st.roll_call.get(subj)
+      r.has_body and (r.ver_dismissed_by.exclude(blk).size() == 0)
+    })
     val rc_view = rc_keys.mapBy(subj => {
       val rec = st.roll_call.get(subj)
       val trust = match subj {
         | SubjMember(p) =>
             if (blk.contains(p)) TrustQuarantined else TrustVerified
         | SubjGuest(g) =>
-            if (blk.contains(g.hub) and (rec.cleared_by.exclude(blk).size() == 0)) TrustQuarantined
+            if (rec.ver_cleared_by.exclude(blk).size() > 0) TrustGuestViaHub
+            else if (blk.contains(g.hub) and (rec.cleared_by.exclude(blk).size() == 0)) TrustQuarantined
             else TrustGuestViaHub
       }
       val clk = project_clock(rec.epoch_day, st.epoch_floor)
@@ -362,9 +472,13 @@ module ops_spine {
           MEMBERS.contains(signer) and KNOWN_BLOBS.contains(b.blob_id)
       | AtomClearGuestQuarantine(cq) =>
           COORDINATORS.contains(signer) and HUB_RELAYS.contains(cq.hub) and GUEST_SLOTS.contains(cq.slot)
+      | AtomSetGuestDisposition(gd) =>
+          // F-05: Version-bound guest Keep | Dismiss disposition authorized only for Coordinators.
+          COORDINATORS.contains(signer) and HUB_RELAYS.contains(gd.hub) and GUEST_SLOTS.contains(gd.slot) and
+          (gd.target_inc >= 1) and (gd.target_seq >= 1)
       | AtomSetBulletin(b) =>
-          // C8: ONLY designated Coordinators can pin or clear the bulletin!
-          COORDINATORS.contains(signer) and (b.lamport >= 1)
+          // C8 + F-06: ONLY designated Coordinators can pin or clear the bulletin within bounded Lamport range!
+          COORDINATORS.contains(signer) and (b.lamport >= 1) and (b.lamport <= MAX_LAMPORT)
     }
 
   pure def op_valid_for_node(blocked: Set[str], op: SignedCanonicalOp): bool =
@@ -397,10 +511,13 @@ module ops_spine {
           val incoming: CheckInRecord = {
             inc: op.inc,
             seq: op.seq,
+            has_body: true,
             status: mc.status,
             epoch_day: op.epoch_day,
             signer: op.signer,
             cleared_by: Set(),
+            ver_cleared_by: Set(),
+            ver_dismissed_by: Set(),
           }
           val next_rc =
             if (not(store.roll_call.keys().contains(subj))) {
@@ -411,10 +528,15 @@ module ops_spine {
               if (pair_gt(incoming.inc, incoming.seq, cur.inc, cur.seq)) {
                 store.roll_call.put(subj, incoming)
               } else if ((incoming.inc == cur.inc) and (incoming.seq == cur.seq)) {
-                val merged = {
+                // F-01: Whole-record deterministic tie-break on `(status_rank, epoch_day)` (never Franken-record tearing).
+                val take_inc =
+                  not(cur.has_body) or
+                  checkin_equiv_beats(incoming.status, incoming.epoch_day, cur.status, cur.epoch_day)
+                val merged: CheckInRecord = {
                   ...cur,
-                  status: join_status_tie(cur.status, incoming.status),
-                  epoch_day: max_int(cur.epoch_day, incoming.epoch_day),
+                  has_body: true,
+                  status: if (take_inc) incoming.status else cur.status,
+                  epoch_day: if (take_inc) incoming.epoch_day else cur.epoch_day,
                 }
                 store.roll_call.put(subj, merged)
               } else {
@@ -429,10 +551,13 @@ module ops_spine {
           val incoming: CheckInRecord = {
             inc: op.inc,
             seq: op.seq,
+            has_body: true,
             status: gc.status,
             epoch_day: op.epoch_day,
             signer: op.signer,
             cleared_by: Set(),
+            ver_cleared_by: Set(),
+            ver_dismissed_by: Set(),
           }
           val next_rc =
             if (not(store.roll_call.keys().contains(subj))) {
@@ -440,13 +565,23 @@ module ops_spine {
             } else {
               val cur = store.roll_call.get(subj)
               if (pair_gt(incoming.inc, incoming.seq, cur.inc, cur.seq)) {
-                store.roll_call.put(subj, { ...incoming, cleared_by: cur.cleared_by })
-              } else if ((incoming.inc == cur.inc) and (incoming.seq == cur.seq)) {
-                val merged = {
-                  ...cur,
-                  status: join_status_tie(cur.status, incoming.status),
-                  epoch_day: max_int(cur.epoch_day, incoming.epoch_day),
+                // F-05: Reset version-bound dispositions cleanly on slot reuse so new guests are never poisoned!
+                val reset_rec: CheckInRecord = {
+                  ...incoming,
                   cleared_by: cur.cleared_by,
+                  ver_cleared_by: Set(),
+                  ver_dismissed_by: Set(),
+                }
+                store.roll_call.put(subj, reset_rec)
+              } else if ((incoming.inc == cur.inc) and (incoming.seq == cur.seq)) {
+                val take_inc =
+                  not(cur.has_body) or
+                  checkin_equiv_beats(incoming.status, incoming.epoch_day, cur.status, cur.epoch_day)
+                val merged: CheckInRecord = {
+                  ...cur,
+                  has_body: true,
+                  status: if (take_inc) incoming.status else cur.status,
+                  epoch_day: if (take_inc) incoming.epoch_day else cur.epoch_day,
                 }
                 store.roll_call.put(subj, merged)
               } else {
@@ -476,16 +611,16 @@ module ops_spine {
             }
             { ...store, board: store.board.put(bkey, fresh) }
           } else {
-            // Equal (slot_inc, slot_seq): join with any pre-arrived MarkAnswered / Close!
-            val merged_kind =
-              if (cur.has_open_body) join_kind_tie(cur.post_kind, op_post.post_kind)
-              else op_post.post_kind
+            // Equal (slot_inc, slot_seq): whole-record tie-break (`F-01`) + join with pre-arrived MarkAnswered / Close!
+            val take_incoming =
+              not(cur.has_open_body) or
+              post_equiv_beats(op_post.post_kind, op_post.q_code, op.epoch_day, cur.post_kind, cur.q_code, cur.epoch_day)
             val merged: PostSlotRecord = {
               ...cur,
               has_open_body: true,
-              post_kind: merged_kind,
-              q_code: if (cur.has_open_body) max_int(cur.q_code, op_post.q_code) else op_post.q_code,
-              epoch_day: if (cur.has_open_body) max_int(cur.epoch_day, op.epoch_day) else op.epoch_day,
+              post_kind: if (take_incoming) op_post.post_kind else cur.post_kind,
+              q_code: if (take_incoming) op_post.q_code else cur.q_code,
+              epoch_day: if (take_incoming) op.epoch_day else cur.epoch_day,
             }
             { ...store, board: store.board.put(bkey, merged) }
           }
@@ -549,22 +684,76 @@ module ops_spine {
             val pre_clear: CheckInRecord = {
               inc: 0,
               seq: 0,
+              has_body: false,
               status: StatusSafe,
               epoch_day: 0,
               signer: cq.hub,
               cleared_by: Set(op.signer),
+              ver_cleared_by: Set(),
+              ver_dismissed_by: Set(),
             }
             { ...store, roll_call: store.roll_call.put(subj, pre_clear) }
           }
         }
 
+      | AtomSetGuestDisposition(gd) => {
+          val subj = SubjGuest({ hub: gd.hub, slot: gd.slot })
+          val add_clr = if (gd.disp_action == DispKeep) Set(op.signer) else Set()
+          val add_dis = if (gd.disp_action == DispDismiss) Set(op.signer) else Set()
+          if (not(store.roll_call.keys().contains(subj))) {
+            val pre_disp: CheckInRecord = {
+              inc: gd.target_inc,
+              seq: gd.target_seq,
+              has_body: false,
+              status: StatusSafe,
+              epoch_day: 0,
+              signer: gd.hub,
+              cleared_by: Set(),
+              ver_cleared_by: add_clr,
+              ver_dismissed_by: add_dis,
+            }
+            { ...store, roll_call: store.roll_call.put(subj, pre_disp) }
+          } else {
+            val cur = store.roll_call.get(subj)
+            if (pair_lt(gd.target_inc, gd.target_seq, cur.inc, cur.seq)) {
+              store
+            } else if (pair_gt(gd.target_inc, gd.target_seq, cur.inc, cur.seq)) {
+              val pre_newer: CheckInRecord = {
+                inc: gd.target_inc,
+                seq: gd.target_seq,
+                has_body: false,
+                status: StatusSafe,
+                epoch_day: 0,
+                signer: gd.hub,
+                cleared_by: cur.cleared_by,
+                ver_cleared_by: add_clr,
+                ver_dismissed_by: add_dis,
+              }
+              { ...store, roll_call: store.roll_call.put(subj, pre_newer) }
+            } else {
+              val updated: CheckInRecord = {
+                ...cur,
+                ver_cleared_by: cur.ver_cleared_by.union(add_clr),
+                ver_dismissed_by: cur.ver_dismissed_by.union(add_dis),
+              }
+              { ...store, roll_call: store.roll_call.put(subj, updated) }
+            }
+          }
+        }
+
       | AtomSetBulletin(sb) => {
           val incoming: BulletinRecord = { inc: op.inc, seq: op.seq, lamport: sb.lamport, msg: sb.msg }
-          // C8 + C4: Per-coordinator register replaced only by a strictly newer clockless (inc, seq)!
+          // C8 + C4 + F-01: Per-coordinator register replaced by strictly newer clockless (inc, seq),
+          // or joined deterministically on (lamport, msg) on equal-(inc, seq) equivocation!
           val newer =
             not(store.bulletins.keys().contains(op.signer)) or
             pair_gt(op.inc, op.seq, store.bulletins.get(op.signer).inc, store.bulletins.get(op.signer).seq)
-          if (newer) {
+          val equal_seq_wins =
+            store.bulletins.keys().contains(op.signer) and
+            (op.inc == store.bulletins.get(op.signer).inc) and
+            (op.seq == store.bulletins.get(op.signer).seq) and
+            bulletin_equiv_beats(sb.lamport, sb.msg, store.bulletins.get(op.signer).lamport, store.bulletins.get(op.signer).msg)
+          if (newer or equal_seq_wins) {
             { ...store, bulletins: store.bulletins.put(op.signer, incoming) }
           } else {
             store
@@ -601,17 +790,187 @@ module ops_spine {
     }
 
   // ===========================================================================
-  // 4. Deterministic Slot Allocators (`C2` Guest Cap & `C5` Board Slot Reuse)
+  // 4. Deterministic Slot Allocators, Lamport Recovery & Compaction (`C2`, `C5`, `F-01`, `F-06`)
   // ===========================================================================
+
+  // F-06: Self-excluding next bulletin Lamport counter for `coord`:
+  // computes `max over unblocked other != coord + 1` so an honest coordinator who countered a rogue
+  // high-Lamport bulletin self-heals cleanly without overflow once the rogue coordinator is blocked.
+  pure def next_bulletin_lamport_for(store: CommittedOpsStore, blocked: Set[str], coord: str): int =
+    if (not(COORDINATORS.contains(coord))) {
+      1
+    } else {
+      val others = store.bulletins.keys().exclude(blocked).filter(a => a != coord)
+      others.fold(0, (mx, a) => max_int(mx, store.bulletins.get(a).lamport)) + 1
+    }
+
+  // F-01: Check that `atom` inside `op` matches the winning payload fields in `store` (not merely `(inc, seq)`).
+  pure def atom_payload_matches_winner(store: CommittedOpsStore, op: SignedCanonicalOp, atom: OpsAtom): bool =
+    match atom {
+      | AtomMemberCheckIn(mc) => {
+          val rec = store.roll_call.get(SubjMember(op.signer))
+          (rec.status == mc.status) and (rec.epoch_day == op.epoch_day)
+        }
+      | AtomGuestCheckIn(gc) => {
+          val rec = store.roll_call.get(SubjGuest({ hub: op.signer, slot: gc.slot }))
+          (rec.status == gc.status) and (rec.epoch_day == op.epoch_day)
+        }
+      | AtomOpenPost(p) => {
+          val rec = store.board.get({ author: op.signer, slot: p.slot })
+          (rec.post_kind == p.post_kind) and (rec.q_code == p.q_code) and (rec.epoch_day == op.epoch_day)
+        }
+      | AtomSetBulletin(sb) => {
+          val rec = store.bulletins.get(op.signer)
+          (rec.lamport == sb.lamport) and (rec.msg == sb.msg)
+        }
+      | _ => true
+    }
+
+  pure def atom_supports_fact(store: CommittedOpsStore, op: SignedCanonicalOp, atom: OpsAtom): Set[SupportFactKey] = {
+    val payload_ok = atom_payload_matches_winner(store, op, atom)
+    match atom {
+      | AtomMemberCheckIn(_) => {
+          val subj = SubjMember(op.signer)
+          if (
+            store.roll_call.keys().contains(subj) and
+            store.roll_call.get(subj).has_body and
+            (store.roll_call.get(subj).inc == op.inc) and
+            (store.roll_call.get(subj).seq == op.seq) and
+            payload_ok
+          ) {
+            Set(FactMemberCheckIn(op.signer))
+          } else {
+            Set()
+          }
+        }
+      | AtomGuestCheckIn(gc) => {
+          val subj = SubjGuest({ hub: op.signer, slot: gc.slot })
+          if (
+            store.roll_call.keys().contains(subj) and
+            store.roll_call.get(subj).has_body and
+            (store.roll_call.get(subj).inc == op.inc) and
+            (store.roll_call.get(subj).seq == op.seq) and
+            payload_ok
+          ) {
+            Set(FactGuestCheckIn({ hub: op.signer, slot: gc.slot }))
+          } else {
+            Set()
+          }
+        }
+      | AtomOpenPost(p) => {
+          val bkey: BoardKey = { author: op.signer, slot: p.slot }
+          if (
+            store.board.keys().contains(bkey) and
+            store.board.get(bkey).has_open_body and
+            (store.board.get(bkey).slot_inc == p.slot_inc) and
+            (store.board.get(bkey).slot_seq == p.slot_seq) and
+            payload_ok
+          ) {
+            Set(FactBoardOpen(bkey))
+          } else {
+            Set()
+          }
+        }
+      | AtomMarkAnswered(a) => {
+          val bkey: BoardKey = { author: a.target_author, slot: a.slot }
+          if (
+            store.board.keys().contains(bkey) and
+            (store.board.get(bkey).slot_inc == a.slot_inc) and
+            (store.board.get(bkey).slot_seq == a.slot_seq) and
+            store.board.get(bkey).responders.contains(op.signer)
+          ) {
+            Set(FactBoardAnswered({ author: a.target_author, slot: a.slot, responder: op.signer }))
+          } else {
+            Set()
+          }
+        }
+      | AtomClosePost(c) => {
+          val bkey: BoardKey = { author: c.target_author, slot: c.slot }
+          if (
+            store.board.keys().contains(bkey) and
+            (store.board.get(bkey).slot_inc == c.slot_inc) and
+            (store.board.get(bkey).slot_seq == c.slot_seq) and
+            (((op.signer == c.target_author) and store.board.get(bkey).author_closed) or
+             store.board.get(bkey).coord_closers.contains(op.signer))
+          ) {
+            Set(FactBoardClosed({ author: c.target_author, slot: c.slot, closer: op.signer }))
+          } else {
+            Set()
+          }
+        }
+      | AtomPinBlob(b) =>
+          if (store.blob_pins.keys().contains(b.blob_id) and store.blob_pins.get(b.blob_id).contains(op.signer)) {
+            Set(FactBlobPin({ blob_id: b.blob_id, pinner: op.signer }))
+          } else {
+            Set()
+          }
+      | AtomClearGuestQuarantine(cq) => {
+          val subj = SubjGuest({ hub: cq.hub, slot: cq.slot })
+          if (store.roll_call.keys().contains(subj) and store.roll_call.get(subj).cleared_by.contains(op.signer)) {
+            Set(FactQuarantineClear({ hub: cq.hub, slot: cq.slot, coord: op.signer }))
+          } else {
+            Set()
+          }
+        }
+      | AtomSetGuestDisposition(gd) => {
+          val subj = SubjGuest({ hub: gd.hub, slot: gd.slot })
+          if (
+            store.roll_call.keys().contains(subj) and
+            (store.roll_call.get(subj).inc == gd.target_inc) and
+            (store.roll_call.get(subj).seq == gd.target_seq)
+          ) {
+            val rec = store.roll_call.get(subj)
+            if ((gd.disp_action == DispKeep) and rec.ver_cleared_by.contains(op.signer)) {
+              Set(FactGuestVerClear({ hub: gd.hub, slot: gd.slot, coord: op.signer }))
+            } else if ((gd.disp_action == DispDismiss) and rec.ver_dismissed_by.contains(op.signer)) {
+              Set(FactGuestVerDismiss({ hub: gd.hub, slot: gd.slot, coord: op.signer }))
+            } else {
+              Set()
+            }
+          } else {
+            Set()
+          }
+        }
+      | AtomSetBulletin(_) =>
+          if (
+            store.bulletins.keys().contains(op.signer) and
+            (store.bulletins.get(op.signer).inc == op.inc) and
+            (store.bulletins.get(op.signer).seq == op.seq) and
+            payload_ok
+          ) {
+            Set(FactBulletin(op.signer))
+          } else {
+            Set()
+          }
+    }
+  }
+
+  pure def op_supporting_facts(store: CommittedOpsStore, op: SignedCanonicalOp): Set[SupportFactKey] =
+    op.atoms.foldl(Set(), (acc, at) => acc.union(atom_supports_fact(store, op, at)))
+
+  pure def op_cand_beats(a: SignedCanonicalOp, b: SignedCanonicalOp): bool =
+    pair_gt(a.inc, a.seq, b.inc, b.seq) or
+    ((a.inc == b.inc) and (a.seq == b.seq) and (op_id_rank(a.op_id) > op_id_rank(b.op_id)))
+
+  // F-01 + C11: Prune `store.op_log` down to canonical winning transactions per live fact.
+  pure def compact_op_log(store: CommittedOpsStore): CommittedOpsStore = {
+    val all_facts = store.op_log.fold(Set(), (acc, op) => acc.union(op_supporting_facts(store, op)))
+    val kept_ops = all_facts.fold(Set(), (kept, fk) => {
+      val cands = store.op_log.filter(op => op_supporting_facts(store, op).contains(fk))
+      val winners = cands.filter(a => cands.forall(b => (a == b) or op_cand_beats(a, b)))
+      kept.union(winners)
+    })
+    { ...store, op_log: kept_ops }
+  }
 
   // C2: Pick a guest slot in `0..1` for `hub`, choosing unused first, then non-Help (`Safe`/`Away`)
   // before EVER overwriting an active `StatusHelp` guest slot!
   pure def select_hub_guest_slot(store: CommittedOpsStore, hub: str): int = {
     val s0 = SubjGuest({ hub: hub, slot: 0 })
     val s1 = SubjGuest({ hub: hub, slot: 1 })
-    if (not(store.roll_call.keys().contains(s0)) or (store.roll_call.get(s0).inc == 0)) {
+    if (not(store.roll_call.keys().contains(s0)) or not(store.roll_call.get(s0).has_body)) {
       0
-    } else if (not(store.roll_call.keys().contains(s1)) or (store.roll_call.get(s1).inc == 0)) {
+    } else if (not(store.roll_call.keys().contains(s1)) or not(store.roll_call.get(s1).has_body)) {
       1
     } else {
       val r0 = store.roll_call.get(s0)
@@ -873,6 +1232,27 @@ module ops_spine {
   pure def compute_repair_pq_burns(sender: NodeState, peer_known_burns: Set[str]): Set[str] =
     sender.committed.pq_burn_proofs.keys().exclude(peer_known_burns)
 
+  // [owner] F-01 CompactOpLog: prunes superseded/losing transactions down to canonical winners.
+  pure def node_compact_op_log(node: NodeState): NodeState =
+    if (node.staged != StagedOpsNone) {
+      node
+    } else {
+      { ...node, committed: compact_op_log(node.committed) }
+    }
+
+  // Helper to replay a compacted `op_log` onto a fresh late-joining island (`F-01`, `P1`, `P7`).
+  pure def replay_ops_onto_fresh(
+    self_id: str,
+    blocked: Set[str],
+    ep_floor: int,
+    ops: Set[SignedCanonicalOp]
+  ): NodeState = {
+    val base = make_empty_node(self_id)
+    val init_store = { ...base.committed, epoch_floor: ep_floor }
+    val folded_store = ops.fold(init_store, (acc, op) => apply_canonical_op(self_id, blocked, acc, op))
+    { ...base, blocked_latch: blocked, committed: folded_store }
+  }
+
   // ===========================================================================
   // 6. Two-Island Simulation Harness & Ghost Observers (`east` <-> `west`)
   // ===========================================================================
@@ -902,6 +1282,7 @@ module ops_spine {
   var seen_c6_member_block_strips_vouches: bool
   var seen_c7_dead_clock_sos_and_age: bool
   var d14_obs: D14Observers
+  var hardening_obs: HardeningObservers
 
   action init = all {
     east' = make_empty_node("ana"),
@@ -930,6 +1311,12 @@ module ops_spine {
       pq_burn_sync_missed_bug_seen: false,
       seen_pq_burn_replicated: false,
       seen_quantum_forger_blocked: false,
+    },
+    hardening_obs' = {
+      lamport_self_pin_bug_seen: false,
+      seen_f01_equiv_compacted_sync: false,
+      seen_f05_dismiss_revoke_and_reuse: false,
+      seen_f06_lamport_self_healed: false,
     },
   }
 
@@ -1156,6 +1543,122 @@ module ops_spine {
     author_sig_valid: true,
   }
 
+  // F-01: Same-`(inc, seq)` equivocation pairs where the winning payload (`StatusHelp` / higher `lamport`)
+  // deliberately carries a LOWER `op_id_rank` (`OpHash`) than the losing payload (`StatusSafe` / lower `lamport`),
+  // testing both whole-record equivocation join and `compact_op_log` winning-payload verification!
+  pure val OP_ANA_EQUIV_HELP_LOWHASH: SignedCanonicalOp = {
+    op_id: "ana_eq_help_low",
+    signer: "ana",
+    inc: 1,
+    seq: 6,
+    epoch_day: 101,
+    atoms: [AtomMemberCheckIn({ status: StatusHelp })],
+    author_sig_valid: true,
+  }
+
+  pure val OP_ANA_EQUIV_SAFE_HIGHHASH: SignedCanonicalOp = {
+    op_id: "ana_eq_safe_high",
+    signer: "ana",
+    inc: 1,
+    seq: 6,
+    epoch_day: 101,
+    atoms: [AtomMemberCheckIn({ status: StatusSafe })],
+    author_sig_valid: true,
+  }
+
+  pure val OP_DANA_EQUIV_BUL_HI_LOWHASH: SignedCanonicalOp = {
+    op_id: "dana_eq_bul_hi_low",
+    signer: "dana",
+    inc: 1,
+    seq: 4,
+    epoch_day: 102,
+    atoms: [AtomSetBulletin({ lamport: 5, msg: "evac" })],
+    author_sig_valid: true,
+  }
+
+  pure val OP_DANA_EQUIV_BUL_LO_HIGHHASH: SignedCanonicalOp = {
+    op_id: "dana_eq_bul_lo_high",
+    signer: "dana",
+    inc: 1,
+    seq: 4,
+    epoch_day: 102,
+    atoms: [AtomSetBulletin({ lamport: 4, msg: "water" })],
+    author_sig_valid: true,
+  }
+
+  // F-05: Version-bound guest dispositions (`DispDismiss` | `DispKeep`) on `hub2` across active-Hub
+  // dismissal, Coordinator `BlockPeer` revocation, and guest slot reuse at strictly newer `(inc, seq)`.
+  pure val OP_HUB2_G0_SEQ1_SAFE: SignedCanonicalOp = {
+    op_id: "hub2_g0_s1",
+    signer: "hub2",
+    inc: 1,
+    seq: 1,
+    epoch_day: 100,
+    atoms: [AtomGuestCheckIn({ slot: 0, status: StatusSafe })],
+    author_sig_valid: true,
+  }
+
+  pure val OP_EVE_DISMISS_HUB2_G0_SEQ1: SignedCanonicalOp = {
+    op_id: "eve_dis_h2_g0_s1",
+    signer: "eve",
+    inc: 1,
+    seq: 4,
+    epoch_day: 100,
+    atoms: [AtomSetGuestDisposition({ disp_action: DispDismiss, hub: "hub2", slot: 0, target_inc: 1, target_seq: 1 })],
+    author_sig_valid: true,
+  }
+
+  pure val OP_DANA_KEEP_HUB2_G0_SEQ1: SignedCanonicalOp = {
+    op_id: "dana_keep_h2_g0_s1",
+    signer: "dana",
+    inc: 1,
+    seq: 6,
+    epoch_day: 100,
+    atoms: [AtomSetGuestDisposition({ disp_action: DispKeep, hub: "hub2", slot: 0, target_inc: 1, target_seq: 1 })],
+    author_sig_valid: true,
+  }
+
+  pure val OP_HUB2_G1_SEQ1_AWAY: SignedCanonicalOp = {
+    op_id: "hub2_g1_s1",
+    signer: "hub2",
+    inc: 1,
+    seq: 2,
+    epoch_day: 100,
+    atoms: [AtomGuestCheckIn({ slot: 1, status: StatusAway })],
+    author_sig_valid: true,
+  }
+
+  pure val OP_DANA_DISMISS_HUB2_G1_SEQ1: SignedCanonicalOp = {
+    op_id: "dana_dis_h2_g1_s1",
+    signer: "dana",
+    inc: 1,
+    seq: 5,
+    epoch_day: 100,
+    atoms: [AtomSetGuestDisposition({ disp_action: DispDismiss, hub: "hub2", slot: 1, target_inc: 1, target_seq: 2 })],
+    author_sig_valid: true,
+  }
+
+  pure val OP_HUB2_G1_SEQ3_HELP_REUSE: SignedCanonicalOp = {
+    op_id: "hub2_g1_s3_reuse",
+    signer: "hub2",
+    inc: 1,
+    seq: 3,
+    epoch_day: 101,
+    atoms: [AtomGuestCheckIn({ slot: 1, status: StatusHelp })],
+    author_sig_valid: true,
+  }
+
+  // F-06: Rogue high-Lamport coordinator bulletin at `MAX_LAMPORT - 1` (`9`).
+  pure val OP_EVE_ROGUE_MAX_MINUS_1: SignedCanonicalOp = {
+    op_id: "eve_bul_rogue_9",
+    signer: "eve",
+    inc: 1,
+    seq: 6,
+    epoch_day: 102,
+    atoms: [AtomSetBulletin({ lamport: 9, msg: "rogue" })],
+    author_sig_valid: true,
+  }
+
   pure val BULLETIN_OPS: Set[SignedCanonicalOp] = Set(
     OP_DANA_BULLETIN_WATER,
     OP_EVE_BULLETIN_BOIL,
@@ -1239,6 +1742,7 @@ module ops_spine {
               v.roll_call_view.get(SubjMember("ana")).help_pinned_top
             )),
             d14_obs' = d14_obs,
+            hardening_obs' = hardening_obs,
           }
         },
         {
@@ -1265,6 +1769,7 @@ module ops_spine {
             seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
             seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
             d14_obs' = d14_obs,
+            hardening_obs' = hardening_obs,
           }
         }
       }
@@ -1301,6 +1806,7 @@ module ops_spine {
         seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
         seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
             d14_obs' = d14_obs,
+            hardening_obs' = hardening_obs,
       }
     } else {
       any {
@@ -1364,6 +1870,7 @@ module ops_spine {
             seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
             seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
             d14_obs' = d14_obs,
+            hardening_obs' = hardening_obs,
           }
         },
 
@@ -1394,6 +1901,7 @@ module ops_spine {
                 seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                 seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
             d14_obs' = d14_obs,
+            hardening_obs' = hardening_obs,
               }
             },
             {
@@ -1421,6 +1929,7 @@ module ops_spine {
                 seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                 seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
             d14_obs' = d14_obs,
+            hardening_obs' = hardening_obs,
               }
             },
             // Out-of-order GuestCheckIn vs ClearGuestQuarantine across East (causal) and West (reverse) (`C10`, `C2`, `P1`)
@@ -1454,6 +1963,7 @@ module ops_spine {
                 seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                 seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
             d14_obs' = d14_obs,
+            hardening_obs' = hardening_obs,
               }
             }
           }
@@ -1470,8 +1980,8 @@ module ops_spine {
               val both_full_0_help_1_safe =
                 east.committed.roll_call.keys().contains(g0) and
                 east.committed.roll_call.keys().contains(g1) and
-                (east.committed.roll_call.get(g0).inc > 0) and
-                (east.committed.roll_call.get(g1).inc > 0) and
+                (east.committed.roll_call.get(g0).has_body) and
+                (east.committed.roll_call.get(g1).has_body) and
                 east.committed.roll_call.get(g0).status == StatusHelp and
                 east.committed.roll_call.get(g1).status == StatusSafe
               val evicted_help_bug = both_full_0_help_1_safe and (chosen_slot == 0)
@@ -1507,6 +2017,7 @@ module ops_spine {
                 seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                 seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
             d14_obs' = d14_obs,
+            hardening_obs' = hardening_obs,
               }
             },
 
@@ -1561,6 +2072,7 @@ module ops_spine {
                 seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                 seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
             d14_obs' = d14_obs,
+            hardening_obs' = hardening_obs,
               }
             }
           }
@@ -1593,6 +2105,7 @@ module ops_spine {
                 seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                 seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
             d14_obs' = d14_obs,
+            hardening_obs' = hardening_obs,
               }
             },
             {
@@ -1641,6 +2154,7 @@ module ops_spine {
                 seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                 seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
             d14_obs' = d14_obs,
+            hardening_obs' = hardening_obs,
               }
             },
             {
@@ -1671,6 +2185,7 @@ module ops_spine {
                 seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                 seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
             d14_obs' = d14_obs,
+            hardening_obs' = hardening_obs,
               }
             },
             {
@@ -1703,6 +2218,7 @@ module ops_spine {
                 seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
                 seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
             d14_obs' = d14_obs,
+            hardening_obs' = hardening_obs,
               }
             }
           }
@@ -1766,6 +2282,7 @@ module ops_spine {
             seen_c6_member_block_strips_vouches' = (seen_c6_member_block_strips_vouches or hit_c6),
             seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
             d14_obs' = d14_obs,
+            hardening_obs' = hardening_obs,
           }
         },
 
@@ -1818,6 +2335,7 @@ module ops_spine {
               pq_burn_sync_missed_bug_seen: (d14_obs.pq_burn_sync_missed_bug_seen or sync_missed_burn),
               seen_pq_burn_replicated: (d14_obs.seen_pq_burn_replicated or burn_replicated_now),
             },
+            hardening_obs' = hardening_obs,
           }
         },
 
@@ -1864,6 +2382,7 @@ module ops_spine {
                   quantum_forger_accepted_bug_seen: (d14_obs.quantum_forger_accepted_bug_seen or accepted_bug),
                   seen_quantum_forger_blocked: (d14_obs.seen_quantum_forger_blocked or blocked_now),
                 },
+                hardening_obs' = hardening_obs,
               }
             },
 
@@ -1899,6 +2418,324 @@ module ops_spine {
                   ...d14_obs,
                   pq_burn_wrong_preimage_bug_seen: (d14_obs.pq_burn_wrong_preimage_bug_seen or wrong_preimage_bug),
                 },
+                hardening_obs' = hardening_obs,
+              }
+            }
+          }
+        },
+
+        // Arm 8: Spine 5 Hardening (`F-01` Equivocation + `compact_op_log`, `F-05` Version-Bound
+        // Guest Disposition + Slot Reuse, `F-06` Self-Excluding Lamport Recovery After Rogue Block)
+        {
+          any {
+            // Sub-arm 8a: F-01 same-(inc, seq) equivocation in opposite arrival orders + `compact_op_log`
+            {
+              nondet mode_f01 = oneOf(Set(0, 1, 2))
+              if (mode_f01 == 0) {
+                val res = node_receive_batch(
+                  east,
+                  "dana",
+                  true,
+                  [OP_ANA_EQUIV_HELP_LOWHASH, OP_ANA_EQUIV_SAFE_HIGHHASH, OP_DANA_EQUIV_BUL_HI_LOWHASH, OP_DANA_EQUIV_BUL_LO_HIGHHASH]
+                )
+                all {
+                  east' = res._1,
+                  west' = west,
+                  east_effects' = res._2,
+                  west_effects' = Set(),
+                  wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
+                  partial_tx_bug_seen' = partial_tx_bug_seen,
+                  unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
+                  guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
+                  help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
+                  need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
+                  zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
+                  forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
+                  unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
+                  seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
+                  seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
+                  seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
+                  seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
+                  seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
+                  seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
+                  seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+                  d14_obs' = d14_obs,
+                  hardening_obs' = hardening_obs,
+                }
+              } else if (mode_f01 == 1) {
+                val res = node_receive_batch(
+                  west,
+                  "dana",
+                  true,
+                  [OP_ANA_EQUIV_SAFE_HIGHHASH, OP_ANA_EQUIV_HELP_LOWHASH, OP_DANA_EQUIV_BUL_LO_HIGHHASH, OP_DANA_EQUIV_BUL_HI_LOWHASH]
+                )
+                all {
+                  east' = east,
+                  west' = res._1,
+                  east_effects' = Set(),
+                  west_effects' = res._2,
+                  wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
+                  partial_tx_bug_seen' = partial_tx_bug_seen,
+                  unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
+                  guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
+                  help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
+                  need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
+                  zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
+                  forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
+                  unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
+                  seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
+                  seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
+                  seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
+                  seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
+                  seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
+                  seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
+                  seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+                  d14_obs' = d14_obs,
+                  hardening_obs' = hardening_obs,
+                }
+              } else {
+                val had_equiv =
+                  east.committed.op_log.contains(OP_ANA_EQUIV_HELP_LOWHASH) and
+                  east.committed.op_log.contains(OP_ANA_EQUIV_SAFE_HIGHHASH)
+                val comp_east = node_compact_op_log(east)
+                val comp_west = node_compact_op_log(west)
+                val hit_f01 =
+                  had_equiv and
+                  comp_east.committed.op_log.contains(OP_ANA_EQUIV_HELP_LOWHASH) and
+                  not(comp_east.committed.op_log.contains(OP_ANA_EQUIV_SAFE_HIGHHASH))
+                all {
+                  east' = comp_east,
+                  west' = comp_west,
+                  east_effects' = Set(),
+                  west_effects' = Set(),
+                  wal_violation_seen' = wal_violation_seen,
+                  partial_tx_bug_seen' = partial_tx_bug_seen,
+                  unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
+                  guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
+                  help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
+                  need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
+                  zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
+                  forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
+                  unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
+                  seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
+                  seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
+                  seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
+                  seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
+                  seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
+                  seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
+                  seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+                  d14_obs' = d14_obs,
+                  hardening_obs' = {
+                    ...hardening_obs,
+                    seen_f01_equiv_compacted_sync: (hardening_obs.seen_f01_equiv_compacted_sync or hit_f01),
+                  },
+                }
+              }
+            },
+
+            // Sub-arm 8b: F-05 version-bound guest Dismiss | Keep across out-of-order arrivals & slot reuse
+            {
+              nondet mode_f05 = oneOf(Set(0, 1, 2))
+              val g2_0 = SubjGuest({ hub: "hub2", slot: 0 })
+              val g2_1 = SubjGuest({ hub: "hub2", slot: 1 })
+              val res =
+                if (mode_f05 == 0) {
+                  // Active-Hub Dismiss by Eve on (hub2, 0) + causal Dismiss-then-Reuse on (hub2, 1)
+                  node_receive_batch(
+                    east,
+                    "dana",
+                    true,
+                    [OP_HUB2_G0_SEQ1_SAFE, OP_EVE_DISMISS_HUB2_G0_SEQ1, OP_HUB2_G1_SEQ1_AWAY, OP_DANA_DISMISS_HUB2_G1_SEQ1, OP_HUB2_G1_SEQ3_HELP_REUSE]
+                  )
+                } else if (mode_f05 == 1) {
+                  // Out-of-order reverse arrival on West (pre-staged disposition + stale disposition after slot reuse)
+                  node_receive_batch(
+                    west,
+                    "dana",
+                    true,
+                    [OP_EVE_DISMISS_HUB2_G0_SEQ1, OP_HUB2_G0_SEQ1_SAFE, OP_HUB2_G1_SEQ3_HELP_REUSE, OP_DANA_DISMISS_HUB2_G1_SEQ1, OP_HUB2_G1_SEQ1_AWAY]
+                  )
+                } else {
+                  // Version-bound DispKeep on (hub2, 0)
+                  node_receive_batch(east, "dana", true, [OP_HUB2_G0_SEQ1_SAFE, OP_DANA_KEEP_HUB2_G0_SEQ1])
+                }
+              val to_east = (mode_f05 != 1)
+              val ve_now = project_view(east)
+              val hit_f05 =
+                east.committed.roll_call.keys().contains(g2_0) and
+                east.committed.roll_call.keys().contains(g2_1) and
+                ve_now.roll_call_view.keys().contains(g2_1) and
+                (ve_now.roll_call_view.get(g2_1).status == StatusHelp)
+              all {
+                east' = if (to_east) res._1 else east,
+                west' = if (to_east) west else res._1,
+                east_effects' = if (to_east) res._2 else Set(),
+                west_effects' = if (to_east) Set() else res._2,
+                wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
+                partial_tx_bug_seen' = partial_tx_bug_seen,
+                unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
+                guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
+                help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
+                need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
+                zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
+                forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
+                unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
+                seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
+                seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
+                seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
+                seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
+                seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
+                seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
+                seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+                d14_obs' = d14_obs,
+                hardening_obs' = {
+                  ...hardening_obs,
+                  seen_f05_dismiss_revoke_and_reuse: (hardening_obs.seen_f05_dismiss_revoke_and_reuse or hit_f05),
+                },
+              }
+            },
+
+            // Sub-arm 8c: F-06 Rogue high-Lamport bulletin (`MAX_LAMPORT - 1`) -> Dana honest counter
+            // (`MAX_LAMPORT`) -> BlockPeer("eve") -> Dana self-excluding Lamport recovery (`lamport = 1`)
+            {
+              val dana_has_inc2 =
+                east.committed.bulletins.keys().contains("dana") and
+                (east.committed.bulletins.get("dana").inc >= 2)
+              val dana_at_max =
+                dana_has_inc2 and
+                (east.committed.bulletins.get("dana").seq == 1) and
+                (east.committed.bulletins.get("dana").lamport == MAX_LAMPORT)
+              if (not(east.blocked_latch.contains("eve")) and not(dana_has_inc2)) {
+                val after_rogue = apply_canonical_op(east.self_id, east.blocked_latch, east.committed, OP_EVE_ROGUE_MAX_MINUS_1)
+                val counter_lamp = next_bulletin_lamport_for(after_rogue, east.blocked_latch, "dana")
+                val op_dana_counter: SignedCanonicalOp = {
+                  op_id: "dana_bul_counter_10",
+                  signer: "dana",
+                  inc: 2,
+                  seq: 1,
+                  epoch_day: 102,
+                  atoms: [AtomSetBulletin({ lamport: counter_lamp, msg: "calm" })],
+                  author_sig_valid: true,
+                }
+                val res = node_receive_batch(east, "dana", true, [OP_EVE_ROGUE_MAX_MINUS_1, op_dana_counter])
+                all {
+                  east' = res._1,
+                  west' = west,
+                  east_effects' = res._2,
+                  west_effects' = Set(),
+                  wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
+                  partial_tx_bug_seen' = partial_tx_bug_seen,
+                  unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
+                  guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
+                  help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
+                  need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
+                  zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
+                  forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
+                  unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
+                  seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
+                  seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
+                  seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
+                  seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
+                  seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
+                  seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
+                  seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+                  d14_obs' = d14_obs,
+                  hardening_obs' = hardening_obs,
+                }
+              } else if (dana_at_max and not(east.blocked_latch.contains("eve"))) {
+                val r_e = node_block_peer(east, "eve")
+                val r_w = node_block_peer(west, "eve")
+                all {
+                  east' = r_e._1,
+                  west' = r_w._1,
+                  east_effects' = r_e._2,
+                  west_effects' = r_w._2,
+                  wal_violation_seen' = wal_violation_seen,
+                  partial_tx_bug_seen' = partial_tx_bug_seen,
+                  unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
+                  guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
+                  help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
+                  need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
+                  zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
+                  forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
+                  unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
+                  seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
+                  seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
+                  seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
+                  seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
+                  seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
+                  seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
+                  seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+                  d14_obs' = d14_obs,
+                  hardening_obs' = hardening_obs,
+                }
+              } else if (dana_at_max and east.blocked_latch.contains("eve") and not(east.blocked_latch.contains("dana"))) {
+                val heal_lamp = next_bulletin_lamport_for(east.committed, east.blocked_latch, "dana")
+                val op_dana_heal: SignedCanonicalOp = {
+                  op_id: "dana_bul_heal",
+                  signer: "dana",
+                  inc: 2,
+                  seq: 2,
+                  epoch_day: 103,
+                  atoms: [AtomSetBulletin({ lamport: heal_lamp, msg: "all_clear" })],
+                  author_sig_valid: true,
+                }
+                val res = node_receive_batch(east, "dana", true, [op_dana_heal])
+                val wedged_bug = (heal_lamp > MAX_LAMPORT) or (res._1.staged == StagedOpsNone)
+                val healed_ok = not(wedged_bug) and (heal_lamp == 1)
+                all {
+                  east' = res._1,
+                  west' = west,
+                  east_effects' = res._2,
+                  west_effects' = Set(),
+                  wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
+                  partial_tx_bug_seen' = partial_tx_bug_seen,
+                  unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
+                  guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
+                  help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
+                  need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
+                  zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
+                  forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
+                  unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
+                  seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
+                  seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
+                  seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
+                  seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
+                  seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
+                  seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
+                  seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+                  d14_obs' = d14_obs,
+                  hardening_obs' = {
+                    ...hardening_obs,
+                    lamport_self_pin_bug_seen: (hardening_obs.lamport_self_pin_bug_seen or wedged_bug),
+                    seen_f06_lamport_self_healed: (hardening_obs.seen_f06_lamport_self_healed or healed_ok),
+                  },
+                }
+              } else {
+                all {
+                  east' = east,
+                  west' = west,
+                  east_effects' = Set(),
+                  west_effects' = Set(),
+                  wal_violation_seen' = wal_violation_seen,
+                  partial_tx_bug_seen' = partial_tx_bug_seen,
+                  unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
+                  guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
+                  help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
+                  need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
+                  zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
+                  forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
+                  unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
+                  seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
+                  seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
+                  seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
+                  seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
+                  seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
+                  seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
+                  seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
+                  d14_obs' = d14_obs,
+                  hardening_obs' = hardening_obs,
+                }
               }
             }
           }
@@ -1911,21 +2748,58 @@ module ops_spine {
   // 7. Safety Invariants (`P1`–`P6`, `C1`–`C7`) & Witness Predicates
   // ===========================================================================
 
-  // P1: Order-Independent Convergence — whenever East and West have committed the
-  // same set of valid operation IDs, blocked_latch, and epoch_floor (regardless of
-  // arrival order, duplicates, or island partitions!), their projected views MUST be identical!
-  val inv_p1_convergence: bool =
-    if (
-      (east.staged == StagedOpsNone) and
-      (west.staged == StagedOpsNone) and
-      (east.blocked_latch == west.blocked_latch) and
-      (east.committed.epoch_floor == west.committed.epoch_floor) and
-      (east.committed.op_log == west.committed.op_log)
-    ) {
-      project_view(east) == project_view(west)
-    } else {
-      true
-    }
+  // P1 + F-01: Order-Independent & Post-Compaction Convergence —
+  // 1) Whenever East and West have committed the same op_log, blocked_latch, and epoch_floor
+  //    (regardless of arrival order, duplicates, equivocations, or island partitions!), their
+  //    projected views MUST be identical;
+  // 2) Compacting `op_log` via `compact_op_log` and syncing its unblocked ops onto a fresh
+  //    late-joining island MUST preserve the exact projected view of all unblocked principals
+  //    and bulletins (and the full `project_view` whenever `blocked_latch == Set()`).
+  val inv_p1_convergence: bool = {
+    val two_island_eq =
+      if (
+        (east.staged == StagedOpsNone) and
+        (west.staged == StagedOpsNone) and
+        (east.blocked_latch == west.blocked_latch) and
+        (east.committed.epoch_floor == west.committed.epoch_floor) and
+        (east.committed.op_log == west.committed.op_log)
+      ) {
+        project_view(east) == project_view(west)
+      } else {
+        true
+      }
+    val compacted_sync_eq =
+      if (east.staged == StagedOpsNone) {
+        val blk = east.blocked_latch
+        val comp_ops = compact_op_log(east.committed).op_log.filter(op => not(blk.contains(op.signer)))
+        val fresh = replay_ops_onto_fresh("bo", blk, east.committed.epoch_floor, comp_ops)
+        val ve = project_view(east)
+        val vf = project_view(fresh)
+        if (blk == Set()) {
+          vf == ve
+        } else {
+          (vf.bulletin == ve.bulletin) and
+          MEMBERS.exclude(blk).forall(p => {
+            val mk = SubjMember(p)
+            (vf.roll_call_view.keys().contains(mk) == ve.roll_call_view.keys().contains(mk)) and
+            (vf.roll_call_view.keys().contains(mk) implies (vf.roll_call_view.get(mk) == ve.roll_call_view.get(mk)))
+          }) and
+          HUB_RELAYS.exclude(blk).forall(h => GUEST_SLOTS.forall(s => {
+            val gk = SubjGuest({ hub: h, slot: s })
+            (vf.roll_call_view.keys().contains(gk) == ve.roll_call_view.keys().contains(gk)) and
+            (vf.roll_call_view.keys().contains(gk) implies (vf.roll_call_view.get(gk) == ve.roll_call_view.get(gk)))
+          })) and
+          MEMBERS.exclude(blk).forall(a => POST_SLOTS.forall(s => {
+            val bk: BoardKey = { author: a, slot: s }
+            (vf.board_view.keys().contains(bk) == ve.board_view.keys().contains(bk)) and
+            (vf.board_view.keys().contains(bk) implies (vf.board_view.get(bk) == ve.board_view.get(bk)))
+          }))
+        }
+      } else {
+        true
+      }
+    two_island_eq and compacted_sync_eq
+  }
 
   // P2 + C3: End-to-end author provenance & Guest/Member isolation
   val inv_p2_provenance: bool =
@@ -1974,20 +2848,24 @@ module ops_spine {
       ve.blob_view.get(bid).active_pinners.intersect(east.blocked_latch).size() == 0 and
       ((ve.blob_view.get(bid).active_pinners.size() == 0) implies (ve.blob_view.get(bid).trust == TrustQuarantined))
     ) and
-    // Blocked Hub guests are Quarantined unless explicitly cleared by an UNBLOCKED Coordinator (`C2`, `C6`, `C10`)
+    // Blocked Hub guests are Quarantined unless explicitly cleared by an UNBLOCKED Coordinator (`C2`, `C6`, `C10`, `F-05`)
     east.committed.roll_call.keys().forall(subj => match subj {
-      | SubjGuest(g) =>
-          if (
-            (east.committed.roll_call.get(subj).inc > 0) and
-            east.blocked_latch.contains(g.hub) and
-            (east.committed.roll_call.get(subj).cleared_by.exclude(east.blocked_latch).size() == 0)
-          ) {
-            ve.roll_call_view.get(subj).trust == TrustQuarantined
+      | SubjGuest(g) => {
+          val rec = east.committed.roll_call.get(subj)
+          val live_dismissed = rec.ver_dismissed_by.exclude(east.blocked_latch).size() > 0
+          val live_cleared =
+            (rec.cleared_by.exclude(east.blocked_latch).size() > 0) or
+            (rec.ver_cleared_by.exclude(east.blocked_latch).size() > 0)
+          if (not(rec.has_body) or live_dismissed) {
+            not(ve.roll_call_view.keys().contains(subj))
           } else {
-            true
+            ve.roll_call_view.keys().contains(subj) and
+            ((east.blocked_latch.contains(g.hub) and not(live_cleared)) implies
+              (ve.roll_call_view.get(subj).trust == TrustQuarantined))
           }
+        }
       | SubjMember(p) =>
-          if (east.blocked_latch.contains(p)) {
+          if (east.blocked_latch.contains(p) and east.committed.roll_call.get(subj).has_body) {
             ve.roll_call_view.get(subj).trust == TrustQuarantined
           } else {
             true
@@ -2038,7 +2916,74 @@ module ops_spine {
       west.blocked_latch.contains(t)
     )
 
+  // F-05: Version-bound guest disposition soundness — every coordinator in `ver_dismissed_by` or
+  // `ver_cleared_by` on a guest slot MUST match the slot's current `(inc, seq)` version (never
+  // inherited across slot reuse!), and blocking a dismissing coordinator immediately restores visibility.
+  pure def op_has_guest_disp(
+    op: SignedCanonicalOp,
+    coord: str,
+    act: GuestDispositionAction,
+    hub: str,
+    slot: int,
+    t_inc: int,
+    t_seq: int
+  ): bool =
+    (op.signer == coord) and op.atoms.foldl(false, (acc, at) => acc or match at {
+      | AtomSetGuestDisposition(gd) =>
+          (gd.disp_action == act) and (gd.hub == hub) and (gd.slot == slot) and
+          (gd.target_inc == t_inc) and (gd.target_seq == t_seq)
+      | _ => false
+    })
+
+  pure def node_guest_disp_sound(node: NodeState): bool = {
+    val st = node.committed
+    val blk = node.blocked_latch
+    val v = project_view(node)
+    st.roll_call.keys().forall(subj => match subj {
+      | SubjMember(_) => true
+      | SubjGuest(g) => {
+          val rec = st.roll_call.get(subj)
+          val dis_live = rec.ver_dismissed_by.exclude(blk).size() > 0
+          val vis_ok =
+            if (rec.has_body and not(dis_live)) v.roll_call_view.keys().contains(subj)
+            else not(v.roll_call_view.keys().contains(subj))
+          val dis_ver_ok = rec.ver_dismissed_by.forall(c =>
+            COORDINATORS.contains(c) and
+            st.op_log.exists(op => op_has_guest_disp(op, c, DispDismiss, g.hub, g.slot, rec.inc, rec.seq))
+          )
+          val clr_ver_ok = rec.ver_cleared_by.forall(c =>
+            COORDINATORS.contains(c) and
+            st.op_log.exists(op => op_has_guest_disp(op, c, DispKeep, g.hub, g.slot, rec.inc, rec.seq))
+          )
+          vis_ok and dis_ver_ok and clr_ver_ok
+        }
+    })
+  }
+
+  val inv_f05_guest_disposition: bool =
+    node_guest_disp_sound(east) and node_guest_disp_sound(west)
+
+  // F-06: Bounded Lamport ceiling + self-excluding `next_bulletin_lamport_for` recovery after blocking
+  // a high-Lamport rogue coordinator (honest coordinators never self-pin at `MAX_LAMPORT`).
+  val inv_f06_lamport_recovery: bool =
+    not(hardening_obs.lamport_self_pin_bug_seen) and
+    east.committed.bulletins.keys().forall(a =>
+      (east.committed.bulletins.get(a).lamport >= 1) and
+      (east.committed.bulletins.get(a).lamport <= MAX_LAMPORT)
+    ) and
+    west.committed.bulletins.keys().forall(a =>
+      (west.committed.bulletins.get(a).lamport >= 1) and
+      (west.committed.bulletins.get(a).lamport <= MAX_LAMPORT)
+    ) and
+    COORDINATORS.exclude(east.blocked_latch).forall(c => {
+      val other_live = east.committed.bulletins.keys().exclude(east.blocked_latch).filter(a => a != c)
+      val others_below_max = other_live.forall(a => east.committed.bulletins.get(a).lamport < MAX_LAMPORT)
+      others_below_max implies (next_bulletin_lamport_for(east.committed, east.blocked_latch, c) <= MAX_LAMPORT)
+    })
+
   val inv: bool =
+    inv_f05_guest_disposition and
+    inv_f06_lamport_recovery and
     inv_d14_pq_burn_and_mac and
     inv_c8_bulletin_authority and
     inv_p1_convergence and
@@ -2048,6 +2993,11 @@ module ops_spine {
     inv_p5_bounded_anti_zombie and
     inv_p6_revoked_containment and
     inv_c7_epoch_safety
+
+  // Hardening non-vacuity witnesses (`F-01`, `F-05`, `F-06`)
+  val wit_f01_equiv_compacted_sync: bool = hardening_obs.seen_f01_equiv_compacted_sync
+  val wit_f05_dismiss_revoke_and_reuse: bool = hardening_obs.seen_f05_dismiss_revoke_and_reuse
+  val wit_f06_lamport_self_healed: bool = hardening_obs.seen_f06_lamport_self_healed
 
   // D14 non-vacuity witness: both a verified PQ burn replicated across islands AND a Quantum
   // Ed25519 Forger rejected under StrictPqMac!
@@ -2092,7 +3042,8 @@ module ops_spine {
     east.blocked_latch.contains("hub1") and
     east.blocked_latch.contains("eve") and
     east.committed.roll_call.keys().contains(g0) and
-    (east.committed.roll_call.get(g0).inc > 0) and
+    east.committed.roll_call.get(g0).has_body and
+    (east.committed.roll_call.get(g0).ver_dismissed_by.exclude(east.blocked_latch).size() == 0) and
     east.committed.roll_call.get(g0).cleared_by.contains("eve") and
     project_view(east).roll_call_view.get(g0).trust == TrustQuarantined
   }

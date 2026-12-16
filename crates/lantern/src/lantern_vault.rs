@@ -39,6 +39,8 @@ pub const LANTERN_INVITE_PREFIX: &str = "lantern1:";
 const LANTERN_INVITE_MAGIC_V1: &[u8; 5] = b"LNTI\x01";
 /// 5-byte binary magic inside signed Lantern peer invite payloads (v2 carrying `inviter_petname`, `D13`).
 const LANTERN_INVITE_MAGIC_V2: &[u8; 5] = b"LNTI\x02";
+/// 5-byte binary magic inside signed Lantern peer invite payloads (v3 carrying `channel_auth_mode` + `pq_burn_commits`, `D14`).
+pub const LANTERN_INVITE_MAGIC_V3: &[u8; 5] = b"LNTI\x03";
 
 /// Persisted state for one Lantern community channel inside a [`LanternVault`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -374,7 +376,9 @@ impl LanternVault {
             for (k, v) in pq_burn_commits_hex {
                 ch.pq_burn_commits_hex.entry(k).or_insert(v);
             }
-            ch.channel_auth_mode = pending.config.channel_auth_mode;
+            if pending.config.channel_auth_mode == ChannelAuthMode::StrictPqMac {
+                ch.channel_auth_mode = ChannelAuthMode::StrictPqMac;
+            }
         } else {
             self.channels.insert(
                 flock_id_hex.to_string(),
@@ -433,13 +437,21 @@ impl LanternVault {
                 peer_pks.insert(pid);
             }
         }
-        let token = LanternPeerInvite::sign_with_peers_and_petname(
+        let mut pq_commits = BTreeMap::new();
+        for (pk_hex, commit_hex) in &ch.pq_burn_commits_hex {
+            if let (Ok(pid), Ok(commit)) = (PeerId::from_hex(pk_hex), decode_32(commit_hex)) {
+                pq_commits.insert(pid, commit);
+            }
+        }
+        let token = LanternPeerInvite::sign_v3(
             &kp,
             &ch.name,
             &self.petname,
             cid,
             ferry_secret,
             &peer_pks,
+            ch.channel_auth_mode,
+            &pq_commits,
         )?;
         Ok((self_id, token))
     }
@@ -513,6 +525,14 @@ impl LanternVault {
             });
         ch.name = invite.channel_name.clone();
         ch.ferry_secret_hex = Some(hex::encode(invite.ferry_secret));
+        if invite.channel_auth_mode == ChannelAuthMode::StrictPqMac {
+            ch.channel_auth_mode = ChannelAuthMode::StrictPqMac;
+        }
+        for (peer, commit) in &invite.pq_burn_commits {
+            ch.pq_burn_commits_hex
+                .entry(peer.to_hex())
+                .or_insert_with(|| hex::encode(commit));
+        }
         if !invite.inviter_petname.trim().is_empty() {
             ch.peer_petnames
                 .insert(inviter_hex.clone(), invite.inviter_petname.clone());
@@ -874,10 +894,13 @@ pub(crate) fn validate_peer_key_and_prefix8(
 
 /// Maximum additional peer Hub public keys embedded inside a `lantern1:` team invite.
 pub const MAX_INVITE_PEERS: usize = 32;
+/// Maximum public PQ burn commitments (`inviter` + `MAX_INVITE_PEERS`) carried in an `LNTI\x03` invite.
+pub const MAX_INVITE_PQ_COMMITS: usize = MAX_INVITE_PEERS + 1;
 
-/// Self-signed `lantern1:<hex>` pairing & team-roster invite (`B1`) sharing `channel_id`,
-/// `ferry_secret`, `channel_name`, `inviter_pk`, and up to [`MAX_INVITE_PEERS`] additional
-/// authorized Hub `PeerId`s across multiple Lantern Hubs.
+/// Self-signed `lantern1:<hex>` pairing & team-roster invite (`B1`, `D13`, `D14`) sharing
+/// `channel_id`, `ferry_secret`, `channel_name`, `inviter_pk`, up to [`MAX_INVITE_PEERS`]
+/// additional authorized Hub `PeerId`s, `channel_auth_mode`, and write-once public 32-byte
+/// `pq_burn_commits` (`LNTI\x03`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanternPeerInvite {
     pub channel_name: String,
@@ -886,6 +909,8 @@ pub struct LanternPeerInvite {
     pub inviter_pk: PeerId,
     pub ferry_secret: [u8; 32],
     pub peer_pks: BTreeSet<PeerId>,
+    pub channel_auth_mode: ChannelAuthMode,
+    pub pq_burn_commits: BTreeMap<PeerId, [u8; 32]>,
 }
 
 impl LanternPeerInvite {
@@ -924,8 +949,8 @@ impl LanternPeerInvite {
         )
     }
 
-    /// Sign a `lantern1:<hex>` team invite carrying `inviter_petname` (`D13`, `LNTI\x02` when
-    /// non-empty, `LNTI\x01` when empty) plus up to [`MAX_INVITE_PEERS`] additional peer `PeerId`s.
+    /// Sign a `lantern1:<hex>` team invite carrying `inviter_petname` (`D13`) plus up to
+    /// [`MAX_INVITE_PEERS`] additional peer `PeerId`s, encoded as `LNTI\x03`.
     pub fn sign_with_peers_and_petname(
         inviter_kp: &MaskKeypair,
         channel_name: &str,
@@ -933,6 +958,32 @@ impl LanternPeerInvite {
         channel_id: [u8; 16],
         ferry_secret: [u8; 32],
         peer_pks: &BTreeSet<PeerId>,
+    ) -> Result<String, OpsRuntimeError> {
+        Self::sign_v3(
+            inviter_kp,
+            channel_name,
+            inviter_petname,
+            channel_id,
+            ferry_secret,
+            peer_pks,
+            ChannelAuthMode::HybridOptional,
+            &BTreeMap::new(),
+        )
+    }
+
+    /// Sign an `LNTI\x03` `lantern1:<hex>` team invite carrying `inviter_petname`, up to
+    /// [`MAX_INVITE_PEERS`] additional peer `PeerId`s, `channel_auth_mode`, and public 32-byte
+    /// `pq_burn_commits` (`D14`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_v3(
+        inviter_kp: &MaskKeypair,
+        channel_name: &str,
+        inviter_petname: &str,
+        channel_id: [u8; 16],
+        ferry_secret: [u8; 32],
+        peer_pks: &BTreeSet<PeerId>,
+        channel_auth_mode: ChannelAuthMode,
+        pq_burn_commits: &BTreeMap<PeerId, [u8; 32]>,
     ) -> Result<String, OpsRuntimeError> {
         let name = channel_name.trim();
         if name.is_empty() || name.len() > 32 {
@@ -949,40 +1000,69 @@ impl LanternPeerInvite {
             .take(MAX_INVITE_PEERS)
             .collect();
         let pk_bytes = *inviter_kp.public_key().as_bytes();
-        let use_v2 = !pet.is_empty();
+        let auth_byte = match channel_auth_mode {
+            ChannelAuthMode::HybridOptional => 0x00u8,
+            ChannelAuthMode::StrictPqMac => 0x01u8,
+        };
+
+        // Prioritize commits for `inviter_id` and `extra` peers (compact 33B indexed entries),
+        // then any remaining valid public keys up to `MAX_INVITE_PQ_COMMITS`.
+        let mut encoded_commits: Vec<(u8, Option<PeerId>, [u8; 32])> = Vec::new();
+        if let Some(&c) = pq_burn_commits.get(&inviter_id) {
+            encoded_commits.push((0u8, None, c));
+        }
+        for (i, p) in extra.iter().enumerate() {
+            if encoded_commits.len() >= MAX_INVITE_PQ_COMMITS {
+                break;
+            }
+            if let Some(&c) = pq_burn_commits.get(p) {
+                encoded_commits.push(((i + 1) as u8, None, c));
+            }
+        }
+        for (&p, &c) in pq_burn_commits {
+            if encoded_commits.len() >= MAX_INVITE_PQ_COMMITS {
+                break;
+            }
+            if p != inviter_id && !extra.contains(&p) && MaskPublicKey::from_bytes(p.0).is_ok() {
+                encoded_commits.push((0xFFu8, Some(p), c));
+            }
+        }
+
         let mut msg = Vec::with_capacity(
             5 + 32
                 + 16
                 + 32
                 + 1
                 + name.len()
-                + usize::from(use_v2) * (1 + pet.len())
-                + if extra.is_empty() {
-                    0
-                } else {
-                    1 + extra.len() * 32
-                }
+                + 1
+                + pet.len()
+                + 1
+                + 1
+                + extra.len() * 32
+                + 1
+                + encoded_commits.len() * 33
                 + 64,
         );
-        msg.extend_from_slice(if use_v2 {
-            LANTERN_INVITE_MAGIC_V2
-        } else {
-            LANTERN_INVITE_MAGIC_V1
-        });
+        msg.extend_from_slice(LANTERN_INVITE_MAGIC_V3);
         msg.extend_from_slice(&pk_bytes);
         msg.extend_from_slice(&channel_id);
         msg.extend_from_slice(&ferry_secret);
         msg.push(name.len() as u8);
         msg.extend_from_slice(name.as_bytes());
-        if use_v2 {
-            msg.push(pet.len() as u8);
-            msg.extend_from_slice(pet.as_bytes());
+        msg.push(pet.len() as u8);
+        msg.extend_from_slice(pet.as_bytes());
+        msg.push(auth_byte);
+        msg.push(extra.len() as u8);
+        for p in &extra {
+            msg.extend_from_slice(p.as_bytes());
         }
-        if !extra.is_empty() {
-            msg.push(extra.len() as u8);
-            for p in &extra {
+        msg.push(encoded_commits.len() as u8);
+        for (idx_tag, opt_peer, commit) in &encoded_commits {
+            msg.push(*idx_tag);
+            if let Some(p) = opt_peer {
                 msg.extend_from_slice(p.as_bytes());
             }
+            msg.extend_from_slice(commit);
         }
         let sig = sign_domain_v2(inviter_kp, DOMAIN_V2_LANTERN_INVITE_SIG, &msg);
         msg.extend_from_slice(&sig);
@@ -996,7 +1076,8 @@ impl LanternPeerInvite {
         out
     }
 
-    /// Verify Ed25519 signature and decode a `lantern1:<hex>` peer or team invite token.
+    /// Verify Ed25519 signature and decode a `lantern1:<hex>` peer or team invite token
+    /// (`LNTI\x01`, `LNTI\x02`, or `LNTI\x03`).
     pub fn verify_and_decode(raw_token: &str) -> Result<Self, OpsRuntimeError> {
         let hex_body = raw_token
             .trim()
@@ -1015,10 +1096,12 @@ impl LanternPeerInvite {
                 "malformed or unsupported peer invite".into(),
             ));
         }
-        let is_v2 = if &raw[..5] == LANTERN_INVITE_MAGIC_V2 {
-            true
+        let version: u8 = if &raw[..5] == LANTERN_INVITE_MAGIC_V3 {
+            3
+        } else if &raw[..5] == LANTERN_INVITE_MAGIC_V2 {
+            2
         } else if &raw[..5] == LANTERN_INVITE_MAGIC_V1 {
-            false
+            1
         } else {
             return Err(OpsRuntimeError::Operation(
                 "malformed or unsupported peer invite".into(),
@@ -1029,6 +1112,7 @@ impl LanternPeerInvite {
         pk_bytes.copy_from_slice(&raw[5..37]);
         let inviter_mpk = MaskPublicKey::from_bytes(pk_bytes)
             .map_err(|_| OpsRuntimeError::Operation("invalid inviter public key".into()))?;
+        let inviter_pk = PeerId::from_bytes(pk_bytes);
         let mut sig = [0u8; 64];
         sig.copy_from_slice(&raw[sig_off..]);
         verify_domain_v2(
@@ -1056,7 +1140,135 @@ impl LanternPeerInvite {
             .map_err(|_| OpsRuntimeError::Operation("invite channel name is not UTF-8".into()))?
             .to_string();
 
-        let (inviter_petname, cursor) = if is_v2 {
+        if version == 3 {
+            if name_end >= sig_off {
+                return Err(OpsRuntimeError::Operation(
+                    "truncated v3 invite petname".into(),
+                ));
+            }
+            let plen = raw[name_end] as usize;
+            let pend = name_end + 1 + plen;
+            if plen > lantern_ops::MAX_HUB_PETNAME_LEN || pend + 3 > sig_off {
+                return Err(OpsRuntimeError::Operation(
+                    "invalid v3 invite petname or header length".into(),
+                ));
+            }
+            let inviter_petname = std::str::from_utf8(&raw[name_end + 1..pend])
+                .map_err(|_| {
+                    OpsRuntimeError::Operation("invite inviter petname is not UTF-8".into())
+                })?
+                .to_string();
+            let channel_auth_mode = match raw[pend] {
+                0x00 => ChannelAuthMode::HybridOptional,
+                0x01 => ChannelAuthMode::StrictPqMac,
+                _ => {
+                    return Err(OpsRuntimeError::Operation(
+                        "unsupported v3 invite channel_auth_mode".into(),
+                    ));
+                }
+            };
+            let extra_count = raw[pend + 1] as usize;
+            if extra_count > MAX_INVITE_PEERS {
+                return Err(OpsRuntimeError::Operation(
+                    "v3 invite peer count exceeds MAX_INVITE_PEERS".into(),
+                ));
+            }
+            let extra_start = pend + 2;
+            let extra_end = extra_start
+                .checked_add(extra_count * 32)
+                .ok_or_else(|| OpsRuntimeError::Operation("invite peer count overflow".into()))?;
+            if extra_end >= sig_off {
+                return Err(OpsRuntimeError::Operation(
+                    "truncated v3 invite peer list".into(),
+                ));
+            }
+            let mut extra_vec = Vec::with_capacity(extra_count);
+            let mut peer_pks = BTreeSet::new();
+            for idx in 0..extra_count {
+                let off = extra_start + idx * 32;
+                let mut p_bytes = [0u8; 32];
+                p_bytes.copy_from_slice(&raw[off..off + 32]);
+                let _ = MaskPublicKey::from_bytes(p_bytes).map_err(|_| {
+                    OpsRuntimeError::Operation("invalid peer public key in invite".into())
+                })?;
+                let pid = PeerId::from_bytes(p_bytes);
+                extra_vec.push(pid);
+                if pid != inviter_pk {
+                    peer_pks.insert(pid);
+                }
+            }
+            let commits_count = raw[extra_end] as usize;
+            if commits_count > MAX_INVITE_PQ_COMMITS {
+                return Err(OpsRuntimeError::Operation(
+                    "v3 invite PQ burn commit count exceeds limit".into(),
+                ));
+            }
+            let mut pos = extra_end + 1;
+            let mut pq_burn_commits = BTreeMap::new();
+            for _ in 0..commits_count {
+                if pos >= sig_off {
+                    return Err(OpsRuntimeError::Operation(
+                        "truncated v3 invite PQ burn commitments".into(),
+                    ));
+                }
+                let tag = raw[pos];
+                pos += 1;
+                let target = if tag == 0 {
+                    inviter_pk
+                } else if (tag as usize) <= extra_vec.len() {
+                    extra_vec[(tag as usize) - 1]
+                } else if tag == 0xFF {
+                    if pos + 32 > sig_off {
+                        return Err(OpsRuntimeError::Operation(
+                            "truncated v3 invite unlisted PQ commit key".into(),
+                        ));
+                    }
+                    let mut p_bytes = [0u8; 32];
+                    p_bytes.copy_from_slice(&raw[pos..pos + 32]);
+                    pos += 32;
+                    let _ = MaskPublicKey::from_bytes(p_bytes).map_err(|_| {
+                        OpsRuntimeError::Operation(
+                            "invalid PQ burn commitment public key in invite".into(),
+                        )
+                    })?;
+                    PeerId::from_bytes(p_bytes)
+                } else {
+                    return Err(OpsRuntimeError::Operation(
+                        "invalid v3 invite PQ burn commitment peer index".into(),
+                    ));
+                };
+                if pos + 32 > sig_off {
+                    return Err(OpsRuntimeError::Operation(
+                        "truncated v3 invite PQ burn commitment value".into(),
+                    ));
+                }
+                let mut commit = [0u8; 32];
+                commit.copy_from_slice(&raw[pos..pos + 32]);
+                pos += 32;
+                if pq_burn_commits.insert(target, commit).is_some() {
+                    return Err(OpsRuntimeError::Operation(
+                        "duplicate peer PQ burn commitment in v3 invite".into(),
+                    ));
+                }
+            }
+            if pos != sig_off {
+                return Err(OpsRuntimeError::Operation(
+                    "invalid v3 invite trailing bytes".into(),
+                ));
+            }
+            return Ok(Self {
+                channel_name,
+                inviter_petname,
+                channel_id,
+                inviter_pk,
+                ferry_secret,
+                peer_pks,
+                channel_auth_mode,
+                pq_burn_commits,
+            });
+        }
+
+        let (inviter_petname, cursor) = if version == 2 {
             if name_end >= sig_off {
                 return Err(OpsRuntimeError::Operation(
                     "truncated v2 invite petname".into(),
@@ -1106,9 +1318,11 @@ impl LanternPeerInvite {
             channel_name,
             inviter_petname,
             channel_id,
-            inviter_pk: PeerId::from_bytes(pk_bytes),
+            inviter_pk,
             ferry_secret,
             peer_pks,
+            channel_auth_mode: ChannelAuthMode::HybridOptional,
+            pq_burn_commits: BTreeMap::new(),
         })
     }
 }
@@ -1214,6 +1428,18 @@ impl OpsPersistence for LanternVaultPersistence {
         post_closers_text: &str,
     ) -> Result<(), OpsRuntimeError> {
         let new_fid = &new_runtime.flock_id_hex;
+        let old_pq_commits = self
+            .vault
+            .channels
+            .get(old_flock_id_hex)
+            .map(|c| c.pq_burn_commits_hex.clone())
+            .unwrap_or_default();
+        let old_auth_mode = self
+            .vault
+            .channels
+            .get(old_flock_id_hex)
+            .map(|c| c.channel_auth_mode)
+            .unwrap_or(ChannelAuthMode::HybridOptional);
         if old_flock_id_hex != new_fid {
             self.vault.channels.remove(old_flock_id_hex);
         }
@@ -1223,6 +1449,14 @@ impl OpsPersistence for LanternVaultPersistence {
             ch.ferry_secret_hex = Some(hex::encode(ferry_secret));
             ch.guest_rows_text = guest_rows_text.to_string();
             ch.post_closers_text = post_closers_text.to_string();
+            if old_auth_mode == ChannelAuthMode::StrictPqMac
+                || new_runtime.state.config.channel_auth_mode == ChannelAuthMode::StrictPqMac
+            {
+                ch.channel_auth_mode = ChannelAuthMode::StrictPqMac;
+            }
+            for (pk_hex, commit_hex) in old_pq_commits {
+                ch.pq_burn_commits_hex.entry(pk_hex).or_insert(commit_hex);
+            }
             for (&pid, name) in peer_petnames {
                 let clean = truncate_petname(name);
                 if !clean.is_empty() {
@@ -1447,5 +1681,100 @@ mod tests {
         .unwrap();
         assert_eq!(rt_a.project_view(), rt_b.project_view());
         assert_eq!(rt_b.project_view().roll_call_sorted.len(), 1);
+    }
+
+    #[test]
+    fn f03_lnti_v3_invite_carries_strict_pq_mac_and_burn_commits_with_v1_v2_compat() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0xF030_0001);
+        let tmp = std::env::temp_dir().join(format!("lantern-f03-vault-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let halls = vec!["Pine Ridge".to_string(), "River Hall".to_string()];
+        let kits = generate_fleet_kits(&tmp, "pine-ridge", &halls, &mut rng).unwrap();
+
+        let key_hex = std::fs::read_to_string(kits[0].dir.join("lantern.enc.key")).unwrap();
+        let (vault_a, _) =
+            load_lantern_vault_with_session_key(&kits[0].dir.join("lantern.enc"), key_hex.trim())
+                .unwrap();
+
+        // Exporting an invite from a StrictPqMac fleet vault must emit LNTI\x03 with auth mode + commits.
+        let (id_a, token_v3) = vault_a.export_peer_invite("pine-ridge").unwrap();
+        let raw_v3 = hex::decode(token_v3.strip_prefix(LANTERN_INVITE_PREFIX).unwrap()).unwrap();
+        assert_eq!(&raw_v3[..5], b"LNTI\x03");
+
+        let decoded_v3 = LanternPeerInvite::verify_and_decode(&token_v3).unwrap();
+        assert_eq!(decoded_v3.inviter_pk, id_a);
+        assert_eq!(decoded_v3.inviter_petname, "Pine Ridge");
+        assert_eq!(decoded_v3.channel_auth_mode, ChannelAuthMode::StrictPqMac);
+        assert_eq!(decoded_v3.pq_burn_commits.len(), 2);
+        for kit in &kits {
+            let expected: [u8; 32] = hex::decode(&kit.pq_burn_commit_hex)
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_eq!(
+                decoded_v3.pq_burn_commits.get(&kit.hub_id),
+                Some(&expected),
+                "LNTI\\x03 must carry public PQ burn commitment for {}",
+                kit.hall_name
+            );
+        }
+
+        // Joining a fresh ad-hoc Hub C with the LNTI\x03 invite must adopt StrictPqMac & all burn commits,
+        // and must NEVER downgrade StrictPqMac if a legacy HybridOptional invite is later merged!
+        let mut vault_c = LanternVault::initialize("Oak School", &mut rng);
+        vault_c.join_with_peer_invite(&token_v3).unwrap();
+        let rt_c = vault_c.load_ops_runtime("pine-ridge", 20_800).unwrap();
+        assert_eq!(
+            rt_c.state.config.channel_auth_mode,
+            ChannelAuthMode::StrictPqMac
+        );
+        assert_eq!(rt_c.state.config.pq_burn_commits.len(), 2);
+
+        // Construct legacy LNTI\x01 and LNTI\x02 wire invites manually to verify backward-compatible decode
+        // AND no-downgrade + write-once commitment immutability when merged onto `vault_c`.
+        let kp_a = vault_a.active_mask().unwrap();
+        let cid = decoded_v3.channel_id;
+        let ferry = decoded_v3.ferry_secret;
+
+        let mut v1_msg = Vec::new();
+        v1_msg.extend_from_slice(LANTERN_INVITE_MAGIC_V1);
+        v1_msg.extend_from_slice(kp_a.public_key().as_bytes());
+        v1_msg.extend_from_slice(&cid);
+        v1_msg.extend_from_slice(&ferry);
+        v1_msg.push(b"pine-ridge".len() as u8);
+        v1_msg.extend_from_slice(b"pine-ridge");
+        let v1_sig = sign_domain_v2(&kp_a, DOMAIN_V2_LANTERN_INVITE_SIG, &v1_msg);
+        v1_msg.extend_from_slice(&v1_sig);
+        let v1_tok = format!("{LANTERN_INVITE_PREFIX}{}", hex::encode(&v1_msg));
+        let dec_v1 = LanternPeerInvite::verify_and_decode(&v1_tok).unwrap();
+        assert_eq!(dec_v1.channel_auth_mode, ChannelAuthMode::HybridOptional);
+        assert!(dec_v1.pq_burn_commits.is_empty());
+
+        let mut v2_msg = Vec::new();
+        v2_msg.extend_from_slice(LANTERN_INVITE_MAGIC_V2);
+        v2_msg.extend_from_slice(kp_a.public_key().as_bytes());
+        v2_msg.extend_from_slice(&cid);
+        v2_msg.extend_from_slice(&ferry);
+        v2_msg.push(b"pine-ridge".len() as u8);
+        v2_msg.extend_from_slice(b"pine-ridge");
+        v2_msg.push(b"Pine Ridge".len() as u8);
+        v2_msg.extend_from_slice(b"Pine Ridge");
+        let v2_sig = sign_domain_v2(&kp_a, DOMAIN_V2_LANTERN_INVITE_SIG, &v2_msg);
+        v2_msg.extend_from_slice(&v2_sig);
+        let v2_tok = format!("{LANTERN_INVITE_PREFIX}{}", hex::encode(&v2_msg));
+        let dec_v2 = LanternPeerInvite::verify_and_decode(&v2_tok).unwrap();
+        assert_eq!(dec_v2.inviter_petname, "Pine Ridge");
+        assert_eq!(dec_v2.channel_auth_mode, ChannelAuthMode::HybridOptional);
+
+        // Merging legacy v1/v2 HybridOptional invite onto StrictPqMac vault_c MUST NOT downgrade!
+        vault_c.join_with_peer_invite(&v2_tok).unwrap();
+        let rt_c_after = vault_c.load_ops_runtime("pine-ridge", 20_800).unwrap();
+        assert_eq!(
+            rt_c_after.state.config.channel_auth_mode,
+            ChannelAuthMode::StrictPqMac,
+            "StrictPqMac must never downgrade to HybridOptional on legacy invite merge"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
