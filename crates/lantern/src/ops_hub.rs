@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -11889,6 +11889,48 @@ impl MeshSerialIo for SerialPort {
     }
 }
 
+/// Prefix of the stable radio names created by `deploy/appliance/99-lantern-radio.rules`.
+const APPLIANCE_RADIO_PREFIX: &str = "ttyLANTERN_";
+
+/// Resolve the appliance's own `/dev/ttyLANTERN_*` udev symlink to its device node.
+///
+/// Every other path is returned unchanged, and the serial drivers still open the result with
+/// `O_NOFOLLOW`, so arbitrary symlinks stay rejected. Call before each (re)connect: a replugged
+/// radio can come back as a different `ttyACM*` / `ttyUSB*`.
+fn resolve_radio_port(path: &Path) -> io::Result<PathBuf> {
+    resolve_radio_port_in(Path::new("/dev"), path)
+}
+
+fn resolve_radio_port_in(dev_dir: &Path, path: &Path) -> io::Result<PathBuf> {
+    let is_appliance_name = path.parent() == Some(dev_dir)
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(APPLIANCE_RADIO_PREFIX));
+    if !is_appliance_name {
+        return Ok(path.to_path_buf());
+    }
+    let target = fs::read_link(path)?;
+    // udev writes a bare sibling name (`ttyACM0`); refuse anything that could leave `/dev`.
+    let is_usb_tty = target.to_str().is_some_and(|t| {
+        ["ttyACM", "ttyUSB"].iter().any(|prefix| {
+            t.strip_prefix(prefix)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+    });
+    if !is_usb_tty {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} points to {}, not a USB serial device",
+                path.display(),
+                target.display()
+            ),
+        ));
+    }
+    Ok(dev_dir.join(target))
+}
+
 /// Outcome of a single [`MeshCoreSerialSession::poll_once`] step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SerialPollOutcome {
@@ -12448,7 +12490,9 @@ pub fn run_meshcore_civic_hub<R: RngCore + rand::CryptoRng>(
             let mut salt: u32 = 1;
             let mut logged_down = false;
             loop {
-                let serial = match SerialPort::open_115200(&mc_path, 1) {
+                let serial = match resolve_radio_port(&mc_path)
+                    .and_then(|port| SerialPort::open_115200(&port, 1))
+                {
                     Ok(s) => {
                         if logged_down {
                             eprintln!("lantern: reconnected MeshCore radio {}", mc_path.display());
@@ -12546,7 +12590,9 @@ pub fn run_meshcore_civic_hub<R: RngCore + rand::CryptoRng>(
             let mut salt: u32 = 1001;
             let mut logged_down = false;
             loop {
-                let serial = match lantern_meshtastic::SerialPort::open_115200(&mt_path, 1) {
+                let serial = match resolve_radio_port(&mt_path)
+                    .and_then(|port| lantern_meshtastic::SerialPort::open_115200(&port, 1))
+                {
                     Ok(s) => {
                         if logged_down {
                             eprintln!(
@@ -12670,4 +12716,72 @@ pub fn run_meshcore_civic_hub<R: RngCore + rand::CryptoRng>(
         serve_hub(listener, hub_state).await
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod radio_port_tests {
+    use super::{resolve_radio_port, resolve_radio_port_in};
+    use std::fs;
+    use std::io;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+
+    fn fake_dev(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("lantern-radio-port-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn appliance_name_follows_the_radio_across_replugs() {
+        let dev = fake_dev("replug");
+        let link = dev.join("ttyLANTERN_RADIO");
+        for node in ["ttyACM0", "ttyACM1", "ttyUSB12"] {
+            let _ = fs::remove_file(&link);
+            symlink(node, &link).unwrap();
+            assert_eq!(resolve_radio_port_in(&dev, &link).unwrap(), dev.join(node));
+        }
+        fs::remove_dir_all(&dev).unwrap();
+    }
+
+    #[test]
+    fn appliance_name_refuses_targets_that_are_not_usb_serial_nodes() {
+        let dev = fake_dev("hostile");
+        let link = dev.join("ttyLANTERN_RADIO");
+        for target in [
+            "mem",
+            "ttyS0",
+            "ttyACM",
+            "ttyACM0x",
+            "../ttyACM0",
+            "ttyACM0/../mem",
+            "/etc/passwd",
+        ] {
+            let _ = fs::remove_file(&link);
+            symlink(target, &link).unwrap();
+            let err = resolve_radio_port_in(&dev, &link).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{target}");
+        }
+        fs::remove_dir_all(&dev).unwrap();
+    }
+
+    #[test]
+    fn unplugged_appliance_name_is_an_error() {
+        let dev = fake_dev("unplugged");
+        let err = resolve_radio_port_in(&dev, &dev.join("ttyLANTERN_RADIO")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        fs::remove_dir_all(&dev).unwrap();
+    }
+
+    #[test]
+    fn other_paths_are_left_for_the_driver_to_reject() {
+        for path in ["/dev/ttyACM0", "/dev/my-radio", "/tmp/ttyLANTERN_RADIO"] {
+            assert_eq!(
+                resolve_radio_port(Path::new(path)).unwrap(),
+                Path::new(path)
+            );
+        }
+    }
 }

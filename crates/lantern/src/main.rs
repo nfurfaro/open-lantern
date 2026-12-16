@@ -406,7 +406,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("  {}", p.display());
             }
             println!(
-                "\nPass a direct path above to --meshcore-port or --meshtastic-port (symlinks are rejected)."
+                "\nPass a direct path above to --meshcore-port or --meshtastic-port (symlinks are rejected, except the appliance's /dev/ttyLANTERN_*)."
             );
         }
         return Ok(());
