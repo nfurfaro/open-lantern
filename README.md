@@ -4,8 +4,8 @@
 
 Lantern is an offline, zero-JavaScript community check-in board, mutual-aid triage hub, verified file/app shelf, and multi-hall radio sync bridge. Run it on a Raspberry Pi, spare Linux laptop, or Mac at a community hall, school gym, or warming centre so neighbours can check in from any ordinary phone browser—no internet, no accounts, and no app install required.
 
+- **Website:** [openlantern.ca](https://openlantern.ca/)
 - **Source:** [github.com/nfurfaro/open-lantern](https://github.com/nfurfaro/open-lantern)
-- **Site:** [lantern-site/index.html](lantern-site/index.html)
 - **Hardware:** a spare laptop you already own, or a dedicated Raspberry Pi + prebuilt LoRa radio kit (~$250–$300 CAD all-in). See the [Hardware & Power Guide](docs/reports/LANTERN_HARDWARE_REPORT.html).
 - **License:** Dual-licensed under `MIT OR Apache-2.0`
 
@@ -40,7 +40,29 @@ sudo ./install-appliance.sh --hall-name "Pine Ridge" --meshcore-port /dev/ttyLAN
 
 This configures `hostapd` (`SSID: Lantern`, `ap_isolate=1`), `dnsmasq` (DHCP + wildcard captive DNS so phones auto-pop the board immediately), stable USB radio `udev` rules, an unprivileged `lantern` `systemd` service (`CAP_NET_BIND_SERVICE` on port `80`), and prints a ready-to-laminate `/var/lib/lantern/KIT-CARD.txt` containing the staff Desk PIN.
 
-### Option B — Local Dev / Non-Root Run (Port 8080, Build from Source)
+### Option B — macOS (Homebrew)
+
+Install via the Homebrew tap (Apple Silicon and Intel):
+
+```sh
+brew install nfurfaro/lantern/lantern
+```
+
+Start a local Hub in the foreground or as a `launchd` background service:
+
+```sh
+# Foreground (creates 0600 vault, keyfile, and Desk PIN on first run)
+lantern --init --channel pine-ridge --hall-name "Pine Ridge" --listen 127.0.0.1:8080
+
+# Or run in the background (vault stored under $(brew --prefix)/var/lantern/)
+brew services start lantern
+```
+
+Open `http://127.0.0.1:8080/` for the board and `http://127.0.0.1:8080/desk` for staff sign-in. USB LoRa radios appear on macOS as `/dev/cu.usbmodem*` or `/dev/cu.usbserial*`. To serve nearby phones offline from a Mac, bind `--listen 0.0.0.0:8080` behind a small travel router (macOS does not host an offline captive-portal AP natively).
+
+*(Formula source lives in [`deploy/homebrew/lantern.rb`](deploy/homebrew/lantern.rb); prebuilt macOS tarballs are also published on GitHub Releases.)*
+
+### Option C — Local Dev / Non-Root Run (Port 8080, Build from Source)
 
 Build the `lantern` binary (Rust 2024 edition):
 
@@ -130,9 +152,23 @@ quint typecheck docs/spec/ops_spine.qnt
 
 - [Hub Desk Sign-In Guide](docs/guides/HUB_DESK_SIGN_IN.md) — Volunteer desk PIN workflow, lockouts, and HTTP deployment notes
 - [Hardware & Power Guide](docs/reports/LANTERN_HARDWARE_REPORT.html) — Raspberry Pi / laptop builds, cold-weather power budgets, and LoRa/HaLow options
-- [DST Hardening Report](docs/reports/LANTERN_DST_HARDENING_REPORT.html) — Deterministic simulation test rounds, fault classes, and findings
-- [Visual Sync Reference](docs/reports/LANTERN_SYNC_VISUAL_GUIDE.html) — Interactive walkthrough of Lantern's CRDT convergence vs. consensus over LoRa and UDP
 - [Security Policy](SECURITY.md) — Cryptographic design, known plain-HTTP limitation, and vulnerability reporting
+
+## Contributing & Design Principles
+
+PRs, hardware field reports, and bug fixes are welcome. Lantern is built for grid-down community shelters, so contributions are held to a few deliberate constraints:
+
+- **Deliberate minimalism:** One self-contained static binary, zero external database, and a strict dependency boundary—`lantern-meshcore` and `lantern-meshtastic` stay free of workspace, BLE, and GUI dependencies.
+- **Zero JavaScript & `<16 KB` first-load budget:** The Hub web portal stays pure HTML/CSS/SVG under `16 KB` per page so it renders instantly over congested shelter Wi-Fi on 10-year-old phones, low-battery devices, and stripped-down captive-portal webviews—with zero client-side supply-chain or XSS bloat.
+- **Pure deterministic core, imperative shell:** `lantern-ops` and `lantern-crypto` use zero `HashMap`/`HashSet` (only `BTreeMap`/`BTreeSet`), zero wall-clock calls, and zero ambient RNG. Keeping the state machine pure lets us formally model-check it in [Quint](docs/spec/ops_spine.qnt) and hammer it with deterministic simulation testing (DST).
+
+Before opening a PR, run the local checks and read [AGENTS.md](AGENTS.md) and [docs/spec/ops_ledger.md](docs/spec/ops_ledger.md) for the full set of invariants:
+
+```sh
+cargo fmt --all --check
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
 
 ## License
 

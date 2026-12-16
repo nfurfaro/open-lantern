@@ -39,7 +39,7 @@ use lantern_ops::{
     ProjectedView, QCode, RosterVouchV1, SignedOpsTxV1, SubjectKey, TaskState, TeamKey, TrustBadge,
     Urgency, WelfareStatus, bucket_index, compute_repair_ops, compute_repair_pq_burns,
     compute_sub_bucket_repair_ops, compute_sub_bucket_repair_pq_burns, compute_sync_digest,
-    compute_sync_sub_digest, decode_wire_frame_with_auth, deterministic_link_winner,
+    compute_sync_sub_digest, decode_wire_frame_with_auth, deterministic_link_winner_with_peers,
     encode_tx_for_mtu_pq, hub_sas_words, open_pq_auth_frame, seal_pq_auth_frame,
 };
 use rand::RngCore;
@@ -335,6 +335,7 @@ pub struct DiscoveredHub {
     pub petname: String,
     pub flock_tag: FlockTag,
     pub has_ops: bool,
+    pub peer_count: u8,
     pub last_heard: Instant,
     pub udp_addr: Option<SocketAddr>,
     pub approved_by_local_desk: bool,
@@ -855,11 +856,20 @@ impl HubServerState {
         self.beacon_nonce = self.beacon_nonce.wrapping_add(1).max(1);
         let flock_tag = FlockTag::derive(&self.runtime.state.config.channel_id);
         let has_ops = !self.runtime.state.committed.op_log.is_empty();
+        let peer_count = self
+            .runtime
+            .state
+            .config
+            .members
+            .len()
+            .saturating_sub(1)
+            .min(127) as u8;
         let petname = self.local_petname();
-        Ok(HubBeaconV1::sign(
+        Ok(HubBeaconV1::sign_with_peers(
             &self.runtime.local_kp,
             flock_tag,
             has_ops,
+            peer_count,
             petname,
             self.beacon_nonce,
         )?)
@@ -1675,6 +1685,7 @@ impl HubServerState {
                 petname: truncate_petname(&beacon.petname),
                 flock_tag: beacon.flock_tag,
                 has_ops: beacon.has_ops,
+                peer_count: beacon.peer_count,
                 last_heard: now,
                 udp_addr: src_udp,
                 approved_by_local_desk: approved,
@@ -1684,9 +1695,23 @@ impl HubServerState {
         let mut replies = Vec::new();
         if approved {
             let local_has_ops = !self.runtime.state.committed.op_log.is_empty();
+            let local_peers = self
+                .runtime
+                .state
+                .config
+                .members
+                .len()
+                .saturating_sub(1)
+                .min(127) as u8;
             let self_wins = self.is_established_multi_hub_mesh(beacon.hub_pk)
-                || deterministic_link_winner(local_has_ops, self_id, beacon.has_ops, beacon.hub_pk)
-                    == self_id;
+                || deterministic_link_winner_with_peers(
+                    local_peers,
+                    local_has_ops,
+                    self_id,
+                    beacon.peer_count,
+                    beacon.has_ops,
+                    beacon.hub_pk,
+                ) == self_id;
             if self_wins {
                 let can_promote_strict = self.runtime.state.config.channel_auth_mode
                     == ChannelAuthMode::StrictPqMac
@@ -1779,8 +1804,23 @@ impl HubServerState {
         }
 
         let local_has_ops = !self.runtime.state.committed.op_log.is_empty();
+        let local_peers = self
+            .runtime
+            .state
+            .config
+            .members
+            .len()
+            .saturating_sub(1)
+            .min(127) as u8;
         let self_wins = self_is_established
-            || deterministic_link_winner(local_has_ops, self_id, disc.has_ops, peer) == self_id;
+            || deterministic_link_winner_with_peers(
+                local_peers,
+                local_has_ops,
+                self_id,
+                disc.peer_count,
+                disc.has_ops,
+                peer,
+            ) == self_id;
         if self_wins {
             let can_promote_strict = self.runtime.state.config.channel_auth_mode
                 == ChannelAuthMode::StrictPqMac
@@ -2108,6 +2148,13 @@ impl HubServerState {
             new_cfg.pq_burn_commits.entry(peer).or_insert(commit);
         }
 
+        // Snapshot pre-migration state so a WAL persistence failure rolls back atomically (`P4`).
+        let prev_flock_id = self.runtime.flock_id_hex.clone();
+        let prev_state = self.runtime.state.clone();
+        let prev_ferry_secret = self.ferry_secret;
+        let prev_petnames = self.petnames.clone();
+        let injected_disk_fail = std::mem::take(&mut self.runtime.inject_disk_fail_next);
+
         let new_fid = hex::encode(new_channel_id);
         let new_state = OpsState::new(new_cfg, self.observed_epoch);
         self.runtime.flock_id_hex = new_fid;
@@ -2305,16 +2352,15 @@ impl HubServerState {
             resigned_txs.push(tx);
         }
 
-        self.guest_rows = new_guest_rows;
-        self.post_owners = new_post_owners;
-        let g_txt = self.guest_rows.to_text();
-        let p_txt = self.post_owners.to_text();
-        if let Some(files) = &self.owner_files {
-            save_owner_file(&files.guests, &g_txt);
-            save_owner_file(&files.posts, &p_txt);
-        }
+        let g_txt = new_guest_rows.to_text();
+        let p_txt = new_post_owners.to_text();
 
-        if let Some(ref mut p) = self.persistence {
+        let persist_res: Result<(), OpsRuntimeError> = if injected_disk_fail {
+            Err(OpsRuntimeError::Persistence(
+                "WAL persistence failed during adopt_and_merge (disk full or voltage brownout)"
+                    .into(),
+            ))
+        } else if let Some(ref mut p) = self.persistence {
             p.adopt_channel_and_drop_old(
                 &old_fid,
                 &self.runtime,
@@ -2322,7 +2368,22 @@ impl HubServerState {
                 &self.petnames,
                 &g_txt,
                 &p_txt,
-            )?;
+            )
+        } else {
+            Ok(())
+        };
+        if let Err(err) = persist_res {
+            self.runtime.flock_id_hex = prev_flock_id;
+            self.runtime.state = prev_state;
+            self.ferry_secret = prev_ferry_secret;
+            self.petnames = prev_petnames;
+            return Err(err);
+        }
+        self.guest_rows = new_guest_rows;
+        self.post_owners = new_post_owners;
+        if let Some(files) = &self.owner_files {
+            save_owner_file(&files.guests, &g_txt);
+            save_owner_file(&files.posts, &p_txt);
         }
 
         self.discovered_hubs.remove(&peer_pk);
@@ -11366,11 +11427,25 @@ fn encode_udp_cookie_raw(mode: u8, token16: &[u8; 16]) -> Vec<u8> {
     out
 }
 
+const UDP_COOKIE_MODE_MUTUAL: u8 = 0x03;
+const UDP_COOKIE_MUTUAL_RAW_LEN: usize = UDP_COOKIE_RAW_LEN + 16;
+
+fn encode_udp_cookie_mutual_raw(echo_token16: &[u8; 16], counter_token16: &[u8; 16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(UDP_COOKIE_MUTUAL_RAW_LEN);
+    out.push(OPS_TAG_UDP_COOKIE_V1);
+    out.extend_from_slice(UDP_COOKIE_MAGIC);
+    out.push(UDP_COOKIE_MODE_MUTUAL);
+    out.extend_from_slice(echo_token16);
+    out.extend_from_slice(counter_token16);
+    debug_assert_eq!(out.len(), UDP_COOKIE_MUTUAL_RAW_LEN);
+    out
+}
+
 fn try_decode_udp_cookie_frame(
     payload: &[u8],
     auth_mode: ChannelAuthMode,
     mac_key: Option<&[u8; 32]>,
-) -> Option<(u8, [u8; 16])> {
+) -> Option<(u8, [u8; 16], Option<[u8; 16]>)> {
     let inner = if payload.first() == Some(&OPS_TAG_PQ_AUTH_V1) {
         let key = mac_key?;
         open_pq_auth_frame(key, payload).ok()?
@@ -11380,19 +11455,31 @@ fn try_decode_udp_cookie_frame(
         }
         payload
     };
-    if inner.len() != UDP_COOKIE_RAW_LEN
+    if inner.len() < UDP_COOKIE_RAW_LEN
         || inner[0] != OPS_TAG_UDP_COOKIE_V1
         || &inner[1..8] != UDP_COOKIE_MAGIC
     {
         return None;
     }
     let mode = inner[8];
-    if mode != UDP_COOKIE_MODE_CHALLENGE && mode != UDP_COOKIE_MODE_RESPONSE {
+    if mode == UDP_COOKIE_MODE_MUTUAL {
+        if inner.len() != UDP_COOKIE_MUTUAL_RAW_LEN {
+            return None;
+        }
+        let mut token = [0u8; 16];
+        token.copy_from_slice(&inner[9..25]);
+        let mut counter = [0u8; 16];
+        counter.copy_from_slice(&inner[25..41]);
+        return Some((mode, token, Some(counter)));
+    }
+    if inner.len() != UDP_COOKIE_RAW_LEN
+        || (mode != UDP_COOKIE_MODE_CHALLENGE && mode != UDP_COOKIE_MODE_RESPONSE)
+    {
         return None;
     }
     let mut token = [0u8; 16];
     token.copy_from_slice(&inner[9..25]);
-    Some((mode, token))
+    Some((mode, token, None))
 }
 
 fn compute_udp_cookie_token(
@@ -11475,17 +11562,45 @@ pub fn ingest_udp_datagram(
 ) -> Result<Vec<(SocketAddr, Vec<u8>)>, OpsRuntimeError> {
     let auth_mode = state.runtime.state.config.channel_auth_mode;
     let mac_key = state.pq_channel_mac_key();
-    if let Some((cookie_mode, token16)) =
+    if let Some((cookie_mode, token16, opt_counter16)) =
         try_decode_udp_cookie_frame(payload, auth_mode, mac_key.as_ref())
     {
         return match cookie_mode {
             UDP_COOKIE_MODE_CHALLENGE => {
-                // Automatically echo the stateless cookie response plus our current SyncDigestV1
-                // so a spoke Hub whose DHCP IP changed completes verification in 1 RTT (`F-09`).
-                let echo = state
-                    .wrap_wire_frame(encode_udp_cookie_raw(UDP_COOKIE_MODE_RESPONSE, &token16));
+                // Automatically echo the stateless cookie response (piggybacking our own counter-
+                // challenge when `src` is not yet in `peer_table`) plus our current SyncDigestV1
+                // so mutual dynamic-IP verification completes in 1 RTT (`F-09`).
+                let echo = if peer_table.is_known(src, now) {
+                    state.wrap_wire_frame(encode_udp_cookie_raw(UDP_COOKIE_MODE_RESPONSE, &token16))
+                } else {
+                    let slot = now.saturating_duration_since(state.boot_instant).as_secs()
+                        / UDP_COOKIE_SLOT_SECS;
+                    let flock_tag = FlockTag::derive(&state.runtime.state.config.channel_id);
+                    let counter =
+                        compute_udp_cookie_token(&state.udp_cookie_secret, flock_tag, src, slot);
+                    state.wrap_wire_frame(encode_udp_cookie_mutual_raw(&token16, &counter))
+                };
                 let our_digest = state.encode_sync_digest(reply_salt);
                 Ok(vec![(src, echo), (src, our_digest)])
+            }
+            UDP_COOKIE_MODE_MUTUAL => {
+                if verify_udp_cookie_response(state, src, &token16, now) {
+                    peer_table.touch(src, now);
+                    let mut replies = Vec::with_capacity(2);
+                    if let Some(counter16) = opt_counter16 {
+                        replies.push((
+                            src,
+                            state.wrap_wire_frame(encode_udp_cookie_raw(
+                                UDP_COOKIE_MODE_RESPONSE,
+                                &counter16,
+                            )),
+                        ));
+                    }
+                    replies.push((src, state.encode_sync_digest(reply_salt)));
+                    Ok(replies)
+                } else {
+                    Ok(Vec::new())
+                }
             }
             UDP_COOKIE_MODE_RESPONSE => {
                 if verify_udp_cookie_response(state, src, &token16, now) {

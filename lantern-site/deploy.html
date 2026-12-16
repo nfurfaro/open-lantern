@@ -1,0 +1,1037 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Deploy Config Builder — Lantern</title>
+<meta name="description" content="Zero-AI, deterministic deployment command builder for Open Lantern: single hub, Raspberry Pi captive-portal appliance, or pre-paired 2–32 hall town fleet.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Deploy Config Builder — Lantern">
+<meta property="og:description" content="Build your exact verified Open Lantern deployment command for a spare laptop, Raspberry Pi appliance, or multi-hall town fleet.">
+<meta property="og:image" content="img/lantern-board.jpg">
+<link rel="icon" type="image/png" href="img/lantern-logo.png">
+<style>
+  :root {
+    --bg: #070a12;
+    --bg-elev: #0e1424;
+    --bg-card: rgba(17, 24, 42, 0.78);
+    --ink: #f8fafc;
+    --ink-soft: #cbd5e1;
+    --ink-mute: #94a3b8;
+    --line: rgba(148, 163, 184, 0.16);
+    --line-bright: rgba(251, 191, 36, 0.38);
+
+    --amber: #f59e0b;
+    --amber-hi: #fbbf24;
+    --coral: #fb7185;
+    --orange: #f97316;
+    --glacier: #38bdf8;
+    --emerald: #34d399;
+    --violet: #a78bfa;
+
+    --font-display: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+    --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+
+    --radius-lg: 22px;
+    --radius-md: 14px;
+    --radius-sm: 9px;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    margin: 0;
+    line-height: 1.6;
+    background:
+      radial-gradient(900px 560px at 14% -4%, rgba(245, 158, 11, 0.18), transparent 62%),
+      radial-gradient(820px 520px at 88% 8%, rgba(56, 189, 248, 0.16), transparent 60%),
+      radial-gradient(760px 520px at 50% 92%, rgba(52, 211, 153, 0.10), transparent 62%),
+      var(--bg);
+    overflow-x: hidden;
+  }
+
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background-image: radial-gradient(rgba(226, 232, 240, 0.06) 1px, transparent 1px);
+    background-size: 28px 28px;
+    mask-image: radial-gradient(ellipse 80% 70% at 50% 25%, #000 35%, transparent 100%);
+    z-index: -1;
+  }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.86em;
+    color: #fde68a;
+    background: rgba(15, 23, 42, 0.85);
+    padding: 1px 6px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.18);
+  }
+
+  .wrap {
+    max-width: 1160px;
+    margin: 0 auto;
+    padding: 0 24px;
+  }
+
+  /* Top Navigation (matches index.html) */
+  .nav {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 22px 0;
+    border-bottom: 1px solid var(--line);
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    text-decoration: none;
+    color: var(--ink);
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    font-size: 1.08rem;
+  }
+
+  .brand-badge {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    background: radial-gradient(circle at 50% 55%, rgba(245, 158, 11, 0.16), transparent 70%), var(--bg-card);
+    border: 1px solid rgba(251, 191, 36, 0.28);
+    box-shadow: 0 0 24px rgba(245, 158, 11, 0.22);
+  }
+  .brand-badge img { width: 28px; height: 28px; display: block; filter: drop-shadow(0 0 6px rgba(251, 191, 36, 0.55)); }
+  .brand-text { display: flex; flex-direction: column; line-height: 1.15; }
+  .brand-name {
+    font-family: var(--font-display);
+    font-size: 1.4rem;
+    letter-spacing: -0.01em;
+  }
+  .brand-sub {
+    font-family: var(--font-mono);
+    font-size: 0.66rem;
+    font-weight: 600;
+    color: var(--ink-mute);
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    margin-top: 2px;
+  }
+
+  .nav-pills {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .nav-pill {
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--ink-soft);
+    text-decoration: none;
+    padding: 7px 13px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(15, 23, 42, 0.55);
+    transition: border-color 0.2s, color 0.2s, transform 0.2s;
+  }
+  .nav-pill:hover {
+    color: var(--ink);
+    border-color: var(--line-bright);
+    transform: translateY(-1px);
+  }
+  .nav-pill.back {
+    border-color: rgba(251, 191, 36, 0.32);
+    color: var(--amber-hi);
+  }
+
+  /* Hero */
+  .hero {
+    padding: 44px 0 28px;
+    max-width: 780px;
+  }
+  .kicker {
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--amber-hi);
+    margin-bottom: 10px;
+    display: block;
+  }
+  h1 {
+    font-family: var(--font-display);
+    font-size: clamp(2rem, 4vw, 3rem);
+    line-height: 1.1;
+    letter-spacing: -0.025em;
+    margin: 0 0 12px;
+  }
+  .lead {
+    color: var(--ink-soft);
+    font-size: 1.03rem;
+    margin: 0;
+    line-height: 1.65;
+  }
+
+  /* Two-column builder layout */
+  .builder {
+    display: grid;
+    grid-template-columns: 1.05fr 0.95fr;
+    gap: 22px;
+    align-items: start;
+  }
+  @media (max-width: 920px) {
+    .builder { grid-template-columns: 1fr; }
+  }
+
+  .panel {
+    background: var(--bg-card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    padding: 24px;
+    backdrop-filter: blur(12px);
+  }
+  .sticky-out {
+    position: sticky;
+    top: 20px;
+  }
+
+  .sec-title {
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--amber-hi);
+    margin: 22px 0 12px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+  }
+  .sec-title:first-child {
+    margin-top: 0;
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  /* Segmented mode buttons */
+  .seg {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  @media (max-width: 520px) {
+    .seg { grid-template-columns: 1fr; }
+  }
+  .seg-btn {
+    appearance: none;
+    border: 1px solid var(--line);
+    background: rgba(7, 10, 18, 0.55);
+    color: var(--ink-soft);
+    padding: 10px 10px;
+    border-radius: var(--radius-sm);
+    font: inherit;
+    font-size: 0.85rem;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: center;
+    transition: border-color 0.15s, background 0.15s, color 0.15s;
+  }
+  .seg-btn small {
+    display: block;
+    font-weight: 400;
+    font-size: 0.72rem;
+    color: var(--ink-mute);
+    margin-top: 2px;
+  }
+  .seg-btn:hover {
+    border-color: var(--line-bright);
+    color: var(--ink);
+  }
+  .seg-btn.active {
+    background: rgba(245, 158, 11, 0.18);
+    border-color: var(--amber);
+    color: var(--ink);
+    box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.25);
+  }
+  .seg-btn.active small { color: var(--amber-hi); }
+
+  /* Form controls */
+  .row-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  @media (max-width: 540px) {
+    .row-2 { grid-template-columns: 1fr; }
+  }
+  .field { margin-bottom: 12px; }
+  label {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 0.84rem;
+    font-weight: 600;
+    color: var(--ink-soft);
+    margin-bottom: 5px;
+  }
+  label .hint {
+    font-weight: 400;
+    font-size: 0.74rem;
+    color: var(--ink-mute);
+  }
+
+  input[type="text"], input[type="number"], select, textarea {
+    width: 100%;
+    background: #060912;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    color: var(--ink);
+    font: inherit;
+    font-size: 0.9rem;
+    padding: 9px 11px;
+    outline: none;
+    transition: border-color 0.15s;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--amber); }
+  textarea {
+    font-family: var(--font-mono);
+    font-size: 0.82rem;
+    resize: vertical;
+    min-height: 64px;
+  }
+
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--amber);
+    cursor: pointer;
+  }
+  .range-val {
+    font-family: var(--font-mono);
+    font-size: 0.82rem;
+    color: var(--amber-hi);
+  }
+
+  .field-error {
+    margin-top: 5px;
+    font-size: 0.78rem;
+    color: var(--coral);
+  }
+
+  .checks {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 18px;
+    margin-top: 6px;
+  }
+  .check {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 0.86rem;
+    color: var(--ink-soft);
+    cursor: pointer;
+    user-select: none;
+  }
+  .check input {
+    accent-color: var(--amber);
+    width: 15px;
+    height: 15px;
+    cursor: pointer;
+  }
+
+  .port-help {
+    margin: -4px 0 14px;
+    background: rgba(56, 189, 248, 0.07);
+    border: 1px solid rgba(56, 189, 248, 0.24);
+    border-radius: var(--radius-sm);
+    padding: 8px 12px;
+    font-size: 0.82rem;
+    color: var(--ink-soft);
+  }
+  .port-help summary {
+    cursor: pointer;
+    font-weight: 600;
+    color: var(--glacier);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .port-help summary::-webkit-details-marker { display: none; }
+  .port-help summary::before { content: "▸"; font-size: 0.78rem; transition: transform 0.15s; }
+  .port-help[open] summary::before { transform: rotate(90deg); }
+  .port-help-body { margin-top: 9px; display: flex; flex-direction: column; gap: 7px; }
+  .port-cmd-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    background: #04070e; border: 1px solid var(--line); border-radius: 7px;
+    padding: 6px 9px; font-family: var(--font-mono); font-size: 0.76rem; color: #fde68a;
+  }
+  .port-cmd-row code { background: transparent; border: 0; padding: 0; font-size: inherit; }
+  .port-mini-copy {
+    appearance: none; border: 1px solid var(--line); background: rgba(30, 41, 59, 0.85);
+    color: var(--ink-soft); font-family: var(--font-mono); font-size: 0.68rem; font-weight: 700;
+    padding: 3px 8px; border-radius: 5px; cursor: pointer; flex-shrink: 0;
+  }
+  .port-mini-copy:hover { border-color: var(--amber); color: var(--ink); }
+
+  .hidden { display: none !important; }
+
+  /* Output side */
+  .out-block { margin-bottom: 16px; }
+  .out-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 6px;
+  }
+  .out-label {
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--glacier);
+  }
+  .copy-btn {
+    appearance: none;
+    border: 1px solid var(--line-bright);
+    background: rgba(245, 158, 11, 0.16);
+    color: var(--amber-hi);
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    font-weight: 700;
+    padding: 5px 12px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+  .copy-btn:hover {
+    background: var(--amber);
+    color: #090d16;
+  }
+
+  pre.cmd {
+    margin: 0;
+    background: #04070e;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    padding: 14px 15px;
+    font-family: var(--font-mono);
+    font-size: 0.8rem;
+    color: #fde68a;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.55;
+  }
+
+  .summary-list {
+    margin: 12px 0 0;
+    padding-left: 18px;
+    color: var(--ink-soft);
+    font-size: 0.86rem;
+  }
+  .summary-list li { margin-bottom: 6px; }
+  .summary-list strong { color: var(--ink); }
+
+  .warn-box {
+    margin-top: 14px;
+    background: rgba(245, 158, 11, 0.10);
+    border: 1px solid rgba(245, 158, 11, 0.34);
+    border-left: 4px solid var(--amber);
+    border-radius: var(--radius-sm);
+    padding: 11px 13px;
+    font-size: 0.83rem;
+    color: var(--ink-soft);
+  }
+  .warn-box strong { color: var(--amber-hi); }
+  .warn-box div + div { margin-top: 6px; }
+
+  /* Footer (matches index.html) */
+  footer {
+    margin-top: 56px;
+    padding: 24px 0 44px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-size: 0.86rem;
+    color: var(--ink-mute);
+  }
+  footer strong { color: var(--ink-soft); }
+  footer a {
+    color: var(--amber-hi);
+    text-decoration: none;
+  }
+  footer a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="nav">
+    <a class="brand" href="index.html">
+      <span class="brand-badge"><img src="img/lantern-glyph.png" alt="" width="28" height="28"></span>
+      <span class="brand-text">
+        <span class="brand-name">Lantern</span>
+        <span class="brand-sub">Offline Community Hub</span>
+      </span>
+    </a>
+    <nav class="nav-pills" aria-label="Primary navigation">
+      <a class="nav-pill back" href="index.html">&larr; Back to Home</a>
+      <a class="nav-pill" href="index.html#journeys">User Journeys</a>
+      <a class="nav-pill" href="index.html#architecture">Architecture</a>
+      <a class="nav-pill" href="https://github.com/nfurfaro/open-lantern" target="_blank" rel="noopener">GitHub &nearr;</a>
+    </nav>
+  </header>
+
+  <section class="hero">
+    <span class="kicker">Deploy Config Builder &middot; Zero AI &middot; Deterministic</span>
+    <h1>Build your exact Lantern command.</h1>
+    <p class="lead">
+      Pick your shelter setup, capacity, Desk PIN preference, and radio or network links. Copy the exact, verified command&mdash;runs 100% locally in your browser with zero external requests or tracking.
+    </p>
+  </section>
+
+  <div class="builder">
+    <!-- LEFT: CONTROLS -->
+    <div class="panel">
+      <div class="sec-title">1. Deployment Type</div>
+      <div class="seg" id="modeSeg" role="group" aria-label="Deployment mode">
+        <button type="button" class="seg-btn active" data-mode="single" aria-pressed="true">
+          Single Hub
+          <small>Linux / Mac laptop</small>
+        </button>
+        <button type="button" class="seg-btn" data-mode="pi" aria-pressed="false">
+          Pi Appliance
+          <small>Port 80 captive portal</small>
+        </button>
+        <button type="button" class="seg-btn" data-mode="fleet" aria-pressed="false">
+          Town Fleet
+          <small>2&ndash;32 pre-paired halls</small>
+        </button>
+      </div>
+
+      <div class="row-2">
+        <div class="field">
+          <label for="channel">Channel Name <span class="hint">lowercase slug</span></label>
+          <input type="text" id="channel" value="pine-ridge" placeholder="pine-ridge">
+        </div>
+        <div class="field" id="singleHallWrap">
+          <label for="hallName">Hall Display Name <span class="hint">&le; 20 bytes</span></label>
+          <input type="text" id="hallName" value="Pine Ridge" maxlength="20">
+        </div>
+        <div class="field hidden" id="fleetCountWrap">
+          <label for="hubCount">Number of Halls <span class="hint">2&ndash;32</span></label>
+          <input type="number" id="hubCount" min="2" max="32" value="3">
+        </div>
+      </div>
+
+      <div class="field hidden" id="fleetNamesWrap">
+        <label for="fleetNames">Hall Names <span class="hint">comma-separated (tip: include a Spare)</span></label>
+        <textarea id="fleetNames">Pine Ridge Arena, Oak School, Firehall 2</textarea>
+      </div>
+
+      <div class="row-2 hidden" id="piWifiRow">
+        <div class="field">
+          <label for="piSsid">Wi-Fi SSID <span class="hint">--ssid</span></label>
+          <input type="text" id="piSsid" value="Lantern" placeholder="Lantern">
+        </div>
+        <div class="field">
+          <label for="piIface">Wi-Fi Interface <span class="hint">--iface</span></label>
+          <input type="text" id="piIface" value="wlan0" placeholder="wlan0">
+        </div>
+      </div>
+
+      <div class="checks hidden" id="piFlagsRow" style="margin-bottom:8px">
+        <label class="check"><input type="checkbox" id="piMinimalWifi"> Pi minimal Wi-Fi firmware (<code>--pi-minimal-wifi</code>)</label>
+        <label class="check"><input type="checkbox" id="piNoApt"> Skip <code>apt-get</code> (<code>--no-apt</code>)</label>
+      </div>
+
+      <div class="sec-title">2. Capacity, Access &amp; Desk PIN</div>
+      <div class="field">
+        <label for="maxGuests">
+          Max Guests per Hub (<code>--max-guests</code>)
+          <span class="range-val" id="maxGuestsVal">1,024</span>
+        </label>
+        <input type="range" id="maxGuests" min="128" max="4096" step="128" value="1024">
+      </div>
+
+      <div class="row-2">
+        <div class="field" id="listenWrap">
+          <label for="listen">Web Portal Address <span class="hint">--listen</span></label>
+          <select id="listen">
+            <option value="0.0.0.0:8080" selected>0.0.0.0:8080 (LAN / Wi-Fi, non-root)</option>
+            <option value="0.0.0.0:80">0.0.0.0:80 (Standard HTTP port)</option>
+            <option value="127.0.0.1:8080">127.0.0.1:8080 (Local machine only)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="pinMode">Staff Desk PIN</label>
+          <select id="pinMode">
+            <option value="auto" selected>Auto-generate secure PIN (Recommended)</option>
+            <option value="custom">Set my own custom PIN</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="field hidden" id="customPinWrap">
+        <label for="customPin">Custom Desk PIN <span class="hint">8 chars (2&ndash;9, A&ndash;Z; no 0/1/I/L/O)</span></label>
+        <input type="text" id="customPin" value="CAMP-4829" placeholder="CAMP-4829" autocomplete="off" spellcheck="false">
+        <div class="field-error hidden" id="pinError"></div>
+      </div>
+
+      <div class="sec-title">3. Radios &amp; Multi-Hall Sync</div>
+      <div class="field">
+        <label for="radioType">USB LoRa Radio(s)</label>
+        <select id="radioType">
+          <option value="none">None (Local Wi-Fi board only)</option>
+          <option value="meshcore" selected>Stock MeshCore Companion USB</option>
+          <option value="meshtastic">Stock Meshtastic USB</option>
+          <option value="both">Dual-Radio Bridge (MeshCore + Meshtastic)</option>
+        </select>
+      </div>
+
+      <div class="row-2" id="meshcoreRow">
+        <div class="field">
+          <label for="mcPort">MeshCore Port <span class="hint">direct /dev/tty*</span></label>
+          <input type="text" id="mcPort" value="/dev/ttyACM0">
+        </div>
+        <div class="field">
+          <label for="mcMode">MeshCore Role</label>
+          <select id="mcMode">
+            <option value="bridge" selected>bridge (DMs + #lantern + sync)</option>
+            <option value="dm-only">dm-only (private DMs + sync)</option>
+            <option value="sync-only">sync-only (2nd Hub in same RF area)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="row-2 hidden" id="meshtasticRow">
+        <div class="field">
+          <label for="mtPort">Meshtastic Port <span class="hint">direct /dev/tty*</span></label>
+          <input type="text" id="mtPort" value="/dev/ttyUSB0">
+        </div>
+        <div class="field">
+          <label for="mtMode">Meshtastic Role</label>
+          <select id="mtMode">
+            <option value="bridge" selected>bridge (DMs + ch1 lantern + sync)</option>
+            <option value="dm-only">dm-only (private DMs + sync)</option>
+            <option value="sync-only">sync-only (2nd Hub in same RF area)</option>
+          </select>
+        </div>
+      </div>
+
+      <details class="port-help" id="portHelp">
+        <summary>How do I find my radio&rsquo;s USB port?</summary>
+        <div class="port-help-body">
+          <div>Plug in your radio with a data USB cable, then run:</div>
+          <div class="port-cmd-row">
+            <code>lantern --list-ports</code>
+            <button type="button" class="port-mini-copy" data-copy-literal="lantern --list-ports">Copy</button>
+          </div>
+          <div>Or without <code>lantern</code> installed yet:</div>
+          <div class="port-cmd-row">
+            <span><strong>Linux / Pi:</strong> <code>ls /dev/ttyACM* /dev/ttyUSB* 2&gt;/dev/null</code></span>
+            <button type="button" class="port-mini-copy" data-copy-literal="ls /dev/ttyACM* /dev/ttyUSB* 2>/dev/null">Copy</button>
+          </div>
+          <div class="port-cmd-row">
+            <span><strong>macOS:</strong> <code>ls /dev/cu.usbmodem* /dev/cu.usbserial* 2&gt;/dev/null</code></span>
+            <button type="button" class="port-mini-copy" data-copy-literal="ls /dev/cu.usbmodem* /dev/cu.usbserial* 2>/dev/null">Copy</button>
+          </div>
+          <div style="color:var(--ink-mute);font-size:0.78rem">Native USB boards (T-Echo, Wio Tracker L1, RAK4631, Heltec V3/V4) usually show as <code>/dev/ttyACM0</code> on Linux; CP210x/CH340 boards show as <code>/dev/ttyUSB0</code>.</div>
+        </div>
+      </details>
+
+      <div class="checks">
+        <label class="check"><input type="checkbox" id="useUdp"> Add Wi-Fi / HaLow UDP sync</label>
+        <label class="check" id="blobsWrap"><input type="checkbox" id="useBlobs" checked> Offline file shelf (<code>--blob-dir</code>)</label>
+        <label class="check"><input type="checkbox" id="useMaps"> Offline map tiles (<code>--map-tiles</code>)</label>
+        <label class="check" id="pqWrap"><input type="checkbox" id="strictPq"> Strict PQ channel MAC (<code>--strict-pq-mac</code>)</label>
+      </div>
+
+      <div class="row-2 hidden" id="udpRow" style="margin-top:12px">
+        <div class="field">
+          <label for="udpBind">Local UDP Bind <span class="hint">--udp</span></label>
+          <input type="text" id="udpBind" value="0.0.0.0:4242">
+        </div>
+        <div class="field">
+          <label for="udpPeer">Peer Hub IP:Port <span class="hint">--udp-peer</span></label>
+          <input type="text" id="udpPeer" value="192.168.4.2:4242">
+        </div>
+      </div>
+    </div>
+
+    <!-- RIGHT: GENERATED COMMANDS -->
+    <div class="panel sticky-out">
+      <div class="sec-title">Generated Deployment Commands</div>
+
+      <div class="out-block hidden" id="step0Block">
+        <div class="out-head">
+          <span class="out-label" id="step0Label">Step 1 &middot; Prepare Desk PIN (0600 file)</span>
+          <button type="button" class="copy-btn" data-copy-target="cmdStep0">Copy</button>
+        </div>
+        <pre class="cmd" id="cmdStep0"></pre>
+      </div>
+
+      <div class="out-block">
+        <div class="out-head">
+          <span class="out-label" id="step1Label">Run Command</span>
+          <button type="button" class="copy-btn" data-copy-target="cmdStep1">Copy</button>
+        </div>
+        <pre class="cmd" id="cmdStep1"></pre>
+      </div>
+
+      <div class="out-block hidden" id="step2Block">
+        <div class="out-head">
+          <span class="out-label" id="step2Label">Step 2 &middot; Launch Each Hall Hub</span>
+          <button type="button" class="copy-btn" data-copy-target="cmdStep2">Copy</button>
+        </div>
+        <pre class="cmd" id="cmdStep2"></pre>
+      </div>
+
+      <div class="sec-title">Plain-English Summary</div>
+      <ul class="summary-list" id="summaryList"></ul>
+
+      <div class="warn-box" id="warnBox"></div>
+    </div>
+  </div>
+
+  <footer>
+    <span><strong>Lantern</strong> &mdash; Dual-licensed MIT / Apache-2.0. Zero cloud. Zero tracking.</span>
+    <span>
+      <a href="index.html">Home</a> &nbsp;&middot;&nbsp;
+      <a href="mailto:openlanterninfo@proton.me">Contact</a> &nbsp;&middot;&nbsp;
+      <a href="https://github.com/nfurfaro/open-lantern" target="_blank" rel="noopener">GitHub &nearr;</a> &nbsp;&middot;&nbsp;
+      <a href="https://github.com/nfurfaro/open-lantern/blob/main/SECURITY.md" target="_blank" rel="noopener">Security Policy</a>
+    </span>
+  </footer>
+</div>
+
+<script>
+  const state = { mode: 'single' };
+  const PIN_ALPHABET = /^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]+$/;
+
+  const $ = id => document.getElementById(id);
+  const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const sanitizeSlug = s => (s || 'emergency').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '') || 'emergency';
+  const shellQuote = s => `'${String(s).replace(/'/g, `'\\''`)}'`;
+
+  function validateCustomPin(raw) {
+    const norm = String(raw || '').replace(/[\s-]+/g, '').toUpperCase();
+    if (!norm) return { ok: false, msg: 'Enter an 8-character PIN (e.g. CAMP-4829).' };
+    if (!PIN_ALPHABET.test(norm)) {
+      return { ok: false, msg: 'Only digits 2–9 and letters A–Z excluding 0, 1, I, L, and O are allowed.' };
+    }
+    if (norm.length !== 8) {
+      return { ok: false, msg: `PIN must be exactly 8 characters (currently ${norm.length}; dashes/spaces ignored).` };
+    }
+    return { ok: true, formatted: `${norm.slice(0, 4)}-${norm.slice(4)}` };
+  }
+
+  function syncFleetNamesToCount() {
+    const n = Math.max(2, Math.min(32, parseInt($('hubCount').value, 10) || 2));
+    const current = $('fleetNames').value.split(',').map(s => s.trim()).filter(Boolean);
+    const defaults = ['Pine Ridge Arena', 'Oak School', 'Firehall 2', 'Community Centre', 'Civic Library'];
+    while (current.length < n) {
+      current.push(defaults[current.length] || `Shelter Hall ${current.length + 1}`);
+    }
+    if (current.length > n) current.length = n;
+    $('fleetNames').value = current.join(', ');
+  }
+
+  function render() {
+    const mode = state.mode;
+    const channel = sanitizeSlug($('channel').value);
+    const hallName = ($('hallName').value || 'Pine Ridge').trim();
+    const piSsid = ($('piSsid').value || 'Lantern').trim();
+    const piIface = ($('piIface').value || 'wlan0').trim();
+    const piMinimalWifi = $('piMinimalWifi').checked;
+    const piNoApt = $('piNoApt').checked;
+    const maxGuests = parseInt($('maxGuests').value, 10);
+    const listen = $('listen').value;
+    const pinMode = $('pinMode').value;
+    const customPinRaw = ($('customPin').value || '').trim();
+    const pinCheck = pinMode === 'custom' ? validateCustomPin(customPinRaw) : { ok: true };
+    const radioType = $('radioType').value;
+    const mcPort = ($('mcPort').value || '/dev/ttyACM0').trim();
+    const mcMode = $('mcMode').value;
+    const mtPort = ($('mtPort').value || '/dev/ttyUSB0').trim();
+    const mtMode = $('mtMode').value;
+    const useUdp = $('useUdp').checked;
+    const udpBind = ($('udpBind').value || '0.0.0.0:4242').trim();
+    const udpPeer = ($('udpPeer').value || '192.168.4.2:4242').trim();
+    const useBlobs = $('useBlobs').checked;
+    const useMaps = $('useMaps').checked;
+    const strictPq = $('strictPq').checked;
+
+    $('maxGuestsVal').textContent = maxGuests.toLocaleString();
+
+    // Show/hide contextual fields
+    $('singleHallWrap').classList.toggle('hidden', mode === 'fleet');
+    $('fleetCountWrap').classList.toggle('hidden', mode !== 'fleet');
+    $('fleetNamesWrap').classList.toggle('hidden', mode !== 'fleet');
+    $('piWifiRow').classList.toggle('hidden', mode !== 'pi');
+    $('piFlagsRow').classList.toggle('hidden', mode !== 'pi');
+    $('listenWrap').classList.toggle('hidden', mode === 'pi');
+    $('blobsWrap').classList.toggle('hidden', mode === 'pi');
+    $('customPinWrap').classList.toggle('hidden', pinMode !== 'custom');
+    $('meshcoreRow').classList.toggle('hidden', !(radioType === 'meshcore' || radioType === 'both'));
+    $('meshtasticRow').classList.toggle('hidden', !(radioType === 'meshtastic' || radioType === 'both'));
+    $('portHelp').classList.toggle('hidden', radioType === 'none');
+    $('udpRow').classList.toggle('hidden', !useUdp);
+    $('pqWrap').classList.toggle('hidden', mode !== 'single');
+
+    const pinErrorEl = $('pinError');
+    if (pinMode === 'custom' && !pinCheck.ok) {
+      pinErrorEl.textContent = pinCheck.msg;
+      pinErrorEl.classList.remove('hidden');
+    } else {
+      pinErrorEl.textContent = '';
+      pinErrorEl.classList.add('hidden');
+    }
+
+    const radioFlags = [];
+    if (radioType === 'meshcore' || radioType === 'both') {
+      radioFlags.push(`--meshcore-port ${mcPort}`);
+      if (mcMode !== 'bridge') radioFlags.push(`--meshcore-mode ${mcMode}`);
+    }
+    if (radioType === 'meshtastic' || radioType === 'both') {
+      radioFlags.push(`--meshtastic-port ${mtPort}`);
+      if (mtMode !== 'bridge') radioFlags.push(`--meshtastic-mode ${mtMode}`);
+    }
+    if (useUdp) {
+      radioFlags.push(`--udp ${udpBind}`, `--udp-peer ${udpPeer}`);
+    }
+
+    const extraFlags = [];
+    if (maxGuests !== 1024) extraFlags.push(`--max-guests ${maxGuests}`);
+    if (useBlobs && mode !== 'pi') extraFlags.push(`--blob-dir ./pack`);
+    if (useMaps) extraFlags.push(`--map-tiles ./tiles`);
+    if (strictPq && mode === 'single') extraFlags.push(`--strict-pq-mac`);
+
+    // Reset output blocks
+    $('step0Block').classList.add('hidden');
+    $('step2Block').classList.add('hidden');
+
+    const summary = [];
+    const warnings = [];
+
+    if (mode === 'pi') {
+      $('step1Label').textContent = 'Step 1 · Run on Raspberry Pi (Captive Portal Installer)';
+      const lines = [
+        `sudo ./install-appliance.sh`,
+        `  --hall-name ${shellQuote(hallName)}`,
+        `  --channel ${channel}`
+      ];
+      if (piSsid && piSsid !== 'Lantern') lines.push(`  --ssid ${shellQuote(piSsid)}`);
+      if (piIface && piIface !== 'wlan0') lines.push(`  --iface ${piIface}`);
+      if (radioType === 'meshcore' || radioType === 'both') {
+        lines.push(`  --meshcore-port ${mcPort}`);
+      }
+      if (radioType === 'meshtastic' || radioType === 'both') {
+        lines.push(`  --meshtastic-port ${mtPort}`);
+      }
+      if (piMinimalWifi) lines.push(`  --pi-minimal-wifi`);
+      if (piNoApt) lines.push(`  --no-apt`);
+
+      $('cmdStep1').textContent = lines.join(' \\\n');
+
+      // Collect any lantern runtime flags that belong in /etc/lantern/lantern.env
+      const piEnvExtras = [];
+      if (maxGuests !== 1024) piEnvExtras.push(`--max-guests ${maxGuests}`);
+      if ((radioType === 'meshcore' || radioType === 'both') && mcMode !== 'bridge') {
+        piEnvExtras.push(`--meshcore-mode ${mcMode}`);
+      }
+      if ((radioType === 'meshtastic' || radioType === 'both') && mtMode !== 'bridge') {
+        piEnvExtras.push(`--meshtastic-mode ${mtMode}`);
+      }
+      if (useUdp) piEnvExtras.push(`--udp ${udpBind}`, `--udp-peer ${udpPeer}`);
+      if (useMaps) piEnvExtras.push(`--map-tiles /var/lib/lantern/tiles`);
+
+      const postLines = [];
+      if (piEnvExtras.length) {
+        postLines.push(
+          `# Append extra lantern flags to /etc/lantern/lantern.env`,
+          `sudo sed -i 's|^LANTERN_EXTRA_ARGS=.*|& ${piEnvExtras.join(' ')}|' /etc/lantern/lantern.env`
+        );
+      }
+      if (pinMode === 'custom' && pinCheck.ok) {
+        postLines.push(
+          `# Override auto-generated Desk PIN (0600)`,
+          `printf '%s\\n' ${shellQuote(pinCheck.formatted)} | sudo tee /var/lib/lantern/lantern.enc.desk >/dev/null`,
+          `sudo chmod 600 /var/lib/lantern/lantern.enc.desk && sudo chown lantern:lantern /var/lib/lantern/lantern.enc.desk`
+        );
+      }
+      if (postLines.length) {
+        postLines.push(`sudo systemctl restart lantern`);
+        $('step2Block').classList.remove('hidden');
+        $('step2Label').textContent = 'Step 2 · Apply Post-Install Overrides & Restart';
+        $('cmdStep2').textContent = postLines.join('\n');
+      }
+
+      summary.push(`<strong>Captive portal on port 80:</strong> Sets up <code>${escapeHtml(piSsid)}</code> Wi-Fi hotspot on <code>${escapeHtml(piIface)}</code>, automatic phone popup, verified file shelf at <code>/var/lib/lantern/files</code>, and systemd auto-start.`);
+      summary.push(`<strong>Kit Card:</strong> Writes a ready-to-laminate <code>/var/lib/lantern/KIT-CARD.txt</code> (<code>0600</code>) with the staff Desk PIN.`);
+    } else if (mode === 'single') {
+      if (pinMode === 'custom' && pinCheck.ok) {
+        $('step0Block').classList.remove('hidden');
+        $('step0Label').textContent = 'Step 1 · Write Custom Desk PIN (0600 file)';
+        $('cmdStep0').textContent =
+          `printf '%s\\n' ${shellQuote(pinCheck.formatted)} > lantern.enc.desk && chmod 600 lantern.enc.desk`;
+      }
+
+      $('step1Label').textContent = (pinMode === 'custom' && pinCheck.ok)
+        ? 'Step 2 · Start Lantern Hub'
+        : 'Start Lantern Hub (Auto-Init)';
+      const parts = [
+        `lantern --init`,
+        `--channel ${channel}`,
+        `--hall-name ${shellQuote(hallName)}`,
+        `--listen ${listen}`,
+        ...extraFlags,
+        ...radioFlags
+      ];
+      if (pinMode === 'custom' && pinCheck.ok) {
+        parts.splice(4, 0, `--desk-pin-file ./lantern.enc.desk`);
+      }
+      $('cmdStep1').textContent = parts.join(' \\\n  ');
+
+      summary.push(`<strong>Single Hub:</strong> Creates <code>lantern.enc</code> + <code>lantern.enc.key</code> (<code>0600</code>) on first run and serves the zero-JS board at <code>http://${escapeHtml(listen)}/</code>.`);
+      summary.push(`<strong>Capacity:</strong> Retains up to <strong>${maxGuests.toLocaleString()}</strong> isolated guest check-ins for this hall (with active <code>NEED HELP</code> rows protected).`);
+    } else {
+      // Fleet mode
+      const hallsList = $('fleetNames').value.split(',').map(s => s.trim()).filter(Boolean);
+      const firstHallSlug = sanitizeSlug(hallsList[0] || 'hall-1');
+      $('step1Label').textContent = 'Step 1 · Pre-Storm Fleet Generator (Run Once on Prep Laptop)';
+      $('cmdStep1').textContent = [
+        `lantern --init-fleet ./town-kits`,
+        `--channel ${channel}`,
+        `--halls ${shellQuote(hallsList.join(','))}`
+      ].join(' \\\n  ');
+
+      $('step2Block').classList.remove('hidden');
+      $('step2Label').textContent = `Step 2 · Launch Hall 1 (Repeat per Hall Folder)`;
+      const launchParts = [
+        `lantern --vault ./01-${firstHallSlug}/lantern.enc`,
+        `--channel ${channel}`,
+        `--listen ${listen}`,
+        ...extraFlags,
+        ...radioFlags
+      ];
+      if (pinMode === 'custom' && pinCheck.ok) {
+        $('step0Block').classList.remove('hidden');
+        $('step0Label').textContent = 'Optional · Override Hall 1 Desk PIN After Minting';
+        $('cmdStep0').textContent =
+          `printf '%s\\n' ${shellQuote(pinCheck.formatted)} > ./town-kits/01-${firstHallSlug}/lantern.enc.desk\n` +
+          `chmod 600 ./town-kits/01-${firstHallSlug}/lantern.enc.desk`;
+      }
+      $('cmdStep2').textContent = launchParts.join(' \\\n  ');
+
+      summary.push(`<strong>Pre-paired fleet (${hallsList.length} halls):</strong> Generates one ready-to-copy folder per hall with shared keys and <code>StrictPqMac</code> enabled&mdash;zero pairing codes needed during an outage.`);
+      summary.push(`<strong>Total town capacity:</strong> Up to <strong>${(hallsList.length * maxGuests).toLocaleString()}</strong> guest check-ins across ${hallsList.length} synced halls (${maxGuests.toLocaleString()} per hall).`);
+      warnings.push(`<strong>Cold storage:</strong> Keep <code>./town-kits/BURN-CODES.txt</code> locked offline with the Town Coordinator&mdash;never copy it onto field Pis.`);
+    }
+
+    if (radioType !== 'none') {
+      summary.push(`<strong>Radio bridge:</strong> Talks directly to stock ${radioType === 'both' ? 'MeshCore + Meshtastic' : radioType} USB firmware (no reflashing required).`);
+      warnings.push(`Pass the direct USB device node (e.g. <code>/dev/ttyACM0</code> or <code>/dev/ttyUSB0</code>) rather than a symlink&mdash;Lantern rejects serial symlinks via <code>O_NOFOLLOW</code>.`);
+    }
+    if (pinMode === 'custom') {
+      warnings.push(`Sign into <code>/desk</code> over Ethernet or WPA2/WPA3 Wi-Fi&mdash;the offline portal uses plain HTTP so any phone can open it without certificate errors.`);
+    }
+    if (!warnings.length) {
+      warnings.push(`Each hub&rsquo;s <code>--max-guests</code> caps its own local slot table; synced hubs with different caps still converge cleanly without dropping peer <code>HELP</code> rows.`);
+    }
+
+    $('summaryList').innerHTML = summary.map(s => `<li>${s}</li>`).join('');
+    $('warnBox').innerHTML = warnings.map(w => `<div>&bull; ${w}</div>`).join('');
+  }
+
+  document.querySelectorAll('.seg-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.mode = btn.dataset.mode;
+      document.querySelectorAll('.seg-btn').forEach(b => {
+        const active = b === btn;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+      render();
+    });
+  });
+
+  $('hubCount').addEventListener('input', () => { syncFleetNamesToCount(); render(); });
+  [
+    'channel', 'hallName', 'fleetNames', 'piSsid', 'piIface', 'piMinimalWifi', 'piNoApt',
+    'maxGuests', 'listen', 'pinMode', 'customPin', 'radioType', 'mcPort', 'mcMode',
+    'mtPort', 'mtMode', 'useUdp', 'udpBind', 'udpPeer', 'useBlobs', 'useMaps', 'strictPq'
+  ].forEach(id => {
+    $(id).addEventListener('input', render);
+    $(id).addEventListener('change', render);
+  });
+
+  function copyText(text, btn) {
+    const done = () => {
+      btn.textContent = 'Copied!';
+      setTimeout(() => { btn.textContent = 'Copy'; }, 1400);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(() => {
+        fallbackCopy(text, done);
+      });
+    } else {
+      fallbackCopy(text, done);
+    }
+  }
+
+  function fallbackCopy(text, onDone) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); onDone(); } finally { document.body.removeChild(ta); }
+  }
+
+  document.querySelectorAll('[data-copy-target]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const text = $(btn.dataset.copyTarget).textContent.trim();
+      copyText(text, btn);
+    });
+  });
+
+  document.querySelectorAll('[data-copy-literal]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      copyText(btn.dataset.copyLiteral, btn);
+    });
+  });
+
+  render();
+</script>
+</body>
+</html>

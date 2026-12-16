@@ -403,6 +403,173 @@
     line-height: 1.6;
   }
 
+  /* User Journeys by Role */
+  .journey-tabs {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin: 0 0 22px;
+  }
+
+  .journey-tab {
+    appearance: none;
+    border: 1px solid var(--line);
+    background: var(--bg-card);
+    color: var(--ink-soft);
+    padding: 11px 16px;
+    border-radius: 12px;
+    font: inherit;
+    font-size: 0.9rem;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    transition: border-color 0.15s, background 0.15s, color 0.15s, transform 0.15s;
+  }
+
+  .journey-tab:hover {
+    border-color: var(--line-bright);
+    color: var(--ink);
+    transform: translateY(-1px);
+  }
+
+  .journey-tab.active {
+    background: rgba(245, 158, 11, 0.16);
+    border-color: var(--amber);
+    color: var(--ink);
+    box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.25);
+  }
+
+  .journey-tab-tag {
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--ink-mute);
+  }
+
+  .journey-tab.active .journey-tab-tag {
+    background: rgba(245, 158, 11, 0.25);
+    color: var(--amber-hi);
+  }
+
+  .journey-panel { display: none; }
+  .journey-panel.active { display: block; }
+
+  .persona-header {
+    background: var(--bg-card);
+    border: 1px solid var(--line);
+    border-left: 4px solid var(--accent, var(--amber));
+    border-radius: var(--radius-md);
+    padding: 22px 24px;
+    margin-bottom: 18px;
+    display: grid;
+    grid-template-columns: 1.45fr 1fr;
+    gap: 20px;
+    align-items: center;
+    backdrop-filter: blur(12px);
+  }
+
+  .persona-header h3 {
+    font-family: var(--font-display);
+    font-size: 1.42rem;
+    margin: 0 0 6px;
+    line-height: 1.2;
+  }
+
+  .persona-header p {
+    margin: 0;
+    color: var(--ink-soft);
+    font-size: 0.94rem;
+    line-height: 1.6;
+  }
+
+  .feels-like {
+    background: rgba(7, 10, 18, 0.65);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 14px 16px;
+    font-size: 0.88rem;
+    color: var(--ink-soft);
+    line-height: 1.55;
+  }
+
+  .feels-like strong {
+    display: block;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--accent, var(--amber-hi));
+    margin-bottom: 5px;
+  }
+
+  .steps-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 14px;
+  }
+
+  .step-card {
+    background: var(--bg-card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    backdrop-filter: blur(12px);
+  }
+
+  .step-num {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 700;
+    color: var(--accent, var(--amber-hi));
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .step-card h4 {
+    margin: 0;
+    font-size: 1rem;
+    color: var(--ink);
+  }
+
+  .step-card p {
+    margin: 0;
+    font-size: 0.88rem;
+    color: var(--ink-soft);
+    line-height: 1.56;
+  }
+
+  .step-card strong { color: var(--ink); }
+
+  .screen-chip {
+    margin-top: auto;
+    padding-top: 8px;
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    color: var(--ink-mute);
+    border-top: 1px dashed var(--line);
+  }
+
+  .journey-cta {
+    margin-top: 18px;
+    font-size: 0.92rem;
+    color: var(--ink-soft);
+  }
+
+  .journey-cta a {
+    color: var(--amber-hi);
+    font-weight: 600;
+    text-decoration: none;
+  }
+
+  .journey-cta a:hover { text-decoration: underline; }
+
   /* Live Portal Screenshots */
   .shot-grid {
     display: grid;
@@ -676,6 +843,14 @@
     line-height: 1.65;
   }
 
+  .closing p.contact { margin-top: 14px; }
+  .closing p.contact a {
+    color: var(--amber-hi);
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .closing p.contact a:hover { text-decoration: underline; }
+
   .cmd-box {
     background: #080c17;
     border: 1px solid rgba(148, 163, 184, 0.22);
@@ -715,15 +890,24 @@
   footer a:hover { text-decoration: underline; }
 
   /* Responsive */
+  @media (max-width: 960px) {
+    .steps-grid { grid-template-columns: repeat(2, 1fr); }
+  }
+
   @media (max-width: 900px) {
     .metrics { grid-template-columns: repeat(2, 1fr); }
     .story-grid, .shot-grid, .pillars, .closing { grid-template-columns: 1fr; }
+  }
+
+  @media (max-width: 780px) {
+    .persona-header { grid-template-columns: 1fr; }
   }
 
   @media (max-width: 600px) {
     .hero { padding-top: 42px; }
     .honest { flex-direction: column; }
     .closing { padding: 26px 20px; }
+    .steps-grid { grid-template-columns: 1fr; }
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -744,10 +928,11 @@
     </a>
     <nav class="nav-pills" aria-label="Page sections">
       <a class="nav-pill" href="#how">60-Sec Flow</a>
+      <a class="nav-pill" href="#journeys">Journeys</a>
       <a class="nav-pill" href="#screens">Portal</a>
       <a class="nav-pill" href="#architecture">Architecture</a>
       <a class="nav-pill" href="#crdt">Sync Core</a>
-      <a class="nav-pill cta" href="#deploy">Deploy a Hub &rarr;</a>
+      <a class="nav-pill cta" href="deploy.html">Deploy Builder &rarr;</a>
     </nav>
   </header>
 
@@ -761,7 +946,7 @@
 
     <div class="hero-actions">
       <a class="btn btn-primary" href="https://github.com/nfurfaro/open-lantern" target="_blank" rel="noopener">View on GitHub &nearr;</a>
-      <a class="btn btn-secondary" href="#deploy">Quickstart Commands &darr;</a>
+      <a class="btn btn-secondary" href="deploy.html">Deploy Config Builder &rarr;</a>
     </div>
 
     <div class="metrics" role="list">
@@ -826,11 +1011,199 @@
     </div>
   </section>
 
-  <!-- 02: LIVE PORTAL SCREENSHOTS -->
+  <!-- 02: USER JOURNEYS BY ROLE -->
+  <section id="journeys">
+    <div class="sec-head">
+      <div>
+        <span class="kicker c-amber">02 &middot; User Journeys by Role</span>
+        <h2>What Lantern feels like for every person in an outage</h2>
+      </div>
+      <p class="sec-sub">Four different people touch Lantern during a blackout. Only one of them ever needs to touch a command line.</p>
+    </div>
+
+    <div class="journey-tabs" role="tablist" aria-label="User roles">
+      <button type="button" class="journey-tab active" id="tab-resident" data-target="resident" role="tab" aria-selected="true" aria-controls="panel-resident">
+        Resident / Walk-In <span class="journey-tab-tag">Any phone</span>
+      </button>
+      <button type="button" class="journey-tab" id="tab-radio" data-target="radio" role="tab" aria-selected="false" aria-controls="panel-radio">
+        Field Radio User <span class="journey-tab-tag">LoRa handheld</span>
+      </button>
+      <button type="button" class="journey-tab" id="tab-desk" data-target="desk" role="tab" aria-selected="false" aria-controls="panel-desk">
+        Hub Desk Volunteer <span class="journey-tab-tag">/desk + PIN</span>
+      </button>
+      <button type="button" class="journey-tab" id="tab-coord" data-target="coord" role="tab" aria-selected="false" aria-controls="panel-coord">
+        Town Coordinator <span class="journey-tab-tag">Pre-storm setup</span>
+      </button>
+    </div>
+
+    <!-- Resident -->
+    <div class="journey-panel active" id="panel-resident" role="tabpanel" aria-labelledby="tab-resident" style="--accent: var(--amber);">
+      <div class="persona-header">
+        <div>
+          <h3>Resident / Walk-In Guest</h3>
+          <p>Arrives at a warming centre or community hall with 12% phone battery and zero cell service. Wants to let family know they&rsquo;re safe, ask for supplies, or grab offline maps.</p>
+        </div>
+        <div class="feels-like">
+          <strong>What it feels like</strong>
+          Joining hotel Wi-Fi&mdash;except the sign-in popup <em>is</em> the whole community board. Loads in under a second even on a 10-year-old phone.
+        </div>
+      </div>
+      <div class="steps-grid">
+        <div class="step-card">
+          <div class="step-num">Step 1 &middot; 5 sec</div>
+          <h4>Join &ldquo;Lantern&rdquo; Wi-Fi</h4>
+          <p>Connects to the open shelter Wi-Fi. The phone pops up the Lantern board automatically&mdash;no URL to type, no app to download, no login.</p>
+          <div class="screen-chip">Captive portal &rarr; /</div>
+        </div>
+        <div class="step-card">
+          <div class="step-num">Step 2 &middot; 15 sec</div>
+          <h4>Check In (SAFE / HELP)</h4>
+          <p>Taps their status, types their name and a short note (e.g. &ldquo;Family of 3 at Pine Ridge Arena&rdquo;). Active <strong>NEED HELP</strong> rows pin to the very top.</p>
+          <div class="screen-chip">Roll Call &middot; HELP-first</div>
+        </div>
+        <div class="step-card">
+          <div class="step-num">Step 3 &middot; 20 sec</div>
+          <h4>Post a Need or Offer</h4>
+          <p>Posts &ldquo;NEED: baby formula&rdquo; or &ldquo;OFFER: 20L jerry can + chainsaws&rdquo; with a contact note. Immediately visible at this hall and synced to other halls.</p>
+          <div class="screen-chip">Needs &amp; Offers &middot; /rose</div>
+        </div>
+        <div class="step-card">
+          <div class="step-num">Step 4 &middot; Optional</div>
+          <h4>Grab Offline Files</h4>
+          <p>Downloads regional offline maps, first-aid PDFs, or Android radio apps straight from the local shelf&mdash;every file tamper-checked automatically.</p>
+          <div class="screen-chip">Verified Shelf &middot; /blob/...</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Field Radio User -->
+    <div class="journey-panel" id="panel-radio" role="tabpanel" aria-labelledby="tab-radio" style="--accent: var(--glacier);">
+      <div class="persona-header">
+        <div>
+          <h3>Field Radio User (MeshCore / Meshtastic)</h3>
+          <p>Stuck on a flooded road or checking on an elderly neighbour kilometres away from the shelter. Carries a standard stock MeshCore or Meshtastic handheld.</p>
+        </div>
+        <div class="feels-like">
+          <strong>What it feels like</strong>
+          Texting a smart bot over LoRa. Send one short message, get an instant confirmation back, and your update lands on every shelter&rsquo;s web board.
+        </div>
+      </div>
+      <div class="steps-grid">
+        <div class="step-card">
+          <div class="step-num">Step 1 &middot; Zero config</div>
+          <h4>See the Hub in Contacts</h4>
+          <p>No custom firmware needed. The shelter&rsquo;s Hub advertises itself on MeshCore (<code>#lantern</code>) or listens on Meshtastic DMs and secondary channel <code>ch1 = &ldquo;lantern&rdquo;</code>.</p>
+          <div class="screen-chip">Stock MeshCore / Meshtastic</div>
+        </div>
+        <div class="step-card">
+          <div class="step-num">Step 2 &middot; One text</div>
+          <h4>DM the Hub</h4>
+          <p>Sends a private DM like <code>HELP Road washed out at km 4</code>, <code>SAFE</code>, <code>NEED insulin</code>, or <code>FOR Mary: SAFE</code> to check in a neighbour.</p>
+          <div class="screen-chip">Private DM &rarr; Hub</div>
+        </div>
+        <div class="step-card">
+          <div class="step-num">Step 3 &middot; Confirmation</div>
+          <h4>Get Instant Receipt</h4>
+          <p>The Hub writes the entry to its board and replies privately: <code>OK: logged on Pine Ridge</code>. Other halls receive the signed update over LoRa/UDP.</p>
+          <div class="screen-chip">Signed reply &middot; Audit trail</div>
+        </div>
+        <div class="step-card">
+          <div class="step-num">Step 4 &middot; Match alert</div>
+          <h4>Receive Match DMs</h4>
+          <p>When a Desk volunteer pairs their Need with someone&rsquo;s Offer, both radio users automatically receive a private DM with the match details.</p>
+          <div class="screen-chip">Auto Need &#8644; Offer DM</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Hub Desk Volunteer -->
+    <div class="journey-panel" id="panel-desk" role="tabpanel" aria-labelledby="tab-desk" style="--accent: var(--emerald);">
+      <div class="persona-header">
+        <div>
+          <h3>Hub Desk Operator (Shelter Volunteer)</h3>
+          <p>Runs the check-in table at the school gym or firehall. Uses a laptop or phone plugged into Ethernet or staff Wi-Fi&mdash;never needs to open a terminal.</p>
+        </div>
+        <div class="feels-like">
+          <strong>What it feels like</strong>
+          A calm, high-contrast whiteboard with a PIN lock. Emergencies stay pinned at the top; matches take one click; linking a neighbouring hall takes one tap.
+        </div>
+      </div>
+      <div class="steps-grid">
+        <div class="step-card">
+          <div class="step-num">Step 1 &middot; Sign in</div>
+          <h4>Enter the Kit-Card PIN</h4>
+          <p>Reads the staff PIN off the laminated <code>KIT-CARD.txt</code> taped inside the kit lid and signs in at <code>/desk</code> (ideally over Ethernet or WPA2 Wi-Fi).</p>
+          <div class="screen-chip">/desk &middot; 5-try lockout</div>
+        </div>
+        <div class="step-card">
+          <div class="step-num">Step 2 &middot; Triage</div>
+          <h4>Resolve HELP &amp; Match Needs</h4>
+          <p>Reviews pinned <strong>NEED HELP</strong> entries, checks <code>/matches</code> to pair Needs with Offers (sending automatic radio DMs), and resolves items once confirmed.</p>
+          <div class="screen-chip">/matches &middot; /rose</div>
+        </div>
+        <div class="step-card">
+          <div class="step-num">Step 3 &middot; Broadcast</div>
+          <h4>Pin Official Notice</h4>
+          <p>Posts one clear pinned banner (e.g. &ldquo;Boil water advisory &mdash; potable tanker at Firehall 2 until 18:00&rdquo;) that syncs to every linked hall automatically.</p>
+          <div class="screen-chip">1 pinned notice &middot; newest wins</div>
+        </div>
+        <div class="step-card">
+          <div class="step-num">Step 4 &middot; Live Link</div>
+          <h4>1-Tap Link Nearby Halls</h4>
+          <p>If an unplanned shelter pops up nearby, it appears under <strong>Nearby Hubs</strong> with a 2-word code (<code>AMBER SPRUCE</code>). Both desks tap <strong>Link &amp; Sync</strong>.</p>
+          <div class="screen-chip">HubBeaconV1 &rarr; Adopt &amp; Merge</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Town Coordinator -->
+    <div class="journey-panel" id="panel-coord" role="tabpanel" aria-labelledby="tab-coord" style="--accent: var(--violet);">
+      <div class="persona-header">
+        <div>
+          <h3>Town / Emergency Coordinator</h3>
+          <p>Prepares the community before storm season. Sets up the Raspberry Pis or spare laptops once, prints the laminated kit cards, and stores the emergency kill codes safely.</p>
+        </div>
+        <div class="feels-like">
+          <strong>What it feels like</strong>
+          Preparing an emergency radio kit in a bin: 15 minutes of setup on a sunny Tuesday so volunteers only have to plug in power when the grid actually drops.
+        </div>
+      </div>
+      <div class="steps-grid">
+        <div class="step-card">
+          <div class="step-num">Step 1 &middot; Pre-storm</div>
+          <h4>Mint the Town Fleet</h4>
+          <p>Runs <code>--init-fleet</code> once to generate one pre-paired folder per hall (plus 2&ndash;3 extra &ldquo;Spare&rdquo; kits) with shared channel secrets and mutual trust.</p>
+          <div class="screen-chip">1 command &rarr; N hall kits</div>
+        </div>
+        <div class="step-card">
+          <div class="step-num">Step 2 &middot; Pack bins</div>
+          <h4>Copy Kits &amp; Print Cards</h4>
+          <p>Copies each hall&rsquo;s folder onto its Pi/laptop, laminates its <code>KIT-CARD.txt</code> (Desk PIN), and locks <code>BURN-CODES.txt</code> in cold storage (never on field Pis).</p>
+          <div class="screen-chip">StrictPqMac &middot; 0600 vaults</div>
+        </div>
+        <div class="step-card">
+          <div class="step-num">Step 3 &middot; Zero-touch</div>
+          <h4>Power On During Outage</h4>
+          <p>Volunteers plug in a battery bank and USB LoRa radio. Every hall comes up on its own Wi-Fi and starts syncing boards automatically&mdash;zero codes typed.</p>
+          <div class="screen-chip">Leaderless &middot; Clockless CRDT</div>
+        </div>
+        <div class="step-card">
+          <div class="step-num">Step 4 &middot; Contingency</div>
+          <h4>Revoke a Stolen Hub</h4>
+          <p>If a hall laptop is stolen or compromised, applies its pre-printed burn code (<code>--pq-burn</code>) or <code>--block-peer</code> to permanently quarantine it across the fleet.</p>
+          <div class="screen-chip">Permanent revocation latch</div>
+        </div>
+      </div>
+    </div>
+
+    <p class="journey-cta">Ready to set up a single laptop, Raspberry Pi appliance, or multi-hall fleet? <a href="deploy.html">Open the interactive Deploy Config Builder &rarr;</a></p>
+  </section>
+
+  <!-- 03: LIVE PORTAL SCREENSHOTS -->
   <section id="screens">
     <div class="sec-head">
       <div>
-        <span class="kicker c-glacier">02 &middot; Live Hub Screenshots</span>
+        <span class="kicker c-glacier">03 &middot; Live Hub Screenshots</span>
         <h2>Inside the zero-JS portal</h2>
       </div>
       <p class="sec-sub">Real screenshots from a live Lantern hub&mdash;zero JavaScript, zero external fonts, instant load on any phone browser. Click any shot to view full size.</p>
@@ -864,11 +1237,11 @@
     </div>
   </section>
 
-  <!-- 03: ARCHITECTURE CUTAWAY -->
+  <!-- 04: ARCHITECTURE CUTAWAY -->
   <section id="architecture">
     <div class="sec-head">
       <div>
-        <span class="kicker c-emerald">03 &middot; System Topology</span>
+        <span class="kicker c-emerald">04 &middot; System Topology</span>
         <h2>How the whole system fits together</h2>
       </div>
       <p class="sec-sub">Ordinary phones inside the hall connect over offline Wi-Fi. Field radios privately DM the hub and get a private reply, while a single USB radio or Wi-Fi HaLow bridge links neighbouring halls kilometres away.</p>
@@ -1029,11 +1402,11 @@
     </div>
   </section>
 
-  <!-- 04: CLOCKLESS P2P SYNC CORE -->
+  <!-- 05: CLOCKLESS P2P SYNC CORE -->
   <section id="crdt">
     <div class="sec-head">
       <div>
-        <span class="kicker c-amber">04 &middot; Clockless P2P Sync Core</span>
+        <span class="kicker c-amber">05 &middot; Clockless P2P Sync Core</span>
         <h2>No server. No leader. No clock required.</h2>
       </div>
       <p class="sec-sub">Most "mesh" tools quietly fail the moment a link splits or a Pi reboots without NTP. Lantern was engineered from scratch for hostile, narrow-band off-grid links.</p>
@@ -1077,11 +1450,11 @@
           </svg>
         </div>
         <h3>Quint-Specified &amp; DST-Tested</h3>
-        <p>The pure Rust core (<code>lantern-ops</code>) is modeled in an executable <strong>Quint</strong> state-machine spec checked by trace-replay conformance tests, and hammered by <strong>deterministic simulation tests (DST)</strong> covering packet loss, partitions, mid-write power pulls, and key revocation.</p>
+        <p>The pure Rust core (<code>lantern-ops</code>) is modeled in an executable <strong>Quint</strong> state-machine spec checked by trace-replay conformance tests, and hammered by <strong>8 rounds of deterministic simulation testing (DST)</strong> covering partitions, 30%+ packet loss, mid-write power pulls, dead-RTC <code>1970</code> reboots, multi-radio bridging, PQ burn/MAC, and 32-hub fleet stress.</p>
         <div class="tag-row">
           <span class="tag">Quint spec + ITF replay</span>
           <span class="tag">WAL-before-RF</span>
-          <span class="tag">Multi-suite DST</span>
+          <span class="tag">8-round DST</span>
         </div>
       </article>
     </div>
@@ -1095,7 +1468,7 @@
       </div>
       <div>
         <h3>Honest About Off-Grid Trade-Offs</h3>
-        <p>Local shelter Wi-Fi intentionally serves <strong>plain HTTP</strong> so every offline phone connects immediately without broken self-signed HTTPS warnings. Lantern compensates where it counts: <strong>Wi-Fi client isolation (<code>ap_isolate=1</code>)</strong> blocks phone-to-phone sniffing, forms enforce session-bound CSRF and rate limits, unauthenticated radio chatter can't erase confirmed <code>HELP</code> entries, Desk PINs lock out brute force, and keys + WAL rest in an atomic <code>0600</code> encrypted <code>LNVT1</code> vault.</p>
+        <p>Local shelter Wi-Fi intentionally serves <strong>plain HTTP</strong> so every offline phone connects immediately without broken self-signed HTTPS warnings, and over-the-air LoRa/UDP sync frames are <strong>signed for authenticity, not encrypted for secrecy</strong>&mdash;so treat the board as public civic coordination (never post private medical IDs or secrets). Lantern compensates where it counts: <strong>Wi-Fi client isolation (<code>ap_isolate=1</code>)</strong> blocks direct phone-to-phone traffic (though staff should still sign into <code>/desk</code> over Ethernet or WPA2/WPA3 Wi-Fi to avoid passive RF sniffing of the PIN), forms enforce session-bound CSRF and rate limits, unauthenticated radio chatter can&rsquo;t erase confirmed <code>HELP</code> entries, Desk PINs lock out brute force, and keys + WAL rest in an atomic <code>0600</code> encrypted <code>LNVT1</code> vault.</p>
       </div>
     </div>
   </section>
@@ -1106,11 +1479,13 @@
       <span class="kicker c-amber">Ready in 60 Seconds</span>
       <h2>One spare laptop&mdash;or a dedicated Pi &amp; LoRa kit. Zero specialists.</h2>
       <p>Reuse an old laptop you already have, or assemble a self-contained Pi 4 + prebuilt LoRa radio + battery kit (~$250&ndash;$300 CAD all-in). Flip the switch and your whole town has a self-healing, multi-radio emergency board&mdash;even when everything else is dark.</p>
+      <p style="margin-top:18px"><a class="btn btn-primary" href="deploy.html">Open Deploy Config Builder &rarr;</a></p>
+      <p class="contact">Questions, or want Lantern for your town? Email <a href="mailto:openlanterninfo@proton.me">openlanterninfo@proton.me</a>.</p>
     </div>
     <div class="cmd-box" aria-label="Install commands">
       <div><span class="dim"># Pi / Linux appliance from a prebuilt release</span></div>
       <div><span class="hl">sudo</span> ./install-appliance.sh --hall-name <span class="hl2">"Pine Ridge"</span> \</div>
-      <div>&nbsp;&nbsp;--meshcore-port /dev/ttyLANTERN_RADIO</div>
+      <div>&nbsp;&nbsp;--meshcore-port /dev/ttyACM0</div>
       <div style="margin-top:12px"><span class="dim"># Or build &amp; run with MeshCore and/or Meshtastic</span></div>
       <div><span class="hl">cargo</span> build --release -p lantern</div>
       <div><span class="hl">target/release/lantern</span> --init \</div>
@@ -1125,11 +1500,41 @@
   <footer>
     <span><strong>Lantern</strong> &mdash; Dual-licensed MIT / Apache-2.0. Zero cloud. Zero tracking.</span>
     <span>
+      <a href="deploy.html">Deploy Builder</a> &nbsp;&middot;&nbsp;
+      <a href="mailto:openlanterninfo@proton.me">Contact</a> &nbsp;&middot;&nbsp;
       <a href="https://github.com/nfurfaro/open-lantern" target="_blank" rel="noopener">GitHub &nearr;</a> &nbsp;&middot;&nbsp;
       <a href="https://github.com/nfurfaro/open-lantern/blob/main/SECURITY.md" target="_blank" rel="noopener">Security Policy</a>
     </span>
   </footer>
 </div>
+
+<script>
+  (() => {
+    const tabs = Array.from(document.querySelectorAll('.journey-tab'));
+    const panels = Array.from(document.querySelectorAll('.journey-panel'));
+    function activate(tab) {
+      const target = tab.dataset.target;
+      tabs.forEach(t => {
+        const on = t === tab;
+        t.classList.toggle('active', on);
+        t.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+      panels.forEach(p => {
+        p.classList.toggle('active', p.id === 'panel-' + target);
+      });
+    }
+    tabs.forEach((tab, idx) => {
+      tab.addEventListener('click', () => activate(tab));
+      tab.addEventListener('keydown', e => {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        e.preventDefault();
+        const next = tabs[(idx + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
+        activate(next);
+        next.focus();
+      });
+    });
+  })();
+</script>
 
 </body>
 </html>

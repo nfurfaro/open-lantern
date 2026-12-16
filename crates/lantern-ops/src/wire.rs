@@ -2476,6 +2476,28 @@ pub fn hub_sas_words(pk_a: PeerId, pk_b: PeerId) -> (&'static str, &'static str)
 }
 
 /// Deterministic channel winner when two Hubs link (`D13`):
+/// greatest `(peer_count, has_committed_ops, PeerId)` keeps its `channel_id`; the other runs
+/// `Adopt & Merge`.
+///
+/// Prioritizing `peer_count` (already-paired peers on this Hub's channel, `0..=127`) guarantees
+/// that a pre-configured multi-hall `--init-fleet` hub with `0` committed ops never abandons its
+/// existing fleet to adopt a solo newcomer's channel (`FAQ-009`).
+pub fn deterministic_link_winner_with_peers(
+    a_peers: u8,
+    a_has_ops: bool,
+    a_pk: PeerId,
+    b_peers: u8,
+    b_has_ops: bool,
+    b_pk: PeerId,
+) -> PeerId {
+    if (a_peers, a_has_ops, a_pk) >= (b_peers, b_has_ops, b_pk) {
+        a_pk
+    } else {
+        b_pk
+    }
+}
+
+/// Deterministic channel winner for two solo Hubs (`peer_count == 0`, `D13`):
 /// greatest `(has_committed_ops, PeerId)` keeps its `channel_id`; the other runs `Adopt & Merge`.
 pub fn deterministic_link_winner(
     a_has_ops: bool,
@@ -2483,22 +2505,23 @@ pub fn deterministic_link_winner(
     b_has_ops: bool,
     b_pk: PeerId,
 ) -> PeerId {
-    if (a_has_ops, a_pk) >= (b_has_ops, b_pk) {
-        a_pk
-    } else {
-        b_pk
-    }
+    deterministic_link_winner_with_peers(0, a_has_ops, a_pk, 0, b_has_ops, b_pk)
 }
 
 /// Signed nearby-Hub discovery beacon (`0x23`, `<= 127B <= 172B`, `D13`).
 ///
 /// Wire layout:
 /// `[0x23 | flock_tag (4B) | hub_pk (32B) | flags (1B) | petname_len (1B) | petname (1..=20B) | nonce (4B LE) | sig (64B)]`
+///
+/// `flags` bit layout:
+/// - bit `0` (`0x01`): `has_ops`
+/// - bits `1..=7` (`flags >> 1`): `peer_count` (`0..=127`, number of other paired Hubs on this channel)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubBeaconV1 {
     pub flock_tag: FlockTag,
     pub hub_pk: PeerId,
     pub has_ops: bool,
+    pub peer_count: u8,
     pub petname: String,
     pub nonce: u32,
     pub sig: [u8; 64],
@@ -2514,14 +2537,15 @@ impl HubBeaconV1 {
         out.push(OPS_TAG_HUB_BEACON_V1);
         out.extend_from_slice(self.flock_tag.as_bytes());
         out.extend_from_slice(self.hub_pk.as_bytes());
-        out.push(u8::from(self.has_ops));
+        let flags = (self.peer_count.min(127) << 1) | u8::from(self.has_ops);
+        out.push(flags);
         out.push(pb.len() as u8);
         out.extend_from_slice(pb);
         out.extend_from_slice(&self.nonce.to_le_bytes());
         Ok(out)
     }
 
-    /// Sign a fresh `HubBeaconV1` using `kp`.
+    /// Sign a fresh `HubBeaconV1` for a solo Hub (`peer_count = 0`) using `kp`.
     pub fn sign(
         kp: &MaskKeypair,
         flock_tag: FlockTag,
@@ -2529,10 +2553,24 @@ impl HubBeaconV1 {
         petname: String,
         nonce: u32,
     ) -> Result<Self, WireError> {
+        Self::sign_with_peers(kp, flock_tag, has_ops, 0, petname, nonce)
+    }
+
+    /// Sign a fresh `HubBeaconV1` advertising `peer_count` (`0..=127` other paired Hubs on this
+    /// channel) using `kp`.
+    pub fn sign_with_peers(
+        kp: &MaskKeypair,
+        flock_tag: FlockTag,
+        has_ops: bool,
+        peer_count: u8,
+        petname: String,
+        nonce: u32,
+    ) -> Result<Self, WireError> {
         let mut b = Self {
             flock_tag,
             hub_pk: PeerId::from(kp.public_key()),
             has_ops,
+            peer_count: peer_count.min(127),
             petname,
             nonce,
             sig: [0u8; 64],
@@ -2568,10 +2606,8 @@ impl HubBeaconV1 {
         let mut pk = [0u8; 32];
         pk.copy_from_slice(&bytes[5..37]);
         let flags = bytes[37];
-        if flags & !0x01 != 0 {
-            return Err(WireError::InvalidFlags(flags));
-        }
         let has_ops = (flags & 0x01) != 0;
+        let peer_count = flags >> 1;
         let plen = bytes[38] as usize;
         if plen == 0 || plen > MAX_HUB_PETNAME_LEN {
             return Err(WireError::StringLengthInvalid);
@@ -2599,6 +2635,7 @@ impl HubBeaconV1 {
             flock_tag: FlockTag::from_bytes(ft),
             hub_pk: PeerId::from_bytes(pk),
             has_ops,
+            peer_count,
             petname,
             nonce,
             sig,

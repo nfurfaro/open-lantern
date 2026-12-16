@@ -72,8 +72,8 @@ pub use wire::{
     ROSTER_VOUCH_V1_MIN_LEN, RosterVouchV1, SIGNED_TX_HEADER_LEN, SIGNED_TX_MAX_ATOMS_BYTES,
     SIGNED_TX_MAX_LEN, SIGNED_TX_SIG_LEN, SYNC_DIGEST_V1_LEN, SYNC_SUB_DIGEST_V1_LEN,
     SignedOpsTxV1, SyncDigestV1, SyncSubDigestV1, WireError, decode_wire_frame_with_auth,
-    deterministic_link_winner, encode_tx_for_mtu, encode_tx_for_mtu_pq, hub_sas_words,
-    open_ferry_bundle, open_ferry_bundle_with_burns, open_pq_auth_frame, seal_ferry_bundle,
-    seal_ferry_bundle_with_burns, seal_ferry_bundle_with_burns_and_salt,
-    seal_ferry_bundle_with_salt, seal_pq_auth_frame,
+    deterministic_link_winner, deterministic_link_winner_with_peers, encode_tx_for_mtu,
+    encode_tx_for_mtu_pq, hub_sas_words, open_ferry_bundle, open_ferry_bundle_with_burns,
+    open_pq_auth_frame, seal_ferry_bundle, seal_ferry_bundle_with_burns,
+    seal_ferry_bundle_with_burns_and_salt, seal_ferry_bundle_with_salt, seal_pq_auth_frame,
 };

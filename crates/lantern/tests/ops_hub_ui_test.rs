@@ -1012,6 +1012,7 @@ fn stage1_f11_desk_emergency_pq_revoke_form_zero_js_and_budget() {
             petname: format!("Ridge {i:02}"),
             flock_tag: FlockTag([0xAA, 0xBB, 0xCC, i as u8]),
             has_ops: true,
+            peer_count: 0,
             last_heard: std::time::Instant::now(),
             udp_addr: None,
             approved_by_local_desk: i % 2 == 0,

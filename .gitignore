@@ -12,5 +12,13 @@
 KIT-CARD.txt
 BURN-CODES.txt
 
-# Local-only drafts (not for the public repo)
+# Local-only drafts, notes, and internal reports (not for the public repo)
 docs/media-release.html
+docs/pitch.html
+docs/faq/
+docs/plans/
+docs/designs/SCALING_AND_SYNC_EXTRACTION.md
+docs/reports/LANTERN_DST_HARDENING_REPORT.html
+docs/reports/LANTERN_SYNC_VISUAL_GUIDE.html
+docs/spec/ops.events.jsonl
+docs/mockups/
