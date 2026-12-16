@@ -21,9 +21,10 @@ use crate::engine::OpsConfig;
 use crate::types::{FlockTag, PeerId};
 use crate::wire::RosterVouchV1;
 
-/// Maximum stored vouch edges per voucher (`P5`). Overflow keeps the `K` lowest `PeerId`s, a
-/// deterministic order-independent top-K; a voucher can only crowd out its own edges.
-pub const MAX_ROSTER_VOUCHES_PER_VOUCHER: usize = 128;
+/// Default maximum stored vouch edges per voucher (`P5`, `OpsConfig::max_roster_vouches_per_voucher`).
+/// Overflow keeps the `K` lowest `PeerId`s, a deterministic order-independent top-K; a voucher can
+/// only crowd out its own edges.
+pub const MAX_ROSTER_VOUCHES_PER_VOUCHER: u16 = 128;
 
 /// Verified signed vouch edges: `voucher -> (vouched peer -> canonical signed vouch)`.
 pub type RosterVouchEdges = BTreeMap<PeerId, BTreeMap<PeerId, RosterVouchV1>>;
@@ -157,7 +158,8 @@ pub(crate) fn join_roster_vouch(
     let mut next = edges.clone();
     let out = next.entry(voucher).or_default();
     out.insert(vouch.peer_pk, vouch.clone());
-    while out.len() > MAX_ROSTER_VOUCHES_PER_VOUCHER {
+    let cap = usize::from(config.max_roster_vouches_per_voucher);
+    while out.len() > cap {
         out.pop_last();
     }
     if next == *edges {

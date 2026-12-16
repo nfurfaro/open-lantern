@@ -184,15 +184,15 @@ run_mutant "OM01_broadcast_before_wal_commit" \
 
 run_mutant "OM02_partial_tx_on_invalid_atom" \
   "P4: Apply valid atoms of a multi-op OpsTx when another atom in the batch is unauthorized" \
-  '("op.atoms.foldl(true, (acc, at) => acc and atom_authorized(op.signer, at))", "op.atoms.foldl(false, (acc, at) => acc or atom_authorized(op.signer, at))")'
+  '("op.atoms.foldl(true, (acc, at) => acc and atom_authorized(r, op.signer, at))", "op.atoms.foldl(false, (acc, at) => acc or atom_authorized(r, op.signer, at))")'
 
 run_mutant "OM03_regular_member_closes_others_post" \
   "C1: Allow any regular Flock member to Close another author's board post" \
-  '("((signer == c.target_author) or COORDINATORS.contains(signer)) and", "true and")'
+  '("((signer == c.target_author) or r.coords.contains(signer)) and", "true and")'
 
 run_mutant "OM04_hub_spoofs_member_checkin" \
   "P2: Allow Shelter Hub keys to publish keyed Member Roll Call rows" \
-  '("| AtomMemberCheckIn(_) =>\n          // P2: Only keyed Flock members can update Member Roll Call rows; Hubs cannot!\n          MEMBERS.contains(signer)", "| AtomMemberCheckIn(_) =>\n          ALL_PRINCIPALS.contains(signer)")'
+  '("| AtomMemberCheckIn(_) =>\n          // P2: Only keyed Flock members can update Member Roll Call rows; Hubs cannot!\n          r.members.contains(signer)", "| AtomMemberCheckIn(_) =>\n          r.members.union(r.hubs).contains(signer)")'
 
 run_mutant "OM05_hub_evicts_help_guest_before_safe" \
   "C2 / P5: Overwrite active Help guest slot when a Safe guest slot is available on the same Hub" \
@@ -220,7 +220,8 @@ run_mutant "OM10_slot_reuse_overwrites_open_need_over_offer" \
 
 run_mutant "OM11_stale_usb_open_resurrects_closed_post" \
   "C5 / P1: Incoming AtomOpenPost clears author_closed / coord_closers at equal (slot_inc, slot_seq)" \
-  '("val merged: PostSlotRecord = {\n              ...cur,\n              has_open_body: true,\n              post_kind: if (take_incoming) op_post.post_kind else cur.post_kind,\n              q_code: if (take_incoming) op_post.q_code else cur.q_code,\n              epoch_day: if (take_incoming) op.epoch_day else cur.epoch_day,\n            }", "val merged: PostSlotRecord = {\n              ...cur,\n              has_open_body: true,\n              post_kind: if (take_incoming) op_post.post_kind else cur.post_kind,\n              q_code: op_post.q_code,\n              epoch_day: op.epoch_day,\n              author_closed: false,\n              coord_closers: Set(),\n            }")'
+  '("val merged: PostSlotRecord = {\n              ...cur,\n              has_open_body: true,\n              post_kind: if (take_incoming) op_post.post_kind else cur.post_kind,\n              q_code: if (take_incoming) op_post.q_code else cur.q_code,\n              epoch_day: if (take_incoming) op.epoch_day else cur.epoch_day,\n            }", "val merged: PostSlotRecord = {\n              ...cur,\n              has_open_body: true,\n              post_kind: if (take_incoming) op_post.post_kind else cur.post_kind,\n              q_code: op_post.q_code,\n              epoch_day: op.epoch_day,\n              author_closed: false,\n              coord_closers: Set(),\n            }")' \
+  inv 1500:45
 
 run_mutant "OM12_member_block_keeps_answered_vouch" \
   "C6 / P6: Fail to strip blocked members from active Answered responder sets" \
@@ -239,7 +240,7 @@ run_mutant "OM14_epoch_spike_unquarantined" \
 # C8 pinned coordinator bulletin (`inv_c8_bulletin_authority`, `P1`).
 run_mutant "OM15_non_coordinator_pins_bulletin" \
   "C8 / P2: Allow any Flock member (not only Coordinators) to pin a bulletin" \
-  '("COORDINATORS.contains(signer) and (b.lamport >= 1)", "MEMBERS.contains(signer) and (b.lamport >= 1)")'
+  '("r.coords.contains(signer) and (b.lamport >= 1)", "r.members.contains(signer) and (b.lamport >= 1)")'
 
 run_mutant "OM16_blocked_coordinator_bulletin_still_pinned" \
   "C8 / P6: Keep showing a blocked Coordinator's bulletin" \
@@ -314,7 +315,7 @@ run_mutant "OM29_bulletin_equal_seq_order_dependent" \
 
 run_mutant "OM30_lamport_self_pin_blocks_honest_recovery" \
   "F-06 / C8+C9: next_bulletin_lamport_for includes self register and wedges recovery at MAX_LAMPORT after BlockPeer" \
-  '("val others = store.bulletins.keys().exclude(blocked).filter(a => a != coord)", "val others = store.bulletins.keys().exclude(blocked)")' \
+  '("val others = store.bulletins.keys().exclude(r.revoked).filter(a => a != coord)", "val others = store.bulletins.keys().exclude(r.revoked)")' \
   inv 1500:45
 
 # Group A — WAL & Disk-Fault Rollback (`P4`, `P6`).
@@ -362,7 +363,7 @@ run_mutant "OM38_blocked_pinner_blob_stays_active" \
 
 run_mutant "OM39_hub_allowed_to_pin_blob" \
   "P2: atom_authorized allows Shelter Hubs (ALL_PRINCIPALS) instead of keyed MEMBERS to pin blobs" \
-  '("| AtomPinBlob(b) =>\n          MEMBERS.contains(signer) and KNOWN_BLOBS.contains(b.blob_id)", "| AtomPinBlob(b) =>\n          ALL_PRINCIPALS.contains(signer) and KNOWN_BLOBS.contains(b.blob_id)")' \
+  '("| AtomPinBlob(b) =>\n          r.members.contains(signer) and KNOWN_BLOBS.contains(b.blob_id)", "| AtomPinBlob(b) =>\n          r.members.union(r.hubs).contains(signer) and KNOWN_BLOBS.contains(b.blob_id)")' \
   inv 1000:45
 
 run_mutant "OM40_compact_drops_live_blob_pin" \
@@ -372,19 +373,73 @@ run_mutant "OM40_compact_drops_live_blob_pin" \
 
 # Group D — Carrier & Anti-Entropy Isolation (`C3`, `C6`, `P2`, `P6`).
 run_mutant "OM41_blocked_carrier_batch_accepted" \
-  "C3 / P6: ReceiveOpsBatch omits blocked_latch check on outer carrier" \
-  '("} else if (not(carrier_sig_valid) or not(ALL_PRINCIPALS.contains(carrier)) or node.blocked_latch.contains(carrier)) {", "} else if (not(carrier_sig_valid) or not(ALL_PRINCIPALS.contains(carrier))) {")' \
+  "C3 / P6: ReceiveOpsBatch omits the revoked check on the outer carrier (any known carrier accepted)" \
+  '("} else if (not(carrier_sig_valid) or not(live_principal(node_roster(node), carrier))) {", "} else if (not(carrier_sig_valid) or not(node_roster(node).members.union(node_roster(node).hubs).contains(carrier))) {")' \
   inv 1500:45
 
 run_mutant "OM42_blocked_self_can_publish" \
-  "P6: LocalPublishTx omits blocked_latch check on self_id so a locally blocked node still stages ops" \
-  '("if (node.staged != StagedOpsNone or node.blocked_latch.contains(node.self_id)) {", "if (node.staged != StagedOpsNone) {")' \
+  "P6: LocalPublishTx ignores the self revocation (both the blocked_latch check and the revoked-signer validation) so a locally blocked node still stages ops" \
+  '("    if (node.staged != StagedOpsNone or node.blocked_latch.contains(node.self_id)) {\n      (node, Set())\n    } else {\n      val next_seq = node.committed.local_seq + 1\n      val op: SignedCanonicalOp = {\n        op_id: op_id,\n        signer: node.self_id,\n        inc: node.committed.local_inc,\n        seq: next_seq,\n        epoch_day: epoch_day,\n        atoms: atoms,\n        author_sig_valid: true,\n      }\n      val r = node_roster(node)", "    if (node.staged != StagedOpsNone) {\n      (node, Set())\n    } else {\n      val next_seq = node.committed.local_seq + 1\n      val op: SignedCanonicalOp = {\n        op_id: op_id,\n        signer: node.self_id,\n        inc: node.committed.local_inc,\n        seq: next_seq,\n        epoch_day: epoch_day,\n        atoms: atoms,\n        author_sig_valid: true,\n      }\n      val r = { ...node_roster(node), revoked: node_roster(node).revoked.exclude(Set(node.self_id)) }")' \
   inv 1500:45
 
 run_mutant "OM43_anti_entropy_leaks_blocked_signer" \
-  "P6 / P7: compute_repair_ops omits blocked_latch filter on op.signer and leaks blocked signers' ops" \
-  '(".filter(op => not(sender.blocked_latch.contains(op.signer)))", "")' \
+  "P6 / P7: compute_repair_ops omits the revoked filter on op.signer and leaks revoked signers' ops" \
+  '(".filter(op => not(revoked.contains(op.signer)))", "")' \
   inv 1500:45
+
+# ---------------------------------------------------------------------------
+# D15 / D16 lineage-bound roster (OM44+)
+# ---------------------------------------------------------------------------
+
+run_mutant "OM44_burned_voucher_edges_still_count" \
+  "D15 / P6: effective roster keeps a blocked or PQ-burned voucher's edges, so its vouched peers stay live" \
+  '("not(blocked.contains(e.voucher)) and r.coords.contains(e.voucher) and", "r.coords.contains(e.voucher) and")'
+
+run_mutant "OM45_lineage_lost_voucher_edges_still_count" \
+  "D15: edges of a voucher that is no longer an effective coordinator still grant membership (no transitive cut)" \
+  '("not(blocked.contains(e.voucher)) and r.coords.contains(e.voucher) and", "not(blocked.contains(e.voucher)) and")'
+
+run_mutant "OM46_cap_evicted_residue_not_revoked" \
+  "D15 / P2 / P6: revoked set covers edge endpoints only, so a cap-evicted peer's residue stays Verified" \
+  '("{ ...fix, revoked: blocked.union(VOUCH_CANDIDATES.union(endpoints).exclude(known)) }", "{ ...fix, revoked: blocked.union(endpoints.exclude(known)) }")'
+
+run_mutant "OM47_revoked_is_blocked_latch_only" \
+  "D15 / P6: revoked set ignores lineage loss entirely (blocked_latch only)" \
+  '("{ ...fix, revoked: blocked.union(VOUCH_CANDIDATES.union(endpoints).exclude(known)) }", "{ ...fix, revoked: blocked }")'
+
+run_mutant "OM48_duplicate_vouch_latest_wins" \
+  "D15 / P1: duplicate (voucher, peer) join keeps the latest arrival instead of the greater encoding (order-dependent)" \
+  '("if (same.exists(e => vouch_enc_rank(e) >= vouch_enc_rank(v))) edges", "if (same.contains(v)) edges")'
+
+run_mutant "OM49_vouch_cap_keeps_first_arrivals" \
+  "D15 / P1 / P5: per-voucher cap keeps the first arrivals instead of the lowest PeerIds (order-dependent)" \
+  '("val kept = outs.filter(e =>\n      outs.filter(o => peer_rank(o.peer) < peer_rank(e.peer)).size() < MAX_ROSTER_VOUCHES_PER_VOUCHER\n    )", "val kept = if (outs.size() > MAX_ROSTER_VOUCHES_PER_VOUCHER) outs.exclude(Set(v)) else outs")'
+
+run_mutant "OM50_repair_leaks_lineage_revoked_signer" \
+  "D15 / P7: anti-entropy repair filters blocked_latch instead of the lineage-revoked set" \
+  '("    val revoked = node_roster(sender).revoked", "    val revoked = sender.blocked_latch")'
+
+run_mutant "OM51_compaction_keeps_lineage_revoked_ops" \
+  "D15 / F-01: compaction purges blocked_latch signers only, keeping lineage-revoked signers' ops" \
+  '("{ ...node, committed: compact_op_log(node.committed, node_roster(node).revoked) }", "{ ...node, committed: compact_op_log(node.committed, node.blocked_latch) }")'
+
+run_mutant "OM52_vouch_verified_against_anchors_only" \
+  "D15: vouches verify only against anchored coordinators, so a vouched coordinator cannot extend lineage" \
+  '("    live_coordinator(node_roster(node), v.voucher) and", "    COORDINATORS.exclude(node.blocked_latch).contains(v.voucher) and")'
+
+run_mutant "OM53_forged_vouch_accepted" \
+  "D15 / C3: ReceiveRosterVouch skips Ed25519 verification and stores a forged edge" \
+  '("    v.sig_valid and\n    live_coordinator(node_roster(node), v.voucher) and", "    live_coordinator(node_roster(node), v.voucher) and")' \
+  inv 1500:45
+
+run_mutant "OM54_vouch_commits_without_wal" \
+  "D15 / P4: ReceiveRosterVouch writes committed edges directly instead of staging behind PersistOpsDelta" \
+  '("        val stg = StagedOpsDelta({\n          next_store: { ...node.committed, roster_vouches: next_edges },\n          signers_used: Set(),\n          commit_effects: Set(),\n        })\n        ({ ...node, staged: stg }, Set(PersistOpsDelta))", "        ({ ...node, committed: { ...node.committed, roster_vouches: next_edges } }, Set())")' \
+  inv 1500:45
+
+run_mutant "OM55_member_vouch_grants_coordinator" \
+  "D15: effective roster ignores the is_coord flag, so any vouched member can vouch further" \
+  '("      coords: r.coords.union(live.filter(e => e.is_coord).map(e => e.peer)),", "      coords: r.coords.union(live.map(e => e.peer)),")'
 
 if [[ "$MUTATE_JOBS" -gt 1 ]]; then
   reap_until_below 1

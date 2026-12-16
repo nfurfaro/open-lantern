@@ -16,3 +16,6 @@ wit_d14_pq_burn_and_mac_verified	0x42	2000	45
 wit_f01_equiv_compacted_sync	0x42	2000	45
 wit_f05_dismiss_revoke_and_reuse	0x42	2000	45
 wit_f06_lamport_self_healed	0x42	2000	45
+wit_d15_burn_revokes_lineage	0x42	2000	45
+wit_d15_transitive_coordinator_lineage	0x42	10000	45
+wit_d15_cap_eviction_revokes	0x42	2000	45

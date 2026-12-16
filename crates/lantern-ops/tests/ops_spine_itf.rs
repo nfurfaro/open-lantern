@@ -18,9 +18,9 @@ use lantern_crypto::{MaskKeypair, derive_key, derive_pq_burn_commit};
 use lantern_ops::{
     BlobHash, BoardKey, ChannelAuthMode, ClearQuarantineAction, ClockBadge, CommittedOpsStore,
     OpsAlarmReason, OpsAtom, OpsAtomWire, OpsConfig, OpsEffect, OpsEvent, OpsState, PeerId,
-    PostKind, PostLifecycleView, QCode, SignedOpsTxV1, SubjectKey, TrustBadge, WelfareStatus,
-    WireError, compact_op_log, compute_sync_digest, decode_wire_frame_with_auth, project_clock,
-    project_view, seal_pq_auth_frame, step as step_ops,
+    PostKind, PostLifecycleView, QCode, RosterVouchV1, SignedOpsTxV1, SubjectKey, TrustBadge,
+    WelfareStatus, WireError, compact_op_log, compute_sync_digest, decode_wire_frame_with_auth,
+    project_clock, project_view, seal_pq_auth_frame, step as step_ops,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -36,8 +36,11 @@ const OPS_ITF_EFFECTS: &[&str] = &[
 
 /// `D14` principals with a registered public PQ burn commitment (`ops_spine.qnt` `PQ_BURN_COMMITS`),
 /// paired with the Quint label of their matching cold preimage.
-const QUINT_PQ_BURN_PREIMAGES: &[(&str, &str)] =
-    &[("hub1", "preimage_hub1"), ("hub2", "preimage_hub2")];
+const QUINT_PQ_BURN_PREIMAGES: &[(&str, &str)] = &[
+    ("hub1", "preimage_hub1"),
+    ("hub2", "preimage_hub2"),
+    ("eve", "preimage_eve"),
+];
 
 /// Symmetric `0x26 PqChannelAuthV1` MAC key shared by the Quint Flock (`D14`, `StrictPqMac`).
 const QUINT_PQ_CHANNEL_MAC_KEY_LABEL: &str = "open-lantern-itf-pq-channel-mac";
@@ -47,7 +50,15 @@ const QUINT_MEMBERS: &[&str] = &["ana", "bo", "carol", "dana", "eve"];
 const QUINT_COORDINATORS: &[&str] = &["dana", "eve"];
 const QUINT_HUB_RELAYS: &[&str] = &["hub1", "hub2"];
 const QUINT_ALL_NAMES: &[&str] = &[
-    "ana", "bo", "carol", "dana", "eve", "hub1", "hub2", "mallory",
+    "ana", "bo", "carol", "dana", "eve", "hub1", "hub2", "mallory", "mia", "nik",
+];
+/// `D15` principals anchored nowhere (`ops_spine.qnt` `VOUCH_CANDIDATES`): effective only
+/// through a live `RosterVouch` lineage.
+const QUINT_VOUCH_CANDIDATES: &[&str] = &["mia", "nik"];
+/// Every Quint principal in ascending `peer_rank` order (`D15` per-voucher cap keeps the lowest).
+/// Rust keeps the lowest `PeerId`s, so the key bank asserts the two orders agree.
+const QUINT_PEER_RANK_ASC: &[&str] = &[
+    "dana", "carol", "eve", "hub2", "nik", "mia", "ana", "bo", "mallory", "hub1",
 ];
 /// Coordinators in ascending Quint `coord_rank` order (`C8` bulletin tie-break). Rust breaks
 /// equal-Lamport ties by `PeerId` byte order, so the key bank asserts the two orders agree.
@@ -146,6 +157,14 @@ impl QuintOpsKeyBank {
             peers.insert(name.to_string(), pid);
             names.insert(pid, name.to_string());
         }
+        assert_eq!(QUINT_PEER_RANK_ASC.len(), QUINT_ALL_NAMES.len());
+        for pair in QUINT_PEER_RANK_ASC.windows(2) {
+            assert!(
+                peers[pair[0]] < peers[pair[1]],
+                "Quint peer_rank order {QUINT_PEER_RANK_ASC:?} disagrees with Rust PeerId order; \
+                 fix peer_rank in docs/spec/ops_spine.qnt"
+            );
+        }
         for pair in QUINT_BULLETIN_RANK_ASC.windows(2) {
             assert!(
                 peers[pair[0]] < peers[pair[1]],
@@ -194,7 +213,23 @@ impl QuintOpsKeyBank {
         );
         // `make_empty_node` starts every Quint island with `strict_pq_mac: true` (`D14`, `PQ-2`).
         cfg.channel_auth_mode = ChannelAuthMode::StrictPqMac;
+        // `ops_spine.qnt` `MAX_ROSTER_VOUCHES_PER_VOUCHER` (`D15`, `P5`).
+        assert_eq!(cfg.max_roster_vouches_per_voucher, 1);
         cfg
+    }
+
+    /// Sign a Quint lineage edge into a real `0x28 RosterVouchV1` from the voucher's key.
+    fn sign_vouch(&self, v: &CanonicalVouch) -> RosterVouchV1 {
+        let voucher = self.name_of(&v.voucher).to_string();
+        RosterVouchV1::sign(
+            self.keypair(&voucher),
+            &QUINT_SPINE5_CHANNEL_ID,
+            v.peer,
+            v.is_coord,
+            v.is_hub,
+            None,
+        )
+        .expect("sign RosterVouchV1")
     }
 
     /// Deterministic 32-byte cold preimage for a Quint preimage label (`"preimage_hub1"`, ...).
@@ -204,10 +239,15 @@ impl QuintOpsKeyBank {
     }
 
     fn preimage_label(&self, bytes: &[u8; 32]) -> &'static str {
-        ["preimage_hub1", "preimage_hub2", "wrong_preimage"]
-            .into_iter()
-            .find(|l| &self.preimage(l) == bytes)
-            .unwrap_or_else(|| panic!("unknown PQ burn preimage bytes {bytes:02x?}"))
+        [
+            "preimage_hub1",
+            "preimage_hub2",
+            "preimage_eve",
+            "wrong_preimage",
+        ]
+        .into_iter()
+        .find(|l| &self.preimage(l) == bytes)
+        .unwrap_or_else(|| panic!("unknown PQ burn preimage bytes {bytes:02x?}"))
     }
 
     fn pq_channel_mac_key(&self) -> [u8; 32] {
@@ -546,6 +586,15 @@ struct CanonicalBulletin {
     msg: String,
 }
 
+/// `D15` lineage edge as stored (signature verified on receipt).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CanonicalVouch {
+    voucher: PeerId,
+    peer: PeerId,
+    is_coord: bool,
+    is_hub: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CanonicalStore {
     epoch_floor: u32,
@@ -557,6 +606,8 @@ struct CanonicalStore {
     bulletins: BTreeMap<PeerId, CanonicalBulletin>,
     /// `D14`: verified burn target -> revealed 32-byte preimage.
     pq_burn_proofs: BTreeMap<PeerId, [u8; 32]>,
+    /// `D15`/`D16`: verified lineage edges.
+    roster_vouches: BTreeSet<CanonicalVouch>,
     op_log: BTreeSet<CanonicalOp>,
 }
 
@@ -698,6 +749,24 @@ impl CanonicalNode {
                 })
                 .collect(),
             pq_burn_proofs: st.pq_burn_proofs.clone(),
+            roster_vouches: st
+                .roster_vouches
+                .iter()
+                .flat_map(|(&voucher, edges)| {
+                    edges.iter().map(move |(&peer, v)| {
+                        assert!(
+                            v.pq_burn_commit.is_none(),
+                            "Quint vouches carry no PQ commitment"
+                        );
+                        CanonicalVouch {
+                            voucher,
+                            peer,
+                            is_coord: v.is_coord,
+                            is_hub: v.is_hub,
+                        }
+                    })
+                })
+                .collect(),
             op_log: st
                 .op_log
                 .values()
@@ -720,10 +789,55 @@ impl CanonicalNode {
         }
     }
 
-    /// Reference Quint `project_view` computed directly on a decoded Quint `CanonicalNode`.
-    fn quint_project_view(&self) -> CanonicalProjectedView {
-        let st = &self.committed;
+    /// Spec mirror of `ops_spine.qnt` `effective_roster(...).revoked`, written independently of
+    /// `lantern_ops::roster` so the code under test is not its own oracle (`D15`).
+    fn quint_revoked(&self, bank: &QuintOpsKeyBank) -> BTreeSet<PeerId> {
+        let edges = &self.committed.roster_vouches;
         let blk = &self.blocked_latch;
+        if edges.is_empty() {
+            return blk.clone();
+        }
+        let ids =
+            |names: &[&str]| -> BTreeSet<PeerId> { names.iter().map(|n| bank.peer(n)).collect() };
+        let mut members = ids(QUINT_MEMBERS);
+        let mut coords = ids(QUINT_COORDINATORS);
+        let mut hubs = ids(QUINT_HUB_RELAYS);
+        loop {
+            let mut changed = false;
+            for e in edges {
+                if blk.contains(&e.voucher) || !coords.contains(&e.voucher) || blk.contains(&e.peer)
+                {
+                    continue;
+                }
+                changed |= members.insert(e.peer);
+                if e.is_coord {
+                    changed |= coords.insert(e.peer);
+                }
+                if e.is_hub {
+                    changed |= hubs.insert(e.peer);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut revoked = blk.clone();
+        let candidates = ids(QUINT_VOUCH_CANDIDATES)
+            .into_iter()
+            .chain(edges.iter().flat_map(|e| [e.voucher, e.peer]));
+        for p in candidates {
+            if !(members.contains(&p) || hubs.contains(&p) || coords.contains(&p)) {
+                revoked.insert(p);
+            }
+        }
+        revoked
+    }
+
+    /// Reference Quint `project_view` computed directly on a decoded Quint `CanonicalNode`.
+    fn quint_project_view(&self, bank: &QuintOpsKeyBank) -> CanonicalProjectedView {
+        let st = &self.committed;
+        let revoked = self.quint_revoked(bank);
+        let blk = &revoked;
 
         let live = |set: &BTreeSet<PeerId>| set.iter().any(|c| !blk.contains(c));
         // `ops_spine.qnt` `project_view` (`F-05`): only rows with a check-in body and no live
@@ -1100,6 +1214,23 @@ fn decode_store(v: &Value, bank: &QuintOpsKeyBank) -> CanonicalStore {
         .map(|op| decode_op(op, bank))
         .collect();
 
+    let roster_vouches = itf_set_elems(&v["roster_vouches"])
+        .iter()
+        .map(|e| {
+            assert_eq!(
+                e["sig_valid"].as_bool(),
+                Some(true),
+                "Quint stored an unverified vouch"
+            );
+            CanonicalVouch {
+                voucher: bank.peer(e["voucher"].as_str().expect("voucher")),
+                peer: bank.peer(e["peer"].as_str().expect("peer")),
+                is_coord: e["is_coord"].as_bool().expect("is_coord"),
+                is_hub: e["is_hub"].as_bool().expect("is_hub"),
+            }
+        })
+        .collect();
+
     CanonicalStore {
         epoch_floor: itf_bigint_u32(&v["epoch_floor"]),
         local_inc: itf_bigint_u32(&v["local_inc"]),
@@ -1109,6 +1240,7 @@ fn decode_store(v: &Value, bank: &QuintOpsKeyBank) -> CanonicalStore {
         blob_pins,
         bulletins,
         pq_burn_proofs,
+        roster_vouches,
         op_log,
     }
 }
@@ -1316,6 +1448,7 @@ fn describe_node_diff(
         field!(blob_pins);
         field!(bulletins);
         field!(pq_burn_proofs);
+        field!(roster_vouches);
     }
     let mut out = Vec::new();
     if rust.blocked_latch != quint.blocked_latch {
@@ -1482,7 +1615,29 @@ fn replay_single_node_step(
     if prev_q.staged.is_none()
         && let Some(sd) = &next_q.staged
     {
-        let ev = if sd.next_store.epoch_floor > prev_q.committed.epoch_floor {
+        let ev = if sd.next_store.roster_vouches != prev_q.committed.roster_vouches {
+            // `D15` `ReceiveRosterVouch`: exactly one joined edge (a duplicate upgrade or a cap
+            // eviction may also drop one), and nothing else changes.
+            let added: Vec<&CanonicalVouch> = sd
+                .next_store
+                .roster_vouches
+                .difference(&prev_q.committed.roster_vouches)
+                .collect();
+            assert_eq!(
+                added.len(),
+                1,
+                "{label} step {step_idx}: a vouch joins exactly one edge"
+            );
+            let mut only_edges = prev_q.committed.clone();
+            only_edges.roster_vouches = sd.next_store.roster_vouches.clone();
+            assert_eq!(
+                only_edges, sd.next_store,
+                "{label} step {step_idx}: ReceiveRosterVouch changes only the edge set"
+            );
+            OpsEvent::ReceiveRosterVouch {
+                vouch: bank.sign_vouch(added[0]),
+            }
+        } else if sd.next_store.epoch_floor > prev_q.committed.epoch_floor {
             let delta = sd.next_store.epoch_floor - prev_q.committed.epoch_floor;
             if delta <= cur_rust.config.max_epoch_step_days {
                 OpsEvent::AdvanceEpoch {
@@ -1540,6 +1695,7 @@ fn replay_single_node_step(
             OpsEvent::ConfirmEpochJump { .. } => "confirm_epoch_jump",
             OpsEvent::LocalPublishTx { .. } => "local_publish",
             OpsEvent::RecoverIncarnation => "recover_incarnation",
+            OpsEvent::ReceiveRosterVouch { .. } => "receive_roster_vouch",
             _ => "receive_ops_batch",
         });
         match &ev {
@@ -1567,7 +1723,10 @@ fn replay_single_node_step(
         );
         stats.hit("compact_op_log");
         let mut post = cur_rust.clone();
-        compact_op_log(&mut post.committed, &post.blocked_latch, &post.config);
+        // `D15`: compaction purges every lineage-revoked signer (Rust `compact_op_log` callers).
+        let eff = post.effective_roster();
+        let eff_cfg = eff.apply_to(&post.config);
+        compact_op_log(&mut post.committed, &eff.revoked, &eff_cfg);
         target.assert_conforms("compact_op_log", &post, &BTreeSet::new(), bank);
         return post;
     }
@@ -1818,11 +1977,11 @@ fn replay_spine5_ops_itf_str(raw: &str) -> ReplayOutcome {
     );
     assert_eq!(
         rust_projected_view(&cur_east),
-        prev_q_east.quint_project_view()
+        prev_q_east.quint_project_view(&bank)
     );
     assert_eq!(
         rust_projected_view(&cur_west),
-        prev_q_west.quint_project_view()
+        prev_q_west.quint_project_view(&bank)
     );
 
     for (idx, step_val) in env.states.iter().enumerate().skip(1) {
@@ -1871,12 +2030,12 @@ fn replay_spine5_ops_itf_str(raw: &str) -> ReplayOutcome {
 
         assert_eq!(
             rust_projected_view(&next_rust_east),
-            next_q_east.quint_project_view(),
+            next_q_east.quint_project_view(&bank),
             "Spine 5 east project_view mismatch at step {idx}"
         );
         assert_eq!(
             rust_projected_view(&next_rust_west),
-            next_q_west.quint_project_view(),
+            next_q_west.quint_project_view(&bank),
             "Spine 5 west project_view mismatch at step {idx}"
         );
 
@@ -2128,6 +2287,71 @@ fn verify_spine5_dual_rejection_suite() {
     // D14 StrictPqMac (`OM24`): a bare 0x21 frame from a quantum Ed25519 forger never decodes.
     assert_strict_pq_mac_rejects_quantum_forger(&s0, &bank);
 
+    // D15 `ReceiveRosterVouch` rejections: forged signature, non-coordinator voucher, foreign
+    // channel, a voucher burned before the vouch arrives, and a vouch for a blocked peer.
+    let edge = |voucher: &str, peer: &str, is_coord: bool| CanonicalVouch {
+        voucher: bank.peer(voucher),
+        peer: bank.peer(peer),
+        is_coord,
+        is_hub: false,
+    };
+    let vouch_ev = |v: RosterVouchV1| OpsEvent::ReceiveRosterVouch { vouch: v };
+    let eve_mia = bank.sign_vouch(&edge("eve", "mia", false));
+    let mut forged_vouch = eve_mia.clone();
+    forged_vouch.sig[0] ^= 0x55;
+    let foreign_vouch = RosterVouchV1::sign(
+        bank.keypair("eve"),
+        b"other-flock-chan",
+        bank.peer("mia"),
+        false,
+        false,
+        None,
+    )
+    .unwrap();
+    let (s_eve_burned, _) = step_all(
+        &s0,
+        vec![OpsEvent::ReceivePqBurn {
+            target: bank.peer("eve"),
+            preimage: bank.preimage("preimage_eve"),
+        }],
+        &bank,
+    );
+    let (s_nik_blocked, _) = step_all(
+        &s0,
+        vec![OpsEvent::BlockPeer {
+            peer: bank.peer("nik"),
+        }],
+        &bank,
+    );
+    for (st, ev) in [
+        (&s0, vouch_ev(forged_vouch)),
+        (&s0, vouch_ev(bank.sign_vouch(&edge("ana", "nik", false)))),
+        (&s0, vouch_ev(foreign_vouch)),
+        (&s_eve_burned, vouch_ev(eve_mia.clone())),
+        (
+            &s_nik_blocked,
+            vouch_ev(bank.sign_vouch(&edge("dana", "nik", false))),
+        ),
+        // `mia` is no coordinator until an `is_coord` edge lands (no transitive authority yet).
+        (&s0, vouch_ev(bank.sign_vouch(&edge("mia", "nik", false)))),
+    ] {
+        assert_rejected_unchanged(st, &ev);
+        assert!(step_ops(st, ev).1.is_empty());
+    }
+    // A valid vouch only stages (`P4`): edges reach `committed` on `DiskCommitOk`, then an op by
+    // the vouched peer is accepted; the identical vouch replayed afterwards is a silent no-op.
+    let (s_vouch, vouch_effs) = step_ops(&s0, vouch_ev(eve_mia.clone()));
+    assert_eq!(vouch_effs, vec![OpsEffect::PersistOpsDelta]);
+    assert!(s_vouch.committed.roster_vouches.is_empty());
+    let (s_vouched, vouch_commit_effs) = step_ops(&s_vouch, OpsEvent::DiskCommitOk);
+    assert!(vouch_commit_effs.is_empty());
+    assert!(
+        s_vouched
+            .effective_roster()
+            .is_live_principal(&bank.peer("mia"))
+    );
+    assert_rejected_unchanged(&s_vouched, &vouch_ev(eve_mia));
+
     // Clock spike quarantine (`> +30d`, `C7`): unchanged state + alarm.
     let spike_ev = OpsEvent::AdvanceEpoch {
         observed_epoch: 250,
@@ -2175,7 +2399,7 @@ fn verify_spine5_dual_rejection_suite() {
 /// `scripts/harvest-quint-traces.sh` from `docs/spec/traces/witnesses.tsv`): every `wit_*`
 /// non-vacuity witness of `ops_spine.qnt`, each paired with the Rust transitions its
 /// counterexample trace MUST drive through `lantern_ops::step` (so a replay can never pass
-/// vacuously by skipping the behaviour the witness is about).
+/// vacuously by skipping the behaviour the witness is about). `a|b` accepts either transition.
 const WITNESS_TRACES: &[(&str, &[&str])] = &[
     (
         "wit_c1_ooo_answer_and_close",
@@ -2183,7 +2407,7 @@ const WITNESS_TRACES: &[(&str, &[&str])] = &[
     ),
     (
         "wit_c2_hub_cap_and_quarantine",
-        &["atom:GuestCheckIn", "block_peer"],
+        &["atom:GuestCheckIn", "block_peer|receive_pq_burn"],
     ),
     (
         "wit_c3_forged_relay_rejected",
@@ -2210,11 +2434,11 @@ const WITNESS_TRACES: &[(&str, &[&str])] = &[
     ("wit_c8_clear_hides_bulletin", &["atom:SetBulletin"]),
     (
         "wit_c8_block_falls_back",
-        &["atom:SetBulletin", "block_peer"],
+        &["atom:SetBulletin", "block_peer|receive_pq_burn"],
     ),
     (
         "wit_c10_clear_quarantine_and_coord_revoke",
-        &["atom:ClearQuarantine", "block_peer"],
+        &["atom:ClearQuarantine", "block_peer|receive_pq_burn"],
     ),
     (
         "wit_d14_pq_burn_and_mac_verified",
@@ -2227,7 +2451,23 @@ const WITNESS_TRACES: &[(&str, &[&str])] = &[
     ),
     (
         "wit_f06_lamport_self_healed",
-        &["atom:SetBulletin", "block_peer"],
+        &["atom:SetBulletin", "block_peer|receive_pq_burn"],
+    ),
+    (
+        "wit_d15_burn_revokes_lineage",
+        &[
+            "receive_roster_vouch",
+            "atom:MemberCheckIn",
+            "receive_pq_burn",
+        ],
+    ),
+    (
+        "wit_d15_transitive_coordinator_lineage",
+        &["receive_roster_vouch", "atom:MemberCheckIn"],
+    ),
+    (
+        "wit_d15_cap_eviction_revokes",
+        &["receive_roster_vouch", "atom:MemberCheckIn"],
     ),
 ];
 
@@ -2295,9 +2535,11 @@ fn replay_witness_corpus_against_rust_step() {
             );
         }
         assert!(out.states >= 2, "{wit}: expected >= 2 states");
+        // `a|b`: either transition satisfies the requirement (`BlockPeer` and a verified
+        // `ReceivePqBurn` both latch `blocked_latch` for burnable principals, `D14`).
         for kind in required {
             assert!(
-                out.stats.count(kind) > 0,
+                kind.split('|').any(|k| out.stats.count(k) > 0),
                 "{wit}: replay never exercised `{kind}` (vacuous witness replay); saw {:?}",
                 out.stats.transitions
             );

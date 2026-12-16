@@ -431,7 +431,7 @@ fn d15_per_voucher_edges_are_bounded_by_deterministic_top_k() {
     let c = Cast::new();
     let mut fwd = c.north_state();
     let mut rev = c.north_state();
-    let n = MAX_ROSTER_VOUCHES_PER_VOUCHER + 8;
+    let n = usize::from(MAX_ROSTER_VOUCHES_PER_VOUCHER) + 8;
     let vouches: Vec<OpsEvent> = (0..n)
         .map(|i| OpsEvent::ReceiveRosterVouch {
             vouch: c.vouch(&c.east_kp, kp(&format!("flood-{i}")).1, false),
@@ -445,7 +445,7 @@ fn d15_per_voucher_edges_are_bounded_by_deterministic_top_k() {
     }
     assert_eq!(
         fwd.committed.roster_vouches[&c.east].len(),
-        MAX_ROSTER_VOUCHES_PER_VOUCHER
+        usize::from(MAX_ROSTER_VOUCHES_PER_VOUCHER)
     );
     assert_eq!(fwd.committed.roster_vouches, rev.committed.roster_vouches);
 }
@@ -472,4 +472,70 @@ fn d16_edges_survive_snapshot_round_trip_and_old_snapshots_load() {
 
 fn serde_json_value(store: &lantern_ops::CommittedOpsStore) -> serde_json::Value {
     serde_json::to_value(store).unwrap()
+}
+
+/// A peer whose only lineage edge is evicted by the per-voucher cap loses its lineage like any
+/// other no-longer-effective vouched peer: its residue is `Quarantined`, its ops leave the sync
+/// digest, and an island that evicted first converges with one that evicted after the check-in.
+#[test]
+fn d15_cap_evicted_peer_is_revoked_not_left_verified() {
+    let c = Cast::new();
+    let capped = || {
+        let mut st = c.north_state();
+        st.config.max_roster_vouches_per_voucher = 1;
+        st
+    };
+    let (a_kp, a) = kp("evict-a");
+    let (b_kp, b) = kp("evict-b");
+    // `hi` sorts after `lo`, so `east`'s vouch for `lo` evicts its vouch for `hi`.
+    let ((hi_kp, hi), lo) = if a > b {
+        ((a_kp, a), b)
+    } else {
+        ((b_kp, b), a)
+    };
+    let vouch_hi = OpsEvent::ReceiveRosterVouch {
+        vouch: c.vouch(&c.east_kp, hi, false),
+    };
+    let vouch_lo = OpsEvent::ReceiveRosterVouch {
+        vouch: c.vouch(&c.east_kp, lo, false),
+    };
+    let hi_help = batch(c.east, checkin(&hi_kp, 1, WelfareStatus::Help));
+
+    let applied_then_evicted = apply_all(
+        capped(),
+        &[vouch_hi.clone(), hi_help.clone(), vouch_lo.clone()],
+    );
+    let evicted_first = apply_all(capped(), &[vouch_hi, vouch_lo, hi_help]);
+
+    for st in [&applied_then_evicted, &evicted_first] {
+        assert_eq!(
+            st.committed.roster_vouches[&c.east]
+                .keys()
+                .collect::<Vec<_>>(),
+            vec![&lo]
+        );
+        assert!(!st.effective_roster().is_live_principal(&hi));
+    }
+    assert!(
+        applied_then_evicted.revoked_set().contains(&hi),
+        "evicted peer with residue must be revoked"
+    );
+    let row =
+        &project_view(&applied_then_evicted).roll_call_view[&lantern_ops::SubjectKey::Member(hi)];
+    assert_eq!(
+        row.trust,
+        TrustBadge::Quarantined,
+        "evicted peer's residue must not stay Verified"
+    );
+    assert!(
+        !project_view(&evicted_first)
+            .roll_call_view
+            .contains_key(&lantern_ops::SubjectKey::Member(hi)),
+        "check-in arriving after eviction is rejected"
+    );
+    assert_eq!(
+        compute_sync_digest(&applied_then_evicted, 7),
+        compute_sync_digest(&evicted_first, 7),
+        "evicted peer's ops must leave the sync digest"
+    );
 }

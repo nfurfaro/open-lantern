@@ -11,7 +11,8 @@ use lantern_crypto::{MaskKeypair, verify_pq_burn_preimage};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::roster::{
-    EffectiveRoster, RosterVouchEdges, compute_effective_roster, join_roster_vouch,
+    EffectiveRoster, MAX_ROSTER_VOUCHES_PER_VOUCHER, RosterVouchEdges, compute_effective_roster,
+    join_roster_vouch,
 };
 use crate::sync::{compact_op_log, compute_repair_ops, compute_repair_pq_burns, resolve_prefix8};
 use crate::types::{
@@ -59,6 +60,10 @@ const fn default_max_teams_per_hub() -> u8 {
     DEFAULT_MAX_TEAMS_PER_HUB
 }
 
+const fn default_max_roster_vouches_per_voucher() -> u16 {
+    MAX_ROSTER_VOUCHES_PER_VOUCHER
+}
+
 /// Parameterizable configuration for [`OpsState`], supporting both production defaults
 /// (`32` guest slots/Hub, `32` post slots/member, `32` blob pins/member) and exact Spine 5 Quint ITF replay (`2` / `2` / `2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +79,9 @@ pub struct OpsConfig {
     pub max_blobs_per_member: u8,
     #[serde(default = "default_max_teams_per_hub")]
     pub max_teams_per_hub: u8,
+    /// Per-voucher cap on stored `D15` lineage edges (`P5`); overflow keeps the lowest `PeerId`s.
+    #[serde(default = "default_max_roster_vouches_per_voucher")]
+    pub max_roster_vouches_per_voucher: u16,
     pub max_epoch_step_days: u32,
     /// When `true` (production default), superseded transactions are pruned from `op_log` on commit.
     pub compact_op_log: bool,
@@ -104,6 +112,7 @@ impl OpsConfig {
             max_post_slots: DEFAULT_MAX_POST_SLOTS,
             max_blobs_per_member: DEFAULT_MAX_BLOBS_PER_MEMBER,
             max_teams_per_hub: DEFAULT_MAX_TEAMS_PER_HUB,
+            max_roster_vouches_per_voucher: MAX_ROSTER_VOUCHES_PER_VOUCHER,
             max_epoch_step_days: DEFAULT_MAX_EPOCH_STEP_DAYS,
             compact_op_log: true,
             pq_burn_commits: BTreeMap::new(),
@@ -129,6 +138,7 @@ impl OpsConfig {
             max_post_slots: 2,
             max_blobs_per_member: 2,
             max_teams_per_hub: 2,
+            max_roster_vouches_per_voucher: 1,
             max_epoch_step_days: DEFAULT_MAX_EPOCH_STEP_DAYS,
             compact_op_log: false,
             pq_burn_commits: BTreeMap::new(),
@@ -206,6 +216,46 @@ pub struct OpsState {
     pub staged: Option<StagedOpsDelta>,
 }
 
+/// Every principal referenced by `store`: roll-call subjects, signers and Coordinator marks;
+/// board authors, responders, closers and task assignees; blob pinners; bulletin and team
+/// registers; burned peers; op-log signers; and lineage-edge endpoints (`D15` residue scan).
+fn store_principals(store: &CommittedOpsStore) -> BTreeSet<PeerId> {
+    let mut out = BTreeSet::new();
+    for (subj, rec) in &store.roll_call {
+        match subj {
+            SubjectKey::Member(p) => out.insert(*p),
+            SubjectKey::Guest { hub, .. } => out.insert(*hub),
+        };
+        out.insert(rec.signer);
+        out.extend(rec.cleared_by.iter().copied());
+        out.extend(rec.dismissed_by.iter().copied());
+        out.extend(rec.ver_cleared_by.iter().copied());
+        out.extend(rec.ver_dismissed_by.iter().copied());
+    }
+    for (key, rec) in &store.board {
+        out.insert(key.author);
+        out.extend(rec.responders.iter().copied());
+        out.extend(rec.coord_closers.iter().copied());
+        out.extend(rec.assignments.keys().copied());
+    }
+    for rec in store.blob_pins.values() {
+        out.extend(rec.pinners.iter().copied());
+        out.extend(rec.pinner_entries.keys().copied());
+    }
+    out.extend(store.bulletins.keys().copied());
+    for (key, rec) in &store.teams {
+        out.insert(key.hub);
+        out.insert(rec.signer);
+    }
+    out.extend(store.pq_burn_proofs.keys().copied());
+    out.extend(store.op_log.values().map(|tx| tx.signer));
+    for (voucher, edges) in &store.roster_vouches {
+        out.insert(*voucher);
+        out.extend(edges.keys().copied());
+    }
+    out
+}
+
 impl OpsState {
     /// Construct a fresh node state starting at `initial_epoch_floor`.
     pub fn new(config: OpsConfig, initial_epoch_floor: u32) -> Self {
@@ -218,12 +268,30 @@ impl OpsState {
     }
 
     /// `D15` effective roster over the committed lineage edges.
+    ///
+    /// Once any lineage edge exists, `revoked` also covers every principal the committed store
+    /// still references (rows, marks, registers, op signers) that is no longer effective. A peer
+    /// whose only edge was evicted by the per-voucher cap is "a vouched peer that is no longer
+    /// effective" too: without this, its residue would keep projecting `Verified` and its ops
+    /// would stay in the sync digest that no peer can accept (`P2`, `P6`, `P7`).
     pub fn effective_roster(&self) -> EffectiveRoster {
-        compute_effective_roster(
+        let mut eff = compute_effective_roster(
             &self.config,
             &self.committed.roster_vouches,
             &self.blocked_latch,
-        )
+        );
+        if !self.committed.roster_vouches.is_empty() {
+            let unrooted: Vec<PeerId> = store_principals(&self.committed)
+                .into_iter()
+                .filter(|p| {
+                    !(eff.members.contains(p)
+                        || eff.hub_relays.contains(p)
+                        || eff.coordinators.contains(p))
+                })
+                .collect();
+            eff.revoked.extend(unrooted);
+        }
+        eff
     }
 
     /// `(effective config, revoked set)` used wherever the engine previously consulted

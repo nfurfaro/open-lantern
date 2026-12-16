@@ -137,7 +137,7 @@ Lantern's core state machine (`lantern-ops`) is specified and checked against an
 
 - **Spec ledger & invariants (`P1`–`P7`, `C1`–`C11`):** [docs/spec/ops_ledger.md](docs/spec/ops_ledger.md)
 - **Executable Quint model:** [docs/spec/ops_spine.qnt](docs/spec/ops_spine.qnt)
-- **43-mutant spec verification suite (43/43 killed):** [docs/spec/mutate_ops.sh](docs/spec/mutate_ops.sh)
+- **55-mutant spec verification suite (55/55 killed):** [docs/spec/mutate_ops.sh](docs/spec/mutate_ops.sh)
 - **ITF conformance corpus:** one Quint counterexample trace per `wit_*` witness in [docs/spec/traces/](docs/spec/traces) (manifest `witnesses.tsv`, regenerated/checked by [scripts/harvest-quint-traces.sh](scripts/harvest-quint-traces.sh)), replayed step-by-step against real Ed25519-signed `lantern_ops::step` by `crates/lantern-ops/tests/ops_spine_itf.rs`; CI also replays 25 fresh random-seed traces ([scripts/quint-random-itf.sh](scripts/quint-random-itf.sh))
 
 Run tests and checks locally:
