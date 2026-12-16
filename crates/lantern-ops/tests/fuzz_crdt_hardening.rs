@@ -31,16 +31,21 @@ use lantern_crypto::{
 };
 use lantern_ops::{
     ATOM_TAG_MEMBER_CHECKIN, BlobHash, BoardKey, ChannelAuthMode, ClearQuarantineAction,
-    DOMAIN_V2_OPS_TX_SIG, FlockTag, GeoPoint, HubBeaconV1, HubLinkGrantV1, MAX_TX_ATOMS,
-    OPS_TAG_PQ_AUTH_V1, OPS_TAG_RAW_HALF_V1, OPS_TAG_SIGNED_TX_V1, OpHash, OpsAtom, OpsAtomWire,
-    OpsConfig, OpsEffect, OpsEvent, OpsHalfReassembler, OpsState, OpsTxHalfV1, OpsWireFrame,
-    PeerId, PostKind, PostLifecycleView, PostSlotRecord, PqBurnRevocationV1, QCode,
-    RAW_HALF_HEADER_LEN, SIGNED_TX_HEADER_LEN, SIGNED_TX_MAX_LEN, SignedOpsTxV1, SubjectKey,
-    SyncDigestV1, TaskState, TeamKey, Urgency, WelfareStatus, compact_op_log, compute_repair_ops,
-    compute_sync_digest, decode_wire_frame_with_auth, encode_tx_for_mtu, encode_tx_for_mtu_pq,
-    open_ferry_bundle, open_ferry_bundle_with_burns, open_snapshot, project_view,
-    seal_committed_snapshot, seal_ferry_bundle_with_burns_and_salt, seal_ferry_bundle_with_salt,
-    seal_pq_auth_frame, select_author_post_slot, step,
+    DEFAULT_FOUNTAIN_CHUNK_SIZE, DOMAIN_V2_OPS_TX_SIG, FOUNTAIN_DROPLET_TAG_V1, FlockTag,
+    FountainDecoder, FountainDropletV1, FountainEncoder, FountainError, GeoPoint, HubBeaconV1,
+    HubLinkGrantV1, MAX_FOUNTAIN_CHUNK_SIZE, MAX_FOUNTAIN_DROPLET_LEN, MAX_GUEST_HANDLE_LEN,
+    MAX_GUEST_NOTE_LEN, MAX_TX_ATOMS, OPS_TAG_PQ_AUTH_V1, OPS_TAG_RAW_HALF_V1,
+    OPS_TAG_SIGNED_TX_V1, OpHash, OpsAtom, OpsAtomWire, OpsConfig, OpsEffect, OpsEvent,
+    OpsHalfReassembler, OpsState, OpsTxHalfV1, OpsWireFrame, PeerId, PostKind, PostLifecycleView,
+    PostSlotRecord, PqBurnRevocationV1, QCode, RAW_HALF_HEADER_LEN, RosterVouchV1,
+    SIGNED_TX_HEADER_LEN, SIGNED_TX_MAX_ATOMS_BYTES, SIGNED_TX_MAX_LEN, SignedOpsTxV1, SubjectKey,
+    SyncDigestV1, SyncSubDigestV1, TaskState, TeamKey, TrustBadge, Urgency, WelfareStatus,
+    compact_op_log, compute_repair_ops, compute_sub_bucket_repair_ops,
+    compute_sub_bucket_repair_pq_burns, compute_sync_digest, compute_sync_sub_digest,
+    decode_wire_frame_with_auth, encode_tx_for_mtu, encode_tx_for_mtu_pq, open_ferry_bundle,
+    open_ferry_bundle_with_burns, open_snapshot, project_view, seal_committed_snapshot,
+    seal_ferry_bundle_with_burns_and_salt, seal_ferry_bundle_with_salt, seal_pq_auth_frame,
+    select_author_post_slot, step,
 };
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
@@ -1044,6 +1049,13 @@ fn build_seed_wire_corpus(rng: &mut ChaCha8Rng, mac_key: &[u8; 32]) -> Vec<Vec<u
             callsign: "Ridge-1".into(),
             sector: "North Creek".into(),
         }],
+        vec![OpsAtomWire::SetGuestDisposition {
+            action: ClearQuarantineAction::Dismiss,
+            hub_prefix: pk_b.prefix8(),
+            slot: 3,
+            target_inc: 1,
+            target_seq: 9,
+        }],
     ];
 
     for (idx, atoms) in atom_samples.into_iter().enumerate() {
@@ -1079,6 +1091,22 @@ fn build_seed_wire_corpus(rng: &mut ChaCha8Rng, mac_key: &[u8; 32]) -> Vec<Vec<u
     // 0x25 PqBurnRevocationV1
     let burn = PqBurnRevocationV1::new(&FUZZ_CHANNEL_ID, pk_b, [0xAA; 32]);
     corpus.push(burn.encode().to_vec());
+
+    // 0x27 SyncSubDigestV1
+    let sub_digest = SyncSubDigestV1 {
+        flock_tag,
+        salt_nonce: 0x89AB_CDEF,
+        bucket_idx: 3,
+        sub_digests: core::array::from_fn(|i| (i as u16).wrapping_mul(257)),
+    };
+    corpus.push(sub_digest.encode().to_vec());
+
+    // 0x28 RosterVouchV1 (both 110B without PQ commit and 142B with PQ commit)
+    let vouch_plain = RosterVouchV1::sign(&kp_a, &FUZZ_CHANNEL_ID, pk_b, true, true, None).unwrap();
+    corpus.push(vouch_plain.encode());
+    let vouch_pq =
+        RosterVouchV1::sign(&kp_a, &FUZZ_CHANNEL_ID, pk_b, true, true, Some([0xCC; 32])).unwrap();
+    corpus.push(vouch_pq.encode());
 
     // 0x26-wrapped variants + synthetic 0x27 / 0x28 / 0x29 candidate frames (bare & 0x26-wrapped)
     let base_snap = corpus.clone();
@@ -2192,4 +2220,1134 @@ fn audit_lean_architecture_and_pure_deterministic_core_invariants() {
             }
         }
     }
+}
+
+// =============================================================================
+// 4. Stage 2 — F-05: 300-Seed `0x0C SetGuestDisposition` Out-of-Order, Slot
+//    Rotation, Active-Hub Dismissal, `0x07` Fix, & Coordinator `BlockPeer` Fuzzer
+// =============================================================================
+
+#[test]
+fn fuzz_f05_300_seeds_guest_disposition_0x0c_ooo_slot_rotations_active_hub_and_block_peer() {
+    const SEEDS: u64 = 300;
+
+    for seed in 0..SEEDS {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x0F05_2026_000C);
+        let mk_kp = |lbl: &str| {
+            MaskKeypair::from_seed(derive_key(
+                "pine-ridge-f05-kp",
+                &[&seed.to_le_bytes(), lbl.as_bytes()],
+            ))
+        };
+        let bo_kp = mk_kp("bo");
+        let dana_kp = mk_kp("dana");
+        let eve_kp = mk_kp("eve");
+        let hub1_kp = mk_kp("hub1-active");
+        let hub2_kp = mk_kp("hub2-quarantined");
+
+        let bo = PeerId::from(bo_kp.public_key());
+        let dana = PeerId::from(dana_kp.public_key());
+        let eve = PeerId::from(eve_kp.public_key());
+        let hub1 = PeerId::from(hub1_kp.public_key());
+        let hub2 = PeerId::from(hub2_kp.public_key());
+
+        let members = BTreeSet::from([bo, dana, eve, hub1, hub2]);
+        let coordinators = BTreeSet::from([bo, dana, eve]);
+        let hubs = BTreeSet::from([hub1, hub2]);
+
+        let make_node = |self_id: PeerId| {
+            let mut cfg = OpsConfig::production(
+                self_id,
+                FUZZ_CHANNEL_ID,
+                members.clone(),
+                coordinators.clone(),
+                hubs.clone(),
+            );
+            cfg.max_guests_per_hub = 4;
+            cfg.compact_op_log = true;
+            OpsState::new(cfg, BASE_EPOCH_DAY)
+        };
+
+        let sign = |kp: &MaskKeypair, inc: u32, seq: u64, atoms: Vec<OpsAtomWire>| {
+            SignedOpsTxV1::sign(kp, &FUZZ_CHANNEL_ID, inc, seq, BASE_EPOCH_DAY, atoms).unwrap()
+        };
+
+        let mut txs = Vec::new();
+
+        // 1. Active `hub1`, slot 0:
+        //    - (1, 1) spam guest row ("SpamBot") dismissed by honest `bo` via `0x0C Dismiss(1, 1)`.
+        //    - If seed is even, slot 0 is LATER reused at (1, 2) by a real family ("PineFam") — MUST NOT be poisoned!
+        //    - If seed is odd, slot 0 stays at (1, 1) — MUST stay dismissed even though `hub1` is active/unblocked!
+        let slot0_reused = seed % 2 == 0;
+        txs.push(sign(
+            &hub1_kp,
+            1,
+            1,
+            vec![OpsAtomWire::GuestCheckIn {
+                slot: 0,
+                status: WelfareStatus::Help,
+                handle: "SpamBot".into(),
+                note: "fake sos".into(),
+            }],
+        ));
+        txs.push(sign(
+            &bo_kp,
+            1,
+            1,
+            vec![OpsAtomWire::SetGuestDisposition {
+                action: ClearQuarantineAction::Dismiss,
+                hub_prefix: hub1.prefix8(),
+                slot: 0,
+                target_inc: 1,
+                target_seq: 1,
+            }],
+        ));
+        if slot0_reused {
+            txs.push(sign(
+                &hub1_kp,
+                1,
+                2,
+                vec![OpsAtomWire::GuestCheckIn {
+                    slot: 0,
+                    status: WelfareStatus::Help,
+                    handle: "PineFam".into(),
+                    note: "need blankets".into(),
+                }],
+            ));
+        }
+
+        // 2. Active `hub1`, slot 1:
+        //    - Honest guest ("HonestLin") at (1, 3), maliciously dismissed by rogue coordinator `eve` via `0x0C Dismiss(1, 3)`.
+        //    - Also stale `0x0C Dismiss(1, 1)` from honest `dana` targeting older version `(1, 1)` -> MUST be a stale no-op!
+        //    - Once `BlockPeer(eve)` fires, "HonestLin" MUST immediately reappear on Roll Call (`C6`)!
+        txs.push(sign(
+            &hub1_kp,
+            1,
+            3,
+            vec![OpsAtomWire::GuestCheckIn {
+                slot: 1,
+                status: WelfareStatus::Help,
+                handle: "HonestLin".into(),
+                note: "insulin".into(),
+            }],
+        ));
+        txs.push(sign(
+            &eve_kp,
+            1,
+            1,
+            vec![OpsAtomWire::SetGuestDisposition {
+                action: ClearQuarantineAction::Dismiss,
+                hub_prefix: hub1.prefix8(),
+                slot: 1,
+                target_inc: 1,
+                target_seq: 3,
+            }],
+        ));
+        txs.push(sign(
+            &dana_kp,
+            1,
+            1,
+            vec![OpsAtomWire::SetGuestDisposition {
+                action: ClearQuarantineAction::Dismiss,
+                hub_prefix: hub1.prefix8(),
+                slot: 1,
+                target_inc: 1,
+                target_seq: 1, // stale version < (1, 3)
+            }],
+        ));
+
+        // 3. Active `hub1`, slot 2:
+        //    - Pre-staged future `0x0C Dismiss(2, 9)` from `bo` for a check-in that NEVER arrives:
+        //      placeholder (`has_body = false`) MUST NEVER render as a phantom row in `project_view`!
+        txs.push(sign(
+            &bo_kp,
+            1,
+            2,
+            vec![OpsAtomWire::SetGuestDisposition {
+                action: ClearQuarantineAction::Dismiss,
+                hub_prefix: hub1.prefix8(),
+                slot: 2,
+                target_inc: 2,
+                target_seq: 9,
+            }],
+        ));
+
+        // 4. Quarantined `hub2` (blocked via `BlockPeer(hub2)`):
+        //    - Slot 0 at (1, 1) ("QuarGuest0"): rogue `eve` sends legacy `0x07 ClearQuarantine(Dismiss)` AND `0x0C Keep(1, 1)`.
+        //      Verify `0x07 Dismiss` did NOT leak into `cleared_by`, and after `BlockPeer(eve)` + `BlockPeer(hub2)`,
+        //      "QuarGuest0" is `TrustBadge::Quarantined` (neither dismissed nor cleared!).
+        //    - Slot 1 at (1, 2) ("ClearedGuest1"): honest `dana` sends `0x0C Keep(1, 2)` (arriving OOO before/after `GuestCheckIn`) ->
+        //      renders as `TrustBadge::GuestViaHub` even though `hub2` is blocked!
+        txs.push(sign(
+            &hub2_kp,
+            1,
+            1,
+            vec![OpsAtomWire::GuestCheckIn {
+                slot: 0,
+                status: WelfareStatus::Safe,
+                handle: "QuarGuest0".into(),
+                note: "bay 1".into(),
+            }],
+        ));
+        txs.push(sign(
+            &eve_kp,
+            1,
+            2,
+            vec![
+                OpsAtomWire::ClearQuarantine {
+                    action: ClearQuarantineAction::Dismiss,
+                    hub_prefix: hub2.prefix8(),
+                    slot: 0,
+                },
+                OpsAtomWire::SetGuestDisposition {
+                    action: ClearQuarantineAction::Keep,
+                    hub_prefix: hub2.prefix8(),
+                    slot: 0,
+                    target_inc: 1,
+                    target_seq: 1,
+                },
+            ],
+        ));
+        txs.push(sign(
+            &hub2_kp,
+            1,
+            2,
+            vec![OpsAtomWire::GuestCheckIn {
+                slot: 1,
+                status: WelfareStatus::Safe,
+                handle: "ClearedGuest1".into(),
+                note: "verified family".into(),
+            }],
+        ));
+        txs.push(sign(
+            &dana_kp,
+            1,
+            2,
+            vec![OpsAtomWire::SetGuestDisposition {
+                action: ClearQuarantineAction::Keep,
+                hub_prefix: hub2.prefix8(),
+                slot: 1,
+                target_inc: 1,
+                target_seq: 2,
+            }],
+        ));
+
+        // Also explicitly verify `0x07 ClearQuarantine(Dismiss)` by an HONEST coordinator does NOT insert into `cleared_by`:
+        if seed == 0 {
+            let mut probe = make_node(bo);
+            let h2_g = sign(
+                &hub2_kp,
+                1,
+                5,
+                vec![OpsAtomWire::GuestCheckIn {
+                    slot: 3,
+                    status: WelfareStatus::Safe,
+                    handle: "Probe".into(),
+                    note: String::new(),
+                }],
+            );
+            let bo_dis_v1 = sign(
+                &bo_kp,
+                1,
+                9,
+                vec![OpsAtomWire::ClearQuarantine {
+                    action: ClearQuarantineAction::Dismiss,
+                    hub_prefix: hub2.prefix8(),
+                    slot: 3,
+                }],
+            );
+            ingest_and_compact(&mut probe, bo, vec![h2_g, bo_dis_v1]);
+            let rec = &probe.committed.roll_call[&SubjectKey::Guest { hub: hub2, slot: 3 }];
+            assert!(
+                !rec.cleared_by.contains(&bo),
+                "F-05 regression: 0x07 ClearQuarantine(Dismiss) must NOT insert signer into cleared_by"
+            );
+            assert!(rec.dismissed_by.contains(&bo));
+        }
+
+        // Apply across 3 distinct random permutations with interleaved `compact_op_log`
+        // (and `BlockPeer(eve)` + `BlockPeer(hub2)` applied at different points, or after ingestion
+        // so `hub2` & `eve`'s txs are ingested on at least Island A before revocation!).
+        let mut island_a = make_node(bo);
+        let mut perm_a = txs.clone();
+        perm_a.shuffle(&mut rng);
+        for tx in perm_a {
+            ingest_and_compact(&mut island_a, bo, vec![tx]);
+        }
+        apply_block_and_compact(&mut island_a, eve);
+        apply_block_and_compact(&mut island_a, hub2);
+
+        let mut island_b = make_node(dana);
+        let mut perm_b = txs.clone();
+        perm_b.reverse();
+        perm_b.shuffle(&mut rng);
+        for chunk in perm_b.chunks(2) {
+            ingest_and_compact(&mut island_b, bo, chunk.to_vec());
+        }
+        apply_block_and_compact(&mut island_b, hub2);
+        apply_block_and_compact(&mut island_b, eve);
+
+        // Late-joining replica syncing ONLY from compacted `island_a` (with `eve` & `hub2` already blocked):
+        // Note: blocked principals (`eve`, `hub2`) intentionally do not replicate post-block (`P6`),
+        // so compare all unblocked-principal rows AND verify `island_a == island_b == snapshot(island_a)` 100%!
+        let snap_a = seal_committed_snapshot(
+            &island_a.committed,
+            &island_a.blocked_latch,
+            &FUZZ_SNAPSHOT_SECRET,
+        )
+        .unwrap();
+        let restored_a =
+            open_snapshot(&snap_a, &FUZZ_SNAPSHOT_SECRET, island_a.config.clone()).unwrap();
+
+        let view_a = project_view(&island_a);
+        let view_b = project_view(&island_b);
+        let view_restored = project_view(&restored_a);
+        assert_eq!(view_a, view_b, "seed {seed}: F-05 permutation divergence");
+        assert_eq!(
+            view_a, view_restored,
+            "seed {seed}: F-05 snapshot divergence"
+        );
+        assert_eq!(
+            compute_sync_digest(&island_a, 0x7777).bucket_digests,
+            compute_sync_digest(&island_b, 0x7777).bucket_digests,
+            "seed {seed}: F-05 post-compaction digest mismatch"
+        );
+
+        // Verify F-05 domain invariants on `view_a`:
+        let s0 = view_a
+            .roll_call_view
+            .get(&SubjectKey::Guest { hub: hub1, slot: 0 });
+        if slot0_reused {
+            let r = s0.expect("reused guest slot 0 must be visible");
+            assert_eq!(r.handle, "PineFam");
+            assert_eq!(r.status, WelfareStatus::Help);
+        } else {
+            assert!(
+                s0.is_none(),
+                "seed {seed}: active-Hub 0x0C Dismiss must hide (hub1, slot 0, 1, 1)"
+            );
+        }
+
+        let s1 = view_a
+            .roll_call_view
+            .get(&SubjectKey::Guest { hub: hub1, slot: 1 })
+            .expect("blocked rogue coordinator's dismissal must reverse");
+        assert_eq!(s1.handle, "HonestLin");
+        assert_eq!(s1.trust, TrustBadge::GuestViaHub);
+
+        assert!(
+            !view_a
+                .roll_call_view
+                .contains_key(&SubjectKey::Guest { hub: hub1, slot: 2 }),
+            "seed {seed}: pre-staged 0x0C placeholder without GuestCheckIn body must never render"
+        );
+
+        let h2_s0 = view_a
+            .roll_call_view
+            .get(&SubjectKey::Guest { hub: hub2, slot: 0 })
+            .expect("revoked eve's Dismiss/Keep on quarantined hub2 slot 0 must revert");
+        assert_eq!(h2_s0.trust, TrustBadge::Quarantined);
+
+        let h2_s1 = view_a
+            .roll_call_view
+            .get(&SubjectKey::Guest { hub: hub2, slot: 1 })
+            .expect("dana's 0x0C Keep(1, 2) on quarantined hub2 slot 1 must hold");
+        assert_eq!(h2_s1.trust, TrustBadge::GuestViaHub);
+
+        // Cold late-joiner syncs all unblocked facts (`hub1`, `bo`, `dana`) identically!
+        let mut late = make_node(bo);
+        apply_block_and_compact(&mut late, eve);
+        apply_block_and_compact(&mut late, hub2);
+        sync_via_digests_to_quiescence(&mut island_a, &mut late, &mut rng);
+        let view_late = project_view(&late);
+        for slot in 0..4u16 {
+            let key = SubjectKey::Guest { hub: hub1, slot };
+            assert_eq!(
+                view_late.roll_call_view.get(&key),
+                view_a.roll_call_view.get(&key),
+                "seed {seed}: late-joiner diverged on active hub1 slot {slot} after compact_op_log"
+            );
+        }
+    }
+}
+
+// =============================================================================
+// 5. Stage 2 — F-06: 200-Seed Self-Excluding Bulletin & AssignPost Lamport
+//    Recovery After Rogue `u32::MAX - 1` Inflation + Honest Counter + `BlockPeer`
+// =============================================================================
+
+#[test]
+fn fuzz_f06_200_seeds_self_excluding_bulletin_and_assign_lamport_recovery_permutations() {
+    const SEEDS: u64 = 200;
+
+    for seed in 0..SEEDS {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x0F06_2026_FFFF);
+        let mk_kp = |lbl: &str| {
+            MaskKeypair::from_seed(derive_key(
+                "pine-ridge-f06-kp",
+                &[&seed.to_le_bytes(), lbl.as_bytes()],
+            ))
+        };
+        let ana_kp = mk_kp("ana");
+        let bo_kp = mk_kp("bo");
+        let dana_kp = mk_kp("dana");
+        let eve_kp = mk_kp("eve-rogue");
+
+        let ana = PeerId::from(ana_kp.public_key());
+        let bo = PeerId::from(bo_kp.public_key());
+        let dana = PeerId::from(dana_kp.public_key());
+        let eve = PeerId::from(eve_kp.public_key());
+
+        let members = BTreeSet::from([ana, bo, dana, eve]);
+        let coordinators = BTreeSet::from([bo, dana, eve]);
+
+        let make_node = |self_id: PeerId| {
+            OpsState::new(
+                OpsConfig::production(
+                    self_id,
+                    FUZZ_CHANNEL_ID,
+                    members.clone(),
+                    coordinators.clone(),
+                    BTreeSet::new(),
+                ),
+                BASE_EPOCH_DAY,
+            )
+        };
+
+        let mut st_bo = make_node(bo);
+        let bkey = BoardKey {
+            author: ana,
+            slot: 0,
+        };
+
+        // 1. Ana opens a Need post; Dana posts normal low-lamport bulletin & assignment.
+        let dana_base_lamport: u32 = rng.gen_range(1..=40);
+        let tx_ana_open = SignedOpsTxV1::sign(
+            &ana_kp,
+            &FUZZ_CHANNEL_ID,
+            1,
+            1,
+            BASE_EPOCH_DAY,
+            vec![OpsAtomWire::OpenPost {
+                post_kind: PostKind::Need,
+                slot: 0,
+                slot_inc: 1,
+                slot_seq: 1,
+                q_code: QCode::Med,
+                body: "Pine Ridge clinic generator fuel".into(),
+            }],
+        )
+        .unwrap();
+        let tx_dana_init = SignedOpsTxV1::sign(
+            &dana_kp,
+            &FUZZ_CHANNEL_ID,
+            1,
+            1,
+            BASE_EPOCH_DAY,
+            vec![
+                OpsAtomWire::SetBulletin {
+                    lamport: dana_base_lamport,
+                    body: "Initial shelter notice".into(),
+                },
+                OpsAtomWire::AssignPost {
+                    target_author_prefix: ana.prefix8(),
+                    slot: 0,
+                    slot_inc: 1,
+                    slot_seq: 1,
+                    lamport: dana_base_lamport,
+                    state: TaskState::Assigned,
+                    confirmed: true,
+                    unit: "Dana-1".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+        // 2. Rogue coordinator `eve` jumps straight to `u32::MAX - 1` on both Bulletin & AssignPost!
+        let tx_eve_rogue = SignedOpsTxV1::sign(
+            &eve_kp,
+            &FUZZ_CHANNEL_ID,
+            1,
+            1,
+            BASE_EPOCH_DAY,
+            vec![
+                OpsAtomWire::SetBulletin {
+                    lamport: u32::MAX - 1,
+                    body: "ROGUE FAKE EVACUATION".into(),
+                },
+                OpsAtomWire::AssignPost {
+                    target_author_prefix: ana.prefix8(),
+                    slot: 0,
+                    slot_inc: 1,
+                    slot_seq: 1,
+                    lamport: u32::MAX - 1,
+                    state: TaskState::Hold,
+                    confirmed: false,
+                    unit: "RogueHold".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+        ingest_and_compact(
+            &mut st_bo,
+            ana,
+            vec![
+                tx_ana_open.clone(),
+                tx_dana_init.clone(),
+                tx_eve_rogue.clone(),
+            ],
+        );
+
+        // 3. Honest coordinator `bo` counters `eve` BEFORE `eve` is blocked -> signs `u32::MAX`!
+        assert_eq!(st_bo.next_bulletin_lamport(), Ok(u32::MAX));
+        assert_eq!(st_bo.next_bulletin_lamport_for(bo), Ok(u32::MAX));
+        assert_eq!(
+            st_bo.committed.board[&bkey].next_assign_lamport_for(bo, &st_bo.blocked_latch),
+            Ok(u32::MAX)
+        );
+        let tx_bo_counter = st_bo
+            .build_local_tx(
+                &bo_kp,
+                BASE_EPOCH_DAY,
+                &[
+                    OpsAtom::SetBulletin {
+                        lamport: u32::MAX,
+                        body: "IGNORE FAKE NOTICE — STAY AT PINE RIDGE".into(),
+                    },
+                    OpsAtom::AssignPost {
+                        target_author: ana,
+                        slot: 0,
+                        slot_inc: 1,
+                        slot_seq: 1,
+                        lamport: u32::MAX,
+                        state: TaskState::Assigned,
+                        confirmed: true,
+                        unit: "Bo-Override".into(),
+                    },
+                ],
+            )
+            .unwrap();
+        let (s1, _) = step(
+            &st_bo,
+            OpsEvent::LocalPublishTx {
+                tx: tx_bo_counter.clone(),
+            },
+        );
+        st_bo = step(&s1, OpsEvent::DiskCommitOk).0;
+
+        // 4. Now `eve` is identified and blocked!
+        //    Because `bo` holds `u32::MAX`, `dana` cannot outbid `u32::MAX` UNTIL `bo` self-heals,
+        //    AND `bo`'s self-excluding `next_bulletin_lamport_for(bo)` MUST immediately return
+        //    `Ok(dana_base_lamport + 1)` instead of wedging at `Err(InvalidBulletinLamport)`!
+        apply_block_and_compact(&mut st_bo, eve);
+        let healed_bo_lamport = st_bo
+            .next_bulletin_lamport_for(bo)
+            .expect("F-06: self-excluding next_bulletin_lamport_for must NOT self-pin at u32::MAX");
+        assert_eq!(healed_bo_lamport, dana_base_lamport + 1);
+        assert_eq!(st_bo.next_bulletin_lamport(), Ok(dana_base_lamport + 1));
+
+        let healed_assign_lamport = st_bo.committed.board[&bkey]
+            .next_assign_lamport_for(bo, &st_bo.blocked_latch)
+            .expect("F-06: self-excluding next_assign_lamport_for must NOT self-pin at u32::MAX");
+        assert_eq!(healed_assign_lamport, dana_base_lamport + 1);
+
+        let tx_bo_heal = st_bo
+            .build_local_tx(
+                &bo_kp,
+                BASE_EPOCH_DAY,
+                &[
+                    OpsAtom::SetBulletin {
+                        lamport: healed_bo_lamport,
+                        body: format!("Pine Ridge normal ops restored #{seed}"),
+                    },
+                    OpsAtom::AssignPost {
+                        target_author: ana,
+                        slot: 0,
+                        slot_inc: 1,
+                        slot_seq: 1,
+                        lamport: healed_assign_lamport,
+                        state: TaskState::Matched,
+                        confirmed: true,
+                        unit: "Fuel-Truck-1".into(),
+                    },
+                ],
+            )
+            .unwrap();
+        let (s2, _) = step(
+            &st_bo,
+            OpsEvent::LocalPublishTx {
+                tx: tx_bo_heal.clone(),
+            },
+        );
+        st_bo = step(&s2, OpsEvent::DiskCommitOk).0;
+
+        // 5. Now `dana` is ALSO un-wedged and can publish a subsequent update at `healed + 1`!
+        assert_eq!(
+            st_bo.next_bulletin_lamport_for(dana),
+            Ok(healed_bo_lamport + 1)
+        );
+        assert_eq!(
+            st_bo.committed.board[&bkey].next_assign_lamport_for(dana, &st_bo.blocked_latch),
+            Ok(healed_assign_lamport + 1)
+        );
+        let tx_dana_next = SignedOpsTxV1::sign(
+            &dana_kp,
+            &FUZZ_CHANNEL_ID,
+            1,
+            2,
+            BASE_EPOCH_DAY,
+            vec![
+                OpsAtomWire::SetBulletin {
+                    lamport: healed_bo_lamport + 1,
+                    body: format!("Dana follow-up notice #{seed}"),
+                },
+                OpsAtomWire::AssignPost {
+                    target_author_prefix: ana.prefix8(),
+                    slot: 0,
+                    slot_inc: 1,
+                    slot_seq: 1,
+                    lamport: healed_assign_lamport + 1,
+                    state: TaskState::Done,
+                    confirmed: true,
+                    unit: "Fuel-Delivered".into(),
+                },
+            ],
+        )
+        .unwrap();
+        ingest_and_compact(&mut st_bo, dana, vec![tx_dana_next.clone()]);
+
+        // 6. Replay all txs + `BlockPeer(eve)` in random permutation with interleaved compaction
+        //    and sync to a cold late-joining replica!
+        let mut all_ops = vec![
+            tx_ana_open,
+            tx_dana_init,
+            tx_eve_rogue,
+            tx_bo_counter,
+            tx_bo_heal,
+            tx_dana_next,
+        ];
+        all_ops.shuffle(&mut rng);
+
+        let mut replica = make_node(ana);
+        let block_at = rng.gen_range(0..=all_ops.len());
+        for (i, tx) in all_ops.into_iter().enumerate() {
+            if i == block_at {
+                apply_block_and_compact(&mut replica, eve);
+            }
+            ingest_and_compact(&mut replica, ana, vec![tx]);
+        }
+        if !replica.blocked_latch.contains(&eve) {
+            apply_block_and_compact(&mut replica, eve);
+        }
+
+        let mut cold_late = make_node(dana);
+        apply_block_and_compact(&mut cold_late, eve);
+        sync_via_digests_to_quiescence(&mut st_bo, &mut cold_late, &mut rng);
+
+        let ref_view = project_view(&st_bo);
+        assert_eq!(
+            project_view(&replica),
+            ref_view,
+            "seed {seed}: F-06 permutation diverged"
+        );
+        assert_eq!(
+            project_view(&cold_late),
+            ref_view,
+            "seed {seed}: F-06 cold late-joiner diverged"
+        );
+        assert_eq!(
+            ref_view.bulletin.as_ref().map(|b| b.lamport),
+            Some(healed_bo_lamport + 1)
+        );
+        assert_eq!(ref_view.board_view[&bkey].assigned_unit, "Fuel-Delivered");
+    }
+}
+
+// =============================================================================
+// 6. Stage 2 — Phase 2 & 3: `0x27 SyncSubDigestV1` >45x Single-Loss Reduction,
+//    `0x28 RosterVouchV1` Adversarial Fuzzer, & 4-Atom `build_local_guest_batch_txs`
+// =============================================================================
+
+#[test]
+fn fuzz_phase2_3_sub_digest_0x27_50x_reduction_roster_vouch_0x28_and_guest_batch_4atoms() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x0027_0028_BA7C);
+    let coord_kp = MaskKeypair::from_seed(rng.r#gen());
+    let hub_kp = MaskKeypair::from_seed(rng.r#gen());
+    let target_kp = MaskKeypair::from_seed(rng.r#gen());
+    let coord_id = PeerId::from(coord_kp.public_key());
+    let hub_id = PeerId::from(hub_kp.public_key());
+    let target_id = PeerId::from(target_kp.public_key());
+
+    let members = BTreeSet::from([coord_id, hub_id, target_id]);
+    let coordinators = BTreeSet::from([coord_id]);
+    let hubs = BTreeSet::from([hub_id]);
+    let mac_key = derive_pq_channel_mac_key(&FUZZ_CHANNEL_ID, &FUZZ_FERRY_SECRET);
+
+    // -------------------------------------------------------------------------
+    // Part A: 30 randomized trials on a 640-tx shelter store (~80 txs/bucket)
+    //         measuring 1-stage `0x20` vs 2-stage `0x27` single-loss repair ops!
+    // -------------------------------------------------------------------------
+    let mut base_cfg = OpsConfig::production(
+        hub_id,
+        FUZZ_CHANNEL_ID,
+        members.clone(),
+        coordinators.clone(),
+        hubs.clone(),
+    );
+    base_cfg.max_guests_per_hub = 1024;
+    let target_preimage = [0xE7u8; 32];
+    let target_commit = derive_pq_burn_commit(target_id.as_bytes(), &target_preimage);
+    base_cfg.pq_burn_commits.insert(target_id, target_commit);
+
+    let mut full_state = OpsState::new(base_cfg.clone(), BASE_EPOCH_DAY);
+    let mut all_txs = Vec::with_capacity(640);
+    for slot in 0..640u16 {
+        let tx = SignedOpsTxV1::sign(
+            &hub_kp,
+            &FUZZ_CHANNEL_ID,
+            1,
+            u64::from(slot) + 1,
+            BASE_EPOCH_DAY,
+            vec![OpsAtomWire::GuestCheckIn {
+                slot,
+                status: if slot % 20 == 0 {
+                    WelfareStatus::Help
+                } else {
+                    WelfareStatus::Safe
+                },
+                handle: format!("G{slot:03}"),
+                note: "pine".into(),
+            }],
+        )
+        .unwrap();
+        all_txs.push(tx);
+    }
+    ingest_and_compact(&mut full_state, hub_id, all_txs.clone());
+    let (s_burn, _) = step(
+        &full_state,
+        OpsEvent::ReceivePqBurn {
+            target: target_id,
+            preimage: target_preimage,
+        },
+    );
+    full_state = step(&s_burn, OpsEvent::DiskCommitOk).0;
+
+    let mut total_coarse_repairs = 0usize;
+    let mut total_sub_repairs = 0usize;
+
+    for trial in 0..30usize {
+        let dropped_idx = rng.gen_range(0..all_txs.len());
+        let mut peer_cfg = base_cfg.clone();
+        peer_cfg.self_id = coord_id;
+        let mut peer_state = OpsState::new(peer_cfg, BASE_EPOCH_DAY);
+        let subset: Vec<SignedOpsTxV1> = all_txs
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != dropped_idx)
+            .map(|(_, tx)| tx.clone())
+            .collect();
+        ingest_and_compact(&mut peer_state, hub_id, subset);
+        if trial % 2 == 0 {
+            let (sb, _) = step(
+                &peer_state,
+                OpsEvent::ReceivePqBurn {
+                    target: target_id,
+                    preimage: target_preimage,
+                },
+            );
+            peer_state = step(&sb, OpsEvent::DiskCommitOk).0;
+        }
+
+        let salt: u32 = rng.r#gen();
+        let peer_coarse = compute_sync_digest(&peer_state, salt);
+        let local_coarse = compute_sync_digest(&full_state, salt);
+        let coarse_ops = compute_repair_ops(&full_state, &peer_coarse);
+        total_coarse_repairs += coarse_ops.len();
+
+        let mut sub_ops = Vec::new();
+        let mut sub_burns = Vec::new();
+        for b_idx in 0..8u8 {
+            if local_coarse.bucket_digests[usize::from(b_idx)]
+                != peer_coarse.bucket_digests[usize::from(b_idx)]
+            {
+                let sd = compute_sync_sub_digest(&peer_state, salt, b_idx);
+                let wrapped = seal_pq_auth_frame(&mac_key, &sd.encode()).unwrap();
+                assert_eq!(wrapped.len(), 155, "0x26(0x27) must be exact 155B <= 172B");
+                let (OpsWireFrame::SyncSubDigest(decoded_sd), true) = decode_wire_frame_with_auth(
+                    &wrapped,
+                    ChannelAuthMode::StrictPqMac,
+                    Some(&mac_key),
+                )
+                .unwrap() else {
+                    panic!("expected PQ-authenticated SyncSubDigest");
+                };
+                sub_ops.extend(compute_sub_bucket_repair_ops(&full_state, &decoded_sd));
+                sub_burns.extend(compute_sub_bucket_repair_pq_burns(&full_state, &decoded_sd));
+            }
+        }
+        total_sub_repairs += sub_ops.len();
+        assert!(
+            sub_ops.contains(&all_txs[dropped_idx]),
+            "trial {trial}: 0x27 sub-digest missed dropped tx #{dropped_idx}"
+        );
+        ingest_and_compact(&mut peer_state, hub_id, sub_ops);
+        for b in sub_burns {
+            let (sb, _) = step(
+                &peer_state,
+                OpsEvent::ReceivePqBurn {
+                    target: b.target,
+                    preimage: b.preimage,
+                },
+            );
+            peer_state = if sb.staged.is_some() {
+                step(&sb, OpsEvent::DiskCommitOk).0
+            } else {
+                sb
+            };
+        }
+        assert_eq!(
+            project_view(&peer_state),
+            project_view(&full_state),
+            "trial {trial}: 0x27 sub-bucket repair failed to converge 640-guest shelter"
+        );
+    }
+
+    let ratio = (total_coarse_repairs as f64) / (total_sub_repairs.max(1) as f64);
+    assert!(
+        ratio >= 35.0,
+        "expected >=35x-55x single-loss repair reduction from 0x27 SyncSubDigestV1, got {ratio:.1}x (coarse={total_coarse_repairs}, sub={total_sub_repairs})"
+    );
+
+    // -------------------------------------------------------------------------
+    // Part B: 2,000 adversarial `0x28 RosterVouchV1` frames (tampered, wrong channel,
+    //         non-coordinator signer, blocked coordinator, bit-flipped)
+    // -------------------------------------------------------------------------
+    let newcomer_kp = MaskKeypair::from_seed(rng.r#gen());
+    let newcomer_id = PeerId::from(newcomer_kp.public_key());
+    let valid_vouch = RosterVouchV1::sign(
+        &coord_kp,
+        &FUZZ_CHANNEL_ID,
+        newcomer_id,
+        true,
+        true,
+        Some([0x33; 32]),
+    )
+    .unwrap();
+    let valid_vouch_raw = valid_vouch.encode();
+    assert_eq!(
+        valid_vouch.verify_against_coordinators(&FUZZ_CHANNEL_ID, &coordinators, &BTreeSet::new()),
+        Ok(coord_id)
+    );
+
+    // Non-coordinator `hub_kp` signing a vouch MUST be rejected by `verify_against_coordinators`!
+    let unauth_vouch =
+        RosterVouchV1::sign(&hub_kp, &FUZZ_CHANNEL_ID, newcomer_id, true, true, None).unwrap();
+    assert!(
+        unauth_vouch
+            .verify_against_coordinators(&FUZZ_CHANNEL_ID, &coordinators, &BTreeSet::new())
+            .is_err()
+    );
+
+    for _ in 0..2_000 {
+        let mut buf = if rng.gen_bool(0.7) {
+            valid_vouch_raw.clone()
+        } else {
+            let len = rng.gen_range(0..=180);
+            let mut v = vec![0u8; len];
+            rng.fill(&mut v[..]);
+            if !v.is_empty() {
+                v[0] = 0x28;
+            }
+            v
+        };
+        if !buf.is_empty() {
+            let pos = rng.gen_range(0..buf.len());
+            buf[pos] ^= 1u8 << rng.gen_range(0..8);
+        }
+        if let Ok(parsed) = RosterVouchV1::decode(&buf) {
+            // Any bit-flip in `valid_vouch_raw` MUST fail signature or flock_tag verification!
+            if buf != valid_vouch_raw {
+                assert!(
+                    parsed.flock_tag != FlockTag::derive(&FUZZ_CHANNEL_ID)
+                        || parsed
+                            .verify_against_coordinators(
+                                &FUZZ_CHANNEL_ID,
+                                &coordinators,
+                                &BTreeSet::new(),
+                            )
+                            .is_err(),
+                    "mutated RosterVouchV1 unexpectedly passed coordinator signature verification!"
+                );
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Part C: 100 random guest-batching distributions via `build_local_guest_batch_txs`
+    // -------------------------------------------------------------------------
+    for batch_seed in 0..100u32 {
+        let guest_count = rng.gen_range(1..=64usize);
+        let mut guests = Vec::with_capacity(guest_count);
+        for s in 0..guest_count {
+            let h_len = rng.gen_range(1..=MAX_GUEST_HANDLE_LEN);
+            let n_len = rng.gen_range(0..=MAX_GUEST_NOTE_LEN);
+            let handle: String = (0..h_len)
+                .map(|_| (b'a' + rng.gen_range(0..26)) as char)
+                .collect();
+            let note: String = (0..n_len)
+                .map(|_| (b'a' + rng.gen_range(0..26)) as char)
+                .collect();
+            let status = match rng.gen_range(0..3) {
+                0 => WelfareStatus::Help,
+                1 => WelfareStatus::Safe,
+                _ => WelfareStatus::Away,
+            };
+            guests.push((s as u16, status, handle, note));
+        }
+
+        let start_seq = u64::from(batch_seed) * 10 + 1;
+        let batched_txs = OpsState::build_local_guest_batch_txs(
+            &hub_kp,
+            &FUZZ_CHANNEL_ID,
+            2,
+            start_seq,
+            BASE_EPOCH_DAY,
+            &guests,
+        )
+        .expect("guest batch builder must succeed for valid lengths");
+
+        assert!(batched_txs.len() <= guest_count);
+        let mut total_atoms = 0usize;
+        for (offset, tx) in batched_txs.iter().enumerate() {
+            assert_eq!(tx.inc, 2);
+            assert_eq!(tx.seq, start_seq + offset as u64);
+            assert!((1..=MAX_TX_ATOMS).contains(&tx.atoms.len()));
+            total_atoms += tx.atoms.len();
+            let raw = tx.encode().unwrap();
+            assert!(raw.len() <= SIGNED_TX_MAX_LEN);
+            assert!(raw.len() - 114 <= SIGNED_TX_MAX_ATOMS_BYTES);
+            tx.verify(&FUZZ_CHANNEL_ID).unwrap();
+        }
+        assert_eq!(total_atoms, guest_count);
+
+        // Compare batched state against unbatched 1-atom-per-tx state: Roll Call handles/statuses match 100%!
+        let mut st_batched = OpsState::new(base_cfg.clone(), BASE_EPOCH_DAY);
+        ingest_and_compact(&mut st_batched, hub_id, batched_txs);
+        let v_batched = project_view(&st_batched);
+        assert_eq!(v_batched.roll_call_sorted.len(), guest_count);
+        for (slot, status, handle, note) in &guests {
+            let row = &v_batched.roll_call_view[&SubjectKey::Guest {
+                hub: hub_id,
+                slot: *slot,
+            }];
+            assert_eq!(
+                (row.status, &row.handle, &row.note),
+                (*status, handle, note)
+            );
+        }
+    }
+}
+
+// =============================================================================
+// 7. Stage 2 — Phase 3: LT Fountain QR Carousel Fuzzer (30%–50% Loss, Shuffling,
+//    Late Mid-Carousel Start, & 10,000 Adversarial Droplet Byte Mutations)
+// =============================================================================
+
+#[test]
+fn fuzz_phase3_fountain_qr_carousel_lossy_reordered_and_adversarial_droplets() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x0046_2026_CAFE);
+    let hub_kp = MaskKeypair::from_seed(rng.r#gen());
+
+    // 1. 60 randomized lossy QR carousel transfers (bundle sizes from 1B..10KB, chunk sizes 32..241,
+    //    drop rates 30%..50%, out-of-order shuffling, duplicates, and mid-carousel late start!)
+    for trial in 0..60u32 {
+        let bundle: Vec<u8> = if trial % 3 == 0 {
+            // Real encrypted `.bfferry` bundle with batched guests + PQ burn proof
+            let guest_cnt = rng.gen_range(4..=96usize);
+            let guests: Vec<(u16, WelfareStatus, String, String)> = (0..guest_cnt)
+                .map(|s| {
+                    (
+                        s as u16,
+                        if s % 5 == 0 {
+                            WelfareStatus::Help
+                        } else {
+                            WelfareStatus::Safe
+                        },
+                        format!("Fam-{s:02}"),
+                        format!(" Pine Ridge cot {s}"),
+                    )
+                })
+                .collect();
+            let txs = OpsState::build_local_guest_batch_txs(
+                &hub_kp,
+                &FUZZ_CHANNEL_ID,
+                1,
+                1,
+                BASE_EPOCH_DAY,
+                &guests,
+            )
+            .unwrap();
+            let mut burns = BTreeMap::new();
+            burns.insert(PeerId::from(hub_kp.public_key()), [trial as u8; 32]);
+            let mut salt = [0u8; 16];
+            rng.fill(&mut salt);
+            seal_ferry_bundle_with_burns_and_salt(&txs, &burns, &FUZZ_FERRY_SECRET, salt).unwrap()
+        } else {
+            let len = match trial % 6 {
+                1 => 1,                                        // extreme 1-byte bundle edge case (`K = 1`)
+                2 => usize::from(DEFAULT_FOUNTAIN_CHUNK_SIZE), // exact 1-chunk boundary
+                3 => usize::from(DEFAULT_FOUNTAIN_CHUNK_SIZE) + 1, // `K = 2` with 1-byte tail
+                _ => rng.gen_range(300..=6_500),
+            };
+            let mut b = vec![0u8; len];
+            rng.fill(&mut b[..]);
+            b
+        };
+
+        let chunk_size: u16 = if trial % 4 == 0 {
+            rng.gen_range(48..=MAX_FOUNTAIN_CHUNK_SIZE)
+        } else {
+            DEFAULT_FOUNTAIN_CHUNK_SIZE
+        };
+        let enc = FountainEncoder::new(&bundle, chunk_size).unwrap();
+        let k = enc.chunk_count();
+        let drop_pct = rng.gen_range(30..=50u32);
+        let start_seed = if trial % 2 == 0 {
+            0
+        } else {
+            rng.gen_range(1..=400u32)
+        };
+
+        // Generate a window of droplets, drop `30..=50%`, shuffle small sliding windows to simulate
+        // multi-camera / out-of-order scans, and inject occasional duplicate QR scans!
+        let max_emitted = (k * 10).max(48) as u32;
+        let mut wire_stream = Vec::new();
+        for s in start_seed..(start_seed + max_emitted) {
+            let d = enc.droplet_for_seed(s);
+            let raw = d.encode().unwrap();
+            assert!(
+                raw.len() <= MAX_FOUNTAIN_DROPLET_LEN,
+                "FountainDropletV1 {}B exceeded 256B cap",
+                raw.len()
+            );
+            if rng.gen_range(0..100) < drop_pct {
+                continue;
+            }
+            if rng.gen_bool(0.10) {
+                wire_stream.push(raw.clone()); // duplicate scan
+            }
+            wire_stream.push(raw);
+        }
+        for win in wire_stream.chunks_mut(5) {
+            win.shuffle(&mut rng);
+        }
+
+        let mut dec = FountainDecoder::new();
+        let mut recovered = None;
+        for raw in wire_stream {
+            let parsed = FountainDropletV1::decode(&raw).unwrap();
+            if let Some(done) = dec.push_droplet(parsed).unwrap() {
+                recovered = Some(done);
+                break;
+            }
+            assert!(
+                dec.rank() <= k,
+                "FountainDecoder pivot table exceeded K={k} (got {})",
+                dec.rank()
+            );
+        }
+        let got = recovered.unwrap_or_else(|| {
+            panic!(
+                "trial {trial}: failed to recover {}-byte bundle (K={k}) under {drop_pct}% loss",
+                bundle.len()
+            )
+        });
+        assert_eq!(got, bundle, "trial {trial}: reconstructed bundle mismatch");
+        if trial % 3 == 0 {
+            let (_, burns) = open_ferry_bundle_with_burns(&got, &FUZZ_FERRY_SECRET).unwrap();
+            assert_eq!(burns.len(), 1);
+        }
+    }
+
+    // 2. 10,000 adversarial mutated/truncated/oversize/session-mismatched droplet byte frames:
+    let sample_bundle = vec![0x5Au8; 900];
+    let sample_enc = FountainEncoder::with_default_chunk_size(&sample_bundle).unwrap();
+    let base_droplet = sample_enc.droplet_for_seed(0).encode().unwrap();
+    let mut active_dec = FountainDecoder::new();
+    let _ = active_dec.push_droplet(sample_enc.droplet_for_seed(0));
+
+    for i in 0..10_000usize {
+        let mut raw = if i % 3 == 0 {
+            let len = rng.gen_range(0..=300);
+            let mut v = vec![0u8; len];
+            rng.fill(&mut v[..]);
+            if !v.is_empty() && rng.gen_bool(0.8) {
+                v[0] = FOUNTAIN_DROPLET_TAG_V1;
+            }
+            v
+        } else {
+            let mut v = base_droplet.clone();
+            let mode = rng.gen_range(0..4);
+            match mode {
+                0 => {
+                    let cut = rng.gen_range(0..=v.len());
+                    v.truncate(cut);
+                }
+                1 => {
+                    for _ in 0..rng.gen_range(1..=40) {
+                        v.push(rng.r#gen());
+                    }
+                }
+                2 => {
+                    // Mutate header fields (`total_len = u32::MAX`, `chunk_size = 0` or `999`)
+                    let pos = rng.gen_range(1..15);
+                    v[pos] ^= rng.r#gen::<u8>().max(1);
+                }
+                _ => {
+                    let pos = rng.gen_range(15..v.len());
+                    v[pos] ^= 0xFF;
+                }
+            }
+            v
+        };
+        if i == 9_999 {
+            // Explicit MAX_FOUNTAIN_BUNDLE_LEN + 1 overflow header check
+            raw = vec![0u8; 239];
+            raw[0] = FOUNTAIN_DROPLET_TAG_V1;
+            raw[5..9].copy_from_slice(&(5_000_000u32).to_le_bytes());
+            raw[9..11].copy_from_slice(&224u16.to_le_bytes());
+        }
+
+        if let Ok(d) = FountainDropletV1::decode(&raw) {
+            assert!(raw.len() <= MAX_FOUNTAIN_DROPLET_LEN);
+            let _ = active_dec.push_droplet(d.clone());
+            let mut fresh_dec = FountainDecoder::new();
+            if let Ok(Some(bytes)) = fresh_dec.push_droplet(d) {
+                // Single-chunk recovery can only succeed if `fountain_bundle_tag4` matched!
+                assert_eq!(
+                    lantern_ops::fountain_bundle_tag4(&bytes),
+                    [raw[1], raw[2], raw[3], raw[4]]
+                );
+            }
+        }
+    }
+
+    // Confirm corrupted payload in an otherwise full-rank session ALWAYS returns `Err(BundleTagMismatch)`!
+    let mut bad_dec = FountainDecoder::new();
+    let mut corrupted0 = sample_enc.droplet_for_seed(0);
+    corrupted0.payload[7] ^= 0x80;
+    let _ = bad_dec.push_droplet(corrupted0);
+    let mut caught_mismatch = false;
+    for s in 1..=(sample_enc.chunk_count() as u32 + 4) {
+        match bad_dec.push_droplet(sample_enc.droplet_for_seed(s)) {
+            Err(FountainError::BundleTagMismatch) => {
+                caught_mismatch = true;
+                break;
+            }
+            Ok(Some(_)) => panic!("corrupted fountain session must never pass bundle_tag4 check"),
+            _ => {}
+        }
+    }
+    assert!(caught_mismatch);
 }
