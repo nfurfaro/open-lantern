@@ -3292,6 +3292,11 @@ fn page_start(title: &str, ctx: &PageCtx<'_>) -> String {
         "<p class=stl>{}</p>",
         render_status_chips(&ctx.status)
     ));
+    if let Some(addr) = ctx.board_addr {
+        out.push_str(&format!(
+            "<p class=stl>To come back later, open <b>{addr}</b> in your browser.</p>"
+        ));
+    }
     if ctx.is_desk() {
         let who = ctx
             .coordinator_name
@@ -3511,6 +3516,31 @@ pub struct PageCtx<'a> {
     pub remote_peers: &'a [PeerId],
     /// Nearby unlinked Hubs heard over radio/UDP (`0x23 HubBeaconV1`, `D13`), shown on `/desk`.
     pub discovered_hubs: &'a [DiscoveredHub],
+    /// Address to show guests for coming back to the board (set on `GET /` only).
+    pub board_addr: Option<BoardAddr>,
+}
+
+/// Address this Hub was reached on, as a phone's browser can open it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoardAddr(SocketAddr);
+
+impl BoardAddr {
+    /// `None` for addresses other devices cannot open (loopback, e.g. behind a local proxy).
+    pub fn from_local(local: SocketAddr) -> Option<Self> {
+        let ip = local.ip().to_canonical();
+        (!ip.is_loopback() && !ip.is_unspecified()).then(|| Self(SocketAddr::new(ip, local.port())))
+    }
+}
+
+/// `10.0.0.1` on port 80, otherwise `10.0.0.1:8080`.
+impl std::fmt::Display for BoardAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            SocketAddr::V4(a) if a.port() == 80 => write!(f, "{}", a.ip()),
+            SocketAddr::V6(a) if a.port() == 80 => write!(f, "[{}]", a.ip()),
+            a => write!(f, "{a}"),
+        }
+    }
 }
 
 impl PageCtx<'_> {
@@ -6520,6 +6550,7 @@ fn page_ctx<'a>(
         coordinator_name,
         remote_peers,
         discovered_hubs: &[],
+        board_addr: None,
     }
 }
 
@@ -7063,7 +7094,12 @@ fn render_index_notice_banner(query: &str) -> &'static str {
     }
 }
 
-fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest) -> HttpResponse {
+fn handle_request(
+    state: &mut HubServerState,
+    peer_ip: IpAddr,
+    board_addr: Option<BoardAddr>,
+    req: HttpRequest,
+) -> HttpResponse {
     if !state.check_rate_limit(peer_ip) {
         return HttpResponse::html_error(
             "429 Too Many Requests",
@@ -7092,8 +7128,9 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => {
             let view = state.project_deduped_view();
-            let mut html = render_hub_index_html(
-                &page_ctx(
+            let ctx = PageCtx {
+                board_addr,
+                ..page_ctx(
                     state,
                     &req.cookies,
                     viewer,
@@ -7101,9 +7138,9 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                     &req_csrf,
                     &remote_peers,
                     now,
-                ),
-                &view,
-            );
+                )
+            };
+            let mut html = render_hub_index_html(&ctx, &view);
             let mut top_banners = String::new();
             let banner = render_index_notice_banner(&req.query);
             if !banner.is_empty() {
@@ -8576,7 +8613,12 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
             status: "302 Found",
             content_type: "text/plain; charset=utf-8",
             extra_headers: vec![
-                ("Location".into(), "/".into()),
+                // Leave the probe's hostname: it differs between probes (so cookies would not
+                // carry over) and shows guests an address that is not the board's.
+                (
+                    "Location".into(),
+                    board_addr.map_or_else(|| "/".into(), |a| format!("http://{a}/")),
+                ),
                 ("Cache-Control".into(), "no-store".into()),
             ],
             body: b"Lantern Neighborhood Hub -> /\n".to_vec(),
@@ -8654,8 +8696,19 @@ impl Drop for PerIpConnGuard {
 /// Serve a single HTTP/1.1 request/response over any async byte stream (`TcpStream` in production,
 /// or `tokio::io::duplex` in sandboxed integration tests).
 pub async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    peer_ip: IpAddr,
+    state: Arc<Mutex<HubServerState>>,
+) {
+    handle_http_stream_at(stream, peer_ip, None, state).await;
+}
+
+/// [`handle_http_stream`] for a connection accepted on a known address, which captive-portal
+/// redirects and the board page then show.
+pub async fn handle_http_stream_at<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     peer_ip: IpAddr,
+    board_addr: Option<BoardAddr>,
     state: Arc<Mutex<HubServerState>>,
 ) {
     let st_for_desk = Arc::clone(&state);
@@ -8709,7 +8762,7 @@ pub async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        handle_request(&mut guard, peer_ip, req)
+        handle_request(&mut guard, peer_ip, board_addr, req)
     }
     .gzip_if_accepted(accepts_gzip);
     let wire = resp.to_wire_bytes();
@@ -8722,7 +8775,8 @@ async fn handle_connection(
     peer_addr: SocketAddr,
     state: Arc<Mutex<HubServerState>>,
 ) {
-    handle_http_stream(stream, peer_addr.ip(), state).await;
+    let board_addr = stream.local_addr().ok().and_then(BoardAddr::from_local);
+    handle_http_stream_at(stream, peer_addr.ip(), board_addr, state).await;
 }
 
 async fn reject_busy_stream<S: AsyncWrite + Unpin>(mut stream: S, reason: &str) {
