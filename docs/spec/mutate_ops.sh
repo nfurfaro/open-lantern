@@ -8,13 +8,38 @@ set -euo pipefail
 
 SPEC="docs/spec/ops_spine.qnt"
 TMP_DIR="$(mktemp -d /tmp/lantern_quint_ops_mut.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
 
-killed=0
-survived=0
-total=0
+detect_default_jobs() {
+  if command -v nproc >/dev/null 2>&1; then
+    nproc
+  elif command -v sysctl >/dev/null 2>&1; then
+    sysctl -n hw.ncpu 2>/dev/null || echo 4
+  else
+    echo 4
+  fi
+}
 
-run_mutant() {
+MUTATE_JOBS="${MUTATE_JOBS:-$(detect_default_jobs)}"
+if ! [[ "$MUTATE_JOBS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Invalid MUTATE_JOBS='$MUTATE_JOBS' (expected positive integer)" >&2
+  rm -rf "$TMP_DIR"
+  exit 2
+fi
+
+MUTANT_IDS=()
+ACTIVE_PIDS=()
+ACTIVE_IDS=()
+
+cleanup() {
+  if [[ "${#ACTIVE_PIDS[@]}" -gt 0 ]]; then
+    kill "${ACTIVE_PIDS[@]}" 2>/dev/null || true
+    wait "${ACTIVE_PIDS[@]}" 2>/dev/null || true
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
+eval_mutant() {
   local id="$1"
   local desc="$2"
   local py_patch="$3"
@@ -23,50 +48,135 @@ run_mutant() {
   local samples="${budget%%:*}"
   local steps="${budget##*:}"
 
-  total=$((total + 1))
   local mut_file="$TMP_DIR/${id}.qnt"
-  python3 -c "
+  local out_file="$TMP_DIR/${id}.out"
+  local res_file="$TMP_DIR/${id}.result"
+  local st_file="$TMP_DIR/${id}.status"
+
+  if ! python3 -c "
 import sys
 s = open('$SPEC').read()
 old, new = $py_patch
 assert old in s, f'Target string not found for $id: {old!r}'
 assert s.count(old) == 1, f'Target string ambiguous ({s.count(old)} matches) for $id'
 open('$mut_file', 'w').write(s.replace(old, new, 1))
-"
-
-  if ! quint typecheck "$mut_file" >/dev/null 2>&1; then
-    echo "BROKEN MUTANT (typecheck failed!): $id — $desc"
-    exit 2
+" >"$out_file" 2>&1; then
+    {
+      echo "BROKEN MUTANT (patch failed!): $id — $desc"
+      cat "$out_file"
+    } >"$res_file"
+    echo "BROKEN" >"$st_file"
+    return 2
   fi
 
-  local out_file="$TMP_DIR/${id}.out"
+  if ! quint typecheck "$mut_file" >"$out_file" 2>&1; then
+    {
+      echo "BROKEN MUTANT (typecheck failed!): $id — $desc"
+      cat "$out_file"
+    } >"$res_file"
+    echo "BROKEN" >"$st_file"
+    return 2
+  fi
+
   if [[ "$check_mode" == "inv" ]]; then
     if quint run --backend=typescript "$mut_file" --invariant=inv --max-samples="$samples" --max-steps="$steps" --seed=0x42 >"$out_file" 2>&1; then
-      echo "[SURVIVED] $id — $desc"
-      survived=$((survived + 1))
+      echo "[SURVIVED] $id — $desc" >"$res_file"
+      echo "SURVIVED" >"$st_file"
     else
       if grep -q "\[violation\]" "$out_file"; then
-        echo "[KILLED]   $id — $desc"
-        killed=$((killed + 1))
+        echo "[KILLED]   $id — $desc" >"$res_file"
+        echo "KILLED" >"$st_file"
       else
-        echo "BROKEN MUTANT (runtime crash, not violation!): $id"
-        cat "$out_file"
-        exit 2
+        {
+          echo "BROKEN MUTANT (runtime crash, not violation!): $id"
+          cat "$out_file"
+        } >"$res_file"
+        echo "BROKEN" >"$st_file"
+        return 2
       fi
     fi
   else
     local wit="${check_mode#lost_wit:}"
     if quint run --backend=typescript "$mut_file" --invariant="not($wit)" --max-samples=800 --max-steps=45 --seed=0x42 >"$out_file" 2>&1; then
-      echo "[KILLED (lost witness $wit)] $id — $desc"
-      killed=$((killed + 1))
+      echo "[KILLED (lost witness $wit)] $id — $desc" >"$res_file"
+      echo "KILLED" >"$st_file"
     else
-      echo "[SURVIVED (witness $wit still reached)] $id — $desc"
-      survived=$((survived + 1))
+      if grep -q "\[violation\]" "$out_file"; then
+        echo "[SURVIVED (witness $wit still reached)] $id — $desc" >"$res_file"
+        echo "SURVIVED" >"$st_file"
+      else
+        {
+          echo "BROKEN MUTANT (runtime crash, not violation!): $id"
+          cat "$out_file"
+        } >"$res_file"
+        echo "BROKEN" >"$st_file"
+        return 2
+      fi
     fi
   fi
 }
 
-echo "=== Open Lantern Spine 5 (lantern-ops) Mutation Suite (30 Mutants) ==="
+reap_until_below() {
+  local max_running="$1"
+  while [[ "${#ACTIVE_PIDS[@]}" -ge "$max_running" ]]; do
+    local next_pids=()
+    local next_ids=()
+    local reaped_any=0
+    local i
+    for ((i = 0; i < ${#ACTIVE_PIDS[@]}; i++)); do
+      local pid="${ACTIVE_PIDS[$i]}"
+      local mid="${ACTIVE_IDS[$i]}"
+      if ! kill -0 "$pid" 2>/dev/null; then
+        local rc=0
+        wait "$pid" || rc=$?
+        reaped_any=1
+        local st="BROKEN"
+        if [[ -f "$TMP_DIR/${mid}.status" ]]; then
+          st="$(cat "$TMP_DIR/${mid}.status")"
+        fi
+        if [[ "$rc" -ne 0 || "$st" == "BROKEN" ]]; then
+          if [[ -f "$TMP_DIR/${mid}.result" ]]; then
+            cat "$TMP_DIR/${mid}.result"
+          else
+            echo "BROKEN MUTANT (unexpected exit $rc): $mid"
+          fi
+          exit 2
+        fi
+      else
+        next_pids+=("$pid")
+        next_ids+=("$mid")
+      fi
+    done
+    ACTIVE_PIDS=("${next_pids[@]}")
+    ACTIVE_IDS=("${next_ids[@]}")
+    if [[ "${#ACTIVE_PIDS[@]}" -ge "$max_running" && "$reaped_any" -eq 0 ]]; then
+      sleep 0.05
+    fi
+  done
+}
+
+run_mutant() {
+  local id="$1"
+  MUTANT_IDS+=("$id")
+
+  if [[ "$MUTATE_JOBS" -eq 1 ]]; then
+    local rc=0
+    eval_mutant "$@" || rc=$?
+    if [[ -f "$TMP_DIR/${id}.result" ]]; then
+      cat "$TMP_DIR/${id}.result"
+    fi
+    if [[ "$rc" -ne 0 ]]; then
+      exit 2
+    fi
+  else
+    reap_until_below "$MUTATE_JOBS"
+    eval_mutant "$@" &
+    ACTIVE_PIDS+=("$!")
+    ACTIVE_IDS+=("$id")
+  fi
+}
+
+echo "=== Open Lantern Spine 5 (lantern-ops) Mutation Suite (43 Mutants, jobs=$MUTATE_JOBS) ==="
 
 run_mutant "OM01_broadcast_before_wal_commit" \
   "P4: Emit BroadcastOpsFrame immediately on LocalPublishTx before DiskCommitOk" \
@@ -206,6 +316,99 @@ run_mutant "OM30_lamport_self_pin_blocks_honest_recovery" \
   "F-06 / C8+C9: next_bulletin_lamport_for includes self register and wedges recovery at MAX_LAMPORT after BlockPeer" \
   '("val others = store.bulletins.keys().exclude(blocked).filter(a => a != coord)", "val others = store.bulletins.keys().exclude(blocked)")' \
   inv 1500:45
+
+# Group A — WAL & Disk-Fault Rollback (`P4`, `P6`).
+run_mutant "OM31_disk_fail_commits_staged_store" \
+  "P4: DiskCommitFail applies staged sd.next_store to committed instead of rolling back" \
+  '("({ ...node, staged: StagedOpsNone }, Set(EmitOpsAlarm(\"DiskCommitFailed\")))", "({ ...node, committed: sd.next_store, staged: StagedOpsNone }, Set(EmitOpsAlarm(\"DiskCommitFailed\")))")' \
+  inv 1000:45
+
+run_mutant "OM32_disk_fail_emits_commit_effects" \
+  "P4: DiskCommitFail emits staged sd.commit_effects alongside DiskCommitFailed alarm" \
+  '("({ ...node, staged: StagedOpsNone }, Set(EmitOpsAlarm(\"DiskCommitFailed\")))", "({ ...node, staged: StagedOpsNone }, sd.commit_effects.union(Set(EmitOpsAlarm(\"DiskCommitFailed\"))))")' \
+  inv 1000:45
+
+run_mutant "OM33_block_peer_unlatches_on_disk_fail" \
+  "P6 / F2: BlockPeer fails to latch blocked_latch immediately across DiskCommitFail" \
+  '("({ ...node, blocked_latch: next_blk, staged: next_staged }, Set(PersistOpsDelta))", "({ ...node, blocked_latch: node.blocked_latch, staged: next_staged }, Set(PersistOpsDelta))")' \
+  inv 1000:45
+
+run_mutant "OM34_block_peer_keeps_staged_ops_from_blocked" \
+  "P6 / F2: BlockPeer fails to cancel an in-flight staged delta signed or carried by the newly blocked peer" \
+  '("if (sd.signers_used.contains(peer)) StagedOpsNone else StagedOpsDelta(sd)", "StagedOpsDelta(sd)")' \
+  inv 1500:45
+
+# Group B — Out-of-Order Post Sentinels & Coordinator Closure (`C1`, `C6`, `P1`).
+run_mutant "OM35_ooo_answer_post_dropped" \
+  "C1 / P1: Drop AtomMarkAnswered when arriving before AtomOpenPost instead of creating pre-staged sentinel" \
+  '("{ ...store, board: store.board.put(bkey, pre_ans) }", "store")' \
+  inv 1500:45
+
+run_mutant "OM36_ooo_close_post_dropped" \
+  "C1 / P1: Drop AtomClosePost when arriving before AtomOpenPost instead of creating pre-staged sentinel" \
+  '("{ ...store, board: store.board.put(bkey, pre_cl) }", "store")' \
+  inv 1500:45
+
+run_mutant "OM37_blocked_coord_close_stays_closed" \
+  "C6 / P6: project_view forgets .exclude(blk) on coord_closers so a blocked Coordinator's close keeps post Closed" \
+  '("val live_coords = rec.coord_closers.exclude(blk)", "val live_coords = rec.coord_closers")' \
+  inv 1500:45
+
+# Group C — Blob Pins (`C6`, `P2`, `P6`).
+run_mutant "OM38_blocked_pinner_blob_stays_active" \
+  "C6 / P6: project_view forgets .exclude(blk) on blob_pins pinners so a blocked member's pin stays Verified" \
+  '("val live_pinners = pinners.exclude(blk)", "val live_pinners = pinners")' \
+  inv 1500:45
+
+run_mutant "OM39_hub_allowed_to_pin_blob" \
+  "P2: atom_authorized allows Shelter Hubs (ALL_PRINCIPALS) instead of keyed MEMBERS to pin blobs" \
+  '("| AtomPinBlob(b) =>\n          MEMBERS.contains(signer) and KNOWN_BLOBS.contains(b.blob_id)", "| AtomPinBlob(b) =>\n          ALL_PRINCIPALS.contains(signer) and KNOWN_BLOBS.contains(b.blob_id)")' \
+  inv 1000:45
+
+run_mutant "OM40_compact_drops_live_blob_pin" \
+  "F-01 / P1: atom_supports_fact omits FactBlobPin so compact_op_log drops live blob-pin witnesses" \
+  '("Set(FactBlobPin({ blob_id: b.blob_id, pinner: op.signer }))", "Set()")' \
+  inv 1000:45
+
+# Group D — Carrier & Anti-Entropy Isolation (`C3`, `C6`, `P2`, `P6`).
+run_mutant "OM41_blocked_carrier_batch_accepted" \
+  "C3 / P6: ReceiveOpsBatch omits blocked_latch check on outer carrier" \
+  '("} else if (not(carrier_sig_valid) or not(ALL_PRINCIPALS.contains(carrier)) or node.blocked_latch.contains(carrier)) {", "} else if (not(carrier_sig_valid) or not(ALL_PRINCIPALS.contains(carrier))) {")' \
+  inv 1500:45
+
+run_mutant "OM42_blocked_self_can_publish" \
+  "P6: LocalPublishTx omits blocked_latch check on self_id so a locally blocked node still stages ops" \
+  '("if (node.staged != StagedOpsNone or node.blocked_latch.contains(node.self_id)) {", "if (node.staged != StagedOpsNone) {")' \
+  inv 1500:45
+
+run_mutant "OM43_anti_entropy_leaks_blocked_signer" \
+  "P6 / P7: compute_repair_ops omits blocked_latch filter on op.signer and leaks blocked signers' ops" \
+  '(".filter(op => not(sender.blocked_latch.contains(op.signer)))", "")' \
+  inv 1500:45
+
+if [[ "$MUTATE_JOBS" -gt 1 ]]; then
+  reap_until_below 1
+fi
+
+killed=0
+survived=0
+total=0
+
+for id in "${MUTANT_IDS[@]}"; do
+  if [[ "$MUTATE_JOBS" -gt 1 ]]; then
+    cat "$TMP_DIR/${id}.result"
+  fi
+  st="$(cat "$TMP_DIR/${id}.status")"
+  total=$((total + 1))
+  if [[ "$st" == "KILLED" ]]; then
+    killed=$((killed + 1))
+  elif [[ "$st" == "SURVIVED" ]]; then
+    survived=$((survived + 1))
+  else
+    echo "BROKEN MUTANT (invalid status '$st'): $id"
+    exit 2
+  fi
+done
 
 echo "=== Summary: $killed / $total killed ($survived survived) ==="
 test "$survived" -eq 0

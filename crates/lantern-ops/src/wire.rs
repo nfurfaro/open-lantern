@@ -3278,3 +3278,420 @@ pub fn open_ferry_bundle_with_burns(
     }
     Ok((out, burns))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codebook::QCode;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+
+    #[test]
+    fn hub_beacon_and_link_grant_roundtrip_and_malformed_rejection() {
+        let mut rng = ChaCha20Rng::from_seed([0x23; 32]);
+        let hub_a = MaskKeypair::generate(&mut rng);
+        let hub_b = MaskKeypair::generate(&mut rng);
+        let hub_c = MaskKeypair::generate(&mut rng);
+        let pk_a = PeerId::from(hub_a.public_key());
+        let pk_b = PeerId::from(hub_b.public_key());
+        let pk_c = PeerId::from(hub_c.public_key());
+        let ft = FlockTag::derive(&[0x42; 16]);
+
+        assert_eq!(
+            HubBeaconV1::sign(&hub_a, ft, true, String::new(), 1),
+            Err(WireError::StringLengthInvalid)
+        );
+        assert_eq!(
+            HubBeaconV1::sign(&hub_a, ft, true, "x".repeat(MAX_HUB_PETNAME_LEN + 1), 1),
+            Err(WireError::StringLengthInvalid)
+        );
+
+        let beacon =
+            HubBeaconV1::sign_with_peers(&hub_a, ft, true, 5, "Pine Ridge".into(), 0x1234_5678)
+                .unwrap();
+        let raw = beacon.encode().unwrap();
+        let decoded = match OpsWireFrame::decode(&raw).unwrap() {
+            OpsWireFrame::HubBeacon(b) => b,
+            other => panic!("unexpected frame: {other:?}"),
+        };
+        assert_eq!(decoded, beacon);
+        assert!(decoded.has_ops);
+        assert_eq!(decoded.peer_count, 5);
+        decoded.verify().unwrap();
+
+        assert_eq!(HubBeaconV1::decode(&[]), Err(WireError::EmptyFrame));
+        assert_eq!(
+            HubBeaconV1::decode(&[0x99; 110]),
+            Err(WireError::UnsupportedOpsVersion(0x99))
+        );
+        assert!(matches!(
+            HubBeaconV1::decode(&raw[..107]),
+            Err(WireError::TxTruncated { .. })
+        ));
+        let mut bad_plen0 = raw.clone();
+        bad_plen0[38] = 0;
+        assert_eq!(
+            HubBeaconV1::decode(&bad_plen0),
+            Err(WireError::StringLengthInvalid)
+        );
+        let mut bad_plen_big = raw.clone();
+        bad_plen_big[38] = (MAX_HUB_PETNAME_LEN + 1) as u8;
+        assert_eq!(
+            HubBeaconV1::decode(&bad_plen_big),
+            Err(WireError::StringLengthInvalid)
+        );
+        let mut trailing = raw.clone();
+        trailing.push(0);
+        assert!(matches!(
+            HubBeaconV1::decode(&trailing),
+            Err(WireError::InvalidLength { .. })
+        ));
+        let mut bad_utf8 = raw.clone();
+        bad_utf8[39] = 0xFF;
+        assert_eq!(HubBeaconV1::decode(&bad_utf8), Err(WireError::InvalidUtf8));
+        let mut bad_sig = decoded.clone();
+        bad_sig.sig[0] ^= 0x01;
+        assert_eq!(bad_sig.verify(), Err(WireError::InvalidSignature));
+
+        // 0x24 HubLinkGrantV1 seal / encode / decode / open & rejection checks.
+        let ch_id = [0xA5; 16];
+        let ferry_sec = [0x5A; 32];
+        let nonce = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        let grant = HubLinkGrantV1::seal(&hub_a, pk_b, ch_id, ferry_sec, nonce).unwrap();
+        let grant_raw = OpsWireFrame::HubLinkGrant(grant.clone()).encode().unwrap();
+        assert_eq!(grant_raw.len(), HUB_LINK_GRANT_V1_LEN);
+        let grant_dec = match OpsWireFrame::decode(&grant_raw).unwrap() {
+            OpsWireFrame::HubLinkGrant(g) => g,
+            other => panic!("unexpected frame: {other:?}"),
+        };
+        let (opened_ch, opened_sec) = grant_dec.open(pk_a, &hub_b).unwrap();
+        assert_eq!(opened_ch, ch_id);
+        assert_eq!(opened_sec, ferry_sec);
+        let k1 = HubLinkGrantV1::derive_grant_siv_key(&[0x11; 32], pk_a, pk_b, &nonce);
+        let k2 = HubLinkGrantV1::derive_grant_siv_key(&[0x22; 32], pk_a, pk_b, &nonce);
+        assert_ne!(k1, k2);
+        assert_ne!(k1, [0u8; 32]);
+        assert_ne!(k1, [1u8; 32]);
+
+        assert_eq!(
+            grant_dec.open(pk_c, &hub_b),
+            Err(WireError::InvalidSignature)
+        );
+        assert_eq!(
+            grant_dec.open(pk_a, &hub_c),
+            Err(WireError::InvalidSignature)
+        );
+        let mut tampered_ct = grant_dec.clone();
+        tampered_ct.ciphertext[0] ^= 0x80;
+        assert_eq!(
+            tampered_ct.open(pk_a, &hub_b),
+            Err(WireError::InvalidSignature)
+        );
+        assert_eq!(
+            HubLinkGrantV1::decode(&[0x99; HUB_LINK_GRANT_V1_LEN]),
+            Err(WireError::UnsupportedOpsVersion(0x99))
+        );
+    }
+
+    #[test]
+    fn sub_digest_serde_pq_auth_and_ferry_bundle_boundaries() {
+        let mut rng = ChaCha20Rng::from_seed([0x27; 32]);
+        let kp = MaskKeypair::generate(&mut rng);
+        let ch_id = [0x77; 16];
+        let secret = [0x88; 32];
+
+        let mut sd = SyncSubDigestV1 {
+            flock_tag: FlockTag::derive(&ch_id),
+            salt_nonce: 99,
+            bucket_idx: 7,
+            sub_digests: [0u16; 64],
+        };
+        sd.sub_digests[63] = 0xBEEF;
+        assert!(OpsWireFrame::SyncSubDigest(sd).encode().is_ok());
+        let json = serde_json::to_string(&sd).unwrap();
+        let round: SyncSubDigestV1 = serde_json::from_str(&json).unwrap();
+        assert_eq!(round, sd);
+        let bad_json = json.replace(",48879]", "]");
+        assert!(serde_json::from_str::<SyncSubDigestV1>(&bad_json).is_err());
+
+        sd.bucket_idx = 8;
+        assert!(matches!(
+            OpsWireFrame::SyncSubDigest(sd).encode(),
+            Err(WireError::SlotOutOfBounds { slot: 8, max: 7 })
+        ));
+
+        // open_pq_auth_frame minimum length (18B = 1B tag + >=1B inner + 16B MAC).
+        let mac_key = [0x44; 32];
+        assert_eq!(
+            open_pq_auth_frame(&mac_key, &[OPS_TAG_PQ_AUTH_V1; 17]),
+            Err(WireError::PqChannelAuthFailed)
+        );
+        let sealed_1b = seal_pq_auth_frame(&mac_key, &[0x20]).unwrap();
+        assert_eq!(sealed_1b.len(), 18);
+        assert_eq!(open_pq_auth_frame(&mac_key, &sealed_1b).unwrap(), &[0x20]);
+
+        // Ferry bundle CSPRNG wrapper & bounds.
+        let tx = SignedOpsTxV1::sign(
+            &kp,
+            &ch_id,
+            1,
+            1,
+            100,
+            vec![OpsAtomWire::MemberCheckIn {
+                status: WelfareStatus::Safe,
+                q_code: QCode::NONE,
+                note: "pine-ridge".into(),
+            }],
+        )
+        .unwrap();
+        let tx_json = serde_json::to_string(&tx).unwrap();
+        let tx_round: SignedOpsTxV1 = serde_json::from_str(&tx_json).unwrap();
+        assert_eq!(tx_round, tx);
+
+        let mut burns = BTreeMap::new();
+        burns.insert(PeerId::from_bytes([0x12; 32]), [0x34; 32]);
+        let bundle =
+            seal_ferry_bundle_with_burns(std::slice::from_ref(&tx), &burns, &secret, &mut rng)
+                .unwrap();
+        let (opened_txs, opened_burns) = open_ferry_bundle_with_burns(&bundle, &secret).unwrap();
+        assert_eq!(opened_txs, vec![tx]);
+        assert_eq!(opened_burns, burns);
+
+        assert!(matches!(
+            open_ferry_bundle_with_burns(&bundle[..31], &secret),
+            Err(WireError::FerryTruncated { actual: 31 })
+        ));
+
+        let mut too_many_burns = BTreeMap::new();
+        for i in 0..=(MAX_FERRY_BURN_COUNT as u16) {
+            let mut p = [0u8; 32];
+            p[..2].copy_from_slice(&i.to_le_bytes());
+            too_many_burns.insert(PeerId::from_bytes(p), [0xAA; 32]);
+        }
+        assert_eq!(
+            seal_ferry_bundle_with_burns_and_salt(&[], &too_many_burns, &secret, [0x11; 16]),
+            Err(WireError::FerryTooLarge)
+        );
+    }
+
+    #[test]
+    fn partial_atom_prefix_validation_and_half0_authorization() {
+        // Budget & atom count guards.
+        assert!(!validate_partial_atom_prefix(&[], 0, 0));
+        assert!(!validate_partial_atom_prefix(&[], 3, 1));
+        assert!(validate_partial_atom_prefix(&[], 4, 1));
+        assert!(!validate_partial_atom_prefix(&[0xFF], 10, 1));
+
+        // 0x01 MemberCheckIn: status & note length vs exact atom budget.
+        assert!(validate_partial_atom_prefix(
+            &[ATOM_TAG_MEMBER_CHECKIN, 1, 0, 5],
+            9,
+            1
+        ));
+        assert!(!validate_partial_atom_prefix(
+            &[ATOM_TAG_MEMBER_CHECKIN, 0, 0, 5],
+            9,
+            1
+        ));
+        assert!(!validate_partial_atom_prefix(
+            &[ATOM_TAG_MEMBER_CHECKIN, 1, 0, 5],
+            10,
+            1
+        ));
+        assert!(!validate_partial_atom_prefix(
+            &[
+                ATOM_TAG_MEMBER_CHECKIN,
+                1,
+                0,
+                (MAX_MEMBER_NOTE_LEN + 1) as u8
+            ],
+            4 + MAX_MEMBER_NOTE_LEN + 1,
+            1
+        ));
+
+        // 0x02 GuestCheckIn: min budget 7, slot <= MAX_WIRE_GUEST_SLOT, status, handle 1..=20, note <= 32.
+        assert!(!validate_partial_atom_prefix(
+            &[ATOM_TAG_GUEST_CHECKIN],
+            6,
+            1
+        ));
+        assert!(!validate_partial_atom_prefix(
+            &[ATOM_TAG_GUEST_CHECKIN, 0xFF, 0xFF],
+            12,
+            1
+        ));
+        assert!(!validate_partial_atom_prefix(
+            &[ATOM_TAG_GUEST_CHECKIN, 0, 0, 0],
+            12,
+            1
+        ));
+        assert!(!validate_partial_atom_prefix(
+            &[ATOM_TAG_GUEST_CHECKIN, 0, 0, 1, 0],
+            12,
+            1
+        ));
+        assert!(validate_partial_atom_prefix(
+            &[ATOM_TAG_GUEST_CHECKIN, 0, 0, 1, 3, b'a', b'b', b'c', 2],
+            11,
+            1
+        ));
+        assert!(!validate_partial_atom_prefix(
+            &[ATOM_TAG_GUEST_CHECKIN, 0, 0, 1, 3, b'a', b'b', b'c', 2],
+            12,
+            1
+        ));
+
+        // 0x03 OpenPost: min budget 12, non-zero slot_inc/slot_seq, body len <= 64.
+        assert!(!validate_partial_atom_prefix(&[ATOM_TAG_OPEN_POST], 11, 1));
+        assert!(!validate_partial_atom_prefix(
+            &[ATOM_TAG_OPEN_POST, 0, 0, 0, 0, 0],
+            16,
+            1
+        ));
+        assert!(!validate_partial_atom_prefix(
+            &[ATOM_TAG_OPEN_POST, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+            16,
+            1
+        ));
+        assert!(validate_partial_atom_prefix(
+            &[ATOM_TAG_OPEN_POST, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 4],
+            16,
+            1
+        ));
+
+        // 0x04/0x05 MarkAnswered/ClosePost: exact 18B, slot <= 127, slot_inc != 0.
+        assert!(!validate_partial_atom_prefix(
+            &[ATOM_TAG_MARK_ANSWERED],
+            17,
+            1
+        ));
+        let mut ans = [0u8; 14];
+        ans[0] = ATOM_TAG_CLOSE_POST;
+        ans[9] = MAX_WIRE_POST_SLOT + 1;
+        ans[10] = 1;
+        assert!(!validate_partial_atom_prefix(&ans, 18, 1));
+        ans[9] = 0;
+        ans[10] = 0;
+        assert!(!validate_partial_atom_prefix(&ans, 18, 1));
+        ans[10] = 1;
+        assert!(validate_partial_atom_prefix(&ans, 18, 1));
+
+        // 0x06 PinBlob, 0x07 ClearQuarantine, 0x08 SetBulletin, 0x09 OpenPostV2,
+        // 0x0A AssignPost, 0x0B TeamCheckIn, 0x0C GuestDispositionV2.
+        assert!(!validate_partial_atom_prefix(&[ATOM_TAG_PIN_BLOB], 39, 1));
+        let mut pin = [0u8; 39];
+        pin[0] = ATOM_TAG_PIN_BLOB;
+        pin[38] = 0;
+        assert!(!validate_partial_atom_prefix(&pin, 40, 1));
+        pin[38] = 5;
+        assert!(validate_partial_atom_prefix(&pin, 44, 1));
+
+        assert!(!validate_partial_atom_prefix(
+            &[ATOM_TAG_CLEAR_QUARANTINE, 0],
+            12,
+            1
+        ));
+        assert!(validate_partial_atom_prefix(
+            &[ATOM_TAG_CLEAR_QUARANTINE, 1],
+            12,
+            1
+        ));
+
+        assert!(!validate_partial_atom_prefix(
+            &[ATOM_TAG_SET_BULLETIN, 0, 0, 0, 0, 3],
+            9,
+            1
+        ));
+        assert!(validate_partial_atom_prefix(
+            &[ATOM_TAG_SET_BULLETIN, 1, 0, 0, 0, 3],
+            9,
+            1
+        ));
+
+        let mut v2 = [0u8; 12];
+        v2[0] = ATOM_TAG_OPEN_POST_V2;
+        v2[2] = 1;
+        v2[6] = 1;
+        v2[11] = 0x08 | 0x10; // geo (+8B) + contact (+2B) => min 24B
+        assert!(!validate_partial_atom_prefix(&v2, 23, 1));
+        assert!(validate_partial_atom_prefix(&v2, 24, 1));
+        v2[11] = 0x03; // invalid urgency bits
+        assert!(!validate_partial_atom_prefix(&v2, 24, 1));
+
+        let mut ap = [0u8; 24];
+        ap[0] = ATOM_TAG_ASSIGN_POST;
+        ap[10] = 1;
+        ap[14] = 1;
+        ap[18] = 1;
+        ap[22] = 4; // TaskState::Done
+        ap[23] = 3;
+        assert!(validate_partial_atom_prefix(&ap, 27, 1));
+        ap[22] = 7; // invalid TaskState
+        assert!(!validate_partial_atom_prefix(&ap, 27, 1));
+
+        assert!(!validate_partial_atom_prefix(
+            &[ATOM_TAG_TEAM_CHECKIN, MAX_WIRE_TEAM_SLOT + 1, 0],
+            10,
+            1
+        ));
+        assert!(!validate_partial_atom_prefix(
+            &[ATOM_TAG_TEAM_CHECKIN, 0, 0x20],
+            10,
+            1
+        ));
+        assert!(validate_partial_atom_prefix(
+            &[ATOM_TAG_TEAM_CHECKIN, 0, 0x01],
+            10,
+            1
+        ));
+
+        let mut gd = [0u8; 16];
+        gd[0] = ATOM_TAG_GUEST_DISPOSITION_V2;
+        gd[1] = 1;
+        gd[12] = 1;
+        assert!(validate_partial_atom_prefix(&gd, 24, 1));
+        gd[1] = 0;
+        assert!(!validate_partial_atom_prefix(&gd, 24, 1));
+        gd[1] = 1;
+        gd[12] = 0;
+        assert!(!validate_partial_atom_prefix(&gd, 24, 1));
+
+        // OpsHalfReassembler::push_half_authorized rejects unauthorized half0 signer without allocating slot.
+        let mut rng = ChaCha20Rng::from_seed([0x22; 32]);
+        let kp = MaskKeypair::generate(&mut rng);
+        let big_tx = SignedOpsTxV1::sign(
+            &kp,
+            &[0x11; 16],
+            1,
+            1,
+            100,
+            vec![OpsAtomWire::OpenPostV2 {
+                slot: 0,
+                slot_inc: 1,
+                slot_seq: 1,
+                post_kind: PostKind::Need,
+                q_code: QCode::Med,
+                urgency: Urgency::Urgent,
+                confirmed: false,
+                geo: None,
+                place: "Pine Ridge".into(),
+                body: "B".repeat(60),
+                contact: "Ch 3".into(),
+            }],
+        )
+        .unwrap();
+        let halves = encode_tx_for_mtu(&big_tx, 140).unwrap();
+        assert_eq!(halves.len(), 2);
+        let h0 = OpsTxHalfV1::decode(&halves[0]).unwrap();
+        assert_eq!(h0.peek_half0_signer(), Some(big_tx.signer));
+
+        let mut reasm = OpsHalfReassembler::new(4);
+        assert_eq!(
+            reasm.push_half_authorized(h0.clone(), |_| false),
+            Err(WireError::HalfHeaderInvalid)
+        );
+        assert_eq!(reasm.pending_len(), 0);
+        assert_eq!(reasm.push_half_authorized(h0, |_| true).unwrap(), None);
+        assert_eq!(reasm.pending_len(), 1);
+    }
+}

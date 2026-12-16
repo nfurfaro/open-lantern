@@ -2122,3 +2122,295 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codebook::QCode;
+    use crate::sync::compute_sync_digest;
+    use lantern_crypto::{MaskKeypair, derive_pq_burn_commit};
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+
+    #[test]
+    fn pair_order_clock_projection_and_slot_allocators() {
+        assert!(!pair_lt_u64(1, 5, 1, 5));
+        assert!(pair_lt_u64(1, 4, 1, 5));
+        assert!(!pair_lt_u64(1, 6, 1, 5));
+        assert!(pair_gt_u64(1, 6, 1, 5));
+        assert!(!pair_gt_u64(1, 5, 1, 5));
+
+        assert_eq!(project_clock(0, 100), ClockBadge::Unverified);
+        assert_eq!(project_clock(101, 100), ClockBadge::AgeDays(0));
+        assert_eq!(project_clock(102, 100), ClockBadge::Unverified);
+        assert_eq!(project_clock(97, 100), ClockBadge::AgeDays(3));
+
+        let hub = PeerId::from_bytes([0x11; 32]);
+        let author = PeerId::from_bytes([0x22; 32]);
+        let coord = PeerId::from_bytes([0x33; 32]);
+        let mut store = CommittedOpsStore::new(100);
+        let mut blocked = BTreeSet::new();
+
+        // Unused guest slots chosen in order 0, then 1.
+        assert_eq!(select_hub_guest_slot(&store, hub, 2), 0);
+        let mut r0 = CheckInRecord::empty_pre_clear(hub);
+        r0.inc = 1;
+        r0.seq = 2;
+        r0.has_body = true;
+        r0.status = WelfareStatus::Safe;
+        store
+            .roll_call
+            .insert(SubjectKey::Guest { hub, slot: 0 }, r0);
+        assert_eq!(select_hub_guest_slot(&store, hub, 2), 1);
+
+        // Two Safe guest slots: strictly lower (inc, seq) wins (slot 1 at (1, 1) < slot 0 at (1, 2)).
+        let mut r1 = CheckInRecord::empty_pre_clear(hub);
+        r1.inc = 1;
+        r1.seq = 1;
+        r1.has_body = true;
+        r1.status = WelfareStatus::Safe;
+        store
+            .roll_call
+            .insert(SubjectKey::Guest { hub, slot: 1 }, r1);
+        assert_eq!(select_hub_guest_slot(&store, hub, 2), 1);
+
+        // Safe preferred over Help regardless of whether Help is in slot 0 or slot 1.
+        store
+            .roll_call
+            .get_mut(&SubjectKey::Guest { hub, slot: 1 })
+            .unwrap()
+            .status = WelfareStatus::Help;
+        assert_eq!(select_hub_guest_slot(&store, hub, 2), 0);
+
+        // Version-dismissed Help slot is reusable ahead of an active Help slot.
+        store
+            .roll_call
+            .get_mut(&SubjectKey::Guest { hub, slot: 0 })
+            .unwrap()
+            .status = WelfareStatus::Help;
+        store
+            .roll_call
+            .get_mut(&SubjectKey::Guest { hub, slot: 0 })
+            .unwrap()
+            .ver_dismissed_by
+            .insert(coord);
+        assert_eq!(select_hub_guest_slot_live(&store, &blocked, hub, 2), 0);
+
+        // Board slot reuse priority & version tie-breaking.
+        let mut p0 = PostSlotRecord::empty();
+        p0.has_open_body = true;
+        p0.slot_inc = 1;
+        p0.slot_seq = 5;
+        p0.post_kind = PostKind::Offer;
+        p0.coord_closers.insert(coord);
+        assert_eq!(slot_reuse_priority(&p0, &blocked), 1);
+        blocked.insert(coord);
+        assert_eq!(slot_reuse_priority(&p0, &blocked), 3);
+        p0.author_closed = true;
+        assert_eq!(slot_reuse_priority(&p0, &blocked), 1);
+
+        let mut p1 = p0.clone();
+        p1.slot_seq = 2;
+        store.board.insert(BoardKey { author, slot: 0 }, p0);
+        store.board.insert(BoardKey { author, slot: 1 }, p1);
+        // Equal priority (1) picks lower (slot_inc, slot_seq) -> slot 1, incrementing seq to 3.
+        assert_eq!(
+            select_author_post_slot(&store, &blocked, author, 2),
+            (1, 1, 3)
+        );
+        // When store.local_inc > crec.slot_inc, next_seq resets to 1.
+        store.local_inc = 3;
+        assert_eq!(
+            select_author_post_slot(&store, &blocked, author, 2),
+            (1, 3, 1)
+        );
+    }
+
+    #[test]
+    fn step_boundary_guards_and_view_sort_ranks() {
+        let mut rng = ChaCha20Rng::from_seed([0x77; 32]);
+        let ana_kp = MaskKeypair::generate(&mut rng);
+        let bo_kp = MaskKeypair::generate(&mut rng);
+        let hub_kp = MaskKeypair::generate(&mut rng);
+        let ana = PeerId::from_bytes(*ana_kp.public_key().as_bytes());
+        let bo = PeerId::from_bytes(*bo_kp.public_key().as_bytes());
+        let hub = PeerId::from_bytes(*hub_kp.public_key().as_bytes());
+
+        let mut cfg = OpsConfig::production(
+            ana,
+            [0x33; 16],
+            BTreeSet::from([ana, bo]),
+            BTreeSet::from([ana]),
+            BTreeSet::from([hub]),
+        );
+        let preimage = [0xAB; 32];
+        cfg.pq_burn_commits
+            .insert(hub, derive_pq_burn_commit(hub.as_bytes(), &preimage));
+
+        let mut st = OpsState::new(cfg.clone(), 100);
+
+        // ConfirmEpochJump boundary: <= epoch_floor rejected; > epoch_floor accepted unless staged.
+        let (s_eq, e_eq) = step(
+            &st,
+            OpsEvent::ConfirmEpochJump {
+                confirmed_epoch: 100,
+            },
+        );
+        assert!(e_eq.is_empty() && s_eq.staged.is_none());
+        let (s_jmp, e_jmp) = step(
+            &st,
+            OpsEvent::ConfirmEpochJump {
+                confirmed_epoch: 150,
+            },
+        );
+        assert_eq!(e_jmp, vec![OpsEffect::PersistOpsDelta]);
+        let (_, e_while_staged) = step(
+            &s_jmp,
+            OpsEvent::ConfirmEpochJump {
+                confirmed_epoch: 200,
+            },
+        );
+        assert!(e_while_staged.is_empty());
+
+        // LocalPublishTx boundary: wrong signer, wrong inc, wrong seq, and self-blocked all rejected.
+        let wrong_signer = SignedOpsTxV1::sign(
+            &bo_kp,
+            &cfg.channel_id,
+            1,
+            1,
+            100,
+            vec![crate::wire::OpsAtomWire::MemberCheckIn {
+                status: WelfareStatus::Safe,
+                q_code: QCode::NONE,
+                note: "bo".into(),
+            }],
+        )
+        .unwrap();
+        assert!(
+            step(&st, OpsEvent::LocalPublishTx { tx: wrong_signer })
+                .1
+                .is_empty()
+        );
+
+        let valid_local = st
+            .build_local_tx(
+                &ana_kp,
+                100,
+                &[OpsAtom::MemberCheckIn {
+                    status: WelfareStatus::Safe,
+                    q_code: QCode::NONE,
+                    note: "ana".into(),
+                }],
+            )
+            .unwrap();
+        let mut wrong_inc = valid_local.clone();
+        wrong_inc.inc = 2;
+        assert!(
+            step(&st, OpsEvent::LocalPublishTx { tx: wrong_inc })
+                .1
+                .is_empty()
+        );
+        let mut wrong_seq = valid_local.clone();
+        wrong_seq.seq = 2;
+        assert!(
+            step(&st, OpsEvent::LocalPublishTx { tx: wrong_seq })
+                .1
+                .is_empty()
+        );
+
+        let (st_self_blk, _) = step(&st, OpsEvent::BlockPeer { peer: ana });
+        assert!(
+            step(
+                &st_self_blk,
+                OpsEvent::LocalPublishTx {
+                    tx: valid_local.clone()
+                }
+            )
+            .1
+            .is_empty()
+        );
+
+        // ReceivePqBurn while another peer's delta is in flight purges ONLY target's ops from staged op_log.
+        let hub_tx = SignedOpsTxV1::sign(
+            &hub_kp,
+            &cfg.channel_id,
+            1,
+            1,
+            100,
+            vec![crate::wire::OpsAtomWire::GuestCheckIn {
+                slot: 0,
+                status: WelfareStatus::Safe,
+                handle: "Guest".into(),
+                note: "Hall".into(),
+            }],
+        )
+        .unwrap();
+        let (s1, _) = step(
+            &st,
+            OpsEvent::ReceiveOpsBatch {
+                carrier: hub,
+                carrier_sig_valid: true,
+                ops: vec![hub_tx],
+            },
+        );
+        let (s1, _) = step(&s1, OpsEvent::DiskCommitOk);
+        st = s1;
+        let (s_staged_ana, _) = step(&st, OpsEvent::LocalPublishTx { tx: valid_local });
+        let (s_pq, _) = step(
+            &s_staged_ana,
+            OpsEvent::ReceivePqBurn {
+                target: hub,
+                preimage,
+            },
+        );
+        let (s_pq_ok, _) = step(&s_pq, OpsEvent::DiskCommitOk);
+        assert!(s_pq_ok.committed.op_log.values().all(|tx| tx.signer == ana));
+        assert_eq!(s_pq_ok.committed.op_log.len(), 1);
+
+        // ReceiveSyncDigest self-watermark boundary: equal lo24 does NOT bump; strictly greater lo24 bumps.
+        let mut d_same = compute_sync_digest(&s_pq_ok, 7);
+        assert!(
+            step(
+                &s_pq_ok,
+                OpsEvent::ReceiveSyncDigest {
+                    peer: ana,
+                    digest: d_same,
+                },
+            )
+            .1
+            .is_empty()
+        );
+        d_same.sender_seq_lo24 += 1;
+        d_same.bucket_digests = [0u16; 8];
+        let (s_bump, e_bump) = step(
+            &s_pq_ok,
+            OpsEvent::ReceiveSyncDigest {
+                peer: ana,
+                digest: d_same,
+            },
+        );
+        assert_eq!(e_bump, vec![OpsEffect::PersistOpsDelta]);
+        let (s_bump_ok, commit_effs) = step(&s_bump, OpsEvent::DiskCommitOk);
+        assert_eq!(s_bump_ok.committed.local_inc, 2);
+        assert!(
+            commit_effs
+                .iter()
+                .any(|e| matches!(e, OpsEffect::SendRepairBatch { .. }))
+        );
+
+        // Sort ranks: TrustBadge (Verified > GuestViaHub > Quarantined) & PostLifecycleView (Open > Answered > Closed).
+        assert!(trust_sort_rank(TrustBadge::Verified) > trust_sort_rank(TrustBadge::GuestViaHub));
+        assert!(
+            trust_sort_rank(TrustBadge::GuestViaHub) > trust_sort_rank(TrustBadge::Quarantined)
+        );
+        let ans_set = BTreeSet::from([bo]);
+        assert!(
+            lifecycle_sort_rank(&PostLifecycleView::Open)
+                > lifecycle_sort_rank(&PostLifecycleView::Answered(ans_set.clone()))
+        );
+        assert!(
+            lifecycle_sort_rank(&PostLifecycleView::Answered(ans_set))
+                > lifecycle_sort_rank(&PostLifecycleView::Closed)
+        );
+    }
+}
