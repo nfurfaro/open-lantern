@@ -67,6 +67,12 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
+# Wi-Fi allows 1-32 bytes; a line break would also add lines to hostapd.conf and lantern.env.
+if [[ -z "${SSID}" || "$(printf '%s' "${SSID}" | wc -c)" -gt 32 || "${SSID}" == *[[:cntrl:]]* ]]; then
+  echo "Error: --ssid must be 1 to 32 bytes on one line (accents and emoji use more than one byte)." >&2
+  exit 1
+fi
+
 if [[ -z "${CHANNEL}" ]]; then
   CHANNEL="$(printf '%s' "${HALL_NAME}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_-]+/-/g; s/^-+//; s/-+$//')"
   CHANNEL="${CHANNEL:-emergency}"
@@ -179,9 +185,10 @@ ip addr replace 10.0.0.1/24 dev "${IFACE}" 2>/dev/null || true
 
 # 5. Install hostapd (ap_isolate=1) and dnsmasq (wildcard captive DNS).
 install -d -m 0755 /etc/hostapd /etc/dnsmasq.d
+SSID_SED="$(printf '%s' "${SSID}" | sed 's/[&|\\]/\\&/g')"
 sed \
   -e "s|^interface=.*|interface=${IFACE}|" \
-  -e "s|^ssid=.*|ssid=${SSID}|" \
+  -e "s|^ssid=.*|ssid=${SSID_SED}|" \
   "${SCRIPT_DIR}/hostapd-lantern.conf" > /etc/hostapd/hostapd-lantern.conf
 chmod 0644 /etc/hostapd/hostapd-lantern.conf
 
@@ -222,15 +229,17 @@ chmod 0644 /etc/dnsmasq.d/lantern.conf
 
 # 6. Initialize encrypted vault & Desk PIN once (idempotent on re-run).
 if [[ ! -f "${VAULT}" ]]; then
-  su -s /bin/sh lantern -c \
-    "/usr/local/bin/lantern --init --vault /var/lib/lantern/lantern.enc --channel '${CHANNEL}' --hall-name '${HALL_NAME}' --export-peer-invite" \
+  # runuser without a shell: names such as "St. John's Hall" must not be parsed as shell code.
+  runuser -u lantern -- /usr/local/bin/lantern --init --vault "${VAULT}" \
+    --channel="${CHANNEL}" --hall-name="${HALL_NAME}" --export-peer-invite \
     > /var/lib/lantern/init-invite.txt
   chmod 0600 /var/lib/lantern/init-invite.txt
   chown lantern:lantern /var/lib/lantern/init-invite.txt
 fi
 
 # 7. Write /etc/lantern/lantern.env and install hardened systemd unit.
-EXTRA_ARGS="--wifi-ssid ${SSID}"
+# systemd splits LANTERN_EXTRA_ARGS at spaces, so the SSID has its own quoted variable.
+EXTRA_ARGS=""
 if [[ -n "${MESHCORE_PORT}" ]]; then
   EXTRA_ARGS="${EXTRA_ARGS} --meshcore-port ${MESHCORE_PORT}"
 fi
@@ -238,8 +247,10 @@ if [[ -n "${MESHTASTIC_PORT}" ]]; then
   EXTRA_ARGS="${EXTRA_ARGS} --meshtastic-port ${MESHTASTIC_PORT}"
 fi
 
+SSID_ENV="$(printf '%s' "${SSID}" | sed 's/["\\$`]/\\&/g')"
 cat > /etc/lantern/lantern.env <<EOF
 LANTERN_CHANNEL=${CHANNEL}
+LANTERN_WIFI_SSID="${SSID_ENV}"
 LANTERN_EXTRA_ARGS=${EXTRA_ARGS}
 EOF
 chmod 0644 /etc/lantern/lantern.env
