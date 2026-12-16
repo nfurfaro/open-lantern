@@ -26,7 +26,7 @@ use rand::RngCore;
 pub const BROWSER_COOKIE: &str = "bf_id";
 /// Cookie holding a desk session token.
 pub const DESK_COOKIE: &str = "bf_desk";
-/// Cookie holding the browser's Lantern Warm theme choice (`dark` default, or `light`).
+/// Cookie holding the browser's theme choice (see [`HubTheme`]).
 pub const THEME_COOKIE: &str = "bf_theme";
 /// Maximum UTF-8 byte length for a Coordinator's display name stored on a desk session.
 pub const MAX_COORDINATOR_NAME_LEN: usize = 24;
@@ -96,36 +96,117 @@ impl fmt::Debug for CookieSecret {
     }
 }
 
-/// Lantern Warm UI theme preference (defaults to `Dark`; `Light` for outdoor daylight).
+/// Colour family of the Hub pages. The layout is the same in every palette.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum HubTheme {
+pub enum Palette {
+    /// Warm cream and brick red (the default).
     #[default]
-    Dark,
-    Light,
+    Cabin,
+    /// The original warm amber look.
+    Lantern,
+    /// Clean white and flag red.
+    Maple,
 }
 
-impl HubTheme {
+impl Palette {
+    pub const ALL: [Self; 3] = [Self::Cabin, Self::Lantern, Self::Maple];
+
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "dark" => Some(Self::Dark),
-            "light" | "day" | "daylight" => Some(Self::Light),
+            "cabin" => Some(Self::Cabin),
+            "lantern" => Some(Self::Lantern),
+            "maple" => Some(Self::Maple),
             _ => None,
         }
     }
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Dark => "dark",
-            Self::Light => "light",
+            Self::Cabin => "cabin",
+            Self::Lantern => "lantern",
+            Self::Maple => "maple",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cabin => "Cabin",
+            Self::Lantern => "Lantern",
+            Self::Maple => "Maple",
         }
     }
 }
 
-/// `Set-Cookie` value for the Lantern Warm theme preference.
+/// Light or dark variant of a [`Palette`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Brightness {
+    #[default]
+    Light,
+    Dark,
+}
+
+impl Brightness {
+    pub const ALL: [Self; 2] = [Self::Light, Self::Dark];
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "light" | "day" | "daylight" => Some(Self::Light),
+            "dark" | "night" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+
+/// A browser's theme choice: any palette in either brightness. Defaults to Cabin light.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HubTheme {
+    pub palette: Palette,
+    pub brightness: Brightness,
+}
+
+impl HubTheme {
+    pub const fn new(palette: Palette, brightness: Brightness) -> Self {
+        Self {
+            palette,
+            brightness,
+        }
+    }
+
+    /// Parse a cookie value: `<palette>-<brightness>` (e.g. `maple-dark`). The bare `dark` and
+    /// `light` values written before palettes existed mean the original Lantern look.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        if let Some((p, b)) = raw.split_once('-') {
+            return Some(Self::new(Palette::parse(p)?, Brightness::parse(b)?));
+        }
+        Brightness::parse(raw).map(|b| Self::new(Palette::Lantern, b))
+    }
+
+    /// Cookie value, the inverse of [`HubTheme::parse`].
+    pub fn as_cookie_value(self) -> String {
+        format!("{}-{}", self.palette.as_str(), self.brightness.as_str())
+    }
+}
+
+/// `Set-Cookie` value for the theme preference.
 pub fn set_theme_cookie(theme: HubTheme) -> String {
     format!(
         "{THEME_COOKIE}={}; Path=/; Max-Age={BROWSER_COOKIE_MAX_AGE_SECS}; HttpOnly; SameSite=Lax",
-        theme.as_str()
+        theme.as_cookie_value()
     )
 }
 

@@ -146,7 +146,9 @@ async fn first_load_wire_bytes(state: &Arc<Mutex<HubServerState>>) -> usize {
         .expect("versioned stylesheet link")
         + 6;
     let css_href = &html[css_at..css_at + html[css_at..].find('"').unwrap()];
-    for path in [css_href, "/logo.jpg", "/radar.svg"] {
+    // The chart is only on /rose; the home page loads just the stylesheet and the icon.
+    assert!(!html.contains("/radar.svg"), "{html}");
+    for path in [css_href, "/logo.jpg"] {
         assert!(html.contains(path), "page must reference {path}");
         let (st, _, body) = send_raw_http(state, get(path.into()).as_bytes()).await;
         assert_eq!(st, 200, "GET {path}");
@@ -208,16 +210,16 @@ async fn hub_index_fits_first_load_budget_zero_js_and_html_escapes_untrusted_inp
         "expected escaped untrusted input in HTML: {html}"
     );
     assert!(
-        html.contains("href=\"/roll?s=help\"><span>Need Help</span><b>1</b>"),
-        "switchboard should show HELP count: {html}"
+        html.contains("<a class=hot href=\"/roll?s=help\"><b>1</b>need help</a>"),
+        "summary should show the HELP count: {html}"
     );
     assert!(
-        html.contains("href=\"/board?k=need\"><span>Open Needs</span><b>1</b>"),
-        "switchboard should show unanswered NEED count: {html}"
+        html.contains("<a href=\"/board?k=need\"><b>1</b>open needs</a>"),
+        "summary should show the unanswered NEED count: {html}"
     );
     assert!(
-        html.contains("class=\"rc h\"><b>HELP</b>"),
-        "roll call chip missing: {html}"
+        html.contains("<div class=\"row sos\"><span class=tag>⚠ Needs help</span>"),
+        "roll call row missing: {html}"
     );
 }
 
@@ -246,16 +248,21 @@ async fn hub_badges_matched_need_offer_pairs_and_highlights_radar_axes() {
     assert_eq!(status, 200);
     let html = String::from_utf8(body).unwrap();
     assert!(!html.to_ascii_lowercase().contains("<script"));
-    // Both H2O and OTHER (`QCode::NONE`) match in the overview matrix (`WP-2.3`); MED has no Offer.
-    assert_eq!(html.matches("⇄ MATCH").count(), 2, "{html}");
-    assert!(
-        html.contains("href=\"/board?k=offer\"><span>Ready Offers</span><b>2</b>"),
-        "switchboard ready offers tile missing: {html}"
+    // Both H2O and OTHER (`QCode::NONE`) pairs match (`WP-2.3`); MED has no Offer. Each of the
+    // four matched posts links to /matches.
+    assert_eq!(
+        html.matches("<a href=/matches>Match found</a>").count(),
+        4,
+        "{html}"
     );
-    // Action forms precede Needs vs. Offers on the hero deck.
-    let acts_at = html.find("class=acts").unwrap();
-    let radar_at = html.find("class=rcard").unwrap();
-    assert!(acts_at < radar_at, "Action forms precede Needs vs. Offers");
+    assert!(
+        html.contains("<a href=\"/board?k=offer\"><b>2</b>offers</a>"),
+        "summary ready offers count missing: {html}"
+    );
+    // The two main actions come before the lists.
+    let acts_at = html.find("href=/checkin>Check in").unwrap();
+    assert!(acts_at < html.find("<h2>Needs").unwrap());
+    assert!(html.find("href=/ask>Ask or offer").unwrap() < html.find("<h2>Needs").unwrap());
 
     let (_, _, board) = send_raw_http(
         &fix.state,
@@ -265,7 +272,7 @@ async fn hub_badges_matched_need_offer_pairs_and_highlights_radar_axes() {
     assert_eq!(
         String::from_utf8(board)
             .unwrap()
-            .matches("class=mt ")
+            .matches("<a href=/matches>Match found</a>")
             .count(),
         4
     );
@@ -278,18 +285,13 @@ async fn hub_badges_matched_need_offer_pairs_and_highlights_radar_axes() {
     assert_eq!(status, 200);
     let matches = String::from_utf8(matches).unwrap();
     assert!(!matches.to_ascii_lowercase().contains("<script"));
-    assert!(
-        matches.contains("Possible matches <span>2</span>"),
-        "{matches}"
-    );
-    assert!(
-        matches.contains("WATER · H2O") && matches.contains("1 need · 1 offer"),
-        "{matches}"
-    );
-    assert!(
-        matches.contains("OTHER <span>1 need · 1 offer</span>"),
-        "{matches}"
-    );
+    assert_eq!(matches.matches("can be met by").count(), 2, "{matches}");
+    for group in [
+        "<h2>Water <span class=hint>1 need · 1 offer</span></h2>",
+        "<h2>Other <span class=hint>1 need · 1 offer</span></h2>",
+    ] {
+        assert!(matches.contains(group), "missing {group}: {matches}");
+    }
     assert!(
         matches.contains("Need 20L water")
             && matches.contains("Filter at gym")
@@ -301,7 +303,7 @@ async fn hub_badges_matched_need_offer_pairs_and_highlights_radar_axes() {
 
     let (_, _, svg) = send_raw_http(
         &fix.state,
-        b"GET /radar.svg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /radar.svg?t=dark HTTP/1.1\r\nHost: localhost\r\n\r\n",
     )
     .await;
     let svg_len = svg.len();
@@ -959,7 +961,7 @@ fn match_groups_only_pair_open_verified_tagged_posts() {
             owners: &owners,
         },
         desk_enabled: false,
-        theme: lantern::hub_access::HubTheme::Dark,
+        theme: lantern::hub_access::HubTheme::default(),
         telemetry: None,
         outbox_queued: 0,
         now_epoch_secs: 0,
@@ -969,10 +971,8 @@ fn match_groups_only_pair_open_verified_tagged_posts() {
         discovered_hubs: &[],
     };
     let page = render_matches_html(&ctx, &view);
-    assert!(
-        page.contains("Possible matches <span>3</span>") && page.contains("2 needs · 1 offer"),
-        "{page}"
-    );
+    assert_eq!(page.matches("can be met by").count(), 2, "{page}");
+    assert!(page.contains("2 needs · 1 offer"), "{page}");
 }
 
 /// Publish a `C8` bulletin as the fixture hub (which is a roster coordinator).
@@ -1013,16 +1013,25 @@ async fn hub_pins_coordinator_bulletin_within_budget_even_when_board_is_full() {
         first_load <= FIRST_LOAD_BUDGET_BYTES,
         "first load is {first_load} B with worst-case bulletin"
     );
-    assert!(html.contains("class=pin"), "bulletin card missing: {html}");
-    assert!(html.contains("FROM COORDINATOR · shelter-hub"), "{html}");
+    assert!(
+        html.contains("<div class=note><b>Notice:</b>"),
+        "bulletin card missing: {html}"
+    );
+    assert!(
+        html.contains("From the coordinator at shelter-hub"),
+        "{html}"
+    );
     assert_eq!(
         html.matches("&quot;").count(),
         lantern_ops::MAX_BULLETIN_LEN
     );
     assert!(html.contains("Posted today · Verified"), "{html}");
-    // The bulletin renders above the action forms; the board overflow still links to /board.
-    assert!(html.find("class=pin").unwrap() < html.find("class=acts").unwrap());
-    assert!(html.contains("href=/board"), "{html}");
+    // The bulletin renders above the two main actions; the board overflow still links to /board.
+    assert!(html.find("class=note").unwrap() < html.find("href=/checkin").unwrap());
+    assert!(
+        html.contains("href=\"/board?k=need\">See all 24</a>"),
+        "{html}"
+    );
     // Capping never drops the shared Close form that every Close button targets.
     assert!(html.contains("<form id=cl "), "{html}");
 
@@ -1044,7 +1053,7 @@ async fn hub_pins_coordinator_bulletin_within_budget_even_when_board_is_full() {
     hub_publish_bulletin(&fix, "");
     let (_, _, body) =
         send_raw_http(&fix.state, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
-    assert!(!String::from_utf8(body).unwrap().contains("class=pin"));
+    assert!(!String::from_utf8(body).unwrap().contains("class=note"));
 }
 
 #[test]
@@ -1095,10 +1104,7 @@ fn status_chips_use_plain_language_for_every_radio_state() {
             people_today,
         })
     };
-    assert_eq!(
-        chips(RadioLink::NotConfigured, None, 0),
-        "<span class=ch>Wi-Fi only</span>"
-    );
+    assert_eq!(chips(RadioLink::NotConfigured, None, 0), "Wi-Fi only");
     let up = chips(RadioLink::Up, Some(125), 3);
     assert!(up.contains("Radio connected") && up.contains("Heard from mesh 2 min ago"));
     assert!(up.contains("Updates from 3 people today"), "{up}");
@@ -1121,7 +1127,7 @@ async fn hub_counts_only_verified_network_authors_and_shows_chips() {
     assert!(
         String::from_utf8(body)
             .unwrap()
-            .contains("<span class=ch>Wi-Fi only</span>")
+            .contains("<p class=stl>Wi-Fi only</p>")
     );
 
     {
@@ -1176,7 +1182,8 @@ async fn hub_counts_only_verified_network_authors_and_shows_chips() {
 async fn lantern_warm_hearth_css_nightingale_rose_and_budgeted_populated_index() {
     let fix = spawn_test_hub("lantern-theme", 80.0).await;
 
-    // 1. Warm Hearth CSS + Lantern & Glacier palette + Cache-Control: no-cache + hover border preservation.
+    // 1. Every palette in both brightnesses + Cache-Control: no-cache. Cabin light is the default
+    //    (`:root`), and the original Lantern dark colours are kept as `lantern dark`.
     let (css_st, css_hdrs, css_body) = send_raw_http(
         &fix.state,
         b"GET /s.css HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -1189,20 +1196,16 @@ async fn lantern_warm_hearth_css_nightingale_rose_and_budgeted_populated_index()
     );
     let css = String::from_utf8(css_body).unwrap();
     for needle in [
-        "#14110f",
-        "#1d1815",
-        "#161210",
-        "rgba(255,235,210,.11)",
-        "#f7f1e8",
-        "#b0a394",
-        "#f97316",
-        "#ef4444",
-        "#38bdf8",
-        "Georgia,\"Iowan Old Style\",serif",
-        "html.light{--bg:#ede8e0",
-        "border-top-color:",
-        "border-right-color:",
-        "border-bottom-color:",
+        ":root{--bg:#fbf7f0;",
+        "--a:#9e2b25;",
+        "html.cabin.dark{",
+        "html.lantern{",
+        "html.lantern.dark{--bg:#14110f;--t:#f7f1e8;--m:#b0a394;",
+        "--a:#f97316;",
+        "html.maple{",
+        "html.maple.dark{",
+        "html.dark{color-scheme:dark}",
+        "@media print",
     ] {
         assert!(css.contains(needle), "missing {needle} in /s.css: {css}");
     }
@@ -1210,7 +1213,7 @@ async fn lantern_warm_hearth_css_nightingale_rose_and_budgeted_populated_index()
     // 2. Zero-gap Nightingale Rose -> center hub shows 00 DEFICITS in glacier blue (#38bdf8).
     let (svg0_st, _, svg0_body) = send_raw_http(
         &fix.state,
-        b"GET /radar.svg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /radar.svg?t=dark HTTP/1.1\r\nHost: localhost\r\n\r\n",
     )
     .await;
     assert_eq!(svg0_st, 200);
@@ -1237,14 +1240,14 @@ async fn lantern_warm_hearth_css_nightingale_rose_and_budgeted_populated_index()
 
     let (svg_st, _, svg_body) = send_raw_http(
         &fix.state,
-        b"GET /radar.svg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /radar.svg?t=dark HTTP/1.1\r\nHost: localhost\r\n\r\n",
     )
     .await;
     assert_eq!(svg_st, 200);
     let svg = String::from_utf8(svg_body).unwrap();
     let (_, _, svg_repeat) = send_raw_http(
         &fix.state,
-        b"GET /radar.svg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /radar.svg?t=dark HTTP/1.1\r\nHost: localhost\r\n\r\n",
     )
     .await;
     assert_eq!(
@@ -1297,8 +1300,23 @@ async fn lantern_warm_hearth_css_nightingale_rose_and_budgeted_populated_index()
     assert!(!html.to_ascii_lowercase().contains("<script"));
     assert!(html.contains("<title>Lantern</title>"), "{html}");
     assert!(html.contains("class=brand"), "{html}");
-    assert!(html.contains("Needs vs. Offers"), "{html}");
-    assert!(html.contains("href=/info"), "{html}");
+    // The chart moved to /rose, reached from the menu with the other pages.
+    assert!(!html.contains("/radar.svg"), "{html}");
+    assert!(html.contains("<a class=mn href=/menu>Menu</a>"), "{html}");
+    let (_, _, menu) =
+        send_raw_http(&fix.state, b"GET /menu HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let menu = String::from_utf8(menu).unwrap();
+    assert!(
+        menu.contains("<a href=/rose>") && menu.contains("<a href=/info>"),
+        "{menu}"
+    );
+    let (_, _, rose) =
+        send_raw_http(&fix.state, b"GET /rose HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let rose = String::from_utf8(rose).unwrap();
+    assert!(
+        rose.contains("<h1>Needs vs. offers</h1>") && rose.contains("/radar.svg?t=light"),
+        "{rose}"
+    );
     assert!(!html.to_ascii_lowercase().contains("county"), "{html}");
 }
 
@@ -1510,7 +1528,7 @@ async fn hub_negotiates_gzip_caches_versioned_css_and_rejects_bad_filters() {
         "{needs}"
     );
     assert!(
-        needs.contains("class=\"fc h on\" href=\"/board?k=need\""),
+        needs.contains("<a class=on href=\"/board?k=need\">Needs 1</a>"),
         "{needs}"
     );
     for bad in ["/board?k=all", "/roll?s=dead"] {
@@ -1650,11 +1668,12 @@ async fn guests_close_only_their_own_posts_and_desk_closes_mesh_posts() {
 
     // Anonymous visitors see no Close buttons; Ana sees Close on her two posts only.
     let (_, _, anon) = get_as(&fix, "/board", None).await;
-    assert!(!anon.contains("class=cb"), "{anon}");
-    assert!(anon.contains("Posted at this Hub"), "{anon}");
+    assert!(!anon.contains("form=cl name=k"), "{anon}");
+    // Only the mesh post names where it came from; this Hub's own posts don't.
+    assert_eq!(anon.matches("<span class=meta>From ").count(), 1, "{anon}");
     let (_, _, mine) = get_as(&fix, "/board?k=need", Some(&ana)).await;
     assert_eq!(
-        mine.matches("class=cb").count(),
+        mine.matches(">Close my post</button>").count(),
         1,
         "only Water for Ana: {mine}"
     );
@@ -1722,7 +1741,7 @@ async fn guests_close_only_their_own_posts_and_desk_closes_mesh_posts() {
     assert_eq!(st, 303);
     assert!(hdrs.contains("Location: /desk?e=pin"), "{hdrs}");
     let (_, _, page) = get_as(&fix, "/desk?e=pin", None).await;
-    assert!(page.contains("That PIN didn't work"), "{page}");
+    assert!(page.contains("That PIN didn&#39;t work"), "{page}");
     let (st, hdrs) = post_as(
         &fix,
         "/desk/login",
@@ -1742,11 +1761,13 @@ async fn guests_close_only_their_own_posts_and_desk_closes_mesh_posts() {
         .expect("desk csrf")
         .to_string();
     assert!(
-        desk_board.contains("class=\"ch dk\" href=/desk><i></i>Desk</a>"),
+        desk_board.contains(
+            "<div class=dbar><span>● Staff desk</span><a href=/desk>Desk tools</a></div>"
+        ),
         "{desk_board}"
     );
     assert!(
-        desk_board.contains(&format!("value=\"{mesh_key}\">Close")),
+        desk_board.contains(&format!("value=\"{mesh_key}\">Close</button>")),
         "{desk_board}"
     );
     let (st, _) = post_as(
@@ -1776,8 +1797,9 @@ async fn guests_close_only_their_own_posts_and_desk_closes_mesh_posts() {
         "{hdrs}"
     );
     let (_, _, after) = get_as(&fix, "/", Some(&desk)).await;
-    assert!(!after.contains("Desk mode is on"), "{after}");
-    assert!(after.contains("href=/desk>Desk PIN</a>"), "{after}");
+    assert!(!after.contains("class=dbar"), "{after}");
+    let (_, _, menu) = get_as(&fix, "/menu", Some(&desk)).await;
+    assert!(menu.contains("<a href=/desk>Staff desk<small>"), "{menu}");
 
     // Five wrong PINs lock this device out, even for the right PIN.
     for _ in 0..5 {
@@ -1844,14 +1866,14 @@ async fn desk_page_states_what_desk_mode_can_close() {
     set_coordinator(true);
     let (_, _, page) = get_as(&fix, "/desk", Some(&desk)).await;
     assert!(
-        page.contains("You can close any post on the Board."),
+        page.contains("You can close any post on the board."),
         "{page}"
     );
     set_coordinator(false);
     let (_, _, page) = get_as(&fix, "/desk", Some(&desk)).await;
     assert!(
         page.contains("You can close any post made at this Hub")
-            && page.contains("isn't a coordinator"),
+            && page.contains("isn&#39;t a coordinator"),
         "{page}"
     );
 }
@@ -1862,14 +1884,16 @@ async fn desk_page_explains_when_desk_mode_is_off() {
     let (st, _, page) = get_as(&fix, "/desk", None).await;
     assert_eq!(st, 200);
     assert!(
-        page.contains("Desk mode isn't set up on this Hub"),
+        page.contains("Desk mode isn&#39;t set up on this Hub"),
         "{page}"
     );
-    let (_, _, home) = get_as(&fix, "/", None).await;
-    assert!(
-        !home.contains("href=/desk"),
-        "no desk link without a PIN: {home}"
-    );
+    for path in ["/", "/menu"] {
+        let (_, _, page) = get_as(&fix, path, None).await;
+        assert!(
+            !page.contains("href=/desk"),
+            "no desk link without a PIN on {path}: {page}"
+        );
+    }
     let (st, hdrs) = post_as(
         &fix,
         "/desk/login",
@@ -2461,26 +2485,35 @@ async fn wp3_http_post_v2_assign_team_theme_map_and_summary() {
     let (status, _, _) = send_raw_http(&fix.state, team_req.as_bytes()).await;
     assert_eq!(status, 303);
 
-    // 5. GET /theme?m=light -> bf_theme=light cookie; GET /, /map.svg, /summary render cleanly.
+    // 5. The theme picker changes only what it names and returns to the menu; GET / and
+    //    /summary render cleanly in the chosen theme.
     let (status, headers, _) = send_raw_http(
         &fix.state,
-        b"GET /theme?m=light HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /theme?m=dark HTTP/1.1\r\nHost: localhost\r\nCookie: bf_theme=maple-light\r\n\r\n",
     )
     .await;
     assert_eq!(status, 303);
-    assert!(headers.contains("bf_theme=light"), "{headers}");
+    assert!(headers.contains("Location: /menu"), "{headers}");
+    assert!(headers.contains("bf_theme=maple-dark"), "{headers}");
+    let (status, _, _) = send_raw_http(
+        &fix.state,
+        b"GET /theme?p=sepia HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 400, "unknown palette");
 
     let (status, _, home_body) = send_raw_http(
         &fix.state,
-        b"GET / HTTP/1.1\r\nHost: localhost\r\nCookie: bf_theme=light\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nCookie: bf_theme=maple-dark\r\n\r\n",
     )
     .await;
     assert_eq!(status, 200);
     let home = String::from_utf8(home_body).unwrap();
     assert!(
-        home.contains("class=light")
+        home.contains("<html lang=en-CA class=\"maple dark\">")
             && home.contains("SAR Team 2 · 4 people")
-            && home.contains("Engine 1")
+            && home.contains("Engine 1"),
+        "{home}"
     );
 
     let (status, _, sum_body) = send_raw_http(
@@ -2490,9 +2523,7 @@ async fn wp3_http_post_v2_assign_team_theme_map_and_summary() {
     .await;
     assert_eq!(status, 200);
     let sum = String::from_utf8(sum_body).unwrap();
-    assert!(
-        sum.contains("Shift Summary") && sum.contains("Engine 1") && sum.contains("SAR Team 2")
-    );
+    assert!(sum.contains("Shift sheet") && sum.contains("Engine 1") && sum.contains("SAR Team 2"));
 }
 
 #[tokio::test]
@@ -2541,7 +2572,7 @@ async fn zero_js_offline_tile_map_serves_tiles_rejects_traversal_and_projects_pi
         send_raw_http(&fix.state, b"GET /map HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
     assert_eq!(status, 200);
     let map_html = String::from_utf8(map_html_bytes).unwrap();
-    assert!(map_html.contains("Offline Tiles · Z13"));
+    assert!(map_html.contains("Offline map, zoom 13"), "{map_html}");
     assert!(map_html.contains("+ Zoom in") && map_html.contains("← W"));
     assert!(map_html.contains(&format!("/tile/13/{tx}/{ty}.png")));
     assert!(!map_html.to_ascii_lowercase().contains("<script"));
@@ -2770,10 +2801,10 @@ async fn wp1_3_desk_bulletin_blob_rescan_resolve_guest_and_durable_block_peer() 
     let desk_cookie = set_cookie_value(&hdrs, "bf_desk").expect("desk cookie");
     let (_, _, desk_html) = get_as(&fix, "/desk", Some(&desk_cookie)).await;
     assert!(
-        desk_html.contains("Signed in as <b>Dana</b>"),
-        "desk banner must show coordinator_name: {desk_html}"
+        desk_html.contains("<span>● Staff desk · Dana</span>"),
+        "desk bar must show coordinator_name: {desk_html}"
     );
-    assert!(desk_html.contains("Official Notice"));
+    assert!(desk_html.contains("Official notice"));
     assert!(desk_html.contains("Rescan Info &amp; Files"));
     assert!(desk_html.contains("Revoke Hub"));
     let desk_csrf = desk_html
@@ -2952,7 +2983,7 @@ async fn wp2_3_plain_language_matches_summary_done_autoclose_and_utf8_400_preser
         body_s.contains(long_handle),
         "must preserve user text: {body_s}"
     );
-    assert!(body_s.contains("← Back to Board"));
+    assert!(body_s.contains("← Back to board"));
 
     // 2. Valid HELP check-in redirects with ?notice=checked_in and appears in /summary Urgent Help table.
     let (st, hdrs) = post_as(
@@ -2975,11 +3006,19 @@ async fn wp2_3_plain_language_matches_summary_done_autoclose_and_utf8_400_preser
     .await;
     assert_eq!(st, 200);
     let idx = String::from_utf8(idx_body).unwrap();
-    assert!(idx.contains("✓ Check-in saved"), "{idx}");
-    assert!(idx.contains("Needs vs. Offers"));
-    assert!(idx.contains("Evac / Left Area"));
-    assert!(idx.contains("href=/matches>Matches</a>"));
-    assert!(idx.contains("Info &amp; Files"));
+    assert!(idx.contains("✓ You&#39;re checked in"), "{idx}");
+    let (_, _, menu) = get_as(&fix, "/menu", None).await;
+    assert!(
+        menu.contains("<a href=/rose>Needs vs. offers")
+            && menu.contains("<a href=/matches>Matches")
+            && menu.contains("<a href=/info>Info &amp; files"),
+        "{menu}"
+    );
+    let (_, _, checkin) = get_as(&fix, "/checkin", None).await;
+    assert!(
+        checkin.contains("value=away>I&#39;ve left the area"),
+        "{checkin}"
+    );
     assert!(!idx.contains("EOC NOTICE"));
     assert!(!idx.contains("Active Transponders"));
     assert!(!idx.contains("LOCAL · 0 HOPS"));
@@ -2992,7 +3031,7 @@ async fn wp2_3_plain_language_matches_summary_done_autoclose_and_utf8_400_preser
     .await;
     assert_eq!(st, 200);
     let sum = String::from_utf8(sum_body).unwrap();
-    assert!(sum.contains("Urgent Help Check-Ins (Roll Call)"), "{sum}");
+    assert!(sum.contains("<h2>Needs help now (1)</h2>"), "{sum}");
     assert!(
         sum.contains("Maria") && sum.contains("42 Pine St no power"),
         "{sum}"
@@ -3339,13 +3378,13 @@ async fn desk_lock_match_removes_offer_notifies_radio_dm_and_wifi_phone() {
         }
     }
 
-    // /matches shows the Locked & Dispatched section with direction and Unlock button.
+    // /matches shows the "Matched and on the way" section with direction and Unlock button.
     let (st, _, matches_after) =
         get_as(&fix, "/matches?notice=matched_dm", Some(&desk_cookie)).await;
     assert_eq!(st, 200);
     assert!(matches_after.contains("Match locked"), "{matches_after}");
     assert!(
-        matches_after.contains("Locked &amp; Dispatched"),
+        matches_after.contains("<h2>Matched and on the way <span class=hint>"),
         "{matches_after}"
     );
     assert!(
@@ -3406,7 +3445,10 @@ async fn desk_lock_match_removes_offer_notifies_radio_dm_and_wifi_phone() {
     // 6. Wi-Fi guest phone sees personal zero-JS MATCHED banner on GET /, while another phone does not.
     let (st, _, guest_home) = get_as(&fix, "/", Some(&guest_cookie)).await;
     assert_eq!(st, 200);
-    assert!(guest_home.contains("✓ MATCHED"), "{guest_home}");
+    assert!(
+        guest_home.contains("✓ Matched: your Water offer"),
+        "{guest_home}"
+    );
     assert!(guest_home.contains("Assigned: Sam"), "{guest_home}");
     assert!(guest_home.contains("Meet at north door"), "{guest_home}");
     assert!(
@@ -3417,7 +3459,7 @@ async fn desk_lock_match_removes_offer_notifies_radio_dm_and_wifi_phone() {
     let (st, _, other_home) = get_as(&fix, "/", None).await;
     assert_eq!(st, 200);
     assert!(
-        !other_home.contains("✓ MATCHED"),
+        !other_home.contains("✓ Matched:"),
         "unrelated browser must not see another guest's personal match banner"
     );
 
@@ -3426,7 +3468,7 @@ async fn desk_lock_match_removes_offer_notifies_radio_dm_and_wifi_phone() {
     let (st, _, desk_owner_home) = get_as(&fix, "/", Some(&both_cookies)).await;
     assert_eq!(st, 200);
     assert!(
-        desk_owner_home.contains("✓ MATCHED"),
+        desk_owner_home.contains("✓ Matched:"),
         "owner browser signed into Desk must still see its personal MATCHED banner"
     );
 

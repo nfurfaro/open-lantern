@@ -962,7 +962,7 @@ fn wp3_2_three_hub_heterogeneous_meshcore_meshtastic_bridge_30pct_drop_and_one_t
                 owners: &g.post_owners,
             },
             desk_enabled: false,
-            theme: HubTheme::Dark,
+            theme: HubTheme::default(),
             telemetry: None,
             outbox_queued: 0,
             now_epoch_secs: 0,
@@ -1415,7 +1415,7 @@ fn meshcore_dm_only_contact_name_resolution_startup_advert_and_private_receipt()
     assert_eq!(v4.board_sorted[2].urgency, lantern_ops::Urgency::Standard);
     assert!(v4.board_sorted[2].body.contains("standard test"));
 
-    // Roll Call displays EVAC (never AWAY) for WelfareStatus::Away!
+    // Roll Call shows WelfareStatus::Away (radio EVAC/AWAY) as "Left area", never AWAY.
     assert_eq!(v4.roll_call_sorted[0].status, WelfareStatus::Away);
     let hub_guard = hub.lock().unwrap();
     let ctx = lantern::ops_hub::PageCtx {
@@ -1434,7 +1434,7 @@ fn meshcore_dm_only_contact_name_resolution_startup_advert_and_private_receipt()
             owners: &hub_guard.post_owners,
         },
         desk_enabled: true,
-        theme: lantern::hub_access::HubTheme::Dark,
+        theme: lantern::hub_access::HubTheme::default(),
         telemetry: None,
         outbox_queued: 0,
         now_epoch_secs: 0,
@@ -1445,8 +1445,8 @@ fn meshcore_dm_only_contact_name_resolution_startup_advert_and_private_receipt()
     };
     let home_html = lantern::ops_hub::render_hub_index_html(&ctx, &v4);
     assert!(
-        home_html.contains(">EVAC<"),
-        "home Roll Call badge must display EVAC"
+        home_html.contains("<span class=tag>Left area</span>"),
+        "home Roll Call shows a radio EVAC check-in as Left area"
     );
     assert!(
         !home_html.contains(">AWAY<"),
