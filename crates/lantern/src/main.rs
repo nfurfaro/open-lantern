@@ -505,9 +505,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Ensure the requested channel exists (if reusing an existing vault with a new channel name).
     if vault.resolve_channel(&active_channel).is_err() {
         if !cli.init {
+            let known: Vec<String> = vault
+                .channels
+                .values()
+                .map(|c| format!("'{}'", c.name))
+                .collect();
             return Err(format!(
-                "channel '{}' not found in vault (pass --init to auto-create)",
-                active_channel
+                "channel '{}' not found in vault, which has {} (pass --init to add a new one)",
+                active_channel,
+                known.join(", ")
             )
             .into());
         }

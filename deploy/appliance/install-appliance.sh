@@ -91,6 +91,18 @@ if [[ -z "${BINARY_PATH}" || ! -x "${BINARY_PATH}" ]]; then
   exit 1
 fi
 
+# An existing vault only opens under the channel it was created with, so check that before
+# changing anything. Without --init this is a read-only command; its output is a secret invite.
+VAULT=/var/lib/lantern/lantern.enc
+if [[ -f "${VAULT}" ]]; then
+  if ! VAULT_ERROR="$("${BINARY_PATH}" --vault "${VAULT}" --channel "${CHANNEL}" --export-peer-invite 2>&1 >/dev/null)"; then
+    echo "Error: this device already has a hall that does not open as '${HALL_NAME}' (channel '${CHANNEL}')." >&2
+    printf '%s\n' "${VAULT_ERROR}" | sed 's/^/    /' >&2
+    echo "Nothing was changed. Re-run with the --hall-name (and --channel) used the first time." >&2
+    exit 1
+  fi
+fi
+
 echo "==> Installing Open Lantern appliance for '${HALL_NAME}' (channel='${CHANNEL}', ssid='${SSID}', iface='${IFACE}')"
 
 if [[ "${NO_APT}" -eq 0 ]] && command -v apt-get >/dev/null 2>&1; then
@@ -209,7 +221,7 @@ sed \
 chmod 0644 /etc/dnsmasq.d/lantern.conf
 
 # 6. Initialize encrypted vault & Desk PIN once (idempotent on re-run).
-if [[ ! -f /var/lib/lantern/lantern.enc ]]; then
+if [[ ! -f "${VAULT}" ]]; then
   su -s /bin/sh lantern -c \
     "/usr/local/bin/lantern --init --vault /var/lib/lantern/lantern.enc --channel '${CHANNEL}' --hall-name '${HALL_NAME}' --export-peer-invite" \
     > /var/lib/lantern/init-invite.txt
@@ -282,16 +294,41 @@ systemctl restart dnsmasq || true
 systemctl restart lantern.service || true
 
 # 10. Confirm the appliance is really up: a skipped or crash-looping unit must not look installed.
+# A crash-looping unit is briefly "active" on every restart, so the board must also answer and
+# every service must keep the same process for several checks in a row.
+board_answers() {
+  local status_line
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  status_line="$(timeout 3 bash -c '
+    exec 3<>/dev/tcp/10.0.0.1/80
+    printf "GET / HTTP/1.1\r\nHost: 10.0.0.1\r\nConnection: close\r\n\r\n" >&3
+    IFS= read -r line <&3
+    printf "%s" "$line"' 2>/dev/null)" || return 1
+  [[ "${status_line}" == "HTTP/1.1 200 "* ]]
+}
+service_pids() {
+  systemctl show -p MainPID --value hostapd dnsmasq lantern.service
+}
 appliance_ready() {
   systemctl is-active --quiet hostapd \
     && systemctl is-active --quiet dnsmasq \
     && systemctl is-active --quiet lantern.service \
-    && ip -4 -o addr show dev "${IFACE}" | grep -q ' 10\.0\.0\.1/24 '
+    && ip -4 -o addr show dev "${IFACE}" | grep -q ' 10\.0\.0\.1/24 ' \
+    && board_answers
 }
 READY=0
-for _ in $(seq 1 15); do
+STABLE=0
+LAST_PIDS=""
+for _ in $(seq 1 30); do
   sleep 1
-  if appliance_ready; then READY=1; break; fi
+  PIDS="$(service_pids)"
+  if appliance_ready && [[ "${PIDS}" == "${LAST_PIDS}" ]]; then
+    STABLE=$((STABLE + 1))
+  else
+    STABLE=0
+  fi
+  LAST_PIDS="${PIDS}"
+  if [[ "${STABLE}" -ge 5 ]]; then READY=1; break; fi
 done
 if [[ "${READY}" -ne 1 ]]; then
   echo "" >&2
@@ -300,6 +337,8 @@ if [[ "${READY}" -ne 1 ]]; then
     echo "    ${unit}: $(systemctl is-active "${unit}" || true)" >&2
   done
   ip -br addr show dev "${IFACE}" >&2 || true
+  echo "Last lantern log lines:" >&2
+  journalctl -b -u lantern -n 5 --no-pager -o cat >&2 || true
   echo "Inspect with: journalctl -b -u hostapd -u dnsmasq -u lantern" >&2
   exit 1
 fi
