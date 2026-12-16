@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Open Lantern — Turnkey Linux / Raspberry Pi Captive-Portal Appliance Installer (D7)
 #
-# Idempotent root setup script for Raspberry Pi OS (Bookworm Lite), Debian, or Ubuntu.
+# Idempotent root setup script for Raspberry Pi OS Lite (Trixie or Bookworm), Debian, or Ubuntu.
 # Configures:
 #   - Unprivileged `lantern` system user (`dialout` group, CAP_NET_BIND_SERVICE on :80)
 #   - `hostapd` open 2.4 GHz shelter AP (`ap_isolate=1`, SSID default `Lantern`)
@@ -118,25 +118,23 @@ if command -v udevadm >/dev/null 2>&1; then
   udevadm trigger --subsystem-match=tty || true
 fi
 
-# 3. Optional Raspberry Pi brcmfmac minimal-firmware toggle (~20 concurrent phones).
+# 3. Optional Raspberry Pi minimal Wi-Fi firmware (~20 concurrent phones).
+# Pi OS ships it as a Debian alternative (BCM43455: Pi 3B+, 4B, 5).
 if [[ "${PI_MINIMAL_WIFI}" -eq 1 ]]; then
-  FW_DIR="/lib/firmware/brcm"
-  if [[ -d "${FW_DIR}" ]]; then
-    for min_fw in "${FW_DIR}"/brcmfmac*-minimal.bin; do
-      [[ -e "${min_fw}" ]] || continue
-      base_fw="${min_fw%-minimal.bin}.bin"
-      if [[ -f "${base_fw}" && ! -L "${base_fw}" ]]; then
-        cp -n "${base_fw}" "${base_fw}.full.bak"
-      fi
-      ln -sf "$(basename "${min_fw}")" "${base_fw}"
-      echo "    Switched $(basename "${base_fw}") -> $(basename "${min_fw}") (takes effect on reboot)"
-    done
-  else
-    echo "    Note: ${FW_DIR} not found; skipping Pi minimal Wi-Fi firmware toggle."
+  FW_ALT="cyfmac43455-sdio.bin"
+  FW_MINIMAL="$(update-alternatives --list "${FW_ALT}" 2>/dev/null | grep -- '-minimal\.bin$' || true)"
+  if [[ -z "${FW_MINIMAL}" ]]; then
+    echo "Error: --pi-minimal-wifi: no minimal firmware alternative for ${FW_ALT} on this system." >&2
+    echo "       Re-run without --pi-minimal-wifi to keep the standard firmware." >&2
+    exit 1
   fi
+  update-alternatives --set "${FW_ALT}" "${FW_MINIMAL}"
+  echo "    Minimal Wi-Fi firmware selected (takes effect on reboot)"
 fi
 
 # 4. Configure static 10.0.0.1/24 AP interface and keep NetworkManager off it.
+# The networkd file only matters where systemd-networkd runs; Pi OS uses NetworkManager,
+# so the hostapd drop-in in step 5 is what restores the address on every boot.
 if [[ -d /etc/NetworkManager/conf.d ]]; then
   cat > /etc/NetworkManager/conf.d/99-lantern-unmanaged.conf <<EOF
 [keyfile]
@@ -156,6 +154,11 @@ ConfigureWithoutCarrier=yes
 EOF
 fi
 
+# Pi OS ships with Wi-Fi off, and NetworkManager re-applies its saved radio state at every
+# boot (even for unmanaged devices), so a one-off `rfkill unblock` does not survive a reboot.
+if command -v nmcli >/dev/null 2>&1 && systemctl is-active --quiet NetworkManager; then
+  nmcli radio wifi on
+fi
 if command -v rfkill >/dev/null 2>&1; then
   rfkill unblock wifi || true
 fi
@@ -170,9 +173,35 @@ sed \
   "${SCRIPT_DIR}/hostapd-lantern.conf" > /etc/hostapd/hostapd-lantern.conf
 chmod 0644 /etc/hostapd/hostapd-lantern.conf
 
-if [[ -f /etc/default/hostapd ]]; then
-  sed -i 's|^#*DAEMON_CONF=.*|DAEMON_CONF="/etc/hostapd/hostapd-lantern.conf"|' /etc/default/hostapd
-fi
+# Debian's hostapd.service is skipped (without an error) unless /etc/hostapd/hostapd.conf
+# exists, so point both its condition and its command line at our config instead.
+install -d -m 0755 /etc/systemd/system/hostapd.service.d /etc/systemd/system/dnsmasq.service.d
+cat > /etc/systemd/system/hostapd.service.d/lantern.conf <<EOF
+[Unit]
+ConditionFileNotEmpty=
+ConditionFileNotEmpty=/etc/hostapd/hostapd-lantern.conf
+StartLimitIntervalSec=0
+
+[Service]
+ExecStartPre=-/usr/sbin/rfkill unblock wifi
+ExecStart=
+ExecStart=/usr/sbin/hostapd -B -P /run/hostapd.pid /etc/hostapd/hostapd-lantern.conf
+ExecStartPost=/usr/sbin/ip addr replace 10.0.0.1/24 dev ${IFACE}
+Restart=on-failure
+RestartSec=2
+EOF
+
+# dnsmasq binds 10.0.0.1, so it must start after hostapd has assigned it, and retry until then.
+cat > /etc/systemd/system/dnsmasq.service.d/lantern.conf <<'EOF'
+[Unit]
+Wants=hostapd.service
+After=hostapd.service
+StartLimitIntervalSec=0
+
+[Service]
+Restart=on-failure
+RestartSec=2
+EOF
 
 sed \
   -e "s|^interface=.*|interface=${IFACE}|" \
@@ -247,9 +276,33 @@ chown lantern:lantern /var/lib/lantern/KIT-CARD.txt
 systemctl daemon-reload
 systemctl unmask hostapd 2>/dev/null || true
 systemctl enable hostapd dnsmasq lantern.service
-systemctl restart hostapd || echo "Warning: hostapd did not start yet (verify ${IFACE} AP support)."
-systemctl restart dnsmasq || echo "Warning: dnsmasq did not start yet (check port 53 conflicts)."
-systemctl restart lantern.service
+# A failed first start is retried by systemd, so judge the result by the check below.
+systemctl restart hostapd || true
+systemctl restart dnsmasq || true
+systemctl restart lantern.service || true
+
+# 10. Confirm the appliance is really up: a skipped or crash-looping unit must not look installed.
+appliance_ready() {
+  systemctl is-active --quiet hostapd \
+    && systemctl is-active --quiet dnsmasq \
+    && systemctl is-active --quiet lantern.service \
+    && ip -4 -o addr show dev "${IFACE}" | grep -q ' 10\.0\.0\.1/24 '
+}
+READY=0
+for _ in $(seq 1 15); do
+  sleep 1
+  if appliance_ready; then READY=1; break; fi
+done
+if [[ "${READY}" -ne 1 ]]; then
+  echo "" >&2
+  echo "Error: the files are installed, but the hotspot or hub is not running:" >&2
+  for unit in hostapd dnsmasq lantern; do
+    echo "    ${unit}: $(systemctl is-active "${unit}" || true)" >&2
+  done
+  ip -br addr show dev "${IFACE}" >&2 || true
+  echo "Inspect with: journalctl -b -u hostapd -u dnsmasq -u lantern" >&2
+  exit 1
+fi
 
 echo ""
 echo "==> Open Lantern appliance installed!"
