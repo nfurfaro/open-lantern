@@ -1112,6 +1112,8 @@ fn status_chips_use_plain_language_for_every_radio_state() {
     assert!(chips(RadioLink::Up, Some(5), 1).contains("Updates from 1 person today"));
     let starting = chips(RadioLink::Starting, None, 0);
     assert!(starting.contains("Radio starting") && starting.contains("No mesh messages yet"));
+    let silent = chips(RadioLink::NoAnswer, None, 0);
+    assert!(silent.contains("Radio not answering") && silent.contains("press its reset button"));
     let down = chips(RadioLink::Down, Some(7_200), 0);
     assert!(down.contains("Radio offline") && down.contains("Your posts are saved here"));
     assert!(down.contains("Heard from mesh 2 h ago"), "{down}");

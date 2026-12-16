@@ -505,6 +505,9 @@ pub enum RadioLink {
     NotConfigured,
     /// Serial port opened; waiting for the first bytes from the companion radio.
     Starting,
+    /// Serial port opened, but the radio has sent nothing for `RADIO_ANSWER_TIMEOUT` (e.g. it is
+    /// in firmware-update mode or runs firmware without a USB companion interface).
+    NoAnswer,
     /// The companion radio has sent data since the port opened.
     Up,
     /// Opening or reading the serial port failed (e.g. unplugged).
@@ -590,6 +593,10 @@ pub fn render_status_chips(s: &HubStatusView) -> String {
     match s.radio {
         RadioLink::NotConfigured => parts.push("Wi-Fi only".into()),
         RadioLink::Starting => parts.push("Radio starting".into()),
+        RadioLink::NoAnswer => {
+            parts.push("Radio not answering".into());
+            parts.push("Volunteers: press its reset button once".into());
+        }
         RadioLink::Up => parts.push("Radio connected".into()),
         RadioLink::Down => {
             parts.push("Radio offline".into());
@@ -1017,6 +1024,12 @@ impl HubServerState {
             .any(|s| *s == RadioLink::Starting)
         {
             RadioLink::Starting
+        } else if self
+            .registered_radio_transports
+            .values()
+            .any(|s| *s == RadioLink::NoAnswer)
+        {
+            RadioLink::NoAnswer
         } else if self
             .registered_radio_transports
             .values()

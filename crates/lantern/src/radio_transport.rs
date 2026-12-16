@@ -129,6 +129,10 @@ pub fn estimate_lora_toa_ms(payload_len: usize, sf: u8, bw_hz: u32, cr_denom: u8
 const NODEINFO_REQ_COOLDOWN_TICKS: u64 = 2_400;
 const MAX_NODEINFO_REQ_TRACKED: usize = 64;
 
+/// How long an open radio port may stay silent before the Hub reports [`RadioLink::NoAnswer`].
+/// A working radio answers the init commands at once; this leaves room for one that is booting.
+pub const RADIO_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Explicit radio link status reported by any [`RadioTransport`] implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RadioLinkStatus {
@@ -1065,6 +1069,10 @@ impl RadioBridgeParams {
 /// [`HubServerState`], supporting `0..N` simultaneous radios with cross-radio fanout.
 pub struct RadioBridgeSession {
     transport_id: usize,
+    /// When an unanswered port is reported as [`RadioLink::NoAnswer`].
+    answer_deadline: Instant,
+    /// Last link state published to the Hub, so the no-answer log line prints once.
+    link: RadioLink,
     self_id: PeerId,
     mode: MeshCoreBridgeMode,
     ssid: String,
@@ -1101,6 +1109,8 @@ impl RadioBridgeSession {
         );
         Self {
             transport_id: params.transport_id,
+            answer_deadline: now + RADIO_ANSWER_TIMEOUT,
+            link: RadioLink::Starting,
             self_id: params.self_id,
             mode: params.mode,
             ssid: params.ssid,
@@ -1231,7 +1241,18 @@ impl RadioBridgeSession {
         let inbound = match transport.poll_inbound() {
             Ok(ev) => {
                 self.lora_params = transport.lora_radio_params();
-                let status = RadioLink::from(transport.transport_status());
+                let status = match transport.transport_status() {
+                    RadioLinkStatus::Starting if now >= self.answer_deadline => RadioLink::NoAnswer,
+                    s => RadioLink::from(s),
+                };
+                if status == RadioLink::NoAnswer && self.link != RadioLink::NoAnswer {
+                    eprintln!(
+                        "lantern: {} radio has sent nothing for {}s although its USB port is open; check that it runs USB companion firmware and is not in firmware-update mode (press reset once)",
+                        transport.transport_name(),
+                        RADIO_ANSWER_TIMEOUT.as_secs()
+                    );
+                }
+                self.link = status;
                 let listen_win = self.rf_trickle_listen_window_ms();
                 if let Ok(mut guard) = st.lock() {
                     guard.set_transport_link(self.transport_id, status);
@@ -1895,6 +1916,60 @@ mod tests {
         assert!(
             max_mc < min_lf,
             "SF7/62.5kHz listen window ({min_mc}..{max_mc} ms) must be much shorter than SF11 LongFast ({min_lf}..{max_lf} ms)"
+        );
+    }
+
+    #[test]
+    fn silent_radio_becomes_no_answer_after_timeout_and_recovers_on_first_bytes() {
+        let t0 = Instant::now();
+        let (hub, hub_id) = make_test_hub(0x43, &[]);
+        let slot = hub
+            .lock()
+            .unwrap()
+            .register_radio_transport(RadioLink::Starting);
+        let mut mc = MeshCoreTransport::connect_and_init(
+            MockSerial::default(),
+            1,
+            0,
+            MeshCoreBridgeMode::Bridge,
+        )
+        .unwrap();
+        let mut session = RadioBridgeSession::new(
+            RadioBridgeParams::meshcore_default(
+                slot,
+                hub_id,
+                MeshCoreBridgeMode::Bridge,
+                "Lantern".into(),
+                0,
+                60,
+            ),
+            1,
+            t0,
+        );
+        let mut link_at = |mc: &mut MeshCoreTransport<MockSerial>, now: Instant| {
+            session.poll_once(mc, &hub, |_| {}, now);
+            hub.lock().unwrap().link.view(now).radio
+        };
+
+        let deadline = t0 + RADIO_ANSWER_TIMEOUT;
+        assert_eq!(
+            link_at(&mut mc, deadline - Duration::from_millis(1)),
+            RadioLink::Starting
+        );
+        assert_eq!(link_at(&mut mc, deadline), RadioLink::NoAnswer);
+        assert_eq!(
+            link_at(&mut mc, deadline + Duration::from_secs(600)),
+            RadioLink::NoAnswer
+        );
+
+        // A late answer recovers, and later silence is normal for a radio that has answered.
+        mc.serial_mut()
+            .push_rx(&encode_serial_frame(FRAME_RADIO_TO_HOST, &[0x00]).unwrap());
+        let late = deadline + Duration::from_secs(601);
+        assert_eq!(link_at(&mut mc, late), RadioLink::Up);
+        assert_eq!(
+            link_at(&mut mc, late + RADIO_ANSWER_TIMEOUT * 2),
+            RadioLink::Up
         );
     }
 
