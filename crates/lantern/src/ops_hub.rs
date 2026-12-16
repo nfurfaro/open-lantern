@@ -5,7 +5,8 @@
 //! - Per-IP token-bucket rate limiter (`429 Too Many Requests`).
 //! - Form CSRF nonce validation (`403 Forbidden` on missing/invalid nonce).
 //! - ZERO JavaScript, HTML-escaping all untrusted user input. A first visit to `GET /`
-//!   (page + stylesheet + logo + radar) fits [`FIRST_LOAD_BUDGET_BYTES`] on the wire:
+//!   (page + stylesheet + logo) fits [`FIRST_LOAD_BUDGET_BYTES`] on the wire, and so does
+//!   `GET /rose` with its chart:
 //!   every list on the overview is count-capped and text bodies are gzip-encoded when the
 //!   client accepts it. Filtering and search are plain `GET` query strings (`/roll?s=help&q=jo`).
 //! - `GET /blob/<blake3_hex>` serves files from `--blob-dir` ONLY when
@@ -36,8 +37,8 @@ use lantern_ops::{
     MAX_POST_CONTACT_LEN, MAX_POST_PLACE_LEN, MAX_TEAM_CALLSIGN_LEN, MAX_TEAM_SECTOR_LEN,
     OPS_TAG_PQ_AUTH_V1, OpHash, OpsAtom, OpsAtomWire, OpsConfig, OpsEvent, OpsHalfReassembler,
     OpsState, OpsWireFrame, PeerId, PostKind, PostLifecycleView, PostView, PqBurnRevocationV1,
-    ProjectedView, QCode, RosterVouchV1, SignedOpsTxV1, SubjectKey, TaskState, TeamKey, TrustBadge,
-    Urgency, WelfareStatus, bucket_index, compute_repair_ops, compute_repair_pq_burns,
+    ProjectedView, QCode, RosterVouchV1, SignedOpsTxV1, SubjectKey, TaskState, TeamKey, TeamView,
+    TrustBadge, Urgency, WelfareStatus, bucket_index, compute_repair_ops, compute_repair_pq_burns,
     compute_sub_bucket_repair_ops, compute_sub_bucket_repair_pq_burns, compute_sync_digest,
     compute_sync_sub_digest, decode_wire_frame_with_auth, deterministic_link_winner_with_peers,
     encode_tx_for_mtu_pq, hub_sas_words, open_pq_auth_frame, seal_pq_auth_frame,
@@ -50,10 +51,10 @@ use tokio::sync::Notify;
 use crate::current_utc_day_epoch;
 use crate::fuzzy::{Score, fuzzy_score};
 use crate::hub_access::{
-    BROWSER_COOKIE, BROWSER_COOKIE_MAX_AGE_SECS, CloseRights, CookieSecret, DESK_COOKIE,
-    DESK_SESSION_TTL, DeskAccess, DeskLogin, DeskPin, Fingerprint, GuestOrigin, GuestRows,
-    HubCookies, HubTheme, OwnerFileError, PostOwners, SameSite, Viewer, expire_cookie, handle_key,
-    set_cookie, set_theme_cookie,
+    BROWSER_COOKIE, BROWSER_COOKIE_MAX_AGE_SECS, Brightness, CloseRights, CookieSecret,
+    DESK_COOKIE, DESK_SESSION_TTL, DeskAccess, DeskLogin, DeskPin, Fingerprint, GuestOrigin,
+    GuestRows, HubCookies, HubTheme, OwnerFileError, Palette, PostOwners, SameSite, Viewer,
+    expire_cookie, handle_key, set_cookie, set_theme_cookie,
 };
 pub use crate::lantern_vault::LanternPeerInvite;
 use crate::lantern_vault::{
@@ -79,19 +80,22 @@ pub const MAX_DESK_FERRY_REQUEST_BYTES: usize = 256 * 1024;
 /// Suppression window for identical stock-radio `NEED`/`OFFER` echoes across multiple repeaters on one Hub.
 pub const RADIO_AID_ECHO_TTL: Duration = Duration::from_secs(180);
 
-/// Wire-byte budget for a first visit to `GET /`: page + `/s.css` + `/logo.jpg` + `/radar.svg`,
-/// gzip-encoded. ~16 KB is roughly what a server sends in its first TCP flight (10 x MSS), so
+/// Wire-byte budget for a first visit to `GET /` (page + `/s.css` + `/logo.jpg`) and to
+/// `GET /rose` (the same plus `/radar.svg`), gzip-encoded. ~16 KB is roughly what a server sends in its first TCP flight (10 x MSS), so
 /// a cold load completes in one round trip even on a congested shelter Wi-Fi.
 pub const FIRST_LOAD_BUDGET_BYTES: usize = 16_384;
 
-/// Roll Call tiles shown on `GET /` (HELP sorts first); the rest live on `GET /roll`.
-pub const OVERVIEW_MAX_TILES: usize = 48;
+/// Roll Call rows shown on `GET /` (HELP sorts first); the rest live on `GET /roll`.
+pub const OVERVIEW_MAX_TILES: usize = 8;
 
-/// Board posts shown on `GET /` (unanswered NEED sorts first); the rest live on `GET /board`.
-pub const OVERVIEW_MAX_POSTS: usize = 12;
+/// Open Needs shown on `GET /` (unanswered and most urgent first); the rest live on `GET /board`.
+pub const OVERVIEW_MAX_NEEDS: usize = 6;
 
-/// Verified files shown on `GET /`; the rest live on `GET /info`.
-pub const OVERVIEW_MAX_FILES: usize = 6;
+/// Open Offers shown on `GET /`; the rest live on `GET /board`.
+pub const OVERVIEW_MAX_OFFERS: usize = 4;
+
+/// Field teams shown on `GET /`; the rest are on `GET /summary`.
+pub const OVERVIEW_MAX_TEAMS: usize = 6;
 
 /// Bodies smaller than this are sent uncompressed (gzip framing would not pay for itself).
 const GZIP_MIN_BYTES: usize = 512;
@@ -581,37 +585,35 @@ fn ago_label(secs: u64) -> String {
     }
 }
 
-/// Header status chips (plain language). Never claims more than the shell observed: "people"
-/// counts authors of verified updates received, not radios in range.
+/// Connection status line under the header (plain language, `" · "`-separated). Never claims
+/// more than the shell observed: "people" counts authors of verified updates received, not
+/// radios in range.
 pub fn render_status_chips(s: &HubStatusView) -> String {
-    let mut out = String::new();
+    let mut parts: Vec<String> = Vec::new();
     match s.radio {
-        RadioLink::NotConfigured => out.push_str("<span class=ch>Wi-Fi only</span>"),
-        RadioLink::Starting => out.push_str("<span class=\"ch wn\"><i></i>Radio starting</span>"),
-        RadioLink::NoAnswer => out.push_str(
-            "<span class=\"ch wn\"><i></i>Radio not answering</span><span class=ch>Volunteers: press its reset button once</span>",
-        ),
-        RadioLink::Up => out.push_str("<span class=\"ch ok\"><i></i>Radio connected</span>"),
-        RadioLink::Down => out.push_str(
-            "<span class=\"ch wn\"><i></i>Radio offline</span><span class=ch>Your posts are saved here</span>",
-        ),
+        RadioLink::NotConfigured => parts.push("Wi-Fi only".into()),
+        RadioLink::Starting => parts.push("Radio starting".into()),
+        RadioLink::NoAnswer => {
+            parts.push("Radio not answering".into());
+            parts.push("Volunteers: press its reset button once".into());
+        }
+        RadioLink::Up => parts.push("Radio connected".into()),
+        RadioLink::Down => {
+            parts.push("Radio offline".into());
+            parts.push("Your posts are saved here".into());
+        }
     }
     match (s.radio, s.last_heard_secs) {
-        (_, Some(secs)) => out.push_str(&format!(
-            "<span class=ch>Heard from mesh {}</span>",
-            ago_label(secs)
-        )),
+        (_, Some(secs)) => parts.push(format!("Heard from mesh {}", ago_label(secs))),
         (RadioLink::NotConfigured, None) => {}
-        (_, None) => out.push_str("<span class=ch>No mesh messages yet</span>"),
+        (_, None) => parts.push("No mesh messages yet".into()),
     }
     match s.people_today {
         0 => {}
-        1 => out.push_str("<span class=ch>Updates from 1 person today</span>"),
-        n => out.push_str(&format!(
-            "<span class=ch>Updates from {n} people today</span>"
-        )),
+        1 => parts.push("Updates from 1 person today".into()),
+        n => parts.push(format!("Updates from {n} people today")),
     }
-    out
+    parts.join(" · ")
 }
 
 impl HubServerState {
@@ -3180,14 +3182,6 @@ fn short_peer(peer: &PeerId, petnames: &BTreeMap<PeerId, String>) -> String {
     format!("{}..", &h[..8])
 }
 
-fn format_trust(t: TrustBadge) -> &'static str {
-    match t {
-        TrustBadge::Verified => "Verified",
-        TrustBadge::GuestViaHub => "At a Hall",
-        TrustBadge::Quarantined => "<span class=q>Unverified</span>",
-    }
-}
-
 /// Plain-language bulletin age for non-technical readers (day granularity, clockless `C7`).
 fn bulletin_age_label(c: ClockBadge) -> String {
     match c {
@@ -3198,7 +3192,7 @@ fn bulletin_age_label(c: ClockBadge) -> String {
     }
 }
 
-/// Pinned coordinator bulletin bar (`C8`), or empty when nothing is pinned.
+/// Pinned coordinator notice (`C8`), or empty when nothing is pinned.
 ///
 /// Worst case ~880 B (112 B body fully entity-escaped), always rendered ahead of the
 /// size-capped Roll Call / Board sections so it can never be truncated away.
@@ -3207,7 +3201,7 @@ pub fn render_bulletin_card(view: &ProjectedView, petnames: &BTreeMap<PeerId, St
         return String::new();
     };
     format!(
-        "<div class=pin><span class=pb>OFFICIAL NOTICE</span><span class=ptx>{}</span><span class=pm>FROM COORDINATOR · {} · {} · Verified</span></div>",
+        "<div class=note><b>Notice:</b> {}<small>From the coordinator at {} · {} · Verified</small></div>",
         html_escape(&b.body),
         html_escape(&short_peer(&b.author, petnames)),
         bulletin_age_label(b.clock),
@@ -3239,16 +3233,60 @@ fn stylesheet_href() -> &'static str {
     })
 }
 
+/// `class` of `<html>` selecting the theme's CSS variables. Cabin light is the stylesheet's
+/// `:root`, so it needs none.
+fn theme_class(theme: HubTheme) -> String {
+    match (theme.palette, theme.brightness) {
+        (Palette::Cabin, Brightness::Light) => String::new(),
+        (p, Brightness::Light) => format!(" class={}", p.as_str()),
+        (p, Brightness::Dark) => format!(" class=\"{} dark\"", p.as_str()),
+    }
+}
+
 /// `<head>` shared by every Hub page. `title` must already be HTML-safe.
 fn page_head_themed(title: &str, theme: HubTheme) -> String {
-    let (cls, scheme) = match theme {
-        HubTheme::Dark => ("", "dark"),
-        HubTheme::Light => (" class=light", "light"),
-    };
     format!(
-        "<!doctype html><html lang=en-CA{cls}><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><meta name=color-scheme content={scheme}><title>{title}</title><link rel=icon href=/logo.jpg><link rel=stylesheet href=\"{}\">",
+        "<!doctype html><html lang=en-CA{}><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><meta name=color-scheme content={}><title>{title}</title><link rel=icon href=/logo.jpg><link rel=stylesheet href=\"{}\">",
+        theme_class(theme),
+        theme.brightness.as_str(),
         stylesheet_href()
     )
+}
+
+/// Start of every page: `<head>`, the header, the connection line, the desk bar when signed in,
+/// and the opening `<main>`. `title` must already be HTML-safe.
+fn page_start(title: &str, ctx: &PageCtx<'_>) -> String {
+    let mut out = page_head_themed(title, ctx.theme);
+    out.push_str(&render_header(ctx));
+    out.push_str(MAIN_OPEN);
+    out.push_str(&format!(
+        "<p class=stl>{}</p>",
+        render_status_chips(&ctx.status)
+    ));
+    if ctx.is_desk() {
+        let who = ctx
+            .coordinator_name
+            .map(|n| format!(" · {}", html_escape(n)))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "<div class=dbar><span>● Staff desk{who}</span><a href=/desk>Desk tools</a></div>"
+        ));
+    }
+    out
+}
+
+/// Opening `<main>` of every page; `GET /` inserts its one-off banners right after it.
+const MAIN_OPEN: &str = "<main>";
+
+/// "Back to board" link at the top of every page except the board itself.
+const BACK_LINK: &str = "<a class=back href=/>← Back to board</a>";
+
+/// Display name of this hall: its petname, else the channel name.
+fn hall_label(ctx: &PageCtx<'_>) -> String {
+    ctx.petnames
+        .get(&ctx.rights.hub_id)
+        .cloned()
+        .unwrap_or_else(|| ctx.channel_name.to_string())
 }
 
 /// Headline counts shown in the Command & Resident Switchboard KPI cards.
@@ -3452,32 +3490,11 @@ impl PageCtx<'_> {
     }
 }
 
-/// Site header shared by every page: brand pill, inline radio/mesh telemetry, and utility buttons.
-pub fn render_header(ctx: &PageCtx<'_>, _counts: &HubCounts) -> String {
-    let desk_chip = if ctx.is_desk() {
-        "<a class=\"ch dk\" href=/desk><i></i>Desk</a>"
-    } else if ctx.desk_enabled {
-        "<a class=\"ch inf\" href=/desk>Desk PIN</a>"
-    } else {
-        ""
-    };
-    let theme_chip = match ctx.theme {
-        HubTheme::Dark => {
-            "<a class=\"ch inf thm\" href=\"/theme?m=light\" title=\"Switch to Daylight mode\" aria-label=\"Switch to Daylight mode\">☀</a>"
-        }
-        HubTheme::Light => {
-            "<a class=\"ch inf thm\" href=\"/theme?m=dark\" title=\"Switch to Night mode\" aria-label=\"Switch to Night mode\">☾</a>"
-        }
-    };
-    let map_chip = if ctx.has_map_tiles {
-        "<a class=\"ch inf\" href=/map>Map</a>"
-    } else {
-        ""
-    };
+/// Site header shared by every page: brand, this hall's name, and the Menu link.
+pub fn render_header(ctx: &PageCtx<'_>) -> String {
     format!(
-        "<header class=hb><div class=w><div class=hr><a class=brand href=/><img class=lg src=/logo.jpg alt=\"\" width=34 height=34>Lantern</a><span class=chn>{}</span><div class=tlm>{}</div><div class=st>{theme_chip}<a class=\"ch inf\" href=/matches>Matches</a><a class=\"ch inf\" href=/info>Info &amp; Files</a><a class=\"ch inf\" href=/summary>Shift Sheet</a><a class=\"ch inf\" href=/guide>Quickstart</a>{map_chip}{desk_chip}</div></div></div></header>",
-        html_escape(ctx.channel_name),
-        render_status_chips(&ctx.status),
+        "<header class=hd><div><a class=brand href=/>Lantern</a><span class=hall>{}</span><a class=mn href=/menu>Menu</a></div></header>",
+        html_escape(&hall_label(ctx)),
     )
 }
 
@@ -3503,6 +3520,8 @@ pub enum HubQueryError {
     UnknownStatus(String),
     UnknownPostKind(String),
     UnknownCategory(String),
+    UnknownPalette(String),
+    UnknownBrightness(String),
 }
 
 impl std::fmt::Display for HubQueryError {
@@ -3516,8 +3535,29 @@ impl std::fmt::Display for HubQueryError {
                 f,
                 "unknown category '{c}' (use med, h2o, pwr, shl, sar, tool, haz, com or other)"
             ),
+            Self::UnknownPalette(p) => {
+                write!(f, "unknown theme '{p}' (use cabin, lantern or maple)")
+            }
+            Self::UnknownBrightness(m) => write!(f, "unknown mode '{m}' (use light or dark)"),
         }
     }
+}
+
+/// Parse a `GET /theme` query (`p=<palette>&m=<light|dark>`). Whatever is left out keeps its
+/// value from `current`; unknown values are rejected.
+pub fn parse_theme_query(raw_query: &str, current: HubTheme) -> Result<HubTheme, HubQueryError> {
+    let params = parse_form_urlencoded(raw_query);
+    let palette = match params.get("p").map(|s| s.trim()) {
+        None | Some("") => current.palette,
+        Some(p) => Palette::parse(p).ok_or_else(|| HubQueryError::UnknownPalette(p.into()))?,
+    };
+    let brightness = match params.get("m").map(|s| s.trim()) {
+        None | Some("") => current.brightness,
+        Some(m) => {
+            Brightness::parse(m).ok_or_else(|| HubQueryError::UnknownBrightness(m.into()))?
+        }
+    };
+    Ok(HubTheme::new(palette, brightness))
 }
 
 /// Parse a raw `/roll` query string (`s=help&q=john`). An empty `s` means "all".
@@ -3734,117 +3774,91 @@ fn roll_name(row: &CheckInView, petnames: &BTreeMap<PeerId, String>) -> String {
     }
 }
 
-/// One Roll Call tile: status, name, the note (at most 32 bytes, so it always fits) and age +
-/// origin, all visible at once; nothing to tap open.
-pub fn render_roll_tile(row: &CheckInView, petnames: &BTreeMap<PeerId, String>) -> String {
-    let (cls, word) = if row.trust == TrustBadge::Quarantined {
-        ("q", "Unverified")
+/// One Roll Call row: status, name, the note (at most 32 bytes, so it always fits), age, and
+/// the hall it came from when that isn't this one. Rows needing help sit in a tinted block.
+/// `actions` is extra markup shown under the row (desk controls), or empty.
+pub fn render_roll_row(row: &CheckInView, ctx: &PageCtx<'_>, actions: &str) -> String {
+    let quarantined = row.trust == TrustBadge::Quarantined;
+    let word = if quarantined {
+        "Unverified"
     } else {
         match row.status {
-            WelfareStatus::Help => ("h", "Need help"),
-            WelfareStatus::Safe => ("s", "Safe"),
-            WelfareStatus::Away => ("a", "Evac"),
+            WelfareStatus::Help => "⚠ Needs help",
+            WelfareStatus::Safe => "Safe",
+            WelfareStatus::Away => "Left area",
         }
     };
-    let via = match row.trust {
-        TrustBadge::Verified => "member".to_string(),
-        TrustBadge::GuestViaHub => match row.subject {
-            SubjectKey::Guest { hub, .. } => {
-                format!("at {}", html_escape(&short_peer(&hub, petnames)))
-            }
-            SubjectKey::Member(_) => "at this hall".to_string(),
-        },
-        TrustBadge::Quarantined => "Unverified".to_string(),
-    };
-    let note = if row.note.is_empty() {
-        String::new()
-    } else {
-        format!("<p>{}</p>", html_escape(&row.note))
-    };
+    let mut meta: Vec<String> = Vec::new();
+    if !row.note.is_empty() {
+        meta.push(html_escape(&row.note));
+    }
+    meta.push(age_word(row.clock));
+    match (row.trust, row.subject) {
+        (TrustBadge::Verified, _) => meta.push("Member".into()),
+        (TrustBadge::GuestViaHub, SubjectKey::Guest { hub, .. }) if hub != ctx.rights.hub_id => {
+            meta.push(format!(
+                "At {}",
+                html_escape(&short_peer(&hub, ctx.petnames))
+            ))
+        }
+        _ => {}
+    }
+    let sos = row.status == WelfareStatus::Help && !quarantined;
     format!(
-        "<div class=\"t {cls}\"><i>{word}</i><b>{}</b>{note}<small>{} · {via}</small></div>",
-        html_escape(&roll_name(row, petnames)),
-        age_word(row.clock),
+        "<div class=\"row{}\"><span class=tag>{word}</span><b>{}</b><span class=meta>{}</span>{actions}</div>",
+        if sos { " sos" } else { "" },
+        html_escape(&roll_name(row, ctx.petnames)),
+        meta.join(" · "),
     )
 }
 
-/// Filter chips (with live counts) and the search box shared by `GET /` and `GET /roll`.
-/// `active` highlights the current chip; `None` means no chip is selected (overview).
-fn render_roll_controls(
-    view: &ProjectedView,
-    filter: &RollFilter,
-    active: Option<Option<WelfareStatus>>,
-) -> String {
+/// Status chips (with live counts) and the search box for `GET /roll`.
+fn render_roll_controls(view: &ProjectedView, filter: &RollFilter) -> String {
     let count = |s: WelfareStatus| {
         view.roll_call_sorted
             .iter()
             .filter(|r| r.status == s)
             .count()
     };
-    let chip = |status: Option<WelfareStatus>, cls: &str, label: &str, n: usize| {
-        let on = if active == Some(status) { " on" } else { "" };
+    let chip = |status: Option<WelfareStatus>, label: &str, n: usize| {
+        let on = if filter.status == status {
+            " class=on"
+        } else {
+            ""
+        };
         format!(
-            "<a class=\"fc{cls}{on}\" href=\"{}\">{label} <b>{n}</b></a>",
+            "<a{on} href=\"{}\">{label} {n}</a>",
             filter.href_with_status(status)
         )
     };
     let hidden_status = filter
         .status
-        .filter(|_| active.is_some())
         .map(|s| format!("<input type=hidden name=s value={}>", status_slug(s)))
         .unwrap_or_default();
     format!(
-        "<nav class=fl>{}{}{}{}</nav><form class=sr method=get action=/roll role=search>{hidden_status}<input type=search name=q value=\"{}\" placeholder=\"Find a name or note (typos OK)\" maxlength={MAX_ROLL_QUERY_LEN} aria-label=\"Search roll call\"><button>Find</button></form>",
-        chip(None, "", "All", view.roll_call_sorted.len()),
+        "<nav class=chips aria-label=\"Show only\">{}{}{}{}</nav><form class=find method=get action=/roll role=search>{hidden_status}<input type=search name=q value=\"{}\" placeholder=\"Find a name or note\" maxlength={MAX_ROLL_QUERY_LEN} aria-label=\"Search roll call\"><button>Find</button></form>",
+        chip(None, "All", view.roll_call_sorted.len()),
         chip(
             Some(WelfareStatus::Help),
-            " h",
             "Need help",
             count(WelfareStatus::Help)
         ),
         chip(
             Some(WelfareStatus::Safe),
-            " s",
             "Safe",
             count(WelfareStatus::Safe)
         ),
         chip(
             Some(WelfareStatus::Away),
-            " a",
-            "Evac",
+            "Left",
             count(WelfareStatus::Away)
         ),
         html_escape(filter.query.as_deref().unwrap_or("")),
     )
 }
 
-/// "See all" link closing a capped overview section.
-fn see_all(href: &str, label: &str) -> String {
-    format!("<a class=more href={href}>{label} →</a>")
-}
-
-/// Compact inline pill for the overview's `ROLL CALL · RECENT CHECK-INS` panel (no tall cards).
-fn render_roll_chip(row: &CheckInView, ctx: &PageCtx<'_>) -> String {
-    let (cls, tag) = if row.trust == TrustBadge::Quarantined {
-        ("q", "UNVERIFIED")
-    } else {
-        match row.status {
-            WelfareStatus::Help => ("h", "HELP"),
-            WelfareStatus::Safe => ("s", "SAFE"),
-            WelfareStatus::Away => ("a", "EVAC"),
-        }
-    };
-    let name = html_escape(&roll_name(row, ctx.petnames));
-    let note = if row.note.is_empty() {
-        String::new()
-    } else {
-        format!("<span class=rcn> · {}</span>", html_escape(&row.note))
-    };
-    let desk_ctrl = render_desk_guest_actions(row, ctx, "/");
-    format!("<span class=\"rc {cls}\"><b>{tag}</b> {name}{note}{desk_ctrl}</span>")
-}
-
-/// Compact Desk `Mark Safe` / `Dismiss` buttons for guest Roll Call entries (`D9` / WP-1.3).
+/// Desk `Mark safe` / `Dismiss` buttons for a guest Roll Call row (`D9` / WP-1.3); empty for
+/// anyone not signed in at the desk. `redirect` is where the desk returns afterwards.
 fn render_desk_guest_actions(row: &CheckInView, ctx: &PageCtx<'_>, redirect: &str) -> String {
     if !ctx.is_desk() {
         return String::new();
@@ -3852,351 +3866,415 @@ fn render_desk_guest_actions(row: &CheckInView, ctx: &PageCtx<'_>, redirect: &st
     let SubjectKey::Guest { hub, slot } = row.subject else {
         return String::new();
     };
-    let csrf_esc = html_escape(ctx.csrf_nonce);
-    let hub_hex = hub.to_hex();
-    let mut out = String::new();
+    let hidden = format!(
+        "<input type=hidden name=csrf value=\"{}\"><input type=hidden name=hub value=\"{}\"><input type=hidden name=slot value=\"{slot}\"><input type=hidden name=redirect value=\"{redirect}\">",
+        html_escape(ctx.csrf_nonce),
+        hub.to_hex(),
+    );
+    let mut out = String::from("<div class=ra>");
     if hub == ctx.rights.hub_id && row.status == WelfareStatus::Help {
         out.push_str(&format!(
-            " <form class=cf style=\"display:inline\" method=post action=/desk/resolve-guest><input type=hidden name=csrf value=\"{csrf_esc}\"><input type=hidden name=hub value=\"{hub_hex}\"><input type=hidden name=slot value=\"{slot}\"><input type=hidden name=action value=safe><input type=hidden name=redirect value=\"{redirect}\"><button class=cb type=submit>Mark Safe</button></form>"
+            "<form method=post action=/desk/resolve-guest>{hidden}<input type=hidden name=action value=safe><button>Mark safe</button></form>"
         ));
     }
     out.push_str(&format!(
-        " <form class=cf style=\"display:inline\" method=post action=/desk/resolve-guest><input type=hidden name=csrf value=\"{csrf_esc}\"><input type=hidden name=hub value=\"{hub_hex}\"><input type=hidden name=slot value=\"{slot}\"><input type=hidden name=action value=dismiss><input type=hidden name=redirect value=\"{redirect}\"><button class=cb type=submit>Dismiss</button></form>"
+        "<form method=post action=/desk/resolve-guest>{hidden}<input type=hidden name=action value=dismiss><button>Dismiss</button></form></div>"
     ));
     out
 }
 
-/// One row of the overview's `ACTIVE TRIAGE MATRIX` table (`GET /`).
-fn render_triage_row(
-    post: &PostView,
-    petnames: &BTreeMap<PeerId, String>,
-    matched: &BTreeSet<u8>,
-    rights: &CloseRights<'_>,
-    csrf_nonce: &str,
-    coordinator_name: Option<&str>,
-) -> String {
-    let (sev_cls, sev_txt, data_k) = if post.post_kind == PostKind::Offer {
-        ("s-off", "Offer", "off")
-    } else {
-        match post.urgency {
-            Urgency::Emergency => ("s-emg", "Emergency", "urg"),
-            Urgency::Urgent => ("s-urg", "Urgent", "urg"),
-            Urgency::Standard => ("s-std", "Standard", "std"),
-        }
-    };
-    let cat = if post.q_code == QCode::NONE {
-        "OTHER"
-    } else {
-        qcode_short_name(post.q_code)
-    };
-    let cat_esc = html_escape(&cat.to_ascii_uppercase());
-    let body = html_escape(&post.body);
-    let place = if post.place.is_empty() {
-        "—".to_string()
-    } else {
-        html_escape(&post.place)
-    };
-    let (st_cls, st_txt) = match &post.lifecycle {
-        PostLifecycleView::Closed => ("st-m", "CLOSED".to_string()),
-        PostLifecycleView::Answered(resps) => {
-            let first = resps
-                .first()
-                .map(|p| html_escape(&short_peer(p, petnames)))
-                .unwrap_or_else(|| "ANSWERED".to_string());
-            ("st-k", format!("{first} · ✓"))
-        }
-        PostLifecycleView::Open => match post.task_state {
-            TaskState::Assigned if !post.assigned_unit.is_empty() => {
-                ("st-k", format!("{} · ✓", html_escape(&post.assigned_unit)))
-            }
-            TaskState::Matched => ("st-k", "MATCHED · ✓".to_string()),
-            TaskState::Done => ("st-k", "DONE · ✓".to_string()),
-            TaskState::Hold => ("st-a", "HOLD".to_string()),
-            _ if post.post_kind == PostKind::Offer => ("st-k", "READY · ✓".to_string()),
-            _ if is_matchable_post(post) && matched.contains(&post.q_code.to_byte()) => {
-                ("st-k", "<a class=mt href=/matches>⇄ MATCH</a>".to_string())
-            }
-            _ if matches!(post.urgency, Urgency::Emergency | Urgency::Urgent) => {
-                ("st-a", "UNASSIGNED".to_string())
-            }
-            _ => ("st-a", "OPEN".to_string()),
-        },
-    };
-    let target_k = format!(
+/// Compact key naming one post version in Close/Assign forms:
+/// `"<author_prefix_hex>:<slot>:<slot_inc>:<slot_seq>"` (see [`parse_post_target_key`]).
+fn post_target_key(post: &PostView) -> String {
+    format!(
         "{}:{}:{}:{}",
         hex::encode(&post.key.author.0[..8]),
         post.key.slot,
         post.slot_inc,
         post.slot_seq,
-    );
-    let close_btn = if rights.may_close(post) {
-        format!(" <button class=cb form=cl name=k value=\"{target_k}\">Close</button>")
-    } else {
-        String::new()
-    };
-    let contact_line = if post.contact.is_empty() {
-        String::new()
-    } else {
-        format!(" <small class=sub>· {}</small>", html_escape(&post.contact))
-    };
-    let assign_drawer = if rights.viewer == Viewer::Desk
+    )
+}
+
+/// Words on a post's tag line: unverified, urgency or kind, category, and progress.
+fn post_tag_words(
+    post: &PostView,
+    matched: &BTreeSet<u8>,
+    petnames: &BTreeMap<PeerId, String>,
+) -> Vec<String> {
+    let mut tag: Vec<String> = Vec::new();
+    if post.trust == TrustBadge::Quarantined {
+        tag.push("Unverified".into());
+    }
+    match (post.post_kind, post.urgency) {
+        (PostKind::Offer, _) => tag.push("Offer".into()),
+        (PostKind::Need, Urgency::Emergency) => tag.push("⚠ Emergency".into()),
+        (PostKind::Need, Urgency::Urgent) => tag.push("Urgent".into()),
+        (PostKind::Need, Urgency::Standard) if post.q_code == QCode::NONE => {
+            tag.push("Need".into())
+        }
+        (PostKind::Need, Urgency::Standard) => {}
+    }
+    if post.q_code != QCode::NONE {
+        tag.push(html_escape(qcode_plain_name(post.q_code)));
+    }
+    match &post.lifecycle {
+        PostLifecycleView::Closed => tag.push("Closed".into()),
+        PostLifecycleView::Answered(resps) => {
+            let names: Vec<String> = resps
+                .iter()
+                .map(|p| html_escape(&short_peer(p, petnames)))
+                .collect();
+            tag.push(format!("Answered by {}", names.join(", ")));
+        }
+        PostLifecycleView::Open => match post.task_state {
+            TaskState::Assigned if !post.assigned_unit.is_empty() => {
+                tag.push(format!("Assigned: {}", html_escape(&post.assigned_unit)))
+            }
+            TaskState::Matched => tag.push("Matched".into()),
+            TaskState::Done => tag.push("Done".into()),
+            TaskState::Hold => tag.push("On hold".into()),
+            _ if is_matchable_post(post) && matched.contains(&post.q_code.to_byte()) => {
+                tag.push("<a href=/matches>Match found</a>".into())
+            }
+            _ => {}
+        },
+    }
+    if post.confirmed && post.lifecycle == PostLifecycleView::Open {
+        tag.push("Confirmed".into());
+    }
+    tag
+}
+
+/// One Need or Offer as a row (shared by `GET /` and `GET /board`): tag line, the text, where /
+/// who / when, and the Close and Assign controls this viewer may use. Open emergency needs sit
+/// in a tinted block so they are seen first.
+fn render_post_row(post: &PostView, ctx: &PageCtx<'_>, matched: &BTreeSet<u8>) -> String {
+    let rights = &ctx.rights;
+    let tag = post_tag_words(post, matched, ctx.petnames).join(" · ");
+    let mut meta: Vec<String> = Vec::new();
+    if !post.place.is_empty() {
+        meta.push(html_escape(&post.place));
+    }
+    if !post.contact.is_empty() {
+        meta.push(format!("Contact: {}", html_escape(&post.contact)));
+    }
+    // Every web and stock-radio post is signed by this Hub on someone's behalf, so the
+    // signature only vouches for the Hub, not the person (`#13`).
+    if post.key.author != rights.hub_id && post.trust != TrustBadge::Quarantined {
+        meta.push(format!(
+            "From {}",
+            html_escape(&short_peer(&post.key.author, ctx.petnames))
+        ));
+    }
+    meta.push(age_word(post.clock));
+    let target_k = post_target_key(post);
+    let mut actions = String::new();
+    if rights.may_close(post) {
+        let label = if rights.viewer == Viewer::Desk {
+            "Close"
+        } else {
+            "Close my post"
+        };
+        actions.push_str(&format!(
+            "<button form=cl name=k value=\"{target_k}\">{label}</button>"
+        ));
+    }
+    let assign = if rights.viewer == Viewer::Desk
         && !matches!(post.lifecycle, PostLifecycleView::Closed)
         && post.trust != TrustBadge::Quarantined
     {
-        let csrf_esc = html_escape(csrf_nonce);
         let unit_val = if post.assigned_unit.is_empty() {
-            html_escape(coordinator_name.unwrap_or(""))
+            html_escape(ctx.coordinator_name.unwrap_or(""))
         } else {
             html_escape(&post.assigned_unit)
         };
         format!(
-            "<details class=asgd><summary>Assign</summary><form method=post action=/assign><input type=hidden name=csrf value=\"{csrf_esc}\"><input type=hidden name=k value=\"{target_k}\"><input type=hidden name=confirmed value=1><select name=state aria-label=Status><option value=assigned>Assigned</option><option value=matched>Matched</option><option value=hold>Hold</option><option value=done>Done</option><option value=unassigned>Unassigned</option></select><input name=unit placeholder=Unit maxlength=16 value=\"{unit_val}\"><label style=\"font-size:11px\"><input type=checkbox name=keep_open value=1> Keep post open</label><button>Save</button></form></details>"
+            "<details><summary>Assign</summary><form method=post action=/assign><input type=hidden name=csrf value=\"{}\"><input type=hidden name=k value=\"{target_k}\"><input type=hidden name=confirmed value=1><label>Status<select name=state><option value=assigned>Assigned</option><option value=matched>Matched</option><option value=hold>On hold</option><option value=done>Done</option><option value=unassigned>Unassigned</option></select></label><label>Who is handling it?<input name=unit placeholder=\"e.g. SAR Team 2\" maxlength=16 value=\"{unit_val}\"></label><label><input type=checkbox name=keep_open value=1>Keep post open</label><button class=pri>Save</button></form></details>",
+            html_escape(ctx.csrf_nonce),
         )
     } else {
         String::new()
     };
-    let age = age_word(post.clock);
+    let actions = if actions.is_empty() {
+        String::new()
+    } else {
+        format!("<div class=ra>{actions}</div>")
+    };
+    let sos = post.post_kind == PostKind::Need
+        && post.urgency == Urgency::Emergency
+        && post.lifecycle == PostLifecycleView::Open
+        && post.trust != TrustBadge::Quarantined;
     format!(
-        "<tr data-k={data_k}><td class=\"sv {sev_cls}\"><i></i>{sev_txt}</td><td><span class=catb>{cat_esc}</span></td><td class=det>{body}{contact_line}{assign_drawer}</td><td class=pl>{place}</td><td class=stc><span class=\"stp {st_cls}\">{st_txt}</span>{close_btn}</td><td class=age>{age}</td></tr>"
+        "<div class=\"row{}\"><span class=tag>{tag}</span><div>{}</div><span class=meta>{}</span>{actions}{assign}</div>",
+        if sos { " sos" } else { "" },
+        html_escape(&post.body),
+        meta.join(" · "),
     )
 }
 
-/// Render the zero-JS Shelter Hub overview (`GET /`).
+/// The hidden Close form every `form=cl` Close button posts (one per page, zero JS).
+fn close_form(ctx: &PageCtx<'_>) -> String {
+    format!(
+        "<form id=cl method=post action=/close><input type=hidden name=csrf value=\"{}\"></form>",
+        html_escape(ctx.csrf_nonce)
+    )
+}
+
+/// One field team row: callsign and headcount, area, and whether it is due back.
+fn render_team_row(team: &TeamView, ctx: &PageCtx<'_>) -> String {
+    let overdue_mins = ctx
+        .telemetry
+        .and_then(|t| t.team_last_heard_secs.get(&team.key).copied())
+        .and_then(|heard| {
+            lantern_ops::team_overdue_minutes(
+                team.active_in_field,
+                team.interval_mins,
+                heard,
+                ctx.now_epoch_secs,
+            )
+        });
+    let tag = match (overdue_mins, team.status) {
+        (Some(ov), _) => format!("⚠ Overdue by {ov} min"),
+        (None, WelfareStatus::Help) => "⚠ Needs help".to_string(),
+        (None, WelfareStatus::Safe) if team.active_in_field && team.interval_mins > 0 => {
+            format!("In the field · check in every {} min", team.interval_mins)
+        }
+        (None, WelfareStatus::Safe) => format!("Safe · {}", age_word(team.clock)),
+        (None, WelfareStatus::Away) => format!("Left area · {}", age_word(team.clock)),
+    };
+    let alert = overdue_mins.is_some() || team.status == WelfareStatus::Help;
+    let people = if team.headcount > 0 {
+        format!(
+            " · {}",
+            plural(usize::from(team.headcount), "person", "people")
+        )
+    } else {
+        String::new()
+    };
+    let area = if team.sector.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<span class=meta>Area: {}</span>",
+            html_escape(&team.sector)
+        )
+    };
+    format!(
+        "<div class=\"row{}\"><span class=tag>{tag}</span><b>{}{people}</b>{area}</div>",
+        if alert { " sos" } else { "" },
+        html_escape(&team.callsign),
+    )
+}
+
+/// Render the zero-JS Hub home page (`GET /`): the official notice, the two main actions
+/// (Check in, Ask or offer), headline counts, then short lists of field teams, open needs,
+/// open offers and the Roll Call. Desk staff see the Roll Call first, with its controls.
 ///
-/// Every list is count-capped ([`OVERVIEW_MAX_TILES`], [`OVERVIEW_MAX_POSTS`],
-/// [`OVERVIEW_MAX_FILES`]) so the page stays inside [`FIRST_LOAD_BUDGET_BYTES`] regardless of
-/// how busy the shelter is; HELP rows and unanswered NEEDs sort first so they are never the
-/// ones pushed to the "See all" pages.
+/// Every list is count-capped ([`OVERVIEW_MAX_TILES`], [`OVERVIEW_MAX_NEEDS`],
+/// [`OVERVIEW_MAX_OFFERS`], [`OVERVIEW_MAX_TEAMS`]) so the page stays inside
+/// [`FIRST_LOAD_BUDGET_BYTES`] however busy the shelter is; HELP rows and the most urgent
+/// needs sort first so they are never the ones left to the "See all" pages.
 pub fn render_hub_index_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String {
-    let (petnames, csrf_nonce) = (ctx.petnames, ctx.csrf_nonce);
-    let csrf_esc = html_escape(csrf_nonce);
     let counts = HubCounts::of(view);
     let mut out = String::with_capacity(8 * 1024);
-    out.push_str(&page_head_themed("Lantern", ctx.theme));
-    out.push_str(&render_header(ctx, &counts));
-    out.push_str("<main class=w>");
-    if view.bulletin.is_some() {
-        out.push_str(&render_bulletin_card(view, petnames));
-    } else {
-        out.push_str("<div class=qs><span class=qsb>OFFLINE HUB</span><span class=qst>No internet needed — check in, post a need or offer, or message by radio.</span><a href=/guide>Quickstart &amp; radio cheat sheet →</a></div>");
+    out.push_str(&page_start("Lantern", ctx));
+    out.push_str(&render_bulletin_card(view, ctx.petnames));
+
+    let roll_total = view.roll_call_sorted.len();
+    let mut roll = format!("<h2>Roll call <a href=/roll>All {roll_total}</a></h2>");
+    if roll_total == 0 {
+        roll.push_str("<p class=empty>No check-ins yet.</p>");
+    }
+    for row in view.roll_call_sorted.iter().take(OVERVIEW_MAX_TILES) {
+        let actions = render_desk_guest_actions(row, ctx, "/");
+        roll.push_str(&render_roll_row(row, ctx, &actions));
     }
 
-    let radar_src = match ctx.theme {
-        HubTheme::Dark => "/radar.svg",
-        HubTheme::Light => "/radar.svg?t=light",
+    let check_in = "<a class=\"act one\" href=/checkin>Check in<small>Say you&#39;re safe, or that you need help</small></a>";
+    let ask = "<a class=\"act two\" href=/ask>Ask or offer<small>Post something you need or can share</small></a>";
+    if ctx.is_desk() {
+        out.push_str(&roll);
+        out.push_str(&format!("<div class=acts>{check_in}{ask}</div>"));
+    } else {
+        out.push_str(check_in);
+        out.push_str(ask);
+    }
+
+    let count = |href: &str, n: usize, label: &str, hot: bool| {
+        format!(
+            "<a{} href=\"{href}\"><b>{n}</b>{label}</a>",
+            if hot && n > 0 { " class=hot" } else { "" }
+        )
     };
-    let tone = |n: usize, hot: &'static str| if n > 0 { hot } else { "z" };
-
-    // 0. Situation strip (info cleanly separated from actions, non-sticky).
     out.push_str(&format!(
-        "<nav class=kp aria-label=Summary><a class=\"k {}\" href=\"/roll?s=help\"><span>Need Help</span><b>{}</b></a><a class=\"k {}\" href=\"/board?k=need\"><span>Open Needs</span><b>{}</b></a><a class=\"k {}\" href=\"/roll?s=safe\"><span>Checked Safe</span><b>{}</b></a><a class=\"k {}\" href=\"/board?k=offer\"><span>Ready Offers</span><b>{}</b></a></nav>",
-        tone(counts.need_help, "r"),
-        counts.need_help,
-        tone(counts.open_needs, "o"),
-        counts.open_needs,
-        tone(counts.checked_safe, "s"),
-        counts.checked_safe,
-        tone(counts.ready_offers, "f"),
-        counts.ready_offers,
+        "<nav class=cnt aria-label=Summary>{}{}{}{}</nav>",
+        count("/roll?s=help", counts.need_help, "need help", true),
+        count("/roll?s=safe", counts.checked_safe, "safe", false),
+        count("/board?k=need", counts.open_needs, "open needs", false),
+        count("/board?k=offer", counts.ready_offers, "offers", false),
     ));
 
-    // Hero 2-column deck: 2 always-visible action cards on the left, Needs vs. Offers chart on the right.
-    out.push_str(&format!(
-        "<div class=deck><div class=acts><div class=\"mod act act-ci\"><div class=mhd><span>Check In</span><span class=subh>Let neighbours know you&#39;re safe or need help</span></div><form method=post action=/checkin><input type=hidden name=csrf value=\"{csrf_esc}\"><div class=flw><label>Name / Household<input name=handle placeholder=\"e.g. Alex Chen (3)\" maxlength=20 required></label><label>Status<select name=status aria-label=Status><option value=safe>Safe</option><option value=help>Need Help</option><option value=away>Evac / Left Area</option></select></label><label>Location / Note<input name=note placeholder=\"e.g. Pine St N · heat ok\" maxlength=32></label><button class=btn-k>Post</button></div></form></div><div class=\"mod act act-post\"><div class=mhd><span>Post Need or Offer</span><a class=fh href=/rose#cats>What&#39;s each category?</a></div><form method=post action=/post><input type=hidden name=csrf value=\"{csrf_esc}\"><div class=flw><label>Kind<select name=kind><option value=need>Need</option><option value=offer>Offer</option></select></label><label>Category<select name=code aria-label=Category required><option value=\"\" disabled selected>Choose category…</option><option value=med>Medical</option><option value=h2o>Water</option><option value=pwr>Power</option><option value=shl>Shelter</option><option value=sar>Search &amp; rescue</option><option value=tool>Tools</option><option value=haz>Hazard</option><option value=com>Comms</option><option value=none>Other</option></select></label><label class=urg-f>Urgency<select name=urgency aria-label=Urgency><option value=standard>Standard</option><option value=urgent>Urgent</option><option value=emergency>Emergency</option></select></label></div><div class=\"flw flw2\"><label class=fpl>Place<input name=place placeholder=\"e.g. Pine St N\" maxlength=20></label><label class=fpl>Contact<input name=contact placeholder=\"Name or spot (e.g. Maria, gym)\" maxlength=18></label><label class=fdt>Details<input name=text placeholder=\"Supplies, skills, or help needed\" maxlength=64 required></label><button>Post</button></div></form></div></div><a class=rcard href=/rose><div class=rhead><span>Needs vs. Offers</span><span class=rx>EXPAND ↗</span></div><img class=rad src=\"{radar_src}\" width=352 height=330 alt=\"Needs vs. Offers by category. Open for details.\"></a></div>"
-    ));
-
-    // Field Teams (0x0B TeamCheckIn), when active.
     if !view.teams_sorted.is_empty() {
-        out.push_str("<section id=teams class=\"mod ftmod\"><div class=mhd><span>Field Teams</span></div><div class=xpgrid>");
-        for team in view.teams_sorted.iter().take(6) {
-            let overdue_mins = ctx
-                .telemetry
-                .and_then(|t| t.team_last_heard_secs.get(&team.key).copied())
-                .and_then(|heard| {
-                    lantern_ops::team_overdue_minutes(
-                        team.active_in_field,
-                        team.interval_mins,
-                        heard,
-                        ctx.now_epoch_secs,
-                    )
-                });
-            let is_alert = team.status == WelfareStatus::Help || overdue_mins.is_some();
-            let cls = if is_alert { " over" } else { "" };
-            let (st_top, st_bot) = if let Some(ov) = overdue_mins {
-                ("OVERDUE".to_string(), format!("+{ov} min"))
-            } else {
-                match team.status {
-                    WelfareStatus::Help => ("NEED HELP".to_string(), "URGENT".to_string()),
-                    WelfareStatus::Safe => {
-                        if team.active_in_field && team.interval_mins > 0 {
-                            (
-                                "ACTIVE".to_string(),
-                                format!("Every {} min", team.interval_mins),
-                            )
-                        } else {
-                            ("SAFE".to_string(), age_word(team.clock))
-                        }
-                    }
-                    WelfareStatus::Away => ("EVAC".to_string(), age_word(team.clock)),
-                }
-            };
-            let t_cls = if is_alert { "over" } else { "ok" };
-            let cs = html_escape(&team.callsign);
-            let sec = html_escape(&team.sector);
-            let people_lbl = if team.headcount > 0 {
-                format!(
-                    " · {}",
-                    plural(usize::from(team.headcount), "person", "people")
-                )
-            } else {
-                String::new()
-            };
-            let sec_line = if sec.is_empty() {
-                String::new()
-            } else {
-                format!("<small>Area: {sec}</small>")
-            };
-            out.push_str(&format!(
-                "<div class=\"xpdr{cls}\"><div><b>{cs}{people_lbl}</b>{sec_line}</div><div class=\"xpt {t_cls}\"><span>{st_top}</span><b>{st_bot}</b></div></div>"
-            ));
+        out.push_str("<h2>Field teams</h2>");
+        for team in view.teams_sorted.iter().take(OVERVIEW_MAX_TEAMS) {
+            out.push_str(&render_team_row(team, ctx));
         }
-        out.push_str("</div></section>");
     }
 
-    // 1. Needs & Offers table, zero-JS filter pills.
-    let posts = view.board_sorted.len();
-    let visible_posts = &view.board_sorted[..posts.min(OVERVIEW_MAX_POSTS)];
-    let urg_cnt = visible_posts
-        .iter()
-        .filter(|p| {
-            p.post_kind == PostKind::Need
-                && matches!(p.urgency, Urgency::Emergency | Urgency::Urgent)
-        })
-        .count();
-    let off_cnt = visible_posts
-        .iter()
-        .filter(|p| p.post_kind == PostKind::Offer)
-        .count();
-    out.push_str("<section id=board class=\"mod bfwrap\"><input type=radio name=bf id=bf-all checked><input type=radio name=bf id=bf-urg><input type=radio name=bf id=bf-off>");
-    out.push_str(&format!(
-        "<div class=bfbar><span class=mht>Needs &amp; Offers</span><div class=bfp><label for=bf-all>All ({posts})</label><label for=bf-urg>Emergency &amp; Urgent ({urg_cnt})</label><label for=bf-off>Offers ({off_cnt})</label></div></div>"
-    ));
-    if posts == 0 {
-        out.push_str("<p class=empty>No needs or offers posted yet.</p>");
-    } else {
-        let matched = matched_need_offer_codes(view);
-        out.push_str("<div class=tmw><table class=tm><thead><tr><th>Urgency</th><th>Category</th><th>Details</th><th>Place</th><th>Status</th><th class=ar2>Age</th></tr></thead><tbody>");
-        for post in visible_posts {
-            out.push_str(&render_triage_row(
-                post,
-                petnames,
-                &matched,
-                &ctx.rights,
-                csrf_nonce,
-                ctx.coordinator_name,
-            ));
+    let matched = matched_need_offer_codes(view);
+    for (kind, title, href, cap, empty) in [
+        (
+            PostKind::Need,
+            "Needs",
+            "/board?k=need",
+            OVERVIEW_MAX_NEEDS,
+            "No needs posted yet.",
+        ),
+        (
+            PostKind::Offer,
+            "Offers",
+            "/board?k=offer",
+            OVERVIEW_MAX_OFFERS,
+            "No offers yet.",
+        ),
+    ] {
+        let live: Vec<&PostView> = view
+            .board_sorted
+            .iter()
+            .filter(|p| p.post_kind == kind && is_live_post(p))
+            .collect();
+        out.push_str(&format!(
+            "<h2>{title} <a href=\"{href}\">See all {}</a></h2>",
+            live.len()
+        ));
+        if live.is_empty() {
+            out.push_str(&format!("<p class=empty>{empty}</p>"));
         }
-        out.push_str("</tbody></table></div>");
-        if posts > OVERVIEW_MAX_POSTS {
-            out.push_str(&see_all(
-                "/board",
-                &format!("See all {}", plural(posts, "post", "posts")),
-            ));
+        for post in live.into_iter().take(cap) {
+            out.push_str(&render_post_row(post, ctx, &matched));
         }
     }
-    out.push_str("</section>");
-    // Single shared hidden Close form referenced by `form=cl` buttons (zero JS, saves ~220B/row).
-    out.push_str(&format!(
-        "<form id=cl class=cf method=post action=/close><input type=hidden name=csrf value=\"{csrf_esc}\"></form>"
-    ));
-
-    // 2. Bottom 2-column row: Roll Call · Who's Checked In | Synced Hubs.
-    let total = view.roll_call_sorted.len();
-    out.push_str("<div class=bgrid>");
-    out.push_str(&format!(
-        "<section id=roll class=mod><div class=mhd><span>Roll Call · Who&#39;s Checked In</span><a class=mc2 href=/roll>{total} LOGGED</a></div>"
-    ));
-    if total == 0 {
-        out.push_str("<p class=empty>No check-ins yet.</p>");
-    } else {
-        out.push_str("<div class=rcp>");
-        for row in view.roll_call_sorted.iter().take(OVERVIEW_MAX_TILES) {
-            out.push_str(&render_roll_chip(row, ctx));
-        }
-        out.push_str("</div>");
-        if total > OVERVIEW_MAX_TILES {
-            out.push_str(&see_all("/roll", &format!("See all {total} people")));
-        }
+    if !ctx.is_desk() {
+        out.push_str(&roll);
     }
-    out.push_str("</section>");
-
-    let hubs_right = if ctx.outbox_queued > 0 {
-        format!("{} queued", ctx.outbox_queued)
-    } else {
-        "Online".to_string()
-    };
-    let this_hall = html_escape(&short_peer(&ctx.rights.hub_id, petnames));
-    out.push_str(&format!(
-        "<section id=hubs class=mod><div class=mhd><span>Synced Hubs</span><span class=mc2>{hubs_right}</span></div><div class=hlist><div class=hrow><span>{this_hall}</span><span class=hk>This Hall</span></div>",
-    ));
-    if let Some(tel) = ctx.telemetry
-        && !tel.hub_links.is_empty()
-    {
-        for (peer, stats) in tel.hub_links.iter().take(6) {
-            let age_m = ctx.now_epoch_secs.saturating_sub(stats.last_heard_secs) / 60;
-            let (cls, age_txt) = match hub_freshness(stats.last_heard_secs, ctx.now_epoch_secs) {
-                HubFreshness::Live => ("hm", format!("Heard {age_m} min ago")),
-                HubFreshness::Stale => ("ha", format!("Delayed · {age_m} min ago")),
-                HubFreshness::Silent => ("hr2", format!("Silent · {} h ago", (age_m / 60).max(1))),
-            };
-            out.push_str(&format!(
-                "<div class=hrow><span>{}</span><span class={cls}>{age_txt}</span></div>",
-                html_escape(&short_peer(peer, petnames)),
-            ));
-        }
-    } else {
-        out.push_str("<div class=hrow><span class=hm>No other halls linked yet</span><span class=hm>Ready</span></div>");
-    }
-    out.push_str("</div></section></div>");
-
-    // 3. Info & Files (`GET /blob/<blake3_hex>`), capped.
-    if !view.blob_sorted.is_empty() {
-        out.push_str("<section class=mod style=\"margin-top:12px\"><div class=mhd><span>Info &amp; Files</span><a class=mc2 href=/info>ALL FILES</a></div>");
-        for pin in view.blob_sorted.iter().take(OVERVIEW_MAX_FILES) {
-            let fname = html_escape(&pin.filename);
-            let sz = format_human_size(pin.size);
-            let role = file_role_label(&pin.filename);
-            if pin.trust == TrustBadge::Verified {
-                out.push_str(&format!(
-                    "<div class=c style=\"--ac:var(--k)\"><div class=l>✓ Verified file</div><div><a href=\"/blob/{}\">{fname}</a><div class=sub>{sz}{role}</div></div></div>",
-                    pin.blob_hash.to_hex(),
-                ));
-            } else {
-                out.push_str(&format!(
-                    "<div class=c style=\"--ac:var(--r)\"><div class=l>Unverified</div><div>{fname}<div class=sub>{sz}{role}</div></div></div>",
-                ));
-            }
-        }
-        if view.blob_sorted.len() > OVERVIEW_MAX_FILES {
-            out.push_str(&see_all("/info", "All files"));
-        }
-        out.push_str("</section>");
-    }
+    out.push_str(&close_form(ctx));
     out.push_str("</main>");
-    out.push_str(&render_footer(ctx));
     out
 }
 
-/// Small footer: sign-out shortcut when Desk mode is active (Hub desk lives in the top bar).
-fn render_footer(ctx: &PageCtx<'_>) -> String {
-    if ctx.desk_enabled && ctx.is_desk() {
-        "<footer class=w><a href=/desk>Desk mode is on · sign out</a></footer>".to_string()
-    } else {
-        String::new()
+/// Render `GET /menu`: every other page, the theme picker, and which halls are linked.
+pub fn render_menu_page_html(ctx: &PageCtx<'_>) -> String {
+    let mut out = String::with_capacity(3 * 1024);
+    out.push_str(&page_start("Lantern · Menu", ctx));
+    out.push_str(BACK_LINK);
+    out.push_str("<h1>Menu</h1><nav class=nav>");
+    let mut link = |href: &str, title: &str, what: &str| {
+        out.push_str(&format!("<a href={href}>{title}<small>{what}</small></a>"));
+    };
+    link("/board", "Needs &amp; offers", "Every post, with search");
+    link("/matches", "Matches", "Needs that someone nearby can fill");
+    link("/rose", "Needs vs. offers", "What the area is short of");
+    link("/roll", "Roll call", "Who has checked in");
+    link("/info", "Info &amp; files", "Guides, maps and apps");
+    if ctx.has_map_tiles {
+        link("/map", "Map", "Offline map of the area");
     }
+    link(
+        "/guide",
+        "Quickstart",
+        "How to use this board, and radio messages",
+    );
+    link("/summary", "Shift sheet", "Printable handover");
+    if ctx.is_desk() {
+        link(
+            "/desk",
+            "Desk tools",
+            "Notice, field teams, linked halls, sign out",
+        );
+    } else if ctx.desk_enabled {
+        link("/desk", "Staff desk", "Sign in with the desk PIN");
+    }
+    out.push_str("</nav><h2>Appearance</h2><div class=chips>");
+    let chip = |href: String, label: &str, on: bool| {
+        if on {
+            format!("<a class=on aria-current=true href=\"{href}\">{label}</a>")
+        } else {
+            format!("<a href=\"{href}\">{label}</a>")
+        }
+    };
+    for p in Palette::ALL {
+        out.push_str(&chip(
+            format!("/theme?p={}", p.as_str()),
+            p.label(),
+            p == ctx.theme.palette,
+        ));
+    }
+    out.push_str("</div><div class=chips>");
+    for b in Brightness::ALL {
+        out.push_str(&chip(
+            format!("/theme?m={}", b.as_str()),
+            b.label(),
+            b == ctx.theme.brightness,
+        ));
+    }
+    out.push_str("</div><h2>Linked halls</h2>");
+    out.push_str(&format!(
+        "<div class=row><b>{}</b><span class=meta>This hall</span></div>",
+        html_escape(&hall_label(ctx))
+    ));
+    match ctx.telemetry.filter(|t| !t.hub_links.is_empty()) {
+        Some(tel) => {
+            for (peer, stats) in &tel.hub_links {
+                let age_m = ctx.now_epoch_secs.saturating_sub(stats.last_heard_secs) / 60;
+                let heard = match hub_freshness(stats.last_heard_secs, ctx.now_epoch_secs) {
+                    HubFreshness::Live => format!("Heard {age_m} min ago"),
+                    HubFreshness::Stale => format!("Delayed · heard {age_m} min ago"),
+                    HubFreshness::Silent => {
+                        format!("⚠ Silent · heard {} h ago", (age_m / 60).max(1))
+                    }
+                };
+                out.push_str(&format!(
+                    "<div class=row><b>{}</b><span class=meta>{heard}</span></div>",
+                    html_escape(&short_peer(peer, ctx.petnames)),
+                ));
+            }
+        }
+        None => out.push_str("<p class=empty>No other halls linked yet.</p>"),
+    }
+    if ctx.outbox_queued > 0 {
+        out.push_str(&format!(
+            "<p class=hint>{} waiting to go out by radio or Wi-Fi.</p>",
+            plural(ctx.outbox_queued, "update", "updates")
+        ));
+    }
+    out.push_str("</main>");
+    out
 }
 
-/// Render `GET /roll`: the full Roll Call as tiles, filtered by status and/or search text.
+/// Render `GET /checkin`: one big choice (safe, need help, left), a name, and an optional note.
+pub fn render_checkin_page_html(ctx: &PageCtx<'_>) -> String {
+    let mut out = page_start("Lantern · Check in", ctx);
+    out.push_str(BACK_LINK);
+    out.push_str(&format!(
+        "<h1>Check in</h1><form method=post action=/checkin><input type=hidden name=csrf value=\"{}\"><fieldset><legend>How are you?</legend><label class=pick><input type=radio name=status value=safe checked>I&#39;m safe</label><label class=pick><input type=radio name=status value=help>I need help</label><label class=pick><input type=radio name=status value=away>I&#39;ve left the area</label></fieldset><label>Your name or household<input name=handle placeholder=\"e.g. Alex Chen (3)\" maxlength={MAX_GUEST_HANDLE_LEN} required autocomplete=name></label><label>Where are you? (optional)<input name=note placeholder=\"e.g. Pine St N, heat OK\" maxlength={MAX_GUEST_NOTE_LEN}></label><button class=go>Check in</button></form><p class=hint>Checking in again with the same name from this phone updates your status.</p></main>",
+        html_escape(ctx.csrf_nonce)
+    ));
+    out
+}
+
+/// Render `GET /ask`: post a Need or an Offer. Urgency is hidden while "I can offer" is picked.
+pub fn render_ask_page_html(ctx: &PageCtx<'_>) -> String {
+    let mut out = page_start("Lantern · Ask or offer", ctx);
+    out.push_str(BACK_LINK);
+    out.push_str(&format!(
+        "<h1>Ask or offer</h1><form class=ask method=post action=/post><input type=hidden name=csrf value=\"{}\"><fieldset><legend>Do you need something, or have something to share?</legend><div class=pair><label class=pick><input type=radio name=kind value=need checked>I need</label><label class=pick><input type=radio name=kind value=offer>I can offer</label></div></fieldset><label>What is it about?<select name=code required><option value=\"\" disabled selected>Choose a category</option><option value=med>Medical</option><option value=h2o>Water</option><option value=pwr>Power</option><option value=shl>Shelter</option><option value=sar>Search &amp; rescue</option><option value=tool>Tools</option><option value=haz>Hazard</option><option value=com>Comms</option><option value=none>Other</option></select></label><a class=hint href=/rose#cats>What&#39;s each category?</a><label>Describe it<input name=text placeholder=\"e.g. drinking water for 6\" maxlength={MAX_POST_BODY_LEN} required></label><fieldset class=urg><legend>How urgent?</legend><div class=chips><label><input type=radio name=urgency value=standard checked>Standard</label><label><input type=radio name=urgency value=urgent>Urgent</label><label><input type=radio name=urgency value=emergency>Emergency</label></div></fieldset><label>Where? (optional)<input name=place placeholder=\"e.g. Pine St N\" maxlength={MAX_POST_PLACE_LEN}></label><label>Who to contact? (optional)<input name=contact placeholder=\"e.g. Maria, in the gym\" maxlength={MAX_POST_CONTACT_LEN}></label><button class=go>Post</button></form><p class=hint>Keep it short so it fits over radio. You can close it from this phone once it&#39;s sorted.</p></main>",
+        html_escape(ctx.csrf_nonce)
+    ));
+    out
+}
+
+/// Render `GET /roll`: the whole Roll Call, filtered by status and/or search text (typos OK),
+/// best matches first. Desk staff get Mark safe / Dismiss on each guest row.
 pub fn render_roll_page_html(
     ctx: &PageCtx<'_>,
     view: &ProjectedView,
@@ -4210,25 +4288,20 @@ pub fn render_roll_page_html(
         .filter_map(|r| filter.score(r, &roll_name(r, petnames)).map(|s| (s, r)))
         .collect();
     scored.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
-    let shown: Vec<&CheckInView> = scored.into_iter().map(|(_, r)| r).collect();
     let total = view.roll_call_sorted.len();
     let mut out = String::with_capacity(8 * 1024);
-    out.push_str(&page_head_themed("Lantern · Roll Call", ctx.theme));
-    out.push_str(&render_header(ctx, &HubCounts::of(view)));
-    out.push_str("<main class=w><a class=back href=/>← Overview</a>");
-    out.push_str(&format!(
-        "<section id=roll><h2>Roll Call <span>{total}</span></h2>"
-    ));
-    out.push_str(&render_roll_controls(view, filter, Some(filter.status)));
-    let filtered = filter.status.is_some() || filter.query.is_some();
-    if filtered {
+    out.push_str(&page_start("Lantern · Roll call", ctx));
+    out.push_str(BACK_LINK);
+    out.push_str("<h1>Roll call</h1>");
+    out.push_str(&render_roll_controls(view, filter));
+    if filter.status.is_some() || filter.query.is_some() {
         let mut what = Vec::new();
         if let Some(s) = filter.status {
             what.push(
                 match s {
                     WelfareStatus::Help => "needing help",
                     WelfareStatus::Safe => "safe",
-                    WelfareStatus::Away => "evacuated",
+                    WelfareStatus::Away => "who left",
                 }
                 .to_string(),
             );
@@ -4237,40 +4310,23 @@ pub fn render_roll_page_html(
             what.push(format!("matching “{}”", html_escape(q)));
         }
         out.push_str(&format!(
-            "<p class=rs>{} of {total} {} · <a href=/roll>Clear</a></p>",
-            shown.len(),
+            "<p class=hint>{} of {total} {} · <a href=/roll>Clear</a></p>",
+            scored.len(),
             what.join(", "),
         ));
     }
-    if shown.is_empty() {
+    if scored.is_empty() {
         out.push_str(if total == 0 {
             "<p class=empty>No check-ins yet.</p>"
         } else {
             "<p class=empty>No one matches. Try another name, or clear the filter.</p>"
         });
-    } else {
-        out.push_str("<div class=g>");
-        for row in shown {
-            if ctx.is_desk() {
-                let tile = render_roll_tile(row, petnames);
-                let actions = render_desk_guest_actions(row, ctx, "/roll");
-                if actions.is_empty() {
-                    out.push_str(&tile);
-                } else if let Some(prefix) = tile.strip_suffix("</div>") {
-                    out.push_str(prefix);
-                    out.push_str("<div class=da>");
-                    out.push_str(&actions);
-                    out.push_str("</div></div>");
-                } else {
-                    out.push_str(&tile);
-                }
-            } else {
-                out.push_str(&render_roll_tile(row, petnames));
-            }
-        }
-        out.push_str("</div>");
     }
-    out.push_str("</section></main>");
+    for (_, row) in scored {
+        let actions = render_desk_guest_actions(row, ctx, "/roll");
+        out.push_str(&render_roll_row(row, ctx, &actions));
+    }
+    out.push_str("</main>");
     out
 }
 
@@ -5393,7 +5449,7 @@ impl HttpResponse {
         let title = html_escape(status);
         let body_msg = html_escape(msg);
         let html = format!(
-            "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>Lantern · {title}</title><style>body{{font:15px/1.5 system-ui,sans-serif;background:#14110f;color:#f7f1e8;margin:0;padding:32px 18px}}.card{{max-width:480px;margin:0 auto;background:#1d1815;border:1px solid rgba(255,235,210,.15);border-radius:12px;padding:22px}}h1{{margin:0 0 10px;font-size:18px;color:#fb923c}}p{{margin:0 0 16px;color:#f7f1e8}}a{{display:inline-block;padding:8px 14px;border-radius:8px;background:#f97316;color:#14110f;font-weight:700;text-decoration:none}}</style></head><body><div class=card><h1>{title}</h1><p>{body_msg}</p><a href=/>← Back to Board</a></div></body></html>"
+            "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>Lantern · {title}</title><style>body{{font:16px/1.45 system-ui,sans-serif;background:#fbf7f0;color:#2a211c;margin:0;padding:0 18px;border-top:6px solid #9e2b25}}.card{{max-width:520px;margin:32px auto}}h1{{margin:0 0 10px;font-size:22px}}p{{margin:0 0 16px}}a{{display:inline-block;margin-top:8px;padding:12px 16px;border-radius:10px;background:#9e2b25;color:#fff;font-weight:700;text-decoration:none}}</style></head><body><div class=card><h1>{title}</h1><p>{body_msg}</p><a href=/>← Back to board</a></div></body></html>"
         );
         Self {
             status,
@@ -5415,14 +5471,14 @@ impl HttpResponse {
         for (label, val) in preserved {
             if !val.is_empty() {
                 fields_html.push_str(&format!(
-                    "<div style=\"margin:8px 0\"><strong style=\"font-size:13px;color:#d6c7b5\">{}</strong><div style=\"margin-top:4px;padding:8px 10px;background:#14110f;border:1px solid rgba(255,235,210,.15);border-radius:8px;word-break:break-word\">{}</div></div>",
+                    "<div style=\"margin:8px 0\"><strong style=\"font-size:14px\">{}</strong><div style=\"margin-top:4px;padding:10px 12px;background:#f3ece1;border:1px solid #6b5d52;border-radius:10px;word-break:break-word\">{}</div></div>",
                     html_escape(label),
                     html_escape(val),
                 ));
             }
         }
         let html = format!(
-            "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>Lantern · Please shorten your text</title><style>body{{font:15px/1.5 system-ui,sans-serif;background:#14110f;color:#f7f1e8;margin:0;padding:32px 18px}}.card{{max-width:520px;margin:0 auto;background:#1d1815;border:1px solid rgba(255,235,210,.15);border-radius:12px;padding:22px}}h1{{margin:0 0 10px;font-size:18px;color:#fb923c}}p{{margin:0 0 14px;color:#f7f1e8}}a{{display:inline-block;margin-top:14px;padding:8px 14px;border-radius:8px;background:#f97316;color:#14110f;font-weight:700;text-decoration:none}}</style></head><body><div class=card><h1>Text too long for radio</h1><p>{body_msg}</p>{fields_html}<a href=/>← Back to Board</a></div></body></html>"
+            "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>Lantern · Please shorten your text</title><style>body{{font:16px/1.45 system-ui,sans-serif;background:#fbf7f0;color:#2a211c;margin:0;padding:0 18px;border-top:6px solid #9e2b25}}.card{{max-width:520px;margin:32px auto}}h1{{margin:0 0 10px;font-size:22px}}p{{margin:0 0 16px}}a{{display:inline-block;margin-top:8px;padding:12px 16px;border-radius:10px;background:#9e2b25;color:#fff;font-weight:700;text-decoration:none}}</style></head><body><div class=card><h1>Text too long for radio</h1><p>{body_msg}</p>{fields_html}<a href=/>← Back to board</a></div></body></html>"
         );
         Self {
             status: "400 Bad Request",
@@ -6305,17 +6361,22 @@ pub fn render_info_page_html(
     blob_dir: Option<&Path>,
 ) -> String {
     let mut out = String::with_capacity(4096);
-    out.push_str(&page_head_themed("Lantern · Info &amp; Files", ctx.theme));
-    out.push_str(&render_header(ctx, &HubCounts::of(view)));
-    out.push_str("<main class=w><a class=back href=/>← Overview</a>");
+    out.push_str(&page_start("Lantern · Info &amp; files", ctx));
+    out.push_str(BACK_LINK);
+    out.push_str("<h1>Info &amp; files</h1>");
+    let file_row = |hex: &str, title: &str, sub: &str| {
+        format!(
+            "<div class=row><a href=\"/blob/{hex}\"><b>{title}</b></a><span class=meta>{sub} · ✓ Verified file</span><details><summary>Technical details</summary><code>blake3:{}</code></details></div>",
+            &hex[..12]
+        )
+    };
 
     // 1. Coordinator-pinned Verified Info Packs (`PackManifestV1`).
     let manifests = load_live_pack_manifests(view, blob_dir);
     let mut covered_hashes: BTreeSet<BlobHash> = BTreeSet::new();
     for (manifest_hash, manifest) in &manifests {
         covered_hashes.insert(*manifest_hash);
-        let pack_title = html_escape(&manifest.title);
-        out.push_str(&format!("<h2>Info &amp; Files · {pack_title}</h2>"));
+        out.push_str(&format!("<h2>{}</h2>", html_escape(&manifest.title)));
         let mut by_section: BTreeMap<&str, Vec<&pack::PackItemV1>> = BTreeMap::new();
         for item in &manifest.items {
             covered_hashes.insert(item.blake3);
@@ -6325,16 +6386,17 @@ pub fn render_info_page_html(
                 .push(item);
         }
         for (section, items) in by_section {
-            out.push_str(&format!("<div class=cat>{}</div>", html_escape(section)));
+            out.push_str(&format!("<p class=tag>{}</p>", html_escape(section)));
             for item in items {
-                let hex = item.blake3.to_hex();
-                let short_hex = &hex[..12];
                 let sz = format_human_size(item.size.min(u32::MAX as u64) as u32);
-                let kind_label = item.kind.as_str().to_ascii_uppercase();
-                out.push_str(&format!(
-                    "<div class=c style=\"--ac:var(--k)\"><div class=l>{kind_label}</div><div class=br><div><a href=\"/blob/{hex}\">{}</a><div class=sub>{} · {sz} · ✓ Verified file<details><summary>Technical details</summary><code>blake3:{short_hex}</code></details></div></div><a class=mc href=\"/blob/{hex}\">Download</a></div></div>",
-                    html_escape(&item.title),
-                    html_escape(&item.filename),
+                out.push_str(&file_row(
+                    &item.blake3.to_hex(),
+                    &html_escape(&item.title),
+                    &format!(
+                        "{} · {} · {sz}",
+                        item.kind.as_str(),
+                        html_escape(&item.filename)
+                    ),
                 ));
             }
         }
@@ -6351,25 +6413,26 @@ pub fn render_info_page_html(
         })
         .collect();
     if !standalone.is_empty() {
-        out.push_str("<h2>Info &amp; Files</h2>");
+        out.push_str("<h2>Files on this Hub</h2>");
         for pin in standalone {
-            let hex = pin.blob_hash.to_hex();
-            let short_hex = &hex[..12];
-            let fname = html_escape(&pin.filename);
-            let sz = format_human_size(pin.size);
-            let role = file_role_label(&pin.filename);
-            out.push_str(&format!(
-                "<div class=c style=\"--ac:var(--k)\"><div class=l>✓ Verified file</div><div class=br><div><a href=\"/blob/{hex}\">{fname}</a><div class=sub>{sz}{role}<details><summary>Technical details</summary><code>blake3:{short_hex}</code></details></div></div><a class=mc href=\"/blob/{hex}\">Download</a></div></div>"
+            out.push_str(&file_row(
+                &pin.blob_hash.to_hex(),
+                &html_escape(&pin.filename),
+                &format!(
+                    "{}{}",
+                    format_human_size(pin.size),
+                    file_role_label(&pin.filename)
+                ),
             ));
         }
     }
 
-    // 3. Baked Core Guides (collapsed by default so `.uf2` radio flashing never overwhelms evacuees).
+    // 3. Built-in guides, folded so `.uf2` radio flashing never overwhelms evacuees.
     out.push_str("<h2>Offline Basics (Built-In)</h2>");
     for sheet in BAKED_INFO_SHEETS {
         let body_html = html_escape(sheet.body.trim()).replace('\n', "<br>");
         out.push_str(&format!(
-            "<details class=pin><summary class=ph>{}<span>{}</span></summary><p class=info-b>{body_html}</p></details>",
+            "<details><summary>{}<small>{}</small></summary><p>{body_html}</p></details>",
             html_escape(sheet.title),
             html_escape(sheet.section),
         ));
@@ -6638,165 +6701,178 @@ pub fn parse_desk_notice(raw_query: &str) -> Result<DeskNotice, HubQueryError> {
     }
 }
 
-/// Render `GET /desk`: PIN form, or the signed-in desk panel (Official Notice, Team Hubs, Field Teams, Info & Files rescan, USB sync).
+/// Banner for a `/desk` notice: `(is_error, html)`, or `None`.
+fn desk_notice_banner(notice: DeskNotice) -> Option<(bool, String)> {
+    let ok = |s: &str| Some((false, s.to_string()));
+    let bad = |s: &str| Some((true, s.to_string()));
+    match notice {
+        DeskNotice::None => None,
+        DeskNotice::WrongPin => bad("That PIN didn&#39;t work. Check it and try again."),
+        DeskNotice::LockedOut => {
+            bad("Too many wrong PINs from this device. Wait 10 minutes, then try again.")
+        }
+        DeskNotice::FerryImported { added, total } => Some((
+            false,
+            format!(
+                "✓ Sync file merged: {added} new update(s) imported ({total} verified in the file) and queued to pass on by radio and Wi-Fi."
+            ),
+        )),
+        DeskNotice::FerryInvalid => bad(
+            "That sync file couldn&#39;t be opened. Make sure both Hubs are linked to the same hall network, and pick a <code>.lantern-sync</code> (or <code>.bfferry</code>) file.",
+        ),
+        DeskNotice::PeersPaired { added } => Some((
+            false,
+            format!("✓ Team updated: {added} new Hub(s) added to this channel&#39;s trusted list."),
+        )),
+        DeskNotice::PairInvalid => {
+            bad("That Hub ID or team invite couldn&#39;t be verified for this channel.")
+        }
+        DeskNotice::BulletinUpdated => {
+            ok("✓ Official notice pinned and queued for radio and Wi-Fi.")
+        }
+        DeskNotice::BulletinCleared => ok("✓ Official notice cleared across linked halls."),
+        DeskNotice::BulletinInvalid => {
+            bad("The official notice couldn&#39;t be published (keep it under 112 bytes).")
+        }
+        DeskNotice::BlobsRescanned { pinned } => Some((
+            false,
+            format!("✓ Info &amp; files rescanned: {pinned} new verified file(s) added."),
+        )),
+        DeskNotice::BlobsNoDir => bad(
+            "No files folder is set up on this Hub (start Lantern with <code>--blob-dir</code>).",
+        ),
+        DeskNotice::PeerBlocked => {
+            ok("✓ Hub revoked: its future updates will be dropped and its rows marked unverified.")
+        }
+        DeskNotice::PeerBlockInvalid => bad("Could not revoke that Hub ID."),
+        DeskNotice::PqBurned => ok(
+            "✓ Emergency revoke sent: the stolen Hub is permanently quarantined across radio, Wi-Fi and sync files.",
+        ),
+        DeskNotice::PqBurnInvalid => bad(
+            "That burn code isn&#39;t valid (expected <code>&lt;hub_64hex&gt;:&lt;preimage_64hex&gt;</code> from the offline <code>BURN-CODES.txt</code>).",
+        ),
+        DeskNotice::HubScanSent => ok(
+            "✓ Scan sent over radio and local Wi-Fi. Refresh in a few seconds to see halls that answer.",
+        ),
+        DeskNotice::HubLinkWaiting => ok(
+            "✓ Link approved here. Ask the coordinator at the other hall to tap <b>Link &amp; sync</b> on their desk (after checking the two match words).",
+        ),
+        DeskNotice::HubLinked => ok("✓ Hall linked: boards and check-ins are merging now."),
+        DeskNotice::HubLinkInvalid => bad("Could not link that nearby Hub. Scan again and retry."),
+    }
+}
+
+/// Render `GET /desk`: the PIN form, or the signed-in desk tools, grouped by how often they are
+/// used (every shift, other halls, Hub admin). Rare and risky tools start folded.
 pub fn render_desk_page_html(
     ctx: &PageCtx<'_>,
     view: &ProjectedView,
     notice: DeskNotice,
 ) -> String {
-    let csrf_esc = html_escape(ctx.csrf_nonce);
-    let hub_id_hex = ctx.rights.hub_id.to_hex();
+    let csrf = format!(
+        "<input type=hidden name=csrf value=\"{}\">",
+        html_escape(ctx.csrf_nonce)
+    );
     let mut out = String::with_capacity(4096);
-    out.push_str(&page_head_themed("Lantern · Hub desk", ctx.theme));
-    out.push_str(&render_header(ctx, &HubCounts::of(view)));
-    out.push_str("<main class=w><a class=back href=/>← Overview</a><h2>Hub desk</h2>");
     if !ctx.desk_enabled {
-        out.push_str("<p class=empty>Desk mode isn't set up on this Hub. Start Lantern with <code>--init</code> to create a desk PIN.</p></main>");
+        out.push_str(&page_start("Lantern · Staff desk", ctx));
+        out.push_str(BACK_LINK);
+        out.push_str("<h1>Staff desk</h1><p class=empty>Desk mode isn&#39;t set up on this Hub. Start Lantern with <code>--init</code> to create a desk PIN.</p></main>");
         return out;
     }
-    if ctx.is_desk() {
-        let scope = if ctx.rights.hub_is_coordinator {
-            "any post on the Board"
-        } else {
-            "any post made at this Hub (posts from the mesh can only be closed by their author, because this Hub isn't a coordinator)"
-        };
-        let signed_in_as = ctx
-            .coordinator_name
-            .map(|n| format!(" Signed in as <b>{}</b>.", html_escape(n)))
-            .unwrap_or_default();
-        let status_banner = match notice {
-            DeskNotice::FerryImported { added, total } => format!(
-                "<p class=rs><b>Sync File merged:</b> {added} new update(s) imported ({total} verified in file) and queued for local radio/Wi-Fi relay.</p>"
-            ),
-            DeskNotice::FerryInvalid => {
-                "<p class=bad>That Sync File couldn't be opened. Make sure both Hubs are linked to the same hall network and select a <code>.lantern-sync</code> (or <code>.bfferry</code>) file.</p>".to_string()
+    let banner = desk_notice_banner(notice)
+        .map(|(is_bad, html)| {
+            if is_bad {
+                format!("<p class=bad role=alert>{html}</p>")
+            } else {
+                format!("<div class=flash role=status>{html}</div>")
             }
-            DeskNotice::PeersPaired { added } => format!(
-                "<p class=rs><b>Team updated:</b> {added} new Hub(s) added to this channel's trusted roster.</p>"
-            ),
-            DeskNotice::PairInvalid => {
-                "<p class=bad>That Hub ID or team invite couldn't be verified for this channel.</p>".to_string()
-            }
-            DeskNotice::BulletinUpdated => {
-                "<p class=rs><b>Official Notice pinned</b> and queued for radio/Wi-Fi sync.</p>".to_string()
-            }
-            DeskNotice::BulletinCleared => {
-                "<p class=rs><b>Official Notice cleared</b> across synced halls.</p>".to_string()
-            }
-            DeskNotice::BulletinInvalid => {
-                "<p class=bad>Official Notice could not be published (keep it under 112 bytes).</p>".to_string()
-            }
-            DeskNotice::BlobsRescanned { pinned } => format!(
-                "<p class=rs><b>Info &amp; Files rescanned:</b> {pinned} new verified file(s) pinned.</p>"
-            ),
-            DeskNotice::BlobsNoDir => {
-                "<p class=bad>No files folder is configured on this Hub (start Lantern with <code>--blob-dir</code>).</p>".to_string()
-            }
-            DeskNotice::PeerBlocked => {
-                "<p class=rs><b>Hub revoked:</b> future updates from that key will be dropped and its rows marked unverified.</p>".to_string()
-            }
-            DeskNotice::PeerBlockInvalid => {
-                "<p class=bad>Could not revoke that Hub ID.</p>".to_string()
-            }
-            DeskNotice::PqBurned => {
-                "<p class=rs><b>Emergency PQ Revoke broadcast:</b> stolen Hub permanently quarantined across LoRa, Wi-Fi, and Sync Files.</p>".to_string()
-            }
-            DeskNotice::PqBurnInvalid => {
-                "<p class=bad>Invalid PQ Burn Token (expected <code>&lt;hub_64hex&gt;:&lt;preimage_64hex&gt;</code> matching offline <code>BURN-CODES.txt</code>).</p>".to_string()
-            }
-            DeskNotice::HubScanSent => {
-                "<p class=rs><b>Nearby Hub scan sent</b> over radio and local Wi-Fi. Refresh in a few seconds to see responding halls.</p>".to_string()
-            }
-            DeskNotice::HubLinkWaiting => {
-                "<p class=rs><b>Link approved on this Hub.</b> Ask the coordinator at the other hall to tap <b>Link &amp; Sync</b> on their Hub desk (confirming the two match words).</p>".to_string()
-            }
-            DeskNotice::HubLinked => {
-                "<p class=rs><b>Hall linked &amp; syncing:</b> boards and check-ins are merging now.</p>".to_string()
-            }
-            DeskNotice::HubLinkInvalid => {
-                "<p class=bad>Could not link that nearby Hub. Tap <b>Scan Nearby Hubs</b> and try again.</p>".to_string()
-            }
-            _ => String::new(),
-        };
+        })
+        .unwrap_or_default();
+    if !ctx.is_desk() {
+        out.push_str(&page_start("Lantern · Staff desk", ctx));
+        out.push_str(BACK_LINK);
         out.push_str(&format!(
-            "<div class=desk><p><b>Desk mode is on in this browser.</b>{signed_in_as} You can close {scope}. It turns off by itself after {} hours, or when you sign out.</p>{status_banner}<form method=post action=/desk/logout><input type=hidden name=csrf value=\"{csrf_esc}\"><button>Sign out of desk mode</button></form></div>",
-            DESK_SESSION_TTL.as_secs() / 3600
-        ));
-        let cur_bulletin = view
-            .bulletin
-            .as_ref()
-            .map(|b| html_escape(&b.body))
-            .unwrap_or_default();
-        out.push_str(&format!(
-            "<h2>Official Notice</h2><div class=desk><form method=post action=/desk/bulletin><input type=hidden name=csrf value=\"{csrf_esc}\"><input name=body value=\"{cur_bulletin}\" placeholder=\"Pin an official notice for all synced halls (max 112 bytes)\" maxlength={MAX_BULLETIN_LEN} aria-label=\"Official Notice\"><button name=action value=pin>Pin Notice</button> <button name=action value=clear formnovalidate>Clear Notice</button></form></div>"
-        ));
-        let mut nearby_html = String::new();
-        if ctx.discovered_hubs.is_empty() {
-            nearby_html.push_str("<p class=empty>No unlinked nearby Hubs heard yet.</p>");
-        } else {
-            nearby_html.push_str("<ul>");
-            for dh in ctx.discovered_hubs {
-                let (w1, w2) = hub_sas_words(ctx.rights.hub_id, dh.hub_pk);
-                let name_esc = html_escape(&dh.petname);
-                let pk_hex = dh.hub_pk.to_hex();
-                let btn = if dh.approved_by_local_desk {
-                    "<span class=meta>Waiting for other hall to tap Link &amp; Sync</span>"
-                        .to_string()
-                } else {
-                    format!(
-                        "<form style=\"display:inline\" method=post action=/desk/link-hub><input type=hidden name=csrf value=\"{csrf_esc}\"><input type=hidden name=peer value=\"{pk_hex}\"><button>Link &amp; Sync</button></form>"
-                    )
-                };
-                nearby_html.push_str(&format!(
-                    "<li>Nearby Hub heard over radio: “<b>{name_esc}</b>” · Match words: <b>{w1} {w2}</b> · {btn}</li>"
-                ));
-            }
-            nearby_html.push_str("</ul>");
-        }
-        out.push_str(&format!(
-            "<h2>Nearby Hubs</h2><div class=desk>{nearby_html}<form method=post action=/desk/scan-hubs><input type=hidden name=csrf value=\"{csrf_esc}\"><button>Scan Nearby Hubs</button></form></div>"
-        ));
-        let mut peer_list = String::new();
-        if !ctx.remote_peers.is_empty() {
-            peer_list.push_str("<ul>");
-            for peer in ctx.remote_peers {
-                let p_hex = peer.to_hex();
-                let p_label = html_escape(&short_peer(peer, ctx.petnames));
-                peer_list.push_str(&format!(
-                    "<li>{p_label} <code>{}</code> <form style=\"display:inline\" method=post action=/desk/block-peer><input type=hidden name=csrf value=\"{csrf_esc}\"><input type=hidden name=peer value=\"{p_hex}\"><button class=cb>Revoke Hub</button></form></li>",
-                    &p_hex[..12]
-                ));
-            }
-            peer_list.push_str("</ul>");
-        }
-        out.push_str(&format!(
-            "<h2>Team Hubs</h2><div class=desk><p>This Hub's ID: <code>{hub_id_hex}</code></p><p><a class=mc href=/desk/invite.txt>View / Copy Team Invite</a></p>{peer_list}<form method=post action=/desk/pair><input type=hidden name=csrf value=\"{csrf_esc}\"><input name=peer placeholder=\"Paste lantern1:... team invite\" autocomplete=off maxlength=5000 required aria-label=\"Team invite\"><button>Add to Team</button></form></div>"
-        ));
-        out.push_str(&format!(
-            "<h2>Emergency PQ Revoke</h2><div class=desk><p>If a field Hub is stolen, paste its offline <code>BURN-CODES.txt</code> token (<code>&lt;hub_id&gt;:&lt;preimage&gt;</code>) to permanently quarantine it across radio and Wi-Fi.</p><form method=post action=/desk/pq-burn><input type=hidden name=csrf value=\"{csrf_esc}\"><input name=token placeholder=\"64-hex Hub ID : 64-hex PQ burn preimage\" autocomplete=off maxlength=160 required aria-label=\"PQ Burn Token\"><button class=cb>Emergency PQ Revoke</button></form></div>"
-        ));
-        out.push_str(&format!(
-            "<h2>Info &amp; Files</h2><div class=desk><p>Scan the Hub's offline files folder and pin verified BLAKE3 hashes for neighbours to download.</p><form method=post action=/desk/rescan-blobs><input type=hidden name=csrf value=\"{csrf_esc}\"><button>Rescan Info &amp; Files</button></form></div>"
-        ));
-        out.push_str(&format!(
-            "<h2>Field Team Check-In</h2><div class=desk><form method=post action=/team><input type=hidden name=csrf value=\"{csrf_esc}\"><input name=callsign placeholder=\"Team (e.g. SAR Team 2)\" maxlength=16 required><input name=sector placeholder=\"Sector / Area\" maxlength=24><input name=headcount type=number min=1 max=99 value=4 aria-label=People style=\"width:68px\"><select name=status><option value=safe>Safe</option><option value=help>Need Help</option><option value=away>Evac</option></select><input name=interval type=number min=0 max=240 value=30 aria-label=\"Check-in minutes\" style=\"width:72px\"><button>Log Team</button></form></div>"
-        ));
-        out.push_str(&format!(
-            "<h2>USB / Phone Sync File</h2><div class=desk><p>Carry updates between halls out of radio range on a USB drive or phone (encrypted <code>.lantern-sync</code> file).</p><p><a class=mc href=/desk/ferry.lantern-sync>Download Sync File (.lantern-sync)</a></p><form method=post action=/desk/ferry enctype=multipart/form-data><input type=hidden name=csrf value=\"{csrf_esc}\"><input type=file name=bundle accept=.lantern-sync,.bfferry,application/octet-stream required aria-label=\"Sync File\"><button>Upload Sync File</button></form></div></main>"
+            "<h1>Staff desk</h1>{banner}<p>For shelter staff. Ask whoever set up this Hub for the PIN.</p><form method=post action=/desk/login>{csrf}<label>Your name (optional)<input name=name placeholder=\"e.g. Alex\" maxlength=24 autocomplete=name></label><label>Desk PIN<input name=pin placeholder=\"XXXX-XXXX\" autocomplete=off autocapitalize=characters maxlength=16 required></label><button class=go>Sign in</button></form></main>"
         ));
         return out;
     }
-    let msg = match notice {
-        DeskNotice::WrongPin => {
-            "<p class=bad>That PIN didn't work. Check the PIN file on the Hub and try again.</p>"
-        }
-        DeskNotice::LockedOut => {
-            "<p class=bad>Too many wrong PINs from this device. Wait 10 minutes, then try again.</p>"
-        }
-        _ => "",
+
+    out.push_str(&page_start("Lantern · Desk tools", ctx));
+    out.push_str(BACK_LINK);
+    let scope = if ctx.rights.hub_is_coordinator {
+        "any post on the board"
+    } else {
+        "any post made at this Hub (posts from the mesh can only be closed by their author, because this Hub isn&#39;t a coordinator)"
     };
     out.push_str(&format!(
-        "<div class=desk><p>For shelter staff. The desk PIN is in the <code>.desk</code> file next to the Hub's vault.</p>{msg}<form method=post action=/desk/login><input type=hidden name=csrf value=\"{csrf_esc}\"><input name=name placeholder=\"Your name (optional)\" maxlength=24 aria-label=\"Coordinator name\"><input name=pin placeholder=\"Desk PIN\" autocomplete=off autocapitalize=characters maxlength=16 required aria-label=\"Desk PIN\"><button>Sign in</button></form></div></main>"
+        "<h1>Desk tools</h1>{banner}<p class=hint>Desk mode is on in this browser. You can close {scope}. It turns off by itself after {} hours, or when you sign out.</p>",
+        DESK_SESSION_TTL.as_secs() / 3600
+    ));
+
+    // Every shift.
+    let cur_bulletin = view
+        .bulletin
+        .as_ref()
+        .map(|b| html_escape(&b.body))
+        .unwrap_or_default();
+    out.push_str(&format!(
+        "<h2>Every shift</h2><form method=post action=/desk/bulletin>{csrf}<label>Official notice<input name=body value=\"{cur_bulletin}\" placeholder=\"Shown at the top of every linked hall\" maxlength={MAX_BULLETIN_LEN}></label><div class=ra><button class=pri name=action value=pin>Pin notice</button><button name=action value=clear formnovalidate>Clear notice</button></div></form>"
+    ));
+    out.push_str(&format!(
+        "<details><summary>Log a field team<small>Name, area, people, status, check-in interval</small></summary><form method=post action=/team>{csrf}<label>Team<input name=callsign placeholder=\"e.g. SAR Team 2\" maxlength=16 required></label><label>Area (optional)<input name=sector placeholder=\"e.g. North of Hwy 1\" maxlength=24></label><div class=pair><label>People<input name=headcount type=number min=1 max=99 value=4></label><label>Check in every (min)<input name=interval type=number min=0 max=240 value=30></label></div><label>Status<select name=status><option value=safe>Safe</option><option value=help>Needs help</option><option value=away>Left area</option></select></label><button class=pri>Log team</button></form></details>"
+    ));
+
+    // Other halls.
+    let mut nearby = String::new();
+    if ctx.discovered_hubs.is_empty() {
+        nearby.push_str("<p class=empty>No unlinked Hubs heard nearby yet.</p>");
+    }
+    for dh in ctx.discovered_hubs {
+        let (w1, w2) = hub_sas_words(ctx.rights.hub_id, dh.hub_pk);
+        let action = if dh.approved_by_local_desk {
+            "<span class=meta>Waiting for the other hall to tap Link &amp; sync</span>".to_string()
+        } else {
+            format!(
+                "<form class=ra method=post action=/desk/link-hub>{csrf}<input type=hidden name=peer value=\"{}\"><button class=pri>Link &amp; sync</button></form>",
+                dh.hub_pk.to_hex()
+            )
+        };
+        nearby.push_str(&format!(
+            "<div class=row><b>{}</b><span class=meta>Heard over radio · match words: <b>{w1} {w2}</b></span>{action}</div>",
+            html_escape(&dh.petname)
+        ));
+    }
+    out.push_str(&format!(
+        "<h2>Other halls</h2><details{}><summary>Nearby Hubs<small>Find and link halls in radio or Wi-Fi range</small></summary>{nearby}<form class=ra method=post action=/desk/scan-hubs>{csrf}<button>Scan for nearby Hubs</button></form></details>",
+        if ctx.discovered_hubs.is_empty() { "" } else { " open" }
+    ));
+    out.push_str(&format!(
+        "<details><summary>Sync by USB or phone<small>Carry updates to halls out of range</small></summary><p>Download an encrypted <code>.lantern-sync</code> file here, carry it on a USB drive or phone, and upload it at the other hall.</p><a class=btn href=/desk/ferry.lantern-sync>Download sync file</a><form method=post action=/desk/ferry enctype=multipart/form-data>{csrf}<label>Upload a sync file<input type=file name=bundle accept=.lantern-sync,.bfferry,application/octet-stream required></label><button class=pri>Upload</button></form></details>"
+    ));
+
+    // Hub admin.
+    let mut peers = String::new();
+    for peer in ctx.remote_peers {
+        let hex = peer.to_hex();
+        peers.push_str(&format!(
+            "<div class=row><b>{}</b><span class=meta><code>{}</code></span><form class=ra method=post action=/desk/block-peer>{csrf}<input type=hidden name=peer value=\"{hex}\"><button class=dng>Revoke Hub</button></form></div>",
+            html_escape(&short_peer(peer, ctx.petnames)),
+            &hex[..12]
+        ));
+    }
+    out.push_str(&format!(
+        "<h2>Hub admin</h2><details><summary>Team Hubs<small>This Hub&#39;s ID, invite, add, revoke</small></summary><p>This Hub&#39;s ID:</p><code class=id>{}</code><a class=btn href=/desk/invite.txt>View or copy the team invite</a>{peers}<form method=post action=/desk/pair>{csrf}<label>Add a Hub to the team<input name=peer placeholder=\"Paste a lantern1:... invite\" autocomplete=off maxlength=5000 required></label><button class=pri>Add to team</button></form></details>",
+        ctx.rights.hub_id.to_hex()
+    ));
+    out.push_str(&format!(
+        "<details><summary>Rescan info &amp; files<small>Pick up files added to the Hub&#39;s folder</small></summary><form method=post action=/desk/rescan-blobs>{csrf}<button>Rescan Info &amp; Files</button></form></details>"
+    ));
+    out.push_str(&format!(
+        "<details class=dng><summary>Stolen Hub: Emergency PQ Revoke<small>Permanent. Needs a burn code.</small></summary><p>If a field Hub is stolen, paste its offline <code>BURN-CODES.txt</code> code (<code>&lt;hub_id&gt;:&lt;preimage&gt;</code>) to quarantine it for good across radio and Wi-Fi.</p><form method=post action=/desk/pq-burn>{csrf}<label>Burn code<input name=token placeholder=\"hub ID : burn preimage\" autocomplete=off maxlength=160 required></label><button class=dng>Emergency PQ Revoke</button></form></details>"
+    ));
+    out.push_str(&format!(
+        "<form method=post action=/desk/logout>{csrf}<button>Sign out of desk mode</button></form></main>"
     ));
     out
 }
@@ -6948,12 +7024,12 @@ fn check_utf8_len(field_label: &str, value: &str, max_bytes: usize) -> Result<()
 fn render_index_notice_banner(query: &str) -> &'static str {
     let params = parse_form_urlencoded(query);
     match params.get("notice").map(|s| s.trim()) {
-        Some("checked_in") => "<div class=rs role=status>✓ Check-in saved</div>",
-        Some("posted") => "<div class=rs role=status>✓ Post added to Needs &amp; Offers</div>",
-        Some("closed") => "<div class=rs role=status>✓ Post marked closed</div>",
-        Some("assigned") => "<div class=rs role=status>✓ Assignment saved</div>",
-        Some("team_logged") => "<div class=rs role=status>✓ Field team check-in saved</div>",
-        Some("resolved") => "<div class=rs role=status>✓ Roll Call updated</div>",
+        Some("checked_in") => "<div class=flash role=status>✓ You&#39;re checked in</div>",
+        Some("posted") => "<div class=flash role=status>✓ Your post is on the board</div>",
+        Some("closed") => "<div class=flash role=status>✓ Post closed</div>",
+        Some("assigned") => "<div class=flash role=status>✓ Assignment saved</div>",
+        Some("team_logged") => "<div class=flash role=status>✓ Field team logged</div>",
+        Some("resolved") => "<div class=flash role=status>✓ Roll call updated</div>",
         _ => "",
     }
 }
@@ -7015,27 +7091,39 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 top_banners.push_str(&my_matched);
             }
             if !top_banners.is_empty()
-                && let Some(pos) = html.find("<main class=w>")
+                && let Some(pos) = html.find(MAIN_OPEN)
             {
-                let insert_at = pos + "<main class=w>".len();
+                let insert_at = pos + MAIN_OPEN.len();
                 html.insert_str(insert_at, &top_banners);
             }
             HttpResponse::html(html)
         }
+        ("GET", "/menu" | "/checkin" | "/ask") => {
+            let ctx = page_ctx(
+                state,
+                &req.cookies,
+                viewer,
+                theme,
+                &req_csrf,
+                &remote_peers,
+                now,
+            );
+            HttpResponse::html(match req.path.as_str() {
+                "/menu" => render_menu_page_html(&ctx),
+                "/checkin" => render_checkin_page_html(&ctx),
+                _ => render_ask_page_html(&ctx),
+            })
+        }
         ("GET", "/theme") => {
-            let mut next_theme = HubTheme::Dark;
-            for pair in req.query.split('&') {
-                if let Some(("m", v)) = pair.split_once('=')
-                    && let Some(parsed) = HubTheme::parse(v)
-                {
-                    next_theme = parsed;
-                }
-            }
+            let next_theme = match parse_theme_query(&req.query, theme) {
+                Ok(t) => t,
+                Err(e) => return HttpResponse::html_error("400 Bad Request", &e.to_string()),
+            };
             HttpResponse {
                 status: "303 See Other",
                 content_type: "text/plain; charset=utf-8",
                 extra_headers: vec![
-                    ("Location".into(), "/".into()),
+                    ("Location".into(), "/menu".into()),
                     ("Set-Cookie".into(), set_theme_cookie(next_theme)),
                     ("Cache-Control".into(), "no-store".into()),
                 ],
@@ -7263,10 +7351,10 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
             body: HUB_LOGO_JPG.to_vec(),
         },
         ("GET", "/radar.svg") => {
-            let mut svg_theme = theme;
+            let mut svg_theme = theme.brightness;
             for pair in req.query.split('&') {
                 if let Some(("t", v)) = pair.split_once('=')
-                    && let Some(parsed) = HubTheme::parse(v)
+                    && let Some(parsed) = Brightness::parse(v)
                 {
                     svg_theme = parsed;
                 }
@@ -8693,256 +8781,9 @@ pub async fn serve_hub(
 /// the 192 px master `assets/lantern-logo.png`; shown at 36 CSS px so it is crisp at 2x DPR.
 pub const HUB_LOGO_JPG: &[u8] = include_bytes!("../assets/lantern-logo-72.jpg");
 
-/// Zero-JS Field Instrument stylesheet served at `GET /s.css?v=<hash>` (Night Glass default + Braun/OP-1 Daylight `html.light`).
-pub const HUB_STYLESHEET_CSS: &str = r#":root{--bg:#14110f;--s:#1d1815;--s2:#161210;--tk:#26201c;--b:rgba(255,235,210,.11);--bh:rgba(255,235,210,.22);--t:#f7f1e8;--m:#b0a394;--a:#f97316;--as:#fb923c;--ad:rgba(249,115,22,.14);--r:#ef4444;--rh:#f87171;--rd:rgba(239,68,68,.15);--mt:#38322c;--k:#38bdf8;--ks:rgba(56,189,248,.13);--mono:ui-monospace,SFMono-Regular,Menlo,Monaco,monospace;--serif:Georgia,"Iowan Old Style",serif}
-html.light{--bg:#ede8e0;--s:#faf7f2;--s2:#f1ece4;--tk:#fff;--b:rgba(28,22,18,.12);--bh:rgba(28,22,18,.24);--t:#1a1613;--m:#635a52;--a:#c9580c;--as:#b54a06;--ad:rgba(201,88,12,.12);--r:#d12f23;--rh:#b91c1c;--rd:rgba(209,47,35,.10);--mt:#dcd4c8;--k:#0284c7;--ks:rgba(2,132,199,.10)}
-*{box-sizing:border-box}
-html{-webkit-text-size-adjust:100%}
-body{font:14px/1.45 -apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif;background:radial-gradient(ellipse at 18% 0%,rgba(245,158,11,.08),transparent 52%),var(--bg);color:var(--t);margin:0}
-html.light body{background:var(--bg)}
-.w{max-width:1160px;margin:0 auto;padding:0 18px}
-main.w{padding-bottom:48px}
-a{color:var(--k);text-decoration:none;font-weight:600}
-a:hover{text-decoration:underline}
-h2{font:700 12px/1 inherit;letter-spacing:.04em;color:var(--m);margin:20px 0 10px;text-transform:uppercase}
-h2 span{color:var(--t);background:var(--s2);border:1px solid var(--b);border-radius:6px;padding:2px 7px;margin-left:6px;letter-spacing:0;font-family:var(--mono)}
-.hb{background:var(--s);border-bottom:1px solid var(--b);padding:11px 0;margin-bottom:16px}
-section,h2{scroll-margin-top:64px}
-.hr{display:flex;align-items:center;gap:12px;flex-wrap:nowrap}
-.brand{font:700 22px/1 var(--serif);letter-spacing:-.01em;color:var(--t);display:inline-flex;align-items:center;gap:10px;white-space:nowrap}
-.brand:hover{text-decoration:none;color:var(--as)}
-.lg{width:34px;height:34px;border-radius:8px;border:1px solid rgba(245,158,11,.38);box-shadow:0 0 14px rgba(245,158,11,.22);display:block}
-.chn{font:600 12px/1 var(--mono);color:var(--m);background:var(--s2);border:1px solid var(--b);border-radius:6px;padding:5px 10px;white-space:nowrap}
-.tlm{display:flex;align-items:center;gap:12px;flex-wrap:wrap;min-width:0;margin-left:4px}
-.tlm .ch{border:0;background:transparent;padding:0;font-size:11.5px;letter-spacing:.03em;color:var(--m);text-transform:none}
-.st{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;margin-left:auto}
-.ch{font:600 11.5px/1 var(--mono);letter-spacing:.04em;color:var(--m);border:1px solid var(--b);border-radius:7px;padding:7px 11px;background:var(--s2);white-space:nowrap}
-.ch i{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--d);margin-right:6px;vertical-align:0;box-shadow:0 0 6px var(--d)}
-.ok{--d:var(--k);color:var(--k)}
-.wn{--d:var(--a);color:var(--as)}
-.ch.inf{color:var(--t);background:var(--s2)}
-.ch.inf:hover{text-decoration:none;border-color:var(--a);color:var(--as)}
-.ch.thm{padding:6px 10px;font-size:14px;line-height:1}
-.kp{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:0 0 14px}
-.k{display:flex;align-items:center;gap:12px;padding:11px 15px;border-radius:10px;border:1px solid var(--b);background:var(--s);color:var(--m);font:600 12px/1.1 inherit;transition:border-color .15s}
-.k b{order:-1;font:700 24px/1 var(--mono);color:var(--t);font-variant-numeric:tabular-nums;letter-spacing:-.02em}
-.k:hover{text-decoration:none;border-color:var(--bh)}
-.k.z b{color:var(--m)}
-.k.r{border-color:rgba(239,68,68,.42);background:linear-gradient(150deg,var(--rd),var(--s2) 68%)}
-.k.r b{color:var(--rh)}
-.k.o b{color:var(--as)}
-.k.s b{color:var(--k)}
-.k.f b{color:var(--t)}
-@keyframes p{50%{opacity:.25}}
-.back{display:inline-block;font:600 12px/1 var(--mono);text-transform:uppercase;letter-spacing:.06em;margin:2px 0 6px}
-.c{background:var(--s);border:1px solid var(--b);border-left:3px solid var(--ac,var(--a));border-radius:10px;padding:10px 14px;margin:8px 0;display:grid;grid-template-columns:minmax(120px,26%) 1fr;gap:4px 14px;align-items:center}
-.c:hover{border-top-color:var(--bh);border-right-color:var(--bh);border-bottom-color:var(--bh)}
-.l{font:700 11.5px/1.3 var(--mono);color:var(--ac,var(--t));letter-spacing:.04em}
-.sub{font-size:11.5px;color:var(--m);margin-top:2px}
-.deck{display:grid;grid-template-columns:1fr 360px;gap:16px;margin:14px 0;align-items:stretch}
-.mod{background:var(--s);border:1px solid var(--b);border-radius:12px;padding:16px}
-.mhd{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--b);font:700 13px/1 inherit;color:var(--t)}
-.mhd .mc2{color:var(--as);font:600 10.5px/1 var(--mono);letter-spacing:.08em}
-.rcard{display:flex;flex-direction:column;background:var(--s);border:1px solid var(--b);border-radius:12px;padding:16px;color:inherit;font-weight:inherit;transition:border-color .15s}
-a.rcard:hover{text-decoration:none;border-color:var(--a)}
-.rx{color:var(--as);font:600 10.5px/1 var(--mono);letter-spacing:.08em}
-.rbig{max-width:440px;margin:10px auto 14px}
-.rleg{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:0 0 14px}
-.rl{display:flex;align-items:center;gap:8px;padding:8px 11px;border-radius:8px;border:1px solid var(--b);background:var(--s);font-size:12px;color:var(--m)}
-.rl b{font:600 10px/1 var(--mono);letter-spacing:.08em;display:block;margin-bottom:2px}
-.rl i{width:7px;height:7px;border-radius:50%;flex:none}
-.rl.rcr i{background:var(--r)}.rl.rcr b{color:var(--rh)}
-.rl.rgp i{background:var(--a)}.rl.rgp b{color:var(--as)}
-.rl.rmt i{background:var(--m)}.rl.rmt b{color:var(--t)}
-.rl.rsr i{background:var(--k)}.rl.rsr b{color:var(--k)}
-.rt{width:100%;border-collapse:collapse;margin:0 0 16px;font-size:14px}
-.rt th{text-align:left;font:700 10.5px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--m);padding:8px 10px;border-bottom:1px solid var(--b)}
-.rt td{padding:9px 10px;border-bottom:1px solid var(--b)}
-.kr{color:var(--r)}
-.km{color:var(--m)}
-.kk{color:var(--k)}
-.ok2{color:var(--t)}
-.z{color:var(--m)}
-.rhead{display:flex;justify-content:space-between;align-items:center;font:700 13px/1 inherit;color:var(--t);margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--b)}
-.rad{width:100%;height:auto;display:block;border-radius:9px;background:var(--s2);border:1px solid var(--b);margin:auto 0}
-.acts{display:flex;flex-direction:column;gap:14px}
-.act{flex:1;display:flex;flex-direction:column;justify-content:center}
-.act form{margin:0}
-.subh{font:500 12px/1 inherit;color:var(--m)}
-.act-ci:has(select[name=status] option[value=help]:checked){border-color:rgba(239,68,68,.55);background:linear-gradient(150deg,var(--rd),var(--s) 65%)}
-.act-ci:has(select[name=status] option[value=help]:checked) .btn-k{background:var(--r);color:#fff}
-.flw{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end}
-.flw2{margin-top:10px}
-.flw label{flex:1;min-width:120px;display:flex;flex-direction:column;gap:5px;font:600 11.5px/1 inherit;color:var(--m)}
-.flw label:has(select){flex:0 0 auto;min-width:105px}
-.act-post .flw label:has(select){flex:1 1 110px}
-.flw .fpl{flex:1 1 140px}
-.flw .fdt{flex:2 1 200px}
-.act-post form:has(select[name=kind] option[value=offer]:checked) .urg-f{display:none}
-.ftmod{margin:0 0 14px}
-input,select,button{background:var(--bg);color:var(--t);border:1px solid var(--b);border-radius:8px;padding:9px 11px;font:inherit;font-size:13.5px;transition:border-color .15s}
-input:focus,select:focus{outline:none;border-color:var(--a)}
-button{background:var(--a);color:#14110f;border:0;font:700 13.5px/1 inherit;cursor:pointer;padding:10px 18px;white-space:nowrap;transition:filter .15s,transform .1s}
-button:hover{filter:brightness(1.08)}
-button:active{transform:scale(.98)}
-.btn-k{background:var(--k);color:#0b1924}
-.btn-r{background:var(--r);color:#fff}
-.ftsec{margin-top:auto;padding-top:14px}
-.ftlbl{font:600 10.5px/1 var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--m);margin-bottom:8px}
-.xpgrid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
-.xpdr{background:var(--s2);border:1px solid var(--b);border-radius:9px;padding:10px 13px;display:flex;justify-content:space-between;align-items:center;gap:10px;font-family:var(--mono)}
-.xpdr.over,.xpdr.h{border-color:rgba(239,68,68,.55);background:var(--rd)}
-.xpdr b{font-size:12.5px;letter-spacing:.04em;display:block;color:var(--t)}
-.xpdr small{font-size:10px;color:var(--m);display:block;margin-top:3px;letter-spacing:.04em}
-.xpt{font-size:11px;font-weight:700;text-align:right;white-space:nowrap;display:flex;flex-direction:column;gap:2px}
-.xpt span{font-size:10px;letter-spacing:.06em}
-.xpt b{font-size:12px}
-.xpt.ok,.xpt.ok b{color:var(--k)}
-.xpt.over,.xpt.over b{color:var(--rh)}
-.bfwrap input[type=radio]{position:absolute;opacity:0;pointer-events:none}
-.bfbar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--b)}
-.mht{font:700 13.5px/1 inherit;color:var(--t)}
-.bfp{display:flex;gap:6px;flex-wrap:wrap}
-.bfp label{font:600 11px/1 var(--mono);letter-spacing:.05em;padding:6px 10px;border-radius:7px;border:1px solid var(--b);background:var(--s2);color:var(--m);cursor:pointer}
-#bf-all:checked~.bfbar label[for=bf-all],#bf-urg:checked~.bfbar label[for=bf-urg],#bf-off:checked~.bfbar label[for=bf-off]{background:var(--ad);border-color:var(--a);color:var(--as);font-weight:700}
-#bf-urg:checked~.tmw tr[data-k=off],#bf-urg:checked~.tmw tr[data-k=std],#bf-off:checked~.tmw tr[data-k=urg],#bf-off:checked~.tmw tr[data-k=std]{display:none}
-.tmw{overflow-x:auto}
-.tm{width:100%;border-collapse:collapse;font-size:14px}
-.tm th{text-align:left;font:600 10.5px/1 var(--mono);letter-spacing:.09em;text-transform:uppercase;color:var(--m);padding:6px 12px 10px 0;border-bottom:1px solid var(--b)}
-.tm td{padding:13px 12px 13px 0;border-bottom:1px solid var(--b);vertical-align:middle}
-.tm tbody tr:last-child td{border-bottom:0}
-.sv{font:700 13px/1 inherit;white-space:nowrap}
-.sv i{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:7px;vertical-align:1px}
-.s-emg{color:var(--rh)}.s-emg i{background:var(--r);box-shadow:0 0 6px var(--r)}
-.s-urg{color:var(--as)}.s-urg i{background:var(--a)}
-.s-std{color:var(--m)}.s-std i{background:var(--bh)}
-.s-off{color:var(--k)}.s-off i{background:var(--k)}
-.catb{display:inline-block;font:600 10.5px/1 var(--mono);letter-spacing:.06em;padding:4px 8px;border-radius:6px;border:1px solid var(--b);background:var(--s2);color:var(--t);white-space:nowrap}
-.det{color:var(--t);line-height:1.4;min-width:220px}
-.pl{font:500 12.5px/1.3 var(--mono);color:var(--m);white-space:nowrap}
-.stc{white-space:nowrap}
-.stp{display:inline-block;min-width:96px;text-align:center;font:600 10.5px/1 var(--mono);letter-spacing:.05em;padding:5px 10px;border-radius:6px;border:1px solid var(--b)}
-.st-k{color:var(--k);border-color:rgba(56,189,248,.42);background:var(--ks)}
-.st-a{color:var(--as);border-color:rgba(249,115,22,.42);background:var(--ad)}
-.st-m{color:var(--m);background:var(--s2)}
-.age,.ar2{text-align:right;font:500 12px/1 var(--mono);color:var(--m);white-space:nowrap;padding-right:0}
-.bgrid{display:grid;grid-template-columns:1.45fr 1fr;gap:16px;margin-top:16px;align-items:start}
-.rcp{display:flex;flex-wrap:wrap;gap:8px}
-.rc{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:8px;border:1px solid var(--b);background:var(--s2);font-size:13px;color:var(--t)}
-.rc b{font:700 10.5px/1 var(--mono);letter-spacing:.05em}
-.rc.h{border-color:rgba(239,68,68,.5);background:var(--rd)}
-.rc.h b{color:var(--rh)}
-.rc.s b{color:var(--k)}
-.rc.a b{color:var(--m)}
-.rc.q{border-style:dashed;opacity:.85}
-.rc.q b{color:var(--as)}
-.rcn{color:var(--m)}
-.hlist{display:flex;flex-direction:column}
-.hrow{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--b);font:500 13px/1.2 var(--mono)}
-.hrow:last-child{border-bottom:0;padding-bottom:0}
-.hrow:first-child{padding-top:2px}
-.hk{color:var(--k);font-weight:700;font-size:11px;letter-spacing:.06em}
-.hm{color:var(--m);font-size:12px}
-.ha{color:var(--as);font-size:12px}
-.hr2{color:var(--rh);font-size:12px}
-.fl{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px}
-.fc{font:600 11.5px/1 var(--mono);letter-spacing:.04em;text-transform:uppercase;color:var(--t);border:1px solid var(--b);background:var(--s);border-radius:7px;padding:6px 10px}
-.fc b{color:var(--m);margin-left:4px}
-.fc.h b{color:var(--r)}
-.fc.s b{color:var(--k)}
-.fc.a b{color:var(--as)}
-.fc:hover{text-decoration:none;border-color:var(--a)}
-.fc.on{background:var(--ad);border-color:var(--a);color:var(--as)}
-.fc.on b{color:var(--as)}
-.fc.zc{opacity:.5}
-.sr{display:flex;gap:6px;margin:0 0 12px;max-width:440px}
-.g{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
-.t{--c:var(--m);min-width:0;min-height:92px;display:flex;flex-direction:column;gap:3px;padding:9px 11px;background:var(--s);border:1px solid var(--b);border-top:3px solid var(--c);border-radius:10px}
-.t i{font:700 10px/1.1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--c);font-style:normal;margin-bottom:2px}
-.t.h i::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--r);margin:0 6px 0 0;vertical-align:0;box-shadow:0 0 8px var(--r);animation:p 1.8s infinite}
-.t b{font-size:14.5px;line-height:1.2;overflow-wrap:anywhere}
-.t p{margin:0;font-size:12.5px;line-height:1.3;overflow-wrap:anywhere;color:var(--m)}
-.t small{margin-top:auto;padding-top:4px;color:var(--m);font:500 10.5px/1 var(--mono)}
-.t.h{--c:var(--r);background:linear-gradient(180deg,var(--rd),var(--s));border-color:rgba(239,68,68,.45)}
-.t.s{--c:var(--k)}
-.t.a{--c:var(--a)}
-.t.q{border-style:dashed;opacity:.8}
-.pg{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px}
-.pt{min-width:0;min-height:126px;display:flex;flex-direction:column;gap:6px;padding:11px 12px;background:var(--s);border:1px solid var(--b);border-top:3px solid var(--ac,var(--a));border-radius:10px}
-.pt .l{font-size:11px;letter-spacing:.05em}
-.pt .bb{margin:0;font-size:14.5px;line-height:1.35;overflow-wrap:anywhere}
-.pf{margin-top:auto;display:flex;justify-content:space-between;align-items:flex-end;gap:8px}
-.pf .sub{margin:0;line-height:1.35;font-family:var(--mono);font-size:10.5px}
-.cd{display:block;color:var(--m);font-size:12px;margin-top:2px}
-.fh{float:right;font:600 11px/1 var(--mono);text-transform:none;letter-spacing:0}
-.rs{color:var(--m);margin:0 0 10px}
-.empty{color:var(--m);border:1px dashed var(--b);border-radius:10px;padding:14px;text-align:center;font-family:var(--mono);font-size:12px;margin:0}
-.more{display:inline-block;margin:10px 0 0;font:600 11.5px/1 var(--mono);text-transform:uppercase;letter-spacing:.06em}
-.hint{color:var(--m)}
-.q{color:var(--r);font-weight:700}
-.br{display:flex;justify-content:space-between;align-items:center;gap:10px}
-.cf{display:none}
-a.mc{font:600 11px/1 var(--mono);text-transform:uppercase;letter-spacing:.05em;color:var(--as);border:1px solid rgba(249,115,22,.45);background:var(--ad);border-radius:7px;padding:5px 9px}
-a.mc:hover{text-decoration:none}
-.cat{font:700 11px/1 var(--mono);letter-spacing:.1em;color:var(--as);margin:16px 0 4px}
-.cat span{color:var(--m);font-weight:500;letter-spacing:0}
-.pr{display:grid;grid-template-columns:1fr 30px 1fr;align-items:center}
-.pr .c{grid-template-columns:1fr}
-.ar{text-align:center;color:var(--as);font:700 18px var(--mono)}
-.pin{display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:linear-gradient(90deg,var(--ad),var(--s) 44%);border:1px solid rgba(249,115,22,.38);border-radius:10px;padding:11px 15px;margin:0 0 14px}
-.pb{font:700 10px/1 var(--mono);letter-spacing:.08em;background:var(--a);color:#14110f;padding:4px 8px;border-radius:5px;white-space:nowrap}
-.ptx{font-size:14px;color:var(--t);flex:1;min-width:180px;overflow-wrap:anywhere}
-.pm{font:600 10.5px/1 var(--mono);letter-spacing:.05em;color:var(--as);margin-left:auto;white-space:nowrap}
-details.pin{display:block}
-details.pin summary{cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:10px;font:700 11px/1.2 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--as)}
-details.pin summary span{color:var(--m);font-weight:600;letter-spacing:0;margin-left:auto}
-details.pin summary::-webkit-details-marker{display:none}
-details.pin summary::before{content:"▸ ";color:var(--as);margin-right:4px}
-details.pin[open] summary::before{content:"▾ "}
-.pin p.info-b{margin:10px 0 0;font-size:13.5px;line-height:1.55}
-.qs{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;margin:0 0 14px;border:1px solid var(--b);border-radius:10px;background:var(--s);font-size:13.5px;color:var(--m)}
-.qsb{font:700 10px/1 var(--mono);letter-spacing:.08em;color:var(--as);background:var(--ad);border:1px solid rgba(249,115,22,.35);padding:3px 8px;border-radius:5px}
-.qst{flex:1;min-width:180px}
-.qs a{font:600 11.5px/1 var(--mono);letter-spacing:.04em;margin-left:auto}
-.mt{font:700 9.5px/1 var(--mono);color:var(--as);border:1px solid var(--a);border-radius:5px;padding:2px 5px;margin-left:5px;vertical-align:1px}
-.cb{background:transparent;color:var(--m);border:1px solid var(--bh);padding:4px 9px;font:600 10.5px/1 var(--mono);text-transform:uppercase;border-radius:6px;margin-left:6px}
-.cb:hover{color:var(--rh);border-color:var(--r);filter:none}
-.ch.dk{--d:#14110f;color:#14110f;background:var(--a);border-color:var(--a)}
-.ch.dk i{background:#14110f;box-shadow:none}
-.desk{background:var(--s);border:1px solid var(--b);border-radius:12px;padding:14px;max-width:560px}
-.desk p{margin:0 0 10px}
-.desk form{display:flex;gap:8px;flex-wrap:wrap}
-.bad{color:var(--rh);font-weight:600}
-code{font:12px var(--mono);background:var(--s2);border:1px solid var(--b);border-radius:5px;padding:1px 5px}
-footer{padding-bottom:28px;font:500 12px/1 var(--mono)}
-footer a{color:var(--m)}
-.mpt{cursor:pointer;font:600 11px/1 var(--mono);color:var(--k);border:1px solid var(--b);border-radius:6px;padding:4px 8px;background:var(--s)}
-.tctrl{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:8px 0}
-.tmap{position:relative;width:100%;aspect-ratio:4/3;overflow:hidden;border:1px solid var(--b);border-radius:12px;background:var(--s);margin:8px 0 14px}
-.tgrid{display:grid;grid-template-columns:repeat(4,1fr);width:100%;height:100%}
-.tgrid img{display:block;width:100%;height:100%;object-fit:cover;filter:invert(1) hue-rotate(180deg) brightness(.86) contrast(.92) sepia(.12)}
-html.light .tgrid img{filter:none}
-.tovr{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
-.emg,.urg,.asg{font:700 9.5px/1 var(--mono);border-radius:5px;padding:2px 5px;margin-left:5px;vertical-align:1px}
-.emg{background:var(--r);color:#fff}
-.urg{border:1px solid var(--a);color:var(--as);background:var(--ad)}
-.asg{border:1px solid var(--k);color:var(--k);background:var(--ks)}
-.asgd{margin-top:6px;font-size:11.5px}
-.asgd summary{cursor:pointer;color:var(--k);font:600 10.5px/1 var(--mono);text-transform:uppercase;letter-spacing:.05em}
-.asgd form{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px}
-.asgd select,.asgd input{padding:4px 6px;font-size:11.5px;min-width:0}
-.asgd button{padding:5px 8px;font-size:10.5px}
-.sum h2{margin-top:16px}
-.sum table{width:100%;border-collapse:collapse;font-size:13px;margin:6px 0 14px}
-.sum th,.sum td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--b)}
-.gcard{background:var(--s);border:1px solid var(--b);border-radius:12px;padding:12px 14px;margin:10px 0}
-.gcard p,.gcard li{margin:5px 0;line-height:1.5}
-.gcard ol,.gcard ul{margin:6px 0 0;padding-left:20px}
-@media(max-width:920px){.hr{flex-wrap:wrap}.st{flex-wrap:wrap;margin-left:0;width:100%}.deck,.bgrid{grid-template-columns:1fr}.xpgrid{grid-template-columns:1fr}}
-@media(max-width:680px){.pr{grid-template-columns:1fr}.c{grid-template-columns:1fr}.ar{transform:rotate(90deg)}.kp,.rleg{grid-template-columns:repeat(2,1fr);gap:8px}.k b{font-size:22px}.tkeys{grid-template-columns:1fr}.rcard{max-width:360px;width:100%;justify-self:center}.rt{font-size:13px}.rt th,.rt td{padding:7px 4px}.pg{grid-template-columns:1fr}.fl.sc{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding-bottom:2px;margin-right:-16px;padding-right:16px}.fl.sc::-webkit-scrollbar{display:none}.fl.sc .fc{flex:none}}
-@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
-@media print{body{background:#fff!important;background-image:none!important;color:#000!important}.hb,footer,.back{display:none!important}a{color:#000!important}}
-"#;
+/// Zero-JS Hub stylesheet served at `GET /s.css?v=<hash>`: one phone-first layout, with every
+/// palette and brightness as a block of CSS variables on `<html>` (see [`HubTheme`]).
+pub const HUB_STYLESHEET_CSS: &str = include_str!("../assets/hub.css");
 
 /// The eight canonical disaster categories, in Triage Rose order (clockwise from the top).
 pub const CATEGORIES: [QCode; 8] = [
@@ -9040,41 +8881,51 @@ pub fn qcode_rose_code(q: QCode) -> &'static str {
     }
 }
 
-/// Render `GET /rose`: the Triage Rose at full size, what its colours mean, a per-category
-/// table, and how to tag a post from a stock radio.
+/// Render `GET /rose`: the Needs vs. Offers chart, then one row per category with a bar for how
+/// much of its need is covered, and how to tag a post from a stock radio.
 pub fn render_rose_page_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String {
     let tallies = category_tallies(view);
     let mut out = String::with_capacity(4096);
-    out.push_str(&page_head_themed("Lantern · Needs vs. Offers", ctx.theme));
-    out.push_str(&render_header(ctx, &HubCounts::of(view)));
-    let radar_src = match ctx.theme {
-        HubTheme::Dark => "/radar.svg",
-        HubTheme::Light => "/radar.svg?t=light",
-    };
-    out.push_str("<main class=w><a class=back href=/>← Overview</a><h2>Needs vs. Offers</h2>");
-    out.push_str("<div class=rleg><div class=\"rl rcr\"><i></i><div><b>URGENT</b>Emergency need</div></div><div class=\"rl rgp\"><i></i><div><b>GAP</b>Unmet need</div></div><div class=\"rl rmt\"><i></i><div><b>MATCHED</b>Need + offer</div></div><div class=\"rl rsr\"><i></i><div><b>SURPLUS</b>Spare offer</div></div></div>");
-    out.push_str(&format!("<div class=rbig><img class=rad src=\"{radar_src}\" width=352 height=330 alt=\"Needs vs. Offers chart. The table below has the same numbers.\"></div>"));
-    out.push_str("<table class=rt id=cats><thead><tr><th>Category</th><th>Needs</th><th>Offers</th><th>Status</th><th>Radio code</th></tr></thead><tbody>");
+    out.push_str(&page_start("Lantern · Needs vs. offers", ctx));
+    out.push_str(BACK_LINK);
+    out.push_str(&format!(
+        "<h1>Needs vs. offers</h1><img class=rad src=\"/radar.svg?t={}\" width=352 height=330 alt=\"Needs vs. offers chart. The list below has the same numbers.\"><p class=hint>Red: emergency need · orange: unmet need · grey: need with an offer · blue: spare offer.</p><div id=cats>",
+        ctx.theme.brightness.as_str()
+    ));
+    let mut none_posted: Vec<&str> = Vec::new();
     for t in &tallies {
+        let name = qcode_plain_name(t.q_code);
+        if t.needs == 0 && t.offers == 0 {
+            none_posted.push(name);
+            continue;
+        }
         let status = match (t.short(), t.spare()) {
-            (0, 0) if t.needs == 0 => "<span class=z>None posted</span>".to_string(),
-            (0, 0) => "<span class=ok2>Covered</span>".to_string(),
-            (short, _) if short > 0 => format!("<span class=kr>{short} short</span>"),
-            (_, spare) => format!("<span class=kk>{spare} spare</span>"),
+            (0, 0) => "Covered".to_string(),
+            (short, _) if short > 0 => format!("<span class=sh>{short} short</span>"),
+            (_, spare) => format!("{spare} spare"),
         };
-        let slug = BoardCategory::Rose(t.q_code).slug();
+        // Share of this category's needs that have an offer; no bar when nothing is needed.
+        let bar = (t.offers.min(t.needs) * 100)
+            .checked_div(t.needs)
+            .map(|covered| format!("<div class=bar><i style=\"width:{covered}%\"></i></div>"))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "<tr><td><a href=\"/board?c={slug}\">{}</a><small class=cd>{}</small></td><td>{}</td><td>{}</td><td>{status}</td><td><code>{}</code></td></tr>",
-            html_escape(qcode_plain_name(t.q_code)),
+            "<div class=row><div class=cat><a href=\"/board?c={}\"><b>{}</b></a><b>{status}</b></div><span class=meta>{} · {} · {} · radio code <code>{}</code></span>{bar}</div>",
+            BoardCategory::Rose(t.q_code).slug(),
+            html_escape(name),
+            plural(t.needs as usize, "need", "needs"),
+            plural(t.offers as usize, "offer", "offers"),
             html_escape(qcode_description(t.q_code)),
-            t.needs,
-            t.offers,
             t.q_code.mnemonic(),
         ));
     }
-    out.push_str("</tbody></table>");
-    out.push_str("<div class=desk><p><b>Texting from a MeshCore radio?</b> DM the Hub contact (private) or use <code>#lantern</code>, starting with <code>NEED</code> or <code>OFFER</code>, a code, and details — e.g. <code>NEED H2O urgent 20L</code> or <code>OFFER PWR phone charging</code>. To check in, send <code>SAFE</code>, <code>HELP</code> or <code>EVAC</code> with a short note.</p></div>");
-    out.push_str("<p class=more><a href=/matches>See possible matches →</a></p></main>");
+    if !none_posted.is_empty() {
+        out.push_str(&format!(
+            "<p class=hint>Nothing posted yet: {}.</p>",
+            html_escape(&none_posted.join(", ")).to_lowercase()
+        ));
+    }
+    out.push_str("</div><div class=note><b>Texting from a MeshCore radio?</b> DM the Hub contact (private) or use <code>#lantern</code>, starting with <code>NEED</code> or <code>OFFER</code>, a code, and details, e.g. <code>NEED H2O urgent 20L</code> or <code>OFFER PWR phone charging</code>. To check in, send <code>SAFE</code>, <code>HELP</code> or <code>EVAC</code> with a short note.</div><a class=more href=/matches>See possible matches →</a></main>");
     out
 }
 
@@ -9121,13 +8972,13 @@ pub fn rose_label_position(i: usize) -> (f64, f64, &'static str) {
 
 /// Render the calibrated Night-Glass 8-sector Triage Rose SVG (default dark theme).
 pub fn render_needs_offers_radar_svg(view: &ProjectedView) -> String {
-    render_needs_offers_radar_svg_themed(view, HubTheme::Dark)
+    render_needs_offers_radar_svg_themed(view, Brightness::Dark)
 }
 
 /// Render a zero-JS 8-sector 45° Nightingale Rose (Coxcomb) SVG calibrated for Field Instrument
-/// Night Glass (`HubTheme::Dark`) or Braun/OP-1 Daylight (`HubTheme::Light`) across the 8 canonical
+/// Night Glass (`Brightness::Dark`) or Braun/OP-1 Daylight (`Brightness::Light`) across the 8 canonical
 /// disaster Q-Codes (`MED`, `H2O`, `PWR`, `SHL`, `SAR`, `TOOL`, `HAZ`, `COM`).
-pub fn render_needs_offers_radar_svg_themed(view: &ProjectedView, theme: HubTheme) -> String {
+pub fn render_needs_offers_radar_svg_themed(view: &ProjectedView, theme: Brightness) -> String {
     let tallies = category_tallies(view);
     let needs: [u32; 8] = std::array::from_fn(|i| tallies[i].needs);
     let offers: [u32; 8] = std::array::from_fn(|i| tallies[i].offers);
@@ -9155,7 +9006,7 @@ pub fn render_needs_offers_radar_svg_themed(view: &ProjectedView, theme: HubThem
         pill_bg,
         pill_stroke,
     ) = match theme {
-        HubTheme::Dark => (
+        Brightness::Dark => (
             "#14110f",
             "#2d2621",
             "rgba(255,235,210,0.06)",
@@ -9178,7 +9029,7 @@ pub fn render_needs_offers_radar_svg_themed(view: &ProjectedView, theme: HubThem
             "#1d1815",
             "#322a24",
         ),
-        HubTheme::Light => (
+        Brightness::Light => (
             "#f1ece4",
             "#d5cdc2",
             "rgba(28,22,18,0.07)",
@@ -9449,8 +9300,8 @@ pub fn render_matches_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String {
     render_matches_page_with_directions(ctx, view, &empty_dirs, "")
 }
 
-/// Render `GET /matches` together with Desk **Lock Match & Notify** controls, active locked matches,
-/// and Desk coordination directions (zero JS).
+/// Render `GET /matches` together with Desk **Lock match & notify** controls, active locked
+/// matches, and Desk coordination directions (zero JS).
 fn render_matches_page_with_directions(
     ctx: &PageCtx<'_>,
     view: &ProjectedView,
@@ -9460,107 +9311,83 @@ fn render_matches_page_with_directions(
     let petnames = ctx.petnames;
     let groups = match_groups(view);
     let mut out = String::with_capacity(3072);
-    out.push_str(&page_head_themed("Lantern · Matches", ctx.theme));
-    out.push_str(&render_header(ctx, &HubCounts::of(view)));
-    let needs: usize = groups.iter().map(|g| g.needs.len()).sum();
-    out.push_str("<main class=w>");
+    out.push_str(&page_start("Lantern · Matches", ctx));
     if query.contains("notice=matched_dm") {
-        out.push_str(
-            "<div class=nt>✓ Match locked &amp; private radio DM(s) queued for delivery.</div>",
-        );
+        out.push_str("<div class=flash role=status>✓ Match locked. Private radio messages are on their way.</div>");
     } else if query.contains("notice=matched") {
-        out.push_str(
-            "<div class=nt>✓ Match locked and removed from the available offer pool.</div>",
-        );
+        out.push_str("<div class=flash role=status>✓ Match locked. The offer is no longer up for grabs.</div>");
     } else if query.contains("notice=unlocked") {
-        out.push_str("<div class=nt>✓ Post unlocked and returned to the open pool.</div>");
+        out.push_str(
+            "<div class=flash role=status>✓ Post unlocked and back in the open pool.</div>",
+        );
     }
-    out.push_str(&format!(
-        "<a class=back href=/>← Overview</a><h2>Possible matches <span>{needs}</span></h2><p class=hint>Someone nearby may already have what's needed. Desk staff can lock a match to claim the offer out of the pool and notify both parties.</p>"
-    ));
+    out.push_str(BACK_LINK);
+    out.push_str("<h1>Matches</h1><p class=hint>Someone nearby may already have what is needed. Desk staff confirm a match, and both people are told.</p>");
     if groups.is_empty() {
-        out.push_str("<div class=c style=\"--ac:var(--m)\"><div class=l>none yet</div><div class=sub>Matches appear when an open unmatched Need and Offer share a category.</div></div>");
+        out.push_str("<p class=empty>No matches right now. They show up when an open need and an open offer share a category.</p>");
     }
-    let post_key_str = |p: &PostView| -> String {
+    let side = |p: &PostView, kind: &str| -> String {
+        let mut meta: Vec<String> = Vec::new();
+        if !p.contact.is_empty() {
+            meta.push(format!("Contact: {}", html_escape(&p.contact)));
+        }
+        if !p.place.is_empty() {
+            meta.push(html_escape(&p.place));
+        }
+        meta.push(html_escape(&short_peer(&p.key.author, petnames)));
+        meta.push(age_word(p.clock));
         format!(
-            "{}:{}:{}:{}",
-            hex::encode(&p.key.author.0[..8]),
-            p.key.slot,
-            p.slot_inc,
-            p.slot_seq
+            "<div class=row><span class=tag>{kind}</span><div>{}</div><span class=meta>{}</span></div>",
+            html_escape(&p.body),
+            meta.join(" · "),
         )
     };
-    let side = |posts: &[&PostView], kind: &str, ac: &str| -> String {
-        posts
-            .iter()
-            .map(|p| {
-                let mut meta_parts: Vec<String> = Vec::new();
-                if !p.contact.is_empty() {
-                    meta_parts.push(format!("Contact: {}", html_escape(&p.contact)));
-                }
-                if !p.place.is_empty() {
-                    meta_parts.push(html_escape(&p.place));
-                }
-                meta_parts.push(html_escape(&short_peer(&p.key.author, petnames)));
-                meta_parts.push(age_word(p.clock));
-                format!(
-                    "<div class=c style=\"--ac:{ac}\"><div class=l>{kind}</div><div>{}<div class=sub>{}</div></div></div>",
-                    html_escape(&p.body),
-                    meta_parts.join(" · "),
-                )
-            })
-            .collect()
-    };
-    let is_desk = ctx.rights.viewer == Viewer::Desk;
+    let is_desk = ctx.is_desk();
     let csrf_esc = html_escape(ctx.csrf_nonce);
     for g in &groups {
-        let cat_head = if g.q_code == QCode::NONE {
-            "OTHER".to_string()
+        let cat = if g.q_code == QCode::NONE {
+            "Other"
         } else {
-            format!(
-                "{} · {}",
-                html_escape(&qcode_plain_name(g.q_code).to_uppercase()),
-                g.q_code.mnemonic()
-            )
+            qcode_plain_name(g.q_code)
         };
         out.push_str(&format!(
-            "<div class=cat>{cat_head} <span>{} · {}</span></div><div class=pr><div>{}</div><div class=ar>⇄</div><div>{}</div></div>",
+            "<h2>{} <span class=hint>{} · {}</span></h2>",
+            html_escape(cat),
             plural(g.needs.len(), "need", "needs"),
             plural(g.offers.len(), "offer", "offers"),
-            side(&g.needs, "NEED", "var(--r)"),
-            side(&g.offers, "OFFER", "var(--k)"),
         ));
+        for p in &g.needs {
+            out.push_str(&side(p, "Need"));
+        }
+        out.push_str("<p class=hint>can be met by</p>");
+        for p in &g.offers {
+            out.push_str(&side(p, "Offer"));
+        }
         if is_desk {
-            let need_opts: String = g
-                .needs
-                .iter()
-                .map(|p| {
-                    format!(
-                        "<option value=\"{}\">NEED: {}</option>",
-                        post_key_str(p),
-                        html_escape(&truncate_utf8(&p.body, 36))
-                    )
-                })
-                .collect();
-            let offer_opts: String = g
-                .offers
-                .iter()
-                .map(|p| {
-                    format!(
-                        "<option value=\"{}\">OFFER: {}</option>",
-                        post_key_str(p),
-                        html_escape(&truncate_utf8(&p.body, 36))
-                    )
-                })
-                .collect();
+            let opts = |posts: &[&PostView]| -> String {
+                posts
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "<option value=\"{}\">{}</option>",
+                            post_target_key(p),
+                            html_escape(&truncate_utf8(&p.body, 36))
+                        )
+                    })
+                    .collect()
+            };
             let default_unit = html_escape(ctx.coordinator_name.unwrap_or(""));
             out.push_str(&format!(
-                "<form class=desk method=post action=/match-claim style=\"margin-top:8px\"><input type=hidden name=csrf value=\"{csrf_esc}\"><div class=flw><label>Need<select name=need>{need_opts}</select></label><label>Offer to lock<select name=offer>{offer_opts}</select></label><label>Runner / Unit<input name=unit maxlength=16 placeholder=\"e.g. Runner Sam\" value=\"{default_unit}\"></label></div><div class=flw><label style=\"flex:2\">Direction for both parties (sent via private radio DM &amp; phone banner)<input name=direction maxlength=80 placeholder=\"e.g. Meet at Bunker north door\"></label><label style=\"display:flex;align-items:center;gap:6px;font-size:12px\"><input type=checkbox name=keep_offer value=1 style=\"width:auto\"> Keep offer open (bulk)</label><button class=btn-k>Lock Match &amp; Notify</button></div></form>"
+                "<details><summary>Lock a match<small>Take the offer out of the pool and tell both people</small></summary><form method=post action=/match-claim><input type=hidden name=csrf value=\"{csrf_esc}\"><label>Need<select name=need>{}</select></label><label>Offer to lock<select name=offer>{}</select></label><label>Runner or unit<input name=unit maxlength=16 placeholder=\"e.g. Runner Sam\" value=\"{default_unit}\"></label><label>Directions for both people (sent by private radio message and shown on their phone)<input name=direction maxlength=80 placeholder=\"e.g. Meet at the north door\"></label><label><input type=checkbox name=keep_offer value=1>Keep the offer open (it can help more people)</label><button class=pri>Lock match &amp; notify</button></form></details>",
+                opts(&g.needs),
+                opts(&g.offers),
             ));
+        } else if ctx.desk_enabled {
+            out.push_str("<p class=hint>Staff: <a href=/desk>sign in at the desk</a> to confirm a match.</p>");
         }
     }
 
-    // Active locked / dispatched matches (so Desk and guests see what's in flight, and Desk can unlock).
+    // Locked matches in flight, so everyone sees them and Desk can unlock.
     let locked: Vec<&PostView> = view
         .board_sorted
         .iter()
@@ -9572,43 +9399,36 @@ fn render_matches_page_with_directions(
         .collect();
     if !locked.is_empty() {
         out.push_str(&format!(
-            "<h2 style=\"margin-top:24px\">Locked &amp; Dispatched <span>{}</span></h2>",
+            "<h2>Matched and on the way <span class=hint>{}</span></h2>",
             locked.len()
         ));
         for p in locked {
             let kind = if p.post_kind == PostKind::Need {
-                "NEED"
+                "Need"
             } else {
-                "OFFER"
+                "Offer"
             };
-            let ac = if p.post_kind == PostKind::Need {
-                "var(--r)"
-            } else {
-                "var(--k)"
-            };
-            let cat = html_escape(qcode_plain_name(p.q_code));
             let pk = (p.key.author, p.key.slot, p.slot_inc, p.slot_seq);
-            let dir_html = directions
-                .get(&pk)
-                .map(|d| format!(" · <b>Direction:</b> {}", html_escape(d)))
-                .unwrap_or_default();
-            let unit_html = if p.assigned_unit.is_empty() {
-                String::new()
-            } else {
-                format!(" · Assigned: {}", html_escape(&p.assigned_unit))
-            };
-            let unlock_btn = if is_desk {
+            let mut meta = vec![html_escape(&short_peer(&p.key.author, petnames))];
+            if !p.assigned_unit.is_empty() {
+                meta.push(format!("Assigned: {}", html_escape(&p.assigned_unit)));
+            }
+            if let Some(d) = directions.get(&pk) {
+                meta.push(format!("<b>Directions:</b> {}", html_escape(d)));
+            }
+            let unlock = if is_desk {
                 format!(
-                    "<form method=post action=/assign style=\"display:inline;margin-left:8px\"><input type=hidden name=csrf value=\"{csrf_esc}\"><input type=hidden name=k value=\"{}\"><input type=hidden name=state value=unassigned><input type=hidden name=back value=matches><button class=btn-s>Unlock</button></form>",
-                    post_key_str(p)
+                    "<form class=ra method=post action=/assign><input type=hidden name=csrf value=\"{csrf_esc}\"><input type=hidden name=k value=\"{}\"><input type=hidden name=state value=unassigned><input type=hidden name=back value=matches><button>Unlock</button></form>",
+                    post_target_key(p)
                 )
             } else {
                 String::new()
             };
             out.push_str(&format!(
-                "<div class=c style=\"--ac:{ac}\"><div class=l>{kind} · {cat} · MATCHED</div><div>{}<div class=sub>{}{unit_html}{dir_html}{unlock_btn}</div></div></div>",
+                "<div class=row><span class=tag>{kind} · {} · Matched</span><div>{}</div><span class=meta>{}</span>{unlock}</div>",
+                html_escape(qcode_plain_name(p.q_code)),
                 html_escape(&p.body),
-                html_escape(&short_peer(&p.key.author, petnames)),
+                meta.join(" · "),
             ));
         }
     }
@@ -9653,132 +9473,11 @@ fn render_owner_matched_banner(
             .map(|d| format!(" · Direction: <b>{}</b>", html_escape(d)))
             .unwrap_or_default();
         out.push_str(&format!(
-            "<div class=nt>✓ MATCHED — Your {cat} {kind_word} (&ldquo;{}&rdquo;) is matched{unit}{dir}</div>",
+            "<div class=flash role=status>✓ Matched: your {cat} {kind_word} (&ldquo;{}&rdquo;){unit}{dir}</div>",
             html_escape(&truncate_utf8(&p.body, 36)),
         ));
     }
     out
-}
-
-/// Render one Mutual-Aid Board tile (shared by `GET /` and `GET /board`, inside a `.pg` grid).
-fn render_board_card(
-    post: &PostView,
-    petnames: &BTreeMap<PeerId, String>,
-    matched: &BTreeSet<u8>,
-    rights: &CloseRights<'_>,
-    csrf_nonce: &str,
-) -> String {
-    let kind = match post.post_kind {
-        PostKind::Need => "NEED",
-        PostKind::Offer => "OFFER",
-    };
-    let q = if post.q_code == QCode::NONE {
-        String::new()
-    } else {
-        format!(" · {}", html_escape(qcode_plain_name(post.q_code)))
-    };
-    let badge = if is_matchable_post(post) && matched.contains(&post.q_code.to_byte()) {
-        "<a class=mt href=/matches>⇄ MATCH</a>"
-    } else {
-        ""
-    };
-    let urg_badge = match post.urgency {
-        Urgency::Emergency => "<span class=emg>EMERGENCY</span>",
-        Urgency::Urgent => "<span class=urg>URGENT</span>",
-        Urgency::Standard => "",
-    };
-    let assign_badge = match post.task_state {
-        TaskState::Assigned if !post.assigned_unit.is_empty() => {
-            format!(
-                "<span class=asg>{}</span>",
-                html_escape(&post.assigned_unit)
-            )
-        }
-        TaskState::Matched => "<span class=asg>MATCHED</span>".to_string(),
-        TaskState::Hold => "<span class=urg>HOLD</span>".to_string(),
-        TaskState::Done => "<span class=asg>DONE</span>".to_string(),
-        _ => String::new(),
-    };
-    let place_line = match (post.place.is_empty(), post.contact.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => format!("<div class=sub>{}</div>", html_escape(&post.place)),
-        (true, false) => format!(
-            "<div class=sub>Contact: {}</div>",
-            html_escape(&post.contact)
-        ),
-        (false, false) => format!(
-            "<div class=sub>{} · Contact: {}</div>",
-            html_escape(&post.place),
-            html_escape(&post.contact)
-        ),
-    };
-    let (life, ac) = match &post.lifecycle {
-        PostLifecycleView::Open => (
-            if post.confirmed {
-                "Open · Confirmed".to_string()
-            } else {
-                "Open".to_string()
-            },
-            if post.urgency == Urgency::Emergency {
-                "#e05246"
-            } else if post.post_kind == PostKind::Need {
-                "var(--r)"
-            } else {
-                "var(--k)"
-            },
-        ),
-        PostLifecycleView::Answered(resps) => {
-            let names: Vec<String> = resps
-                .iter()
-                .map(|p| html_escape(&short_peer(p, petnames)))
-                .collect();
-            (format!("Answered by {}", names.join(", ")), "var(--a)")
-        }
-        PostLifecycleView::Closed => ("Closed".to_string(), "var(--m)"),
-    };
-    let body = html_escape(&post.body);
-    let target_k = format!(
-        "{}:{}:{}:{}",
-        hex::encode(&post.key.author.0[..8]),
-        post.key.slot,
-        post.slot_inc,
-        post.slot_seq,
-    );
-    let close_btn = if rights.may_close(post) {
-        format!("<button class=cb form=cl name=k value=\"{target_k}\">Close</button>")
-    } else {
-        String::new()
-    };
-    let assign_drawer = if rights.viewer == Viewer::Desk
-        && !matches!(post.lifecycle, PostLifecycleView::Closed)
-        && post.trust != TrustBadge::Quarantined
-    {
-        let csrf_esc = html_escape(csrf_nonce);
-        let unit_val = html_escape(&post.assigned_unit);
-        format!(
-            "<details class=asgd><summary>Assign / Confirm</summary><form method=post action=/assign><input type=hidden name=csrf value=\"{csrf_esc}\"><input type=hidden name=k value=\"{target_k}\"><input type=hidden name=confirmed value=1><select name=state aria-label=Status><option value=assigned>Assigned</option><option value=matched>Matched</option><option value=hold>Hold</option><option value=done>Done</option><option value=unassigned>Unassigned</option></select><input name=unit placeholder=Unit maxlength=16 value=\"{unit_val}\"><label style=\"font-size:11px\"><input type=checkbox name=keep_open value=1> Keep post open</label><button>Save</button></form></details>"
-        )
-    } else {
-        String::new()
-    };
-    let data_k = if post.post_kind == PostKind::Offer {
-        "off"
-    } else if matches!(post.urgency, Urgency::Emergency | Urgency::Urgent) {
-        "urg"
-    } else {
-        "std"
-    };
-    format!(
-        "<div class=pt data-k={data_k} style=\"--ac:{ac}\"><div class=l>{kind}{q}{badge}{urg_badge}{assign_badge}</div><p class=bb>{body}</p>{place_line}<div class=pf><div class=sub>{life}<br>{} · {}</div>{close_btn}</div>{assign_drawer}</div>",
-        // Every web and stock-radio post is signed by this Hub on someone's behalf, so the
-        // signature only vouches for the Hub, not the person (`#13`).
-        if post.key.author == rights.hub_id && post.trust == TrustBadge::Verified {
-            "Posted at this Hub"
-        } else {
-            format_trust(post.trust)
-        },
-        age_word(post.clock),
-    )
 }
 
 /// Parsed zero-JS tile-map viewport (`4 × 3` grid of `256×256` tiles = `1024×768`).
@@ -9951,11 +9650,9 @@ pub fn render_map_page_html(
     view: &ProjectedView,
     tile_vp: Option<TileViewport>,
 ) -> String {
-    let counts = HubCounts::of(view);
     let mut out = String::with_capacity(6144);
-    out.push_str(&page_head_themed("Local Area Map · Lantern", ctx.theme));
-    out.push_str(&render_header(ctx, &counts));
-    out.push_str("<main class=\"w sum\"><a class=back href=/>← Overview</a>");
+    out.push_str(&page_start("Map · Lantern", ctx));
+    out.push_str(BACK_LINK);
     if let Some(vp) = tile_vp {
         let z_in = vp.z.saturating_add(1).min(vp.max_z);
         let x_in = (vp.x0 + 2).saturating_mul(2).saturating_sub(2);
@@ -9969,29 +9666,27 @@ pub fn render_map_page_html(
         let y_s = vp.y0.saturating_add(1);
 
         let zoom_in_btn = if vp.z < vp.max_z {
-            format!("<a class=mpt href=\"/map?z={z_in}&amp;x={x_in}&amp;y={y_in}\">+ Zoom in</a>")
+            format!("<a href=\"/map?z={z_in}&amp;x={x_in}&amp;y={y_in}\">+ Zoom in</a>")
         } else {
-            "<span class=mpt style=\"opacity:.45;cursor:default\">+ Zoom in</span>".to_string()
+            "<span class=off>+ Zoom in</span>".to_string()
         };
         let zoom_out_btn = if vp.z > vp.min_z {
-            format!(
-                "<a class=mpt href=\"/map?z={z_out}&amp;x={x_out}&amp;y={y_out}\">− Zoom out</a>"
-            )
+            format!("<a href=\"/map?z={z_out}&amp;x={x_out}&amp;y={y_out}\">− Zoom out</a>")
         } else {
-            "<span class=mpt style=\"opacity:.45;cursor:default\">− Zoom out</span>".to_string()
+            "<span class=off>− Zoom out</span>".to_string()
         };
 
         out.push_str(&format!(
-            "<h2>Local Area Map · {} <span>Offline Tiles · Z{} (Z{}–Z{})</span></h2>\
-<nav class=tctrl aria-label=\"Map controls\">\
+            "<h1>Map · {}</h1><p class=hint>Offline map, zoom {} (of {}–{})</p>\
+<nav class=chips aria-label=\"Map controls\">\
 {zoom_in_btn}{zoom_out_btn}\
-<a class=mpt href=\"/map?z={}&amp;x={x_w}&amp;y={}\">← W</a>\
-<a class=mpt href=\"/map?z={}&amp;x={}&amp;y={y_n}\">↑ N</a>\
-<a class=mpt href=\"/map?z={}&amp;x={}&amp;y={y_s}\">↓ S</a>\
-<a class=mpt href=\"/map?z={}&amp;x={x_e}&amp;y={}\">→ E</a>\
-<a class=mpt href=/map>⌖ Center</a>\
+<a href=\"/map?z={}&amp;x={x_w}&amp;y={}\">← W</a>\
+<a href=\"/map?z={}&amp;x={}&amp;y={y_n}\">↑ N</a>\
+<a href=\"/map?z={}&amp;x={}&amp;y={y_s}\">↓ S</a>\
+<a href=\"/map?z={}&amp;x={x_e}&amp;y={}\">→ E</a>\
+<a href=/map>⌖ Center</a>\
 </nav><div class=tmap><div class=tgrid>",
-            html_escape(ctx.channel_name),
+            html_escape(&hall_label(ctx)),
             vp.z,
             vp.min_z,
             vp.max_z,
@@ -10077,41 +9772,22 @@ pub fn render_map_page_html(
         out.push_str("</svg></div>");
     } else {
         out.push_str(&format!(
-            "<h2>Local Area Map · {}</h2><p class=empty>No offline map tiles configured on this Hub. Start Lantern with <code>--map-tiles &lt;dir&gt;</code> (or check <a href=/info>Info &amp; files</a> for static maps).</p>",
-            html_escape(ctx.channel_name)
+            "<h1>Map · {}</h1><p class=empty>No offline map tiles configured on this Hub. Start Lantern with <code>--map-tiles &lt;dir&gt;</code> (or check <a href=/info>Info &amp; files</a> for static maps).</p>",
+            html_escape(&hall_label(ctx))
         ));
     }
 
     if !view.teams_sorted.is_empty() {
-        out.push_str("<h2>Field Teams on Map</h2><table><thead><tr><th>Team</th><th>People</th><th>Sector</th><th>Status</th></tr></thead><tbody>");
-        for t in &view.teams_sorted {
-            let st = match t.status {
-                WelfareStatus::Help => "NEED HELP",
-                WelfareStatus::Safe => "Safe",
-                WelfareStatus::Away => "Evac",
-            };
-            out.push_str(&format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{st}</td></tr>",
-                html_escape(&t.callsign),
-                t.headcount,
-                html_escape(&t.sector),
-            ));
-        }
-        out.push_str("</tbody></table>");
+        out.push_str(&render_team_table(view));
     }
 
-    out.push_str("<h2>Mapped Needs &amp; Offers</h2><table><thead><tr><th>Urgency</th><th>Category</th><th>Place / Details</th><th>Assigned</th></tr></thead><tbody>");
+    out.push_str("<h2>Needs and offers</h2><table class=tbl><thead><tr><th>Place and details</th><th>Urgency</th><th>Category</th><th>Assigned</th></tr></thead><tbody>");
     for p in view
         .board_sorted
         .iter()
         .filter(|p| p.lifecycle != PostLifecycleView::Closed && p.trust != TrustBadge::Quarantined)
     {
-        let urg = match (p.post_kind, p.urgency) {
-            (PostKind::Offer, _) => "Offer",
-            (_, Urgency::Emergency) => "Emergency",
-            (_, Urgency::Urgent) => "Urgent",
-            (_, Urgency::Standard) => "Standard",
-        };
+        let urg = urgency_word(p);
         let place = if p.place.is_empty() {
             html_escape(&p.body)
         } else {
@@ -10127,96 +9803,78 @@ pub fn render_map_page_html(
             html_escape(&p.assigned_unit)
         };
         out.push_str(&format!(
-            "<tr><td>{urg}</td><td>{}</td><td>{place}</td><td>{unit}</td></tr>",
+            "<tr><td>{place}</td><td>{urg}</td><td>{}</td><td>{unit}</td></tr>",
             html_escape(qcode_plain_name(p.q_code)),
         ));
     }
     out.push_str("</tbody></table></main>");
-    out.push_str(&render_footer(ctx));
     out
 }
 
 /// Render `GET /guide`: plain-language resident quickstart & stock-radio message cheat sheet.
-pub fn render_guide_page_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String {
-    let counts = HubCounts::of(view);
+pub fn render_guide_page_html(ctx: &PageCtx<'_>, _view: &ProjectedView) -> String {
     let mut out = String::with_capacity(5120);
-    out.push_str(&page_head_themed("Quickstart · Lantern", ctx.theme));
-    out.push_str(&render_header(ctx, &counts));
-    out.push_str("<main class=\"w sum\"><a class=back href=/>← Overview</a>");
+    out.push_str(&page_start("Quickstart · Lantern", ctx));
+    out.push_str(BACK_LINK);
     out.push_str(&format!(
-        "<h2>Quickstart Guide · {} <span>Print (Ctrl/Cmd+P)</span></h2>",
-        html_escape(ctx.channel_name)
+        "<h1>Quickstart · {}</h1><p>This board runs right here on local Wi-Fi. No cell service or internet needed. Updates sync with other Lantern hubs over radio or USB, so residents, volunteers and emergency crews share one clear picture.</p>",
+        html_escape(&hall_label(ctx))
     ));
     out.push_str(
-        "<div class=gcard><p><b>What is Lantern?</b> This board runs right here on local Wi-Fi — no cell service or internet required. Updates sync with other Lantern hubs over radio or USB so residents, volunteers, and emergency crews share one clear picture.</p></div>",
-    );
-    out.push_str(
-        "<h2>1. Using This Page</h2><div class=gcard><ol>\
-<li><b>Check In:</b> Enter your name, pick <b>Safe</b> or <b>Need Help</b>, and add a short note. Sending again with the same name from your phone updates your status.</li>\
-<li><b>Post a Need or Offer:</b> Choose <b>Need</b> or <b>Offer</b>, a category, urgency (<b>Emergency</b>, <b>Urgent</b>, or <b>Standard</b>), and a landmark like <code>12th St S</code> or <code>Rec Centre</code>.</li>\
-<li><b>Close When Resolved:</b> You can close posts made from your own phone. Keep posts short so they fit over long-range radio.</li>\
-</ol></div>",
-    );
-    out.push_str(
-        "<h2>2. Radio Message Cheat Sheet (MeshCore)</h2><div class=gcard>\
-<p>If you are out of Wi-Fi range with a handheld MeshCore radio, join the <code>#lantern</code> hashtag channel (no key needed) and start your message with one of these keywords — it will appear on the board automatically:</p>\
-<table><thead><tr><th>To do this</th><th>Send this format</th><th>Example</th></tr></thead><tbody>\
+        "<h2>Using this board</h2>\
+<div class=row><span class=tag>1</span><b>Check in</b><span class=meta>Tap <b>Check in</b>, pick <b>I&#39;m safe</b> or <b>I need help</b>, and add a short note. Checking in again with the same name from your phone updates your status.</span></div>\
+<div class=row><span class=tag>2</span><b>Ask or offer</b><span class=meta>Pick <b>I need</b> or <b>I can offer</b>, a category, how urgent it is, and a landmark like <code>12th St S</code> or <code>Rec Centre</code>. Keep it short so it fits over long-range radio.</span></div>\
+<div class=row><span class=tag>3</span><b>Close it when it&#39;s sorted</b><span class=meta>You can close posts made from your own phone.</span></div>\
+<h2>By radio (MeshCore)</h2>\
+<p class=hint>Out of Wi-Fi range with a handheld MeshCore radio? Join the <code>#lantern</code> hashtag channel (no key needed) and start your message with one of these words. It appears on the board automatically.</p>\
+<table class=tbl><thead><tr><th>To do this</th><th>Send</th><th>Example</th></tr></thead><tbody>\
 <tr><td>Check in safe</td><td><code>SAFE [note]</code> or <code>OK</code></td><td><code>SAFE all good at home</code></td></tr>\
 <tr><td>Ask for help</td><td><code>HELP [code] [note]</code> or <code>SOS</code></td><td><code>HELP MED need insulin</code></td></tr>\
-<tr><td>Mark evacuated / left area</td><td><code>EVAC [note]</code> or <code>AWAY</code></td><td><code>EVAC heading west on Hwy 1</code></td></tr>\
+<tr><td>Say you&#39;ve left the area</td><td><code>EVAC [note]</code> or <code>AWAY</code></td><td><code>EVAC heading west on Hwy 1</code></td></tr>\
 <tr><td>Post a need</td><td><code>NEED [code] [details]</code></td><td><code>NEED H2O 20L drinking water</code></td></tr>\
 <tr><td>Post an offer</td><td><code>OFFER [code] [details]</code></td><td><code>OFFER PWR 3kW generator ready</code></td></tr>\
 </tbody></table>\
-<p class=sub>Category codes (optional — also accepted as <code>NEED[MED]: ...</code>): see live counts on <a href=/rose>Needs vs. Offers</a>.</p>\
-<table><thead><tr><th>Code</th><th>Category</th><th>Examples</th></tr></thead><tbody>",
+<details><summary>Category codes<small>Optional; also accepted as <code>NEED[MED]: ...</code></small></summary><table class=tbl><thead><tr><th>Code</th><th>Category</th><th>Examples</th></tr></thead><tbody>",
     );
     for q in CATEGORIES {
         out.push_str(&format!(
-            "<tr><td><code>{}</code></td><td>{}</td><td class=sub>{}</td></tr>",
+            "<tr><td><code>{}</code></td><td>{}</td><td>{}</td></tr>",
             html_escape(q.mnemonic()),
             html_escape(qcode_plain_name(q)),
             html_escape(qcode_description(q)),
         ));
     }
     out.push_str(
-        "</tbody></table></div>\
-<h2>3. For Volunteers &amp; Coordinators</h2><div class=gcard><ul>\
-<li><b><a href=/desk>Hub desk</a>:</b> Sign in with the desk PIN to assign teams, confirm reports, log field teams, pin an official notice, link nearby halls, or carry a Sync File (<code>.lantern-sync</code>) on USB.</li>\
-<li><b><a href=/summary>Shift summary</a>:</b> Print (<code>Ctrl/Cmd+P</code>) a clean black-and-white handover sheet for incoming volunteers, Fire, SAR, or Municipal EOC staff.</li>\
-<li><b><a href=/info>Info &amp; files</a>:</b> Download verified offline guides, maps, and apps stored on this Hub.</li>\
-</ul></div></main>",
+        "</tbody></table><p class=hint>Live counts are on <a href=/rose>Needs vs. offers</a>.</p></details>\
+<h2>For volunteers and coordinators</h2>\
+<div class=row><a href=/desk><b>Staff desk</b></a><span class=meta>Sign in with the desk PIN to assign teams, confirm reports, log field teams, pin an official notice, link nearby halls, or carry a sync file (<code>.lantern-sync</code>) on USB.</span></div>\
+<div class=row><a href=/summary><b>Shift sheet</b></a><span class=meta>Print (<code>Ctrl/Cmd+P</code>) a clean black-and-white handover for incoming volunteers, Fire, SAR, or Municipal EOC staff.</span></div>\
+<div class=row><a href=/info><b>Info &amp; files</b></a><span class=meta>Download verified offline guides, maps and apps stored on this Hub.</span></div></main>",
     );
-    out.push_str(&render_footer(ctx));
     out
 }
 
-/// Render `GET /summary`: printable, plain-language Shift Summary formatted for Canadian ICS handover.
+/// Render `GET /summary`: printable, plain-language shift sheet formatted for Canadian ICS
+/// handover. Tables stack into rows on a phone and print as tables.
 pub fn render_shift_summary_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> String {
     let counts = HubCounts::of(view);
     let mut out = String::with_capacity(4096);
-    out.push_str(&page_head_themed("Shift Summary · Lantern", ctx.theme));
-    out.push_str(&render_header(ctx, &counts));
-    out.push_str("<main class=\"w sum\"><a class=back href=/>← Overview</a>");
+    out.push_str(&page_start("Shift sheet · Lantern", ctx));
+    out.push_str(BACK_LINK);
+    let count = |s: WelfareStatus| {
+        view.roll_call_sorted
+            .iter()
+            .filter(|r| r.status == s)
+            .count()
+    };
     out.push_str(&format!(
-        "<h2>Shift Summary · {} <span>Print (Ctrl/Cmd+P)</span></h2>",
-        html_escape(ctx.channel_name)
-    ));
-    out.push_str(&render_bulletin_card(view, ctx.petnames));
-
-    let safe = view
-        .roll_call_sorted
-        .iter()
-        .filter(|r| r.status == WelfareStatus::Safe)
-        .count();
-    let help = counts.need_help;
-    let away = view
-        .roll_call_sorted
-        .iter()
-        .filter(|r| r.status == WelfareStatus::Away)
-        .count();
-    out.push_str(&format!(
-        "<h2>People Checked In <span>{}</span></h2><p class=sub>Safe: {safe} · Need Help: {help} · Evac: {away}</p>",
-        view.roll_call_sorted.len()
+        "<h1>Shift sheet · {}</h1><p class=\"hint noprint\">To print: Ctrl/Cmd + P.</p>{}<p>{} checked in · {} need help · {} safe · {} left the area</p>",
+        html_escape(&hall_label(ctx)),
+        render_bulletin_card(view, ctx.petnames),
+        view.roll_call_sorted.len(),
+        counts.need_help,
+        count(WelfareStatus::Safe),
+        count(WelfareStatus::Away),
     ));
 
     let help_rows: Vec<&CheckInView> = view
@@ -10226,11 +9884,10 @@ pub fn render_shift_summary_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> Str
         .collect();
     if !help_rows.is_empty() {
         out.push_str(&format!(
-            "<h2>Urgent Help Check-Ins (Roll Call) <span>{}</span></h2><table><thead><tr><th>Person / Household</th><th>Location / Note</th><th>Hall</th><th>Age</th></tr></thead><tbody>",
+            "<h2>Needs help now ({})</h2><table class=tbl><thead><tr><th>Person or household</th><th>Where / note</th><th>Hall</th><th>When</th></tr></thead><tbody>",
             help_rows.len()
         ));
         for r in help_rows {
-            let name = html_escape(&roll_name(r, ctx.petnames));
             let note = if r.note.is_empty() {
                 "—".to_string()
             } else {
@@ -10240,77 +9897,89 @@ pub fn render_shift_summary_html(ctx: &PageCtx<'_>, view: &ProjectedView) -> Str
                 SubjectKey::Guest { hub, .. } => html_escape(&short_peer(&hub, ctx.petnames)),
                 SubjectKey::Member(pid) => html_escape(&short_peer(&pid, ctx.petnames)),
             };
-            let age = age_word(r.clock);
             out.push_str(&format!(
-                "<tr><td><b>{name}</b></td><td>{note}</td><td>{hall}</td><td>{age}</td></tr>"
+                "<tr><td>{}</td><td>{note}</td><td>{hall}</td><td>{}</td></tr>",
+                html_escape(&roll_name(r, ctx.petnames)),
+                age_word(r.clock),
             ));
         }
         out.push_str("</tbody></table>");
     }
 
     if !view.teams_sorted.is_empty() {
-        out.push_str("<h2>Field Teams</h2><table><thead><tr><th>Team</th><th>People</th><th>Sector</th><th>Status</th></tr></thead><tbody>");
-        for t in &view.teams_sorted {
-            let st = match t.status {
-                WelfareStatus::Help => "NEED HELP",
-                WelfareStatus::Safe => "Safe",
-                WelfareStatus::Away => "Evac",
-            };
-            out.push_str(&format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{st}</td></tr>",
-                html_escape(&t.callsign),
-                t.headcount,
-                html_escape(&t.sector),
-            ));
-        }
-        out.push_str("</tbody></table>");
+        out.push_str(&render_team_table(view));
     }
 
-    out.push_str("<h2>Open Needs &amp; Offers</h2><table><thead><tr><th>Urgency</th><th>Category</th><th>Details &amp; Place</th><th>Status / Unit</th></tr></thead><tbody>");
+    out.push_str("<h2>Open needs and offers</h2><table class=tbl><thead><tr><th>Details and place</th><th>Urgency</th><th>Category</th><th>Status or unit</th></tr></thead><tbody>");
     for p in view
         .board_sorted
         .iter()
         .filter(|p| p.lifecycle != PostLifecycleView::Closed)
     {
-        let urg = match (p.post_kind, p.urgency) {
-            (PostKind::Offer, _) => "Offer",
-            (_, Urgency::Emergency) => "Emergency",
-            (_, Urgency::Urgent) => "Urgent",
-            (_, Urgency::Standard) => "Standard",
-        };
-        let unit = if !p.assigned_unit.is_empty() {
-            html_escape(&p.assigned_unit)
-        } else {
-            "Unassigned".to_string()
-        };
         let place = if p.place.is_empty() {
             String::new()
         } else {
             format!(" ({})", html_escape(&p.place))
         };
+        let unit = if p.assigned_unit.is_empty() {
+            "Unassigned".to_string()
+        } else {
+            html_escape(&p.assigned_unit)
+        };
         out.push_str(&format!(
-            "<tr><td>{urg}</td><td>{}</td><td>{}{place}</td><td>{unit}</td></tr>",
-            html_escape(qcode_plain_name(p.q_code)),
+            "<tr><td>{}{place}</td><td>{}</td><td>{}</td><td>{unit}</td></tr>",
             html_escape(&p.body),
+            urgency_word(p),
+            html_escape(qcode_plain_name(p.q_code)),
         ));
     }
     out.push_str("</tbody></table></main>");
-    out.push_str(&render_footer(ctx));
     out
 }
 
-/// Render the full Mutual-Aid Board (`GET /board?k=&c=&q=`): kind chips, a chip per category,
-/// typo-tolerant search, and the matching posts as tiles (best matches first).
+/// "Offer", or a Need's urgency, for the shift sheet and map tables.
+fn urgency_word(p: &PostView) -> &'static str {
+    match (p.post_kind, p.urgency) {
+        (PostKind::Offer, _) => "Offer",
+        (_, Urgency::Emergency) => "Emergency",
+        (_, Urgency::Urgent) => "Urgent",
+        (_, Urgency::Standard) => "Standard",
+    }
+}
+
+/// Field teams as a table (shift sheet and map).
+fn render_team_table(view: &ProjectedView) -> String {
+    let mut out = String::from(
+        "<h2>Field teams</h2><table class=tbl><thead><tr><th>Team</th><th>People</th><th>Area</th><th>Status</th></tr></thead><tbody>",
+    );
+    for t in &view.teams_sorted {
+        let st = match t.status {
+            WelfareStatus::Help => "NEEDS HELP",
+            WelfareStatus::Safe => "Safe",
+            WelfareStatus::Away => "Left area",
+        };
+        out.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{st}</td></tr>",
+            html_escape(&t.callsign),
+            t.headcount,
+            html_escape(&t.sector),
+        ));
+    }
+    out.push_str("</tbody></table>");
+    out
+}
+
+/// Render the full Mutual-Aid Board (`GET /board?k=&c=&q=`): kind chips, a category picker and
+/// typo-tolerant search in one form, and the matching posts as rows (best matches first).
 pub fn render_full_board_html(
     ctx: &PageCtx<'_>,
     view: &ProjectedView,
     filter: BoardFilter,
 ) -> String {
     let (kind, category) = (filter.kind, filter.category);
-    let (petnames, csrf_nonce) = (ctx.petnames, ctx.csrf_nonce);
-    let csrf_esc = html_escape(csrf_nonce);
+    let petnames = ctx.petnames;
     let author = |p: &PostView| short_peer(&p.key.author, petnames);
-    // Counts for a chip: the filter with that chip's kind/category swapped in.
+    // Counts for a chip or option: the filter with that kind/category swapped in.
     let count_with = |k: Option<PostKind>, c: Option<BoardCategory>| {
         let f = BoardFilter {
             kind: k,
@@ -10324,78 +9993,53 @@ pub fn render_full_board_html(
     };
 
     let mut out = String::with_capacity(8 * 1024);
-    out.push_str(&page_head_themed("Lantern · Needs &amp; Offers", ctx.theme));
-    out.push_str(&render_header(ctx, &HubCounts::of(view)));
-    out.push_str("<main class=w><a class=back href=/>← Overview</a>");
-    out.push_str(&render_bulletin_card(view, petnames));
-    out.push_str(&format!(
-        "<h2>Needs &amp; Offers <span>{}</span></h2>",
-        view.board_sorted.len()
-    ));
+    out.push_str(&page_start("Lantern · Needs &amp; offers", ctx));
+    out.push_str(&render_bulletin_card(view, ctx.petnames));
+    out.push_str(BACK_LINK);
+    out.push_str("<h1>Needs &amp; offers</h1>");
 
-    let kind_chip = |want: Option<PostKind>, cls: &str, label: &str| {
-        let on = if kind == want { " on" } else { "" };
+    let kind_chip = |want: Option<PostKind>, label: &str| {
+        let on = if kind == want { " class=on" } else { "" };
         format!(
-            "<a class=\"fc{cls}{on}\" href=\"{}\">{label} <b>{}</b></a>",
+            "<a{on} href=\"{}\">{label} {}</a>",
             filter.href_with(want, category),
             count_with(want, category)
         )
     };
     out.push_str(&format!(
-        "<nav class=fl>{}{}{}</nav>",
-        kind_chip(None, "", "All"),
-        kind_chip(Some(PostKind::Need), " h", "Needs"),
-        kind_chip(Some(PostKind::Offer), " s", "Offers"),
+        "<nav class=chips aria-label=\"Show only\">{}{}{}</nav>",
+        kind_chip(None, "All"),
+        kind_chip(Some(PostKind::Need), "Needs"),
+        kind_chip(Some(PostKind::Offer), "Offers"),
     ));
 
-    // Category chips: wrap on wide screens; one sideways-scrolling row on phones, bleeding to
-    // the screen edge so the cut-off chip shows there is more.
-    out.push_str("<nav class=\"fl sc\" aria-label=Categories>");
-    let on = if category.is_none() { " on" } else { "" };
-    out.push_str(&format!(
-        "<a class=\"fc{on}\" href=\"{}\">Any category <b>{}</b></a>",
-        filter.href_with(kind, None),
+    // One form, so a category choice and search text always apply together.
+    let kind_hidden = match kind {
+        Some(PostKind::Need) => "<input type=hidden name=k value=need>",
+        Some(PostKind::Offer) => "<input type=hidden name=k value=offer>",
+        None => "",
+    };
+    let mut options = format!(
+        "<option value=\"\">Any category ({})</option>",
         count_with(kind, None)
-    ));
+    );
     for c in BoardCategory::all() {
-        let n = count_with(kind, Some(c));
-        let on = if category == Some(c) { " on" } else { "" };
-        let zero = if n == 0 { " zc" } else { "" };
-        out.push_str(&format!(
-            "<a class=\"fc{on}{zero}\" href=\"{}\">{} <b>{n}</b></a>",
-            filter.href_with(kind, Some(c)),
+        options.push_str(&format!(
+            "<option value={}{}>{} ({})</option>",
+            c.slug(),
+            if category == Some(c) { " selected" } else { "" },
             html_escape(c.name()),
+            count_with(kind, Some(c)),
         ));
     }
-    out.push_str("</nav>");
-
-    // Search keeps the chosen kind and category.
-    let hidden = |name: &str, value: Option<String>| {
-        value
-            .map(|v| {
-                format!(
-                    "<input type=hidden name={name} value=\"{}\">",
-                    html_escape(&v)
-                )
-            })
-            .unwrap_or_default()
-    };
     out.push_str(&format!(
-        "<form class=sr method=get action=/board role=search>{}{}<input type=search name=q value=\"{}\" placeholder=\"Search posts (typos OK)\" maxlength={MAX_ROLL_QUERY_LEN} aria-label=\"Search the board\"><button>Find</button></form>",
-        hidden(
-            "k",
-            kind.map(|k| match k {
-                PostKind::Need => "need".to_string(),
-                PostKind::Offer => "offer".to_string(),
-            })
-        ),
-        hidden("c", category.map(|c| c.slug())),
+        "<form method=get action=/board role=search>{kind_hidden}<label>Category<select name=c>{options}</select></label><div class=find><input type=search name=q value=\"{}\" placeholder=\"Search posts\" maxlength={MAX_ROLL_QUERY_LEN} aria-label=\"Search the board\"><button>Find</button></div></form>",
         html_escape(filter.query.as_deref().unwrap_or("")),
     ));
 
     if let Some(c) = category {
         out.push_str(&format!(
-            "<p class=rs><b>{}</b>: {}</p>",
+            "<p class=hint><b>{}</b>: {}</p>",
             html_escape(c.name()),
             html_escape(c.description()),
         ));
@@ -10408,15 +10052,14 @@ pub fn render_full_board_html(
         .filter_map(|p| filter.score(p, &author(p)).map(|s| (s, p)))
         .collect();
     scored.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
-    let filtered = kind.is_some() || category.is_some() || filter.query.is_some();
-    if filtered {
+    if kind.is_some() || category.is_some() || filter.query.is_some() {
         let matching = filter
             .query
             .as_ref()
             .map(|q| format!(" matching “{}”", html_escape(q)))
             .unwrap_or_default();
         out.push_str(&format!(
-            "<p class=rs>{} of {} posts{matching} · <a href=/board>Clear</a></p>",
+            "<p class=hint>{} of {} posts{matching} · <a href=/board>Clear</a></p>",
             scored.len(),
             view.board_sorted.len(),
         ));
@@ -10427,23 +10070,13 @@ pub fn render_full_board_html(
         } else {
             "<p class=empty>Nothing matches. Try another word, or clear the filters.</p>"
         });
-    } else {
-        let matched = matched_need_offer_codes(view);
-        out.push_str("<div class=pg>");
-        for (_, post) in scored {
-            out.push_str(&render_board_card(
-                post,
-                petnames,
-                &matched,
-                &ctx.rights,
-                ctx.csrf_nonce,
-            ));
-        }
-        out.push_str("</div>");
     }
-    out.push_str(&format!(
-        "<form id=cl class=cf method=post action=/close><input type=hidden name=csrf value=\"{csrf_esc}\"></form></main>"
-    ));
+    let matched = matched_need_offer_codes(view);
+    for (_, post) in scored {
+        out.push_str(&render_post_row(post, ctx, &matched));
+    }
+    out.push_str(&close_form(ctx));
+    out.push_str("</main>");
     out
 }
 

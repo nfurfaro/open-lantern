@@ -459,17 +459,60 @@ fn post_owner_file_round_trips_and_rejects_anything_else_property() {
 
 #[test]
 fn wp2_theme_cookie_coordinator_name_and_telemetry_freshness() {
-    use lantern::hub_access::{HubTheme, set_theme_cookie};
+    use lantern::hub_access::{Brightness, HubTheme, Palette, set_theme_cookie};
     use lantern::ops_runtime::{HubFreshness, HubTelemetry, hub_freshness};
     use lantern_ops::TeamKey;
 
     let mut cookies = HubCookies::default();
-    assert_eq!(cookies.theme, HubTheme::Dark);
-    cookies.absorb_header("bf_theme=light; other=1");
-    assert_eq!(cookies.theme, HubTheme::Light);
+    assert_eq!(
+        cookies.theme,
+        HubTheme::new(Palette::Cabin, Brightness::Light),
+        "new visitors get Cabin light"
+    );
+    cookies.absorb_header("bf_theme=maple-dark; other=1");
+    assert_eq!(
+        cookies.theme,
+        HubTheme::new(Palette::Maple, Brightness::Dark)
+    );
     cookies.absorb_header("bf_theme=bogus");
-    assert_eq!(cookies.theme, HubTheme::Light, "malformed cookie ignored");
-    assert!(set_theme_cookie(HubTheme::Light).contains("bf_theme=light"));
+    assert_eq!(
+        cookies.theme,
+        HubTheme::new(Palette::Maple, Brightness::Dark),
+        "malformed cookie ignored"
+    );
+    // Cookies written before palettes existed keep their look.
+    cookies.absorb_header("bf_theme=light");
+    assert_eq!(
+        cookies.theme,
+        HubTheme::new(Palette::Lantern, Brightness::Light)
+    );
+    cookies.absorb_header("bf_theme=dark");
+    assert_eq!(
+        cookies.theme,
+        HubTheme::new(Palette::Lantern, Brightness::Dark)
+    );
+    for p in Palette::ALL {
+        for b in Brightness::ALL {
+            let t = HubTheme::new(p, b);
+            assert_eq!(HubTheme::parse(&t.as_cookie_value()), Some(t), "round trip");
+            assert!(set_theme_cookie(t).contains(&format!("bf_theme={}", t.as_cookie_value())));
+        }
+    }
+    for bad in [
+        "",
+        "cabin",
+        "cabin-",
+        "-light",
+        "cabin-light-x",
+        "sepia-light",
+    ] {
+        assert_eq!(HubTheme::parse(bad), None, "{bad:?} must be rejected");
+    }
+    assert_eq!(
+        HubTheme::parse(" Maple-DARK "),
+        Some(HubTheme::new(Palette::Maple, Brightness::Dark)),
+        "case and surrounding spaces are ignored"
+    );
 
     let mut rng = ChaCha8Rng::seed_from_u64(99);
     let pin = DeskPin::generate(&mut rng);
