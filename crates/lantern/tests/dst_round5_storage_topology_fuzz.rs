@@ -40,7 +40,7 @@ use lantern::lantern_vault::{
     save_lantern_vault_with_session_key,
 };
 use lantern::ops_hub::{
-    HubConfig, HubServerState, MeshCoreBridgeMode, UdpPeerTable, handle_http_stream,
+    BoardAddr, HubConfig, HubServerState, MeshCoreBridgeMode, UdpPeerTable, handle_http_stream_at,
     ingest_meshcore_event_with_mode, ingest_udp_datagram, pack_manifest_disk_reads,
 };
 use lantern::ops_runtime::OpsRuntime;
@@ -84,10 +84,19 @@ async fn raw_http_exchange(
     ip: IpAddr,
     wire_req: &[u8],
 ) -> (u16, String, Vec<u8>) {
+    raw_http_exchange_at(hub, ip, None, wire_req).await
+}
+
+async fn raw_http_exchange_at(
+    hub: &Arc<Mutex<HubServerState>>,
+    ip: IpAddr,
+    board_addr: Option<BoardAddr>,
+    wire_req: &[u8],
+) -> (u16, String, Vec<u8>) {
     let (mut client, server) = tokio::io::duplex(1024 * 1024);
     let st = Arc::clone(hub);
     let srv = tokio::spawn(async move {
-        handle_http_stream(server, ip, st).await;
+        handle_http_stream_at(server, ip, board_addr, st).await;
     });
     let _ = client.write_all(wire_req).await;
     let _ = client.shutdown().await;
@@ -1120,6 +1129,40 @@ async fn dst_r5_s5_captive_portal_cna_auto_popup_probes_ios_android_windows_linu
             failed_probes.push(format!("{host}{path} -> HTTP {code}"));
         }
     }
+
+    // On a known address, probes land on it (not on the probe's hostname) and the board shows it.
+    let guest = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 42));
+    let at = |a: &str| BoardAddr::from_local(a.parse().unwrap());
+    for (local, shown) in [
+        ("10.0.0.1:80", "10.0.0.1"),
+        ("10.0.0.1:8080", "10.0.0.1:8080"),
+        ("[::ffff:10.0.0.1]:80", "10.0.0.1"),
+        ("[fd00::1]:80", "[fd00::1]"),
+    ] {
+        let (code, hdr, _) = raw_http_exchange_at(
+            &hub,
+            guest,
+            at(local),
+            b"GET /generate_204 HTTP/1.1\r\nHost: www.google.com\r\n\r\n",
+        )
+        .await;
+        assert_eq!(code, 302);
+        assert!(
+            hdr.contains(&format!("Location: http://{shown}/\r\n")),
+            "{hdr}"
+        );
+        let (_, _, home) = raw_http_exchange_at(
+            &hub,
+            guest,
+            at(local),
+            b"GET / HTTP/1.1\r\nHost: 10.0.0.1\r\n\r\n",
+        )
+        .await;
+        let home = String::from_utf8(home).unwrap();
+        assert!(home.contains(&format!("open <b>{shown}</b>")), "{home}");
+    }
+    assert_eq!(at("127.0.0.1:8080"), None);
+    assert_eq!(at("0.0.0.0:80"), None);
 
     // Arbitrary non-CNA unknown paths on the Hub MUST still return `404 Not Found`!
     let (code_404, _, _) = raw_http_exchange(

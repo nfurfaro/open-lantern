@@ -73,6 +73,7 @@ fn guest_ctx<'a>(
         coordinator_name: None,
         remote_peers: &[],
         discovered_hubs: &[],
+        board_addr: None,
     }
 }
 
@@ -1141,6 +1142,7 @@ fn stage1_f11_desk_emergency_pq_revoke_form_zero_js_and_budget() {
         coordinator_name: Some("Dana"),
         remote_peers: &remote_peers,
         discovered_hubs: &discovered,
+        board_addr: None,
     };
 
     for notice in [

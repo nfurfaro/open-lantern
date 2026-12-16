@@ -970,6 +970,7 @@ fn wp3_2_three_hub_heterogeneous_meshcore_meshtastic_bridge_30pct_drop_and_one_t
             coordinator_name: None,
             remote_peers: &[],
             discovered_hubs: &[],
+            board_addr: None,
         };
         render_matches_html(&ctx, &view_a)
     };
@@ -1442,6 +1443,7 @@ fn meshcore_dm_only_contact_name_resolution_startup_advert_and_private_receipt()
         coordinator_name: None,
         remote_peers: &[],
         discovered_hubs: &[],
+        board_addr: None,
     };
     let home_html = lantern::ops_hub::render_hub_index_html(&ctx, &v4);
     assert!(

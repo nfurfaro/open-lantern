@@ -969,6 +969,7 @@ fn match_groups_only_pair_open_verified_tagged_posts() {
         coordinator_name: None,
         remote_peers: &[],
         discovered_hubs: &[],
+        board_addr: None,
     };
     let page = render_matches_html(&ctx, &view);
     assert_eq!(page.matches("can be met by").count(), 2, "{page}");
