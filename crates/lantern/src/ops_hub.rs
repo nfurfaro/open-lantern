@@ -37,11 +37,12 @@ use lantern_ops::{
     MAX_POST_CONTACT_LEN, MAX_POST_PLACE_LEN, MAX_TEAM_CALLSIGN_LEN, MAX_TEAM_SECTOR_LEN,
     OPS_TAG_PQ_AUTH_V1, OpHash, OpsAtom, OpsAtomWire, OpsConfig, OpsEvent, OpsHalfReassembler,
     OpsState, OpsWireFrame, PeerId, PostKind, PostLifecycleView, PostView, PqBurnRevocationV1,
-    ProjectedView, QCode, RosterVouchV1, SignedOpsTxV1, SubjectKey, TaskState, TeamKey, TeamView,
-    TrustBadge, Urgency, WelfareStatus, bucket_index, compute_repair_ops, compute_repair_pq_burns,
-    compute_sub_bucket_repair_ops, compute_sub_bucket_repair_pq_burns, compute_sync_digest,
-    compute_sync_sub_digest, decode_wire_frame_with_auth, deterministic_link_winner_with_peers,
-    encode_tx_for_mtu_pq, hub_sas_words, open_pq_auth_frame, seal_pq_auth_frame,
+    ProjectedView, QCode, RosterVouchV1, SignedOpsTxV1, SubjectKey, SyncDigestV1, TaskState,
+    TeamKey, TeamView, TrustBadge, Urgency, WelfareStatus, bucket_index, compute_repair_ops,
+    compute_repair_pq_burns, compute_sub_bucket_repair_ops, compute_sub_bucket_repair_pq_burns,
+    compute_sync_digest, compute_sync_sub_digest, decode_wire_frame_with_auth,
+    deterministic_link_winner_with_peers, encode_tx_for_mtu_pq, hub_sas_words, open_pq_auth_frame,
+    seal_pq_auth_frame,
 };
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -385,6 +386,8 @@ pub struct HubServerState {
     pub config: HubConfig,
     pub observed_epoch: u32,
     pub persistence: Option<Box<dyn OpsPersistence>>,
+    /// Restored from a backup and not caught up yet: no new local entries (`C4`, `H5`).
+    catching_up: bool,
     /// Optional carrier sink invoked whenever a local or network [`SignedOpsTxV1`] newly commits.
     pub outbound_tx_sink: Option<OutboundTxSink>,
     /// Radio + mesh activity shown as header chips.
@@ -656,12 +659,16 @@ impl HubServerState {
                 runtime.local_kp.public_key().as_bytes(),
             ],
         );
+        let catching_up = persistence
+            .as_ref()
+            .is_some_and(|p| p.is_catching_up(&runtime.flock_id_hex));
         Self {
             runtime,
             petnames,
             config,
             observed_epoch,
             persistence,
+            catching_up,
             outbound_tx_sink: None,
             link: HubLinkTracker::new(RadioLink::NotConfigured),
             desk,
@@ -704,6 +711,55 @@ impl HubServerState {
             has_dynamic_roster_vouches: false,
             last_roster_vouch_announce: None,
             sub_digest_awaiting_reply: [false; 8],
+        }
+    }
+
+    /// Whether this Hub was restored from a backup and still holds new local entries (`C4`, `H5`).
+    pub fn is_catching_up(&self) -> bool {
+        self.catching_up
+    }
+
+    /// Let a restored Hub create entries again, because it caught up or because staff chose to
+    /// open it anyway. If the write fails the Hub keeps holding.
+    pub fn finish_catch_up(&mut self) -> Result<(), OpsRuntimeError> {
+        if !self.catching_up {
+            return Ok(());
+        }
+        let fid = self.runtime.flock_id_hex.clone();
+        if let Some(ref mut p) = self.persistence {
+            p.finish_catch_up(&fid)?;
+        }
+        self.catching_up = false;
+        // Files weren't pinned at startup, because a pin is a local entry too.
+        if let Some(dir) = self.config.blob_dir.clone()
+            && let Err(e) = sync_blob_dir_pins(self, &dir)
+        {
+            eprintln!(
+                "lantern: warning: could not scan --blob-dir {}: {e}",
+                dir.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// End catching up when a neighbour's digest matches `local`, this Hub's digest under the same
+    /// salt: that neighbour holds nothing this Hub lacks (up to a digest collision).
+    ///
+    /// Two matches prove nothing and are ignored: an empty neighbour, and a digest with this Hub's
+    /// own position, which is most likely its own radio echo.
+    fn note_neighbour_digest(&mut self, digest: &SyncDigestV1, local: &SyncDigestV1) {
+        if !self.catching_up
+            || digest.flock_tag != local.flock_tag
+            || digest.bucket_digests != local.bucket_digests
+            || digest.bucket_digests == [0; 8]
+            || (digest.sender_inc, digest.sender_seq_lo24)
+                == (local.sender_inc, local.sender_seq_lo24)
+        {
+            return;
+        }
+        match self.finish_catch_up() {
+            Ok(()) => eprintln!("lantern: caught up with a neighbour; taking new entries again"),
+            Err(e) => eprintln!("lantern: caught up, but couldn't save that; still holding: {e}"),
         }
     }
 
@@ -1207,8 +1263,17 @@ impl HubServerState {
                 if let Some(ref key) = origin_key {
                     self.record_radio_handle_origin(&handle, key);
                 }
-                let accepted =
-                    ingest_stock_radio_ops_text_with_origin(self, &handle, origin, &text, now)?;
+                let result =
+                    ingest_stock_radio_ops_text_with_origin(self, &handle, origin, &text, now);
+                if matches!(result, Err(OpsRuntimeError::CatchingUp))
+                    && !monotonic_only_on_help
+                    && let Some(key) = origin_key
+                {
+                    let hall = self.local_petname();
+                    let reply = format!("NOT LOGGED: {hall} is restarting. Send again later");
+                    return Ok((outbound_raw, Some((key, reply))));
+                }
+                let accepted = result?;
                 if accepted
                     && !monotonic_only_on_help
                     && let Some(key) = origin_key
@@ -1271,6 +1336,7 @@ impl HubServerState {
                         OpsWireFrame::SyncDigest(digest) => {
                             let local_digest =
                                 compute_sync_digest(&self.runtime.state, digest.salt_nonce);
+                            self.note_neighbour_digest(&digest, &local_digest);
                             if digest.flock_tag == local_digest.flock_tag {
                                 for burn in compute_repair_pq_burns(&self.runtime.state, &digest) {
                                     outbound_raw.push(self.wrap_wire_frame(burn.encode().to_vec()));
@@ -2065,6 +2131,10 @@ impl HubServerState {
         promote_strict_pq: bool,
         incoming_pq_commits: &BTreeMap<PeerId, [u8; 32]>,
     ) -> Result<(), OpsRuntimeError> {
+        // Adopting re-signs this Hub's own entries, which a restored Hub may not do yet (`C4`).
+        if self.catching_up {
+            return Err(OpsRuntimeError::CatchingUp);
+        }
         let old_fid = self.runtime.flock_id_hex.clone();
         let old_cfg = self.runtime.state.config.clone();
         let old_blk = self.runtime.state.blocked_latch.clone();
@@ -3356,6 +3426,12 @@ fn page_start(title: &str, ctx: &PageCtx<'_>) -> String {
             "<div class=dbar><span>● Staff desk{who}</span><a href=/desk>Desk tools</a></div>"
         ));
     }
+    if ctx.catching_up {
+        out.push_str(&format!(
+            "<p class=bad role=alert>{}</p>",
+            html_escape(CATCHING_UP_MSG)
+        ));
+    }
     out
 }
 
@@ -3592,6 +3668,8 @@ pub struct PageCtx<'a> {
     pub unsaved_blocks: &'a [PeerId],
     /// Hubs burned in memory whose write failed, so other halls weren't told (`C17`).
     pub unsaved_burns: &'a [PeerId],
+    /// Restored from a backup and still holding new entries (`C4`, `H5`).
+    pub catching_up: bool,
 }
 
 impl PageCtx<'_> {
@@ -4905,7 +4983,12 @@ fn parse_stock_radio_ops_proxy_with_urgency(
 
 /// Commit a locally signed Hub transaction through the P4 WAL gate, sync the vault, and enqueue
 /// the newly committed transaction for eager UDP + RF push (`<10ms` LAN / `<2s` LoRa latency).
+///
+/// Every new local entry passes here, so this is where a restored Hub holds them (`C4`, `H5`).
 fn commit_hub_local_tx(hub: &mut HubServerState, tx: SignedOpsTxV1) -> Result<(), OpsRuntimeError> {
+    if hub.catching_up {
+        return Err(OpsRuntimeError::CatchingUp);
+    }
     let eager_copy = tx.clone();
     if hub.persistence.is_none() {
         hub.runtime
@@ -6605,8 +6688,27 @@ fn page_ctx<'a>(
         discovered_hubs: &[],
         unsaved_blocks: &[],
         unsaved_burns: &[],
+        catching_up: state.catching_up,
     }
 }
+
+/// Shown to guests while a restored Hub holds new entries (`C4`, `H5`).
+const CATCHING_UP_MSG: &str = "This hall was restored from a backup and is still catching up, so it can't save new entries yet. If you need help, tell staff at the desk now.";
+
+/// Forms that create local entries. [`commit_hub_local_tx`] is the real gate; this only gives a
+/// clear answer before the form is processed.
+const ENTRY_FORMS: [&str; 10] = [
+    "/checkin",
+    "/post",
+    "/close",
+    "/assign",
+    "/match-claim",
+    "/team",
+    "/desk/bulletin",
+    "/desk/rescan-blobs",
+    "/desk/resolve-guest",
+    "/desk/link-hub",
+];
 
 /// Compute the per-session CSRF token rendered into HTML forms for `(cookies, viewer)`.
 fn session_csrf_token(state: &HubServerState, cookies: &HubCookies, viewer: Viewer) -> String {
@@ -6765,6 +6867,8 @@ pub enum DeskNotice {
     HubLinkWaiting,
     HubLinked,
     HubLinkInvalid,
+    CatchUpFinished,
+    CatchUpNotSaved,
 }
 
 /// Parse the `/desk` query string. Unknown notices are rejected, not ignored.
@@ -6807,6 +6911,7 @@ pub fn parse_desk_notice(raw_query: &str) -> Result<DeskNotice, HubQueryError> {
             "scan" => Ok(DeskNotice::HubScanSent),
             "link_wait" => Ok(DeskNotice::HubLinkWaiting),
             "linked" => Ok(DeskNotice::HubLinked),
+            "opened" => Ok(DeskNotice::CatchUpFinished),
             other => Err(HubQueryError::UnknownStatus(other.to_string())),
         };
     }
@@ -6821,6 +6926,7 @@ pub fn parse_desk_notice(raw_query: &str) -> Result<DeskNotice, HubQueryError> {
         Some("block") => Ok(DeskNotice::PeerBlockInvalid),
         Some("pq_burn") => Ok(DeskNotice::PqBurnInvalid),
         Some("link") => Ok(DeskNotice::HubLinkInvalid),
+        Some("opened") => Ok(DeskNotice::CatchUpNotSaved),
         Some(other) => Err(HubQueryError::UnknownStatus(other.to_string())),
     }
 }
@@ -6883,6 +6989,10 @@ fn desk_notice_banner(notice: DeskNotice) -> Option<(bool, String)> {
             "✓ Link approved here. Ask the coordinator at the other hall to tap <b>Link &amp; sync</b> on their desk (after checking the two match words).",
         ),
         DeskNotice::HubLinked => ok("✓ Hall linked: boards and check-ins are merging now."),
+        DeskNotice::CatchUpFinished => ok("✓ This Hub is taking new entries again."),
+        DeskNotice::CatchUpNotSaved => bad(
+            "This Hub couldn&#39;t write to its storage, so it is still holding new entries. Try again.",
+        ),
         DeskNotice::HubLinkInvalid => bad("Could not link that nearby Hub. Scan again and retry."),
     }
 }
@@ -6912,6 +7022,16 @@ fn unsaved_block_warnings(ctx: &PageCtx<'_>) -> String {
         ));
     }
     out
+}
+
+/// Desk control that opens a restored Hub without waiting for a neighbour (`C4`, `H5`).
+fn catch_up_controls(ctx: &PageCtx<'_>, csrf: &str) -> String {
+    if !ctx.catching_up {
+        return String::new();
+    }
+    format!(
+        "<h2>Catching up</h2><p>New entries open by themselves once another hall confirms this Hub has everything. If no hall is in reach, upload a sync file from one below, then open now. Entries made here after the backup may be replaced if this Hub opens without them.</p><form class=ra method=post action=/desk/finish-catch-up>{csrf}<button class=dng>Open now anyway</button></form>"
+    )
 }
 
 /// Render `GET /desk`: the PIN form, or the signed-in desk tools, grouped by how often they are
@@ -6959,7 +7079,7 @@ pub fn render_desk_page_html(
     };
     out.push_str(&format!(
         "<h1>Desk tools</h1>{banner}{}<p class=hint>Desk mode is on in this browser. You can close {scope}. It turns off by itself after {} hours, or when you sign out.</p>",
-        unsaved_block_warnings(ctx),
+        unsaved_block_warnings(ctx) + &catch_up_controls(ctx, &csrf),
         DESK_SESSION_TTL.as_secs() / 3600
     ));
 
@@ -7212,6 +7332,10 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
             .filter(|p| *p != self_id && !eff.revoked.contains(p))
             .collect()
     };
+
+    if state.catching_up && req.method == "POST" && ENTRY_FORMS.contains(&req.path.as_str()) {
+        return HttpResponse::html_error("503 Service Unavailable", CATCHING_UP_MSG);
+    }
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => {
@@ -8432,6 +8556,9 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
             let raw_peer = form.get("peer").map(String::as_str).unwrap_or("");
             match state.pair_peer_or_invite(raw_peer) {
                 Ok(added) => HttpResponse::redirect(&format!("/desk?ok=pair&n={added}")),
+                Err(OpsRuntimeError::CatchingUp) => {
+                    HttpResponse::html_error("503 Service Unavailable", CATCHING_UP_MSG)
+                }
                 Err(_) => HttpResponse::redirect("/desk?e=pair"),
             }
         }
@@ -8637,6 +8764,23 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 );
             }
             HttpResponse::redirect(redirect_to)
+        }
+        ("POST", "/desk/finish-catch-up") => {
+            if viewer != Viewer::Desk {
+                return HttpResponse::html_error(
+                    "403 Forbidden",
+                    "Sign in at /desk first to open this Hub.",
+                );
+            }
+            let form = parse_form_urlencoded(&req.body);
+            if let Err(resp) = require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
+            {
+                return resp;
+            }
+            match state.finish_catch_up() {
+                Ok(()) => HttpResponse::redirect("/desk?ok=opened"),
+                Err(_) => HttpResponse::redirect("/desk?e=opened"),
+            }
         }
         ("POST", "/desk/block-peer") => {
             if viewer != Viewer::Desk {
@@ -10742,6 +10886,7 @@ pub fn ingest_meshcore_event_with_mode(
                     OpsWireFrame::SyncDigest(digest) => {
                         let local_digest =
                             compute_sync_digest(&state.runtime.state, digest.salt_nonce);
+                        state.note_neighbour_digest(&digest, &local_digest);
                         if digest.flock_tag == local_digest.flock_tag {
                             for burn in compute_repair_pq_burns(&state.runtime.state, &digest) {
                                 outbound_raw.push(state.wrap_wire_frame(burn.encode().to_vec()));
@@ -11435,6 +11580,7 @@ pub fn ingest_udp_datagram(
             } else {
                 return Ok(Vec::new());
             }
+            state.note_neighbour_digest(&digest, &local_matching);
             for burn in compute_repair_pq_burns(&state.runtime.state, &digest) {
                 outbound.push((src, state.wrap_wire_frame(burn.encode().to_vec())));
             }
@@ -12219,7 +12365,11 @@ pub fn run_meshcore_civic_hub<R: RngCore + rand::CryptoRng>(
     let mut hub_state = HubServerState::new(rt, petnames, config, observed_epoch, persistence);
     hub_state.set_ferry_secret(ferry_secret);
     hub_state.persist_ownership_next_to(vault_path)?;
-    if let Some(ref dir) = blob_dir {
+    if hub_state.is_catching_up() {
+        eprintln!(
+            "lantern: restored from a backup; holding new entries until a neighbour confirms this Hub has everything, or staff open it at /desk"
+        );
+    } else if let Some(ref dir) = blob_dir {
         match sync_blob_dir_pins(&mut hub_state, dir) {
             Ok(pinned) if pinned > 0 => {
                 eprintln!(

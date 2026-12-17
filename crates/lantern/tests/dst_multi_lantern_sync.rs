@@ -1433,7 +1433,7 @@ fn wp2_2_hub_beacon_mutual_one_tap_link_adopt_and_merge_and_raw_hex_guard() {
         v.ensure_channel("emergency", rng).unwrap();
         let path = tmp.join(vfile);
         let sk = derive_lantern_keyfile_session_key(&raw_key, rng);
-        save_lantern_vault_with_session_key(&path, &sk, &v, rng).unwrap();
+        save_lantern_vault_with_session_key(&path, &sk, &mut v, rng).unwrap();
         let rt = v.load_ops_runtime("emergency", EPOCH_DAY).unwrap();
         let names = v.build_petname_map();
         let cfg = HubConfig::new("127.0.0.1:0".into(), None, rng);

@@ -75,6 +75,7 @@ fn guest_ctx<'a>(
         discovered_hubs: &[],
         unsaved_blocks: &[],
         unsaved_burns: &[],
+        catching_up: false,
     }
 }
 
@@ -1145,6 +1146,7 @@ fn stage1_f11_desk_emergency_pq_revoke_form_zero_js_and_budget() {
         discovered_hubs: &discovered,
         unsaved_blocks: &remote_peers,
         unsaved_burns: &remote_peers,
+        catching_up: false,
     };
 
     for notice in [

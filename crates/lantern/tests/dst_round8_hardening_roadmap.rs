@@ -862,7 +862,7 @@ async fn dst_r8_s2_transitive_4hub_1tap_strict_pq_mac_lnti_v3_and_live_http_desk
 
         let passphrase = format!("pine-ridge-test-pass-{idx}");
         let sk = derive_lantern_session_key_for_test(&passphrase, &mut rng).unwrap();
-        save_lantern_vault_with_session_key(&vpath, &sk, &vault, &mut rng).unwrap();
+        save_lantern_vault_with_session_key(&vpath, &sk, &mut vault, &mut rng).unwrap();
 
         let petnames = vault.build_petname_map();
         let mut cfg = HubConfig::new("127.0.0.1:0".into(), None, &mut rng);

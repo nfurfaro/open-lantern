@@ -971,6 +971,7 @@ fn match_groups_only_pair_open_verified_tagged_posts() {
         discovered_hubs: &[],
         unsaved_blocks: &[],
         unsaved_burns: &[],
+        catching_up: false,
     };
     let page = render_matches_html(&ctx, &view);
     assert_eq!(page.matches("can be met by").count(), 2, "{page}");
@@ -2301,7 +2302,7 @@ async fn hub_ingest_signed_tx_and_outbound_tx_sink_deduplicate_replays() {
     vault.ensure_channel("emergency", &mut rng).unwrap();
     vault.allow_peer("emergency", &peer_id.to_hex()).unwrap();
     let sk = derive_lantern_session_key_for_test("sink-pass", &mut rng).unwrap();
-    save_lantern_vault_with_session_key(&vault_path, &sk, &vault, &mut rng).unwrap();
+    save_lantern_vault_with_session_key(&vault_path, &sk, &mut vault, &mut rng).unwrap();
 
     let rt = vault.load_ops_runtime("emergency", 20_500).unwrap();
     let cid = rt.state.config.channel_id;
@@ -3690,7 +3691,7 @@ async fn stage1_f03_strict_pq_mac_no_downgrade_burn_preservation_and_1tap_promot
         let mut v = LanternVault::initialize(name, &mut r);
         v.ensure_channel("pine-ridge", &mut r).unwrap();
         let sk = derive_lantern_session_key_for_test("pass-pine-ridge", &mut r).unwrap();
-        save_lantern_vault_with_session_key(&p, &sk, &v, &mut r).unwrap();
+        save_lantern_vault_with_session_key(&p, &sk, &mut v, &mut r).unwrap();
         let rt = v.load_ops_runtime("pine-ridge", 20_600).unwrap();
         assert_eq!(
             rt.state.config.channel_auth_mode,

@@ -36,6 +36,9 @@ pub enum OpsRuntimeError {
     Operation(String),
     #[error("persistence error: {0}")]
     Persistence(String),
+    /// A restored Hub may not create entries until it has caught up (`C4`, `H5`).
+    #[error("this Hub was restored from a backup and is still catching up with its neighbours")]
+    CatchingUp,
 }
 
 /// Persistence adapter injected into `HubServerState` to enforce `P4` WAL durability across
@@ -50,6 +53,16 @@ pub trait OpsPersistence: Send {
 
     /// Persist the committed runtime state after `DiskCommitOk`.
     fn sync_runtime(&mut self, runtime: &OpsRuntime) -> Result<(), OpsRuntimeError>;
+
+    /// Whether this Hub was restored from a backup and hasn't caught up yet (`C4`, `H5`).
+    fn is_catching_up(&self, _flock_id_hex: &str) -> bool {
+        false
+    }
+
+    /// Durably record that a restored Hub has caught up, or that staff chose to open anyway.
+    fn finish_catch_up(&mut self, _flock_id_hex: &str) -> Result<(), OpsRuntimeError> {
+        Ok(())
+    }
 
     /// Load encrypted guest-row and post-closer ownership tables from the vault (`D10` / WP-1.4).
     fn load_ownership(&self, _flock_id_hex: &str) -> Result<(String, String), OpsRuntimeError> {

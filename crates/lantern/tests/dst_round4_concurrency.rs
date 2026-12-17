@@ -436,7 +436,7 @@ async fn dst_r4_s2_four_actor_slow_sd_fsync_contention() {
     lantern::ops_hub::allow_peer_in_vault(&mut vault, "pine-ridge", &peer_id.to_hex()).unwrap();
 
     let sk = derive_lantern_session_key("test-pass", Argon2Params::DESKTOP, &mut rng).unwrap();
-    save_lantern_vault_with_session_key(&vault_path, &sk, &vault, &mut rng).unwrap();
+    save_lantern_vault_with_session_key(&vault_path, &sk, &mut vault, &mut rng).unwrap();
 
     let rt = vault.load_ops_runtime("pine-ridge", DAY0).unwrap();
     let self_id = rt.state.config.self_id;
@@ -1167,7 +1167,7 @@ async fn dst_r4_s6_live_desk_pair_ferry_blockpeer_racing_half_frames() {
         .unwrap();
 
     let sk = derive_lantern_session_key("pass-s6", Argon2Params::DESKTOP, &mut rng).unwrap();
-    save_lantern_vault_with_session_key(&vault_path, &sk, &vault, &mut rng).unwrap();
+    save_lantern_vault_with_session_key(&vault_path, &sk, &mut vault, &mut rng).unwrap();
 
     let rt = vault.load_ops_runtime("pine-ridge", DAY0).unwrap();
     let cid = rt.state.config.channel_id;
