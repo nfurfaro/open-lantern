@@ -1174,6 +1174,7 @@ pub enum OpsEvent {
         hub_relays: BTreeSet<PeerId>,
     },
     /// Register a public 32-byte PQ burn commitment for `peer` (write-once per `PeerId`, `D14`).
+    /// The shell may raise this only for a Desk source or a commitment signed by `peer` itself (`C16`).
     RegisterPqBurnCommit { peer: PeerId, commit: [u8; 32] },
     /// Join an inbound `0x28 RosterVouchV1` into the grow-only lineage edge set (`D15`, `D16`).
     /// Verified in-core against the live effective coordinators; staged through

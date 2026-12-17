@@ -163,14 +163,18 @@ module ops_spine {
     | EmitOpsAlarm(str)
 
   // D15: `0x28 RosterVouchV1` — `voucher` endorses `peer` (optionally as Coordinator / Hub relay).
-  // `sig_valid == false` models a forged or corrupted signature.
+  // `sig_valid == false` models a forged or corrupted signature. `commit` is the optional PQ burn
+  // commitment claimed for `peer` (`""` = none); only `peer`'s own claim counts (`C16`).
   type RosterVouch = {
     voucher: str,
     peer: str,
     is_coord: bool,
     is_hub: bool,
+    commit: str,
     sig_valid: bool,
   }
+
+  type BurnCommit = { peer: str, commit: str }
 
   // D15: effective roster = anchors + live lineage; `revoked` replaces `blocked_latch` as the
   // trust filter for validation, projection, digests, repair and compaction.
@@ -192,6 +196,8 @@ module ops_spine {
     pq_burn_proofs: str -> str,
     // D15/D16: verified signed lineage edges (Rust `roster_vouches`), at most one per `(voucher, peer)`.
     roster_vouches: Set[RosterVouch],
+    // C16: PQ burn commitments signed by the peer they belong to (Rust `self_burn_commits`).
+    self_burn_commits: Set[BurnCommit],
     op_log: Set[SignedCanonicalOp],
     // Ghost (spec-only, not in Rust): every op ever applied to this store. Unlike `op_log` it is
     // never compacted, so P1 can compare islands with identical applied HISTORY (`inv_p1_convergence`).
@@ -255,11 +261,20 @@ module ops_spine {
     if (target == "hub1" and preimage == "preimage_hub1") "commit_hub1"
     else if (target == "hub2" and preimage == "preimage_hub2") "commit_hub2"
     else if (target == "eve" and preimage == "preimage_eve") "commit_eve"
+    // `mia` is no anchor: her commitments are only ever heard over the air (`C16`). `eve` invents
+    // the forged one; whoever steals `mia`'s key signs the stolen one.
+    else if (target == "mia" and preimage == "preimage_mia") "commit_mia"
+    else if (target == "mia" and preimage == "preimage_mia_stolen") "commit_mia_stolen"
+    else if (target == "mia" and preimage == "preimage_mia_forged") "commit_mia_forged"
     else "mismatch"
 
-  pure def verify_pq_burn(target: str, preimage: str): bool =
-    PQ_BURN_COMMITS.keys().contains(target) and
-    (derive_pq_burn_commit(target, preimage) == PQ_BURN_COMMITS.get(target))
+  // C16: a preimage counts if it opens a Desk commitment (`PQ_BURN_COMMITS`) or any commitment
+  // the target signed for itself.
+  pure def verify_pq_burn(held: Set[BurnCommit], target: str, preimage: str): bool = {
+    val opened = derive_pq_burn_commit(target, preimage)
+    (PQ_BURN_COMMITS.keys().contains(target) and (opened == PQ_BURN_COMMITS.get(target))) or
+    held.contains({ peer: target, commit: opened })
+  }
 
   // ---------------------------------------------------------------------------
   // D15 / D16 lineage-bound roster
@@ -273,9 +288,11 @@ module ops_spine {
     else if (p == "mallory") 9 else if (p == "hub1") 10 else 0
 
   // Canonical-encoding order of two vouches for the same `(voucher, peer)`: their bytes first
-  // differ in the flags byte (`bit1 = is_coord`, `bit2 = is_hub`; Ed25519 is deterministic).
+  // differ in the flags byte (`bit0 = has commit`, `bit1 = is_coord`, `bit2 = is_hub`; Ed25519 is
+  // deterministic), then in the commitment bytes (order asserted in `ops_spine_itf.rs`).
   pure def vouch_enc_rank(v: RosterVouch): int =
-    (if (v.is_coord) 2 else 0) + (if (v.is_hub) 4 else 0)
+    10 * ((if (v.commit != "") 1 else 0) + (if (v.is_coord) 2 else 0) + (if (v.is_hub) 4 else 0)) +
+    (if (v.commit == "commit_mia_stolen") 1 else 0)
 
   // One fixpoint pass: edges of unblocked effective coordinators grant membership/roles to
   // unblocked peers (Rust `compute_effective_roster`).
@@ -1155,6 +1172,7 @@ module ops_spine {
       bulletins: Map(),
       pq_burn_proofs: Map(),
       roster_vouches: Set(),
+      self_burn_commits: Set(),
       op_log: Set(),
       applied_log: Set(),
     },
@@ -1166,7 +1184,7 @@ module ops_spine {
   // signatures. Latches `blocked_latch` immediately (`P6`), stages `pq_burn_proofs`, and gates
   // `BroadcastPqBurn` strictly behind `PersistOpsDelta -> DiskCommitOk` (`P4`).
   pure def node_receive_pq_burn(node: NodeState, target: str, preimage: str): (NodeState, Set[OpsEffect]) =
-    if (not(verify_pq_burn(target, preimage))) {
+    if (not(verify_pq_burn(node.committed.self_burn_commits, target, preimage))) {
       (node, Set())
     } else if (node.blocked_latch.contains(target) and node.committed.pq_burn_proofs.keys().contains(target)) {
       (node, Set())
@@ -1398,11 +1416,17 @@ module ops_spine {
       (node, Set())
     } else {
       val next_edges = edge_join(node.committed.roster_vouches, v)
-      if (next_edges == node.committed.roster_vouches) {
+      // C16: a commitment claimed for anyone but the voucher itself is never accepted. (Rust also
+      // caps these at `MAX_SELF_BURN_COMMITS_PER_PEER`, above the two modeled here.)
+      val next_commits =
+        if (v.commit != "" and v.voucher == v.peer)
+          node.committed.self_burn_commits.union(Set({ peer: v.peer, commit: v.commit }))
+        else node.committed.self_burn_commits
+      if (next_edges == node.committed.roster_vouches and next_commits == node.committed.self_burn_commits) {
         (node, Set())
       } else {
         val stg = StagedOpsDelta({
-          next_store: { ...node.committed, roster_vouches: next_edges },
+          next_store: { ...node.committed, roster_vouches: next_edges, self_burn_commits: next_commits },
           signers_used: Set(),
           commit_effects: Set(),
         })
@@ -1906,16 +1930,22 @@ module ops_spine {
 
   // D15: relayed `0x28 RosterVouchV1` frames (the shell re-relays every live edge, so any of
   // them may arrive at any island, any number of times, in any order).
-  pure val V_EVE_MIA: RosterVouch = { voucher: "eve", peer: "mia", is_coord: false, is_hub: false, sig_valid: true }
-  pure val V_EVE_MIA_COORD: RosterVouch = { voucher: "eve", peer: "mia", is_coord: true, is_hub: false, sig_valid: true }
-  pure val V_EVE_NIK: RosterVouch = { voucher: "eve", peer: "nik", is_coord: false, is_hub: false, sig_valid: true }
-  pure val V_DANA_NIK: RosterVouch = { voucher: "dana", peer: "nik", is_coord: false, is_hub: false, sig_valid: true }
-  pure val V_MIA_NIK: RosterVouch = { voucher: "mia", peer: "nik", is_coord: false, is_hub: false, sig_valid: true }
+  pure val V_EVE_MIA: RosterVouch = { voucher: "eve", peer: "mia", is_coord: false, is_hub: false, commit: "", sig_valid: true }
+  pure val V_EVE_MIA_COORD: RosterVouch = { voucher: "eve", peer: "mia", is_coord: true, is_hub: false, commit: "", sig_valid: true }
+  pure val V_EVE_NIK: RosterVouch = { voucher: "eve", peer: "nik", is_coord: false, is_hub: false, commit: "", sig_valid: true }
+  pure val V_DANA_NIK: RosterVouch = { voucher: "dana", peer: "nik", is_coord: false, is_hub: false, commit: "", sig_valid: true }
+  pure val V_MIA_NIK: RosterVouch = { voucher: "mia", peer: "nik", is_coord: false, is_hub: false, commit: "", sig_valid: true }
   // Rejected: `ana` is no coordinator; the forged frame fails Ed25519 verification.
-  pure val V_ANA_NIK: RosterVouch = { voucher: "ana", peer: "nik", is_coord: false, is_hub: false, sig_valid: true }
-  pure val V_EVE_MIA_FORGED: RosterVouch = { voucher: "eve", peer: "mia", is_coord: true, is_hub: true, sig_valid: false }
+  pure val V_ANA_NIK: RosterVouch = { voucher: "ana", peer: "nik", is_coord: false, is_hub: false, commit: "", sig_valid: true }
+  pure val V_EVE_MIA_FORGED: RosterVouch = { voucher: "eve", peer: "mia", is_coord: true, is_hub: true, commit: "", sig_valid: false }
+  // C16: `eve` vouches for `mia` with an invented commitment; `mia` and whoever stole her key
+  // each sign one for her.
+  pure val V_EVE_MIA_LIE: RosterVouch = { voucher: "eve", peer: "mia", is_coord: true, is_hub: false, commit: "commit_mia_forged", sig_valid: true }
+  pure val V_MIA_SELF: RosterVouch = { voucher: "mia", peer: "mia", is_coord: true, is_hub: false, commit: "commit_mia", sig_valid: true }
+  pure val V_MIA_SELF_STOLEN: RosterVouch = { voucher: "mia", peer: "mia", is_coord: true, is_hub: false, commit: "commit_mia_stolen", sig_valid: true }
   pure val VOUCH_POOL: Set[RosterVouch] =
-    Set(V_EVE_MIA, V_EVE_MIA_COORD, V_EVE_NIK, V_DANA_NIK, V_MIA_NIK, V_ANA_NIK, V_EVE_MIA_FORGED)
+    Set(V_EVE_MIA, V_EVE_MIA_COORD, V_EVE_NIK, V_DANA_NIK, V_MIA_NIK, V_ANA_NIK, V_EVE_MIA_FORGED,
+        V_EVE_MIA_LIE, V_MIA_SELF, V_MIA_SELF_STOLEN)
 
   // D15: one inbound event, staged but not committed (shared by Arm 9 and `D15_ORDER_CHECKS`).
   pure def d15_stage(n: NodeState, ev: str): (NodeState, Set[OpsEffect]) =
@@ -1927,21 +1957,31 @@ module ops_spine {
     else if (ev == "nik_op") node_receive_batch(n, "dana", true, [OP_NIK_HELP])
     else if (ev == "burn") node_receive_pq_burn(n, "eve", "preimage_eve")
     else if (ev == "block") node_block_peer(n, "eve")
+    else if (ev == "vouch_lie") node_receive_roster_vouch(n, V_EVE_MIA_LIE)
+    else if (ev == "self") node_receive_roster_vouch(n, V_MIA_SELF)
+    else if (ev == "self_stolen") node_receive_roster_vouch(n, V_MIA_SELF_STOLEN)
+    else if (ev == "burn_mia") node_receive_pq_burn(n, "mia", "preimage_mia")
+    else if (ev == "burn_mia_forged") node_receive_pq_burn(n, "mia", "preimage_mia_forged")
     else (n, Set())
 
   // D15 scheduling bias (pure, like the C8 race sub-arm): the next event `n` is missing for a
-  // lineage scenario — transitive chain, cap eviction, or burning the root coordinator.
+  // lineage scenario — transitive chain, cap eviction, burning the root coordinator, or burning a
+  // peer whose commitment a vouching coordinator lied about (`C16`).
   pure def d15_next_event(n: NodeState, scenario: str): str = {
     val edges = n.committed.roster_vouches
     val has_mia_op = n.committed.op_log.contains(OP_MIA_SAFE)
     if (scenario == "chain") {
-      if (not(edges.contains(V_EVE_MIA_COORD))) "vouch_coord"
+      if (not(edges.exists(e => (e.voucher == "eve") and (e.peer == "mia") and e.is_coord))) "vouch_coord"
       else if (not(edges.contains(V_MIA_NIK))) "vouch_chain"
       else "nik_op"
     } else if (scenario == "evict") {
       if (not(has_mia_op) and not(edges.exists(e => e.peer == "mia"))) "vouch"
       else if (not(has_mia_op)) "op"
       else "vouch_nik"
+    } else if (scenario == "commit") {
+      if (not(edges.contains(V_EVE_MIA_LIE))) "vouch_lie"
+      else if (not(n.committed.self_burn_commits.contains({ peer: "mia", commit: "commit_mia" }))) "self"
+      else "burn_mia"
     } else {
       if (not(edges.exists(e => (e.voucher == "eve") and (e.peer == "mia")))) "vouch"
       else if (not(has_mia_op)) "op"
@@ -2643,7 +2683,11 @@ module ops_spine {
               (br._1, acc._2.union(br._2))
             })
           val true_missing_burns =
-            if (src_serves) src.committed.pq_burn_proofs.keys().exclude(dst.committed.pq_burn_proofs.keys()) else Set()
+            // C16: `dst` can only honor a burn whose commitment it already holds; until it hears
+            // the owner's own announcement the burn is offered again on every digest.
+            if (src_serves) src.committed.pq_burn_proofs.keys().exclude(dst.committed.pq_burn_proofs.keys())
+              .filter(t => verify_pq_burn(dst.committed.self_burn_commits, t, src.committed.pq_burn_proofs.get(t)))
+            else Set()
           val sync_missed_burn =
             (true_missing_burns.size() > 0) and
             true_missing_burns.exists(t => not(res._1.blocked_latch.contains(t)))
@@ -2731,7 +2775,7 @@ module ops_spine {
             {
               nondet target = oneOf(Set("hub1", "hub2"))
               nondet preimage = oneOf(Set("preimage_hub1", "preimage_hub2", "wrong_preimage"))
-              val was_valid = verify_pq_burn(target, preimage)
+              val was_valid = verify_pq_burn(east.committed.self_burn_commits, target, preimage)
               val res = node_receive_pq_burn(east, target, preimage)
               val wrong_preimage_bug = not(was_valid) and ((res._1 != east) or (res._2 != Set()))
               all {
@@ -2768,16 +2812,18 @@ module ops_spine {
         // Arm 9: D15/D16 lineage-bound roster — relayed vouches, ops by vouched principals, and
         // burning the vouching coordinator, on either island in any order (`P1`, `P4`, `P6`).
         {
-          nondet d15_kind = oneOf(Set(0, 1, 2, 3))
+          nondet d15_kind = oneOf(Set(0, 1, 2, 3, 4))
           nondet d15_east = oneOf(Set(true, false))
           nondet vouch = oneOf(VOUCH_POOL)
           nondet cand_op = oneOf(Set(OP_MIA_SAFE, OP_NIK_HELP))
-          nondet scenario = oneOf(Set("chain", "evict", "burn"))
+          nondet scenario = oneOf(Set("chain", "evict", "burn", "commit"))
+          nondet mia_preimage = oneOf(Set("preimage_mia", "preimage_mia_stolen", "preimage_mia_forged"))
           val n0 = if (d15_east) east else west
           val res =
             if (d15_kind == 0) node_receive_roster_vouch(n0, vouch)
             else if (d15_kind == 1) node_receive_batch(n0, "dana", true, [cand_op])
             else if (d15_kind == 2) node_receive_pq_burn(n0, "eve", "preimage_eve")
+            else if (d15_kind == 4) node_receive_pq_burn(n0, "mia", mia_preimage)
             else d15_stage(n0, d15_next_event(n0, scenario))
           all {
             east' = if (d15_east) res._1 else east,
@@ -3393,11 +3439,11 @@ module ops_spine {
     not(d14_obs.quantum_forger_accepted_bug_seen) and
     not(d14_obs.pq_burn_sync_missed_bug_seen) and
     east.committed.pq_burn_proofs.keys().forall(t =>
-      verify_pq_burn(t, east.committed.pq_burn_proofs.get(t)) and
+      verify_pq_burn(east.committed.self_burn_commits, t, east.committed.pq_burn_proofs.get(t)) and
       east.blocked_latch.contains(t)
     ) and
     west.committed.pq_burn_proofs.keys().forall(t =>
-      verify_pq_burn(t, west.committed.pq_burn_proofs.get(t)) and
+      verify_pq_burn(west.committed.self_burn_commits, t, west.committed.pq_burn_proofs.get(t)) and
       west.blocked_latch.contains(t)
     )
 
@@ -3599,7 +3645,42 @@ module ops_spine {
     east.blocked_latch.subseteq(node_roster(east).revoked) and
     west.blocked_latch.subseteq(node_roster(west).revoked)
 
+  // C16: deterministic burn-commitment scenarios, independent of simulation sampling. The genuine
+  // code works whoever spoke first and whatever else `mia`'s stolen key signs; `eve`'s invented
+  // code, or a genuine one nobody but `eve` has spoken for, never does.
+  pure def c16_burned(evs: List[str]): Set[str] = {
+    val n = d15_run(evs)
+    if (n.blocked_latch.contains("mia")) Set(n.committed.pq_burn_proofs.get("mia")) else Set()
+  }
+  pure val C16_ORDER_CHECKS: bool =
+    Set(
+      ["vouch_lie", "self", "burn_mia"],
+      ["vouch_coord", "self", "vouch_lie", "burn_mia"],
+      ["vouch_lie", "self_stolen", "self", "burn_mia"],
+      ["vouch_lie", "self", "self_stolen", "burn_mia"],
+      ["vouch_lie", "vouch_chain", "self", "burn_mia"],
+    ).forall(evs => c16_burned(evs) == Set("preimage_mia")) and
+    Set(
+      ["vouch_lie", "burn_mia"],
+      ["vouch_lie", "burn_mia_forged"],
+      ["vouch_lie", "self", "burn_mia_forged"],
+    ).forall(evs => c16_burned(evs) == Set())
+
+  pure def node_burn_commits_owned(n: NodeState): bool = {
+    val stores = match n.staged {
+      | StagedOpsNone => Set(n.committed)
+      | StagedOpsDelta(sd) => Set(n.committed, sd.next_store)
+    }
+    val signed = VOUCH_POOL.filter(v => v.sig_valid and v.voucher == v.peer and v.commit != "")
+      .map(v => { peer: v.peer, commit: v.commit })
+    stores.forall(st => st.self_burn_commits.subseteq(signed))
+  }
+
+  val inv_c16_burn_commit_provenance: bool =
+    C16_ORDER_CHECKS and node_burn_commits_owned(east) and node_burn_commits_owned(west)
+
   val inv: bool =
+    inv_c16_burn_commit_provenance and
     inv_d15_roster_lineage and
     inv_f05_guest_disposition and
     inv_f06_lamport_recovery and
@@ -3688,5 +3769,12 @@ module ops_spine {
     not(n.blocked_latch.contains("eve")) and
     d15_member_trust(n, "mia") == Set(TrustQuarantined)
   val wit_d15_cap_eviction_revokes: bool = d15_cap_evicted(east) or d15_cap_evicted(west)
+
+  // C16 witness: `mia`'s genuine code latches her although `eve`'s invented commitment is stored.
+  pure def c16_genuine_burn(n: NodeState): bool =
+    n.committed.roster_vouches.contains(V_EVE_MIA_LIE) and
+    n.committed.pq_burn_proofs.keys().contains("mia") and
+    n.committed.pq_burn_proofs.get("mia") == "preimage_mia"
+  val wit_c16_genuine_burn_despite_lie: bool = c16_genuine_burn(east) or c16_genuine_burn(west)
 
 }

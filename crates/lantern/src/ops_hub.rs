@@ -2068,6 +2068,7 @@ impl HubServerState {
         let old_cfg = self.runtime.state.config.clone();
         let old_blk = self.runtime.state.blocked_latch.clone();
         let old_pq_proofs = self.runtime.state.committed.pq_burn_proofs.clone();
+        let old_self_burn_commits = self.runtime.state.committed.self_burn_commits.clone();
         let self_id = old_cfg.self_id;
 
         let mut local_guests: Vec<(u16, WelfareStatus, String, String, u32, Option<GuestOrigin>)> =
@@ -2211,7 +2212,9 @@ impl HubServerState {
         let injected_disk_fail = std::mem::take(&mut self.runtime.inject_disk_fail_next);
 
         let new_fid = hex::encode(new_channel_id);
-        let new_state = OpsState::new(new_cfg, self.observed_epoch);
+        let mut new_state = OpsState::new(new_cfg, self.observed_epoch);
+        // C16: commitments already proven to be the peer's own stay valid across channels.
+        new_state.committed.self_burn_commits = old_self_burn_commits;
         self.runtime.flock_id_hex = new_fid;
         self.runtime.state = new_state;
         // Re-apply verified PQ burn preimage proofs before unioning `old_blk` so both
@@ -2839,7 +2842,10 @@ impl HubServerState {
     /// 1. fresh vouches signed by this Hub for its own **anchors** only (configured roster,
     ///    including this Hub itself when it has a public `pq_burn_commit`), and
     /// 2. every stored lineage edge for a peer this Hub does not anchor, relayed byte-for-byte
-    ///    with its original voucher's signature (never re-signed), while voucher and peer are live.
+    ///    with its original voucher's signature (never re-signed), while voucher and peer are live,
+    ///    and
+    /// 3. every live peer's self-signed burn commitment, also byte-for-byte and also for anchored
+    ///    peers: receivers accept a commitment only from its owner (`C16`).
     pub fn build_roster_vouch_frames(&self) -> Vec<Vec<u8>> {
         let cfg = &self.runtime.state.config;
         let eff = self.runtime.state.effective_roster();
@@ -2878,9 +2884,16 @@ impl HubServerState {
                 continue;
             }
             for (peer, vouch) in edges {
-                if anchors.contains(peer) || eff.revoked.contains(peer) {
+                let sent_as_self_commit = voucher == peer && vouch.pq_burn_commit.is_some();
+                if anchors.contains(peer) || eff.revoked.contains(peer) || sent_as_self_commit {
                     continue;
                 }
+                out.push(self.wrap_wire_frame(vouch.encode()));
+            }
+        }
+        let local_tag = FlockTag::derive(&cfg.channel_id);
+        for ((peer, _), vouch) in &self.runtime.state.committed.self_burn_commits {
+            if *peer != self_id && eff.is_live_coordinator(peer) && vouch.flock_tag == local_tag {
                 out.push(self.wrap_wire_frame(vouch.encode()));
             }
         }
@@ -2929,7 +2942,7 @@ impl HubServerState {
         vouch: RosterVouchV1,
         now: Instant,
     ) -> Result<RosterVouchOutcome, OpsRuntimeError> {
-        let before = self.runtime.state.committed.roster_vouches.clone();
+        let before = self.runtime.state.committed.clone();
         let fid = self.runtime.flock_id_hex.clone();
         let persistence = &mut self.persistence;
         self.runtime.drive_event_with_persist(
@@ -2943,14 +2956,22 @@ impl HubServerState {
                 Ok(())
             },
         )?;
-        let stored_by = |edges: &lantern_ops::RosterVouchEdges| {
-            edges.iter().find_map(|(voucher, out)| {
+        let self_signed_in = |store: &lantern_ops::CommittedOpsStore| {
+            vouch.pq_burn_commit.is_some_and(|commit| {
+                store.self_burn_commits.get(&(vouch.peer_pk, commit)) == Some(&vouch)
+            })
+        };
+        let stored_by = |store: &lantern_ops::CommittedOpsStore| {
+            if self_signed_in(store) {
+                return Some(vouch.peer_pk);
+            }
+            store.roster_vouches.iter().find_map(|(voucher, out)| {
                 (voucher.prefix8() == vouch.voucher_prefix8
                     && out.get(&vouch.peer_pk) == Some(&vouch))
                 .then_some(*voucher)
             })
         };
-        let Some(voucher_pk) = stored_by(&self.runtime.state.committed.roster_vouches) else {
+        let Some(voucher_pk) = stored_by(&self.runtime.state.committed) else {
             return Ok(RosterVouchOutcome::Rejected);
         };
         let newly_stored = stored_by(&before).is_none();
@@ -2962,7 +2983,9 @@ impl HubServerState {
             return Ok(RosterVouchOutcome::AlreadyKnownVerified);
         }
 
+        // C16: also keep the owner's commitment with the vault's public ones, so invites carry it.
         if let Some(commit) = vouch.pq_burn_commit
+            && voucher_pk == vouch.peer_pk
             && !self
                 .runtime
                 .state

@@ -33,8 +33,8 @@ pub use fountain::{
     derive_soliton_indices, fountain_bundle_tag4, fountain_chunk_count,
 };
 pub use roster::{
-    EffectiveRoster, MAX_ROSTER_VOUCHES_PER_VOUCHER, RosterVouchEdges, VouchRejection,
-    compute_effective_roster,
+    EffectiveRoster, MAX_ROSTER_VOUCHES_PER_VOUCHER, MAX_SELF_BURN_COMMITS_PER_PEER,
+    RosterVouchEdges, SelfBurnCommits, VouchRejection, compute_effective_roster,
 };
 pub use snapshot::{
     MAX_SNAPSHOT_PAYLOAD_LEN, SNAPSHOT_HEADER_LEN, SNAPSHOT_MAC_LEN, SNAPSHOT_MAGIC, SnapshotError,

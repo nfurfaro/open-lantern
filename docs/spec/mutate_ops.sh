@@ -176,7 +176,7 @@ run_mutant() {
   fi
 }
 
-echo "=== Open Lantern Spine 5 (lantern-ops) Mutation Suite (43 Mutants, jobs=$MUTATE_JOBS) ==="
+echo "=== Open Lantern Spine 5 (lantern-ops) Mutation Suite (58 Mutants, jobs=$MUTATE_JOBS) ==="
 
 run_mutant "OM01_broadcast_before_wal_commit" \
   "P4: Emit BroadcastOpsFrame immediately on LocalPublishTx before DiskCommitOk" \
@@ -264,7 +264,7 @@ run_mutant "OM19_clear_falls_back_to_older_bulletin" \
 run_mutant "OM20_ooo_clear_quarantine_dropped" \
   "C10 / P1: Drop ClearGuestQuarantine when arriving before GuestCheckIn instead of pre-staging" \
   '("{ ...store, roll_call: store.roll_call.put(subj, pre_clear) }", "store")' \
-  inv 1500:45
+  inv 8000:45
 
 run_mutant "OM21_blocked_coord_clear_keeps_counting" \
   "C10 / C6: Keep counting a blocked Coordinator's ClearGuestQuarantine vouch" \
@@ -274,7 +274,7 @@ run_mutant "OM21_blocked_coord_clear_keeps_counting" \
 # D14 Post-Quantum Burn (`0x25`) & Strict PQ-PSK Channel MAC (`0x26`) safety mutants.
 run_mutant "OM22_pq_burn_wrong_preimage_blocks" \
   "D14 / PQ-1: Accept invalid 32-byte PQ burn preimage (DoS revocation bug)" \
-  '("if (not(verify_pq_burn(target, preimage)))", "if (false)")' \
+  '("if (not(verify_pq_burn(node.committed.self_burn_commits, target, preimage)))", "if (false)")' \
   inv 1000:45
 
 run_mutant "OM23_pq_burn_skips_wal_persist" \
@@ -353,7 +353,7 @@ run_mutant "OM36_ooo_close_post_dropped" \
 run_mutant "OM37_blocked_coord_close_stays_closed" \
   "C6 / P6: project_view forgets .exclude(blk) on coord_closers so a blocked Coordinator's close keeps post Closed" \
   '("val live_coords = rec.coord_closers.exclude(blk)", "val live_coords = rec.coord_closers")' \
-  inv 1500:45
+  inv 8000:45
 
 # Group C — Blob Pins (`C6`, `P2`, `P6`).
 run_mutant "OM38_blocked_pinner_blob_stays_active" \
@@ -434,12 +434,28 @@ run_mutant "OM53_forged_vouch_accepted" \
 
 run_mutant "OM54_vouch_commits_without_wal" \
   "D15 / P4: ReceiveRosterVouch writes committed edges directly instead of staging behind PersistOpsDelta" \
-  '("        val stg = StagedOpsDelta({\n          next_store: { ...node.committed, roster_vouches: next_edges },\n          signers_used: Set(),\n          commit_effects: Set(),\n        })\n        ({ ...node, staged: stg }, Set(PersistOpsDelta))", "        ({ ...node, committed: { ...node.committed, roster_vouches: next_edges } }, Set())")' \
+  '("        val stg = StagedOpsDelta({\n          next_store: { ...node.committed, roster_vouches: next_edges, self_burn_commits: next_commits },\n          signers_used: Set(),\n          commit_effects: Set(),\n        })\n        ({ ...node, staged: stg }, Set(PersistOpsDelta))", "        ({ ...node, committed: { ...node.committed, roster_vouches: next_edges, self_burn_commits: next_commits } }, Set())")' \
   inv 1500:45
 
 run_mutant "OM55_member_vouch_grants_coordinator" \
   "D15: effective roster ignores the is_coord flag, so any vouched member can vouch further" \
   '("      coords: r.coords.union(live.filter(e => e.is_coord).map(e => e.peer)),", "      coords: r.coords.union(live.map(e => e.peer)),")'
+
+# ---------------------------------------------------------------------------
+# C16 burn-commitment provenance (OM56+)
+# ---------------------------------------------------------------------------
+
+run_mutant "OM56_second_hand_burn_commit_accepted" \
+  "C16: a commitment claimed by another peer's vouch is accepted as the target's own" \
+  '("if (v.commit != \"\" and v.voucher == v.peer)", "if (v.commit != \"\")")'
+
+run_mutant "OM57_first_burn_commit_wins" \
+  "C16 / P1: only the first self-signed commitment is kept, so a stolen key can disable the genuine code" \
+  '("if (v.commit != \"\" and v.voucher == v.peer)", "if (v.commit != \"\" and v.voucher == v.peer and not(node.committed.self_burn_commits.exists(c => c.peer == v.peer)))")'
+
+run_mutant "OM58_burn_commit_dropped_when_edge_is_unchanged" \
+  "C16: a self-signed commitment is lost when its vouch does not change the edge set" \
+  '("if (next_edges == node.committed.roster_vouches and next_commits == node.committed.self_burn_commits) {", "if (next_edges == node.committed.roster_vouches) {")'
 
 if [[ "$MUTATE_JOBS" -gt 1 ]]; then
   reap_until_below 1

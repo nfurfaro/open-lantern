@@ -77,6 +77,7 @@ A burn preimage **MUST NOT** be stored inside a field Hub's online `lantern.enc`
    - Extend `LanternPeerInvite` (`LNTI\x03`) with optional `inviter_pq_burn_commit: Option<[u8; 32]>`.
    - Extend `HubLinkGrantV1` (or follow-up control frame) optionally when mutual linking occurs so 1-tap linked hubs can exchange public commitments out-of-band or on-link.
    - Commitments are **write-once / monotonic** per `PeerId` (`pq_burn_commits.entry(pk).or_insert(commit)`): a compromised key cannot overwrite its own registered burn commitment later.
+   - **Provenance (`C16`):** over the air, a commitment for a peer is accepted only from a `0x28 RosterVouchV1` that peer signed for itself. These are kept with their signature in `CommittedOpsStore.self_burn_commits` (at most 4 per peer; held ones are never evicted) and relayed unchanged. One carried in another peer's vouch is ignored, so a stolen Hub can neither disable nor forge another Hub's burn code. `0x25` is honored if its preimage opens the Desk commitment or any self-signed one.
 
 ### 3.3 Wire Layout — `0x25 PqBurnRevocationV1`
 
@@ -109,9 +110,9 @@ ReceivePqBurn {
 ```
 
 Transition semantics inside `step(state, OpsEvent::ReceivePqBurn { target, preimage })`:
-1. Look up `expected = state.config.pq_burn_commits.get(&target)`. If `None`, return `(state, vec![])` silently.
+1. Collect the commitments held for `target`: `state.config.pq_burn_commits` (Desk) and `state.committed.self_burn_commits` (signed by `target` itself, `C16`). If none, return `(state, vec![])` silently.
 2. If `state.blocked_latch.contains(&target)`, return `(state, vec![])` (idempotent no-op, zero `fsync`s).
-3. Verify `verify_pq_burn_preimage(&target.0, &preimage, expected)` in constant time. If `false`, drop silently (zero state mutation, zero `PersistOpsDelta`).
+3. Verify `verify_pq_burn_preimage(&target.0, &preimage, commit)` in constant time against each held commitment. If none matches, drop silently (zero state mutation, zero `PersistOpsDelta`).
 4. If `true`:
    - Insert `target` into `state.blocked_latch` **immediately** (survives `DiskCommitFail`, identical to `OpsEvent::BlockPeer` / `P6` / `C2` / `C6` / `C9`).
    - Record `(target, preimage)` in `state.committed.pq_burn_proofs: BTreeMap<PeerId, [u8; 32]>` (bounded by roster size `<= MAX_ROSTER_PEERS`) so late-joining or partitioned islands receive the valid `74 B` `PqBurnRevocationV1` during anti-entropy / `.lantern-sync` ferry merge!

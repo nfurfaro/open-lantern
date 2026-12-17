@@ -29,6 +29,24 @@ pub const MAX_ROSTER_VOUCHES_PER_VOUCHER: u16 = 128;
 /// Verified signed vouch edges: `voucher -> (vouched peer -> canonical signed vouch)`.
 pub type RosterVouchEdges = BTreeMap<PeerId, BTreeMap<PeerId, RosterVouchV1>>;
 
+/// Maximum stored self-signed PQ burn commitments per peer (`C16`, `P5`). An honest peer only ever
+/// signs one; more than one means its key is being misused. At the cap, held commitments stay, so
+/// a thief cannot evict one this node already accepted.
+pub const MAX_SELF_BURN_COMMITS_PER_PEER: usize = 4;
+
+/// Self-signed PQ burn commitments (`C16`): `(peer, commitment) -> the vouch `peer` signed for
+/// itself`. The signed vouch is kept so it can be relayed byte-for-byte.
+pub type SelfBurnCommits = BTreeMap<(PeerId, [u8; 32]), RosterVouchV1>;
+
+/// Commitments in `held` that `peer` signed for itself, in byte order.
+pub(crate) fn self_burn_commits_of<'a>(
+    held: &'a SelfBurnCommits,
+    peer: &PeerId,
+) -> impl Iterator<Item = &'a [u8; 32]> {
+    held.range((*peer, [0u8; 32])..=(*peer, [0xFFu8; 32]))
+        .map(|((_, commit), _)| commit)
+}
+
 /// Roster derived from anchors + vouch edges + `blocked_latch` (`D15`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectiveRoster {
@@ -123,15 +141,13 @@ pub enum VouchRejection {
     BlockedPeer,
 }
 
-/// Verify `vouch` against the current effective roster and return the edge map with it joined
-/// in (`None` if the join is a no-op). Join on a duplicate `(voucher, peer)` keeps the greater
-/// canonical encoding, so it is commutative and idempotent.
-pub(crate) fn join_roster_vouch(
+/// Verify `vouch` against the current effective roster and return its authenticated voucher.
+pub(crate) fn verify_roster_vouch(
     config: &OpsConfig,
     edges: &RosterVouchEdges,
     blocked: &BTreeSet<PeerId>,
     vouch: &RosterVouchV1,
-) -> Result<Option<RosterVouchEdges>, VouchRejection> {
+) -> Result<PeerId, VouchRejection> {
     if vouch.flock_tag != FlockTag::derive(&config.channel_id) {
         return Err(VouchRejection::WrongChannel);
     }
@@ -145,15 +161,25 @@ pub(crate) fn join_roster_vouch(
         .filter(|c| !eff.revoked.contains(c))
         .copied()
         .collect();
-    let voucher = vouch
+    vouch
         .verify_against_coordinators(&config.channel_id, &live_coords, &eff.revoked)
-        .map_err(|_| VouchRejection::UnverifiedVoucher)?;
+        .map_err(|_| VouchRejection::UnverifiedVoucher)
+}
 
+/// Join a vouch already verified as signed by `voucher` into the edge map (`None` if the join is
+/// a no-op). Join on a duplicate `(voucher, peer)` keeps the greater canonical encoding, so it is
+/// commutative and idempotent.
+pub(crate) fn join_roster_vouch(
+    config: &OpsConfig,
+    edges: &RosterVouchEdges,
+    voucher: PeerId,
+    vouch: &RosterVouchV1,
+) -> Option<RosterVouchEdges> {
     let existing = edges.get(&voucher).and_then(|m| m.get(&vouch.peer_pk));
     if let Some(prev) = existing
         && prev.encode() >= vouch.encode()
     {
-        return Ok(None);
+        return None;
     }
     let mut next = edges.clone();
     let out = next.entry(voucher).or_default();
@@ -162,8 +188,30 @@ pub(crate) fn join_roster_vouch(
     while out.len() > cap {
         out.pop_last();
     }
-    if next == *edges {
-        return Ok(None);
+    (next != *edges).then_some(next)
+}
+
+/// Join the PQ burn commitment of a vouch already verified as signed by `voucher` (`C16`).
+/// `None` if nothing changes, in particular whenever `voucher` speaks for another peer: a
+/// commitment relayed by anyone but its owner is never accepted.
+pub(crate) fn join_self_burn_commit(
+    held: &SelfBurnCommits,
+    voucher: PeerId,
+    vouch: &RosterVouchV1,
+) -> Option<SelfBurnCommits> {
+    let commit = vouch.pq_burn_commit?;
+    if voucher != vouch.peer_pk {
+        return None;
     }
-    Ok(Some(next))
+    let refused = match held.get(&(voucher, commit)) {
+        // Re-signed for a new channel: replace the copy other peers can no longer verify.
+        Some(prev) => prev.flock_tag == vouch.flock_tag,
+        None => self_burn_commits_of(held, &voucher).count() >= MAX_SELF_BURN_COMMITS_PER_PEER,
+    };
+    if refused {
+        return None;
+    }
+    let mut next = held.clone();
+    next.insert((voucher, commit), vouch.clone());
+    Some(next)
 }

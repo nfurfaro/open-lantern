@@ -11,8 +11,9 @@ use lantern_crypto::{MaskKeypair, verify_pq_burn_preimage};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::roster::{
-    EffectiveRoster, MAX_ROSTER_VOUCHES_PER_VOUCHER, RosterVouchEdges, compute_effective_roster,
-    join_roster_vouch,
+    EffectiveRoster, MAX_ROSTER_VOUCHES_PER_VOUCHER, RosterVouchEdges, SelfBurnCommits,
+    compute_effective_roster, join_roster_vouch, join_self_burn_commit, self_burn_commits_of,
+    verify_roster_vouch,
 };
 use crate::sync::{compact_op_log, compute_repair_ops, compute_repair_pq_burns, resolve_prefix8};
 use crate::types::{
@@ -177,6 +178,10 @@ pub struct CommittedOpsStore {
     /// loads pre-`D16` snapshots with no edges; older builds ignore the field.
     #[serde(default)]
     pub roster_vouches: RosterVouchEdges,
+    /// PQ burn commitments signed by the peer they belong to (`C16`). `#[serde(default)]` loads
+    /// older snapshots with none; peers re-announce theirs.
+    #[serde(default, with = "serde_entry_btree")]
+    pub self_burn_commits: SelfBurnCommits,
     pub op_log: BTreeMap<OpHash, SignedOpsTxV1>,
 }
 
@@ -194,6 +199,7 @@ impl CommittedOpsStore {
             teams: BTreeMap::new(),
             pq_burn_proofs: BTreeMap::new(),
             roster_vouches: BTreeMap::new(),
+            self_burn_commits: BTreeMap::new(),
             op_log: BTreeMap::new(),
         }
     }
@@ -248,6 +254,7 @@ fn store_principals(store: &CommittedOpsStore) -> BTreeSet<PeerId> {
         out.insert(rec.signer);
     }
     out.extend(store.pq_burn_proofs.keys().copied());
+    out.extend(store.self_burn_commits.keys().map(|(peer, _)| *peer));
     out.extend(store.op_log.values().map(|tx| tx.signer));
     for (voucher, edges) in &store.roster_vouches {
         out.insert(*voucher);
@@ -265,6 +272,20 @@ impl OpsState {
             blocked_latch: BTreeSet::new(),
             staged: None,
         }
+    }
+
+    /// True if `preimage` opens a burn commitment for `target` set by the Desk
+    /// (`config.pq_burn_commits`) or signed by `target` itself (`C16`).
+    fn burn_preimage_is_accepted(&self, target: &PeerId, preimage: &[u8; 32]) -> bool {
+        self.config
+            .pq_burn_commits
+            .get(target)
+            .into_iter()
+            .chain(self_burn_commits_of(
+                &self.committed.self_burn_commits,
+                target,
+            ))
+            .any(|commit| verify_pq_burn_preimage(target.as_bytes(), preimage, commit))
     }
 
     /// `D15` effective roster over the committed lineage edges.
@@ -1911,16 +1932,28 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
             if state.staged.is_some() {
                 return (state.clone(), Vec::new());
             }
-            let Ok(Some(edges)) = join_roster_vouch(
+            let st = &state.committed;
+            let Ok(voucher) = verify_roster_vouch(
                 &state.config,
-                &state.committed.roster_vouches,
+                &st.roster_vouches,
                 &state.blocked_latch,
                 &vouch,
             ) else {
                 return (state.clone(), Vec::new());
             };
+            let edges = join_roster_vouch(&state.config, &st.roster_vouches, voucher, &vouch);
+            // C16: only the peer itself may announce its burn commitment over the air.
+            let burn_commits = join_self_burn_commit(&st.self_burn_commits, voucher, &vouch);
+            if edges.is_none() && burn_commits.is_none() {
+                return (state.clone(), Vec::new());
+            }
             let mut next_store = state.committed.clone();
-            next_store.roster_vouches = edges;
+            if let Some(edges) = edges {
+                next_store.roster_vouches = edges;
+            }
+            if let Some(burn_commits) = burn_commits {
+                next_store.self_burn_commits = burn_commits;
+            }
             let mut next = state.clone();
             next.staged = Some(StagedOpsDelta {
                 next_store,
@@ -1961,15 +1994,12 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
         // `DiskCommitFail`), stages `pq_burn_proofs` for island sync, and gates `BroadcastPqBurn`
         // strictly behind `PersistOpsDelta` -> `DiskCommitOk` (`P4`).
         OpsEvent::ReceivePqBurn { target, preimage } => {
-            let Some(expected) = state.config.pq_burn_commits.get(&target) else {
-                return (state.clone(), Vec::new());
-            };
             if state.blocked_latch.contains(&target)
                 && state.committed.pq_burn_proofs.contains_key(&target)
             {
                 return (state.clone(), Vec::new());
             }
-            if !verify_pq_burn_preimage(target.as_bytes(), &preimage, expected) {
+            if !state.burn_preimage_is_accepted(&target, &preimage) {
                 return (state.clone(), Vec::new());
             }
 

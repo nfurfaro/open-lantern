@@ -10,9 +10,10 @@ use std::collections::BTreeSet;
 
 use lantern_crypto::{MaskKeypair, derive_key, derive_pq_burn_commit};
 use lantern_ops::{
-    MAX_ROSTER_VOUCHES_PER_VOUCHER, OpsAtom, OpsAtomWire, OpsConfig, OpsEffect, OpsEvent, OpsState,
-    PeerId, QCode, RosterVouchV1, SignedOpsTxV1, TrustBadge, WelfareStatus, compute_sync_digest,
-    open_snapshot, project_view, seal_committed_snapshot, step,
+    MAX_ROSTER_VOUCHES_PER_VOUCHER, MAX_SELF_BURN_COMMITS_PER_PEER, OpsAtom, OpsAtomWire,
+    OpsConfig, OpsEffect, OpsEvent, OpsState, PeerId, QCode, RosterVouchV1, SignedOpsTxV1,
+    TrustBadge, WelfareStatus, compute_sync_digest, open_snapshot, project_view,
+    seal_committed_snapshot, step,
 };
 
 const CH: [u8; 16] = *b"pine-ridge-lin01";
@@ -538,4 +539,119 @@ fn d15_cap_evicted_peer_is_revoked_not_left_verified() {
         compute_sync_digest(&evicted_first, 7),
         "evicted peer's ops must leave the sync digest"
     );
+}
+
+fn vouch_south_with_code(c: &Cast, by: &MaskKeypair, preimage: &[u8; 32]) -> OpsEvent {
+    let commit = derive_pq_burn_commit(c.south.as_bytes(), preimage);
+    OpsEvent::ReceiveRosterVouch {
+        vouch: RosterVouchV1::sign(by, &CH, c.south, true, true, Some(commit)).unwrap(),
+    }
+}
+
+fn burn_south(c: &Cast, preimage: [u8; 32]) -> OpsEvent {
+    OpsEvent::ReceivePqBurn {
+        target: c.south,
+        preimage,
+    }
+}
+
+const GENUINE: [u8; 32] = [0x51; 32];
+const FORGED: [u8; 32] = [0xE7; 32];
+
+#[test]
+fn c16_only_the_owner_sets_a_burn_commitment_in_every_arrival_order() {
+    let c = Cast::new();
+    let forged = vouch_south_with_code(&c, &c.east_kp, &FORGED);
+    let second_hand = vouch_south_with_code(&c, &c.west_kp, &GENUINE);
+    let own = vouch_south_with_code(&c, &c.south_kp, &GENUINE);
+    for order in [
+        [&forged, &second_hand, &own],
+        [&second_hand, &forged, &own],
+        [&forged, &own, &second_hand],
+        [&second_hand, &own, &forged],
+    ] {
+        let before_own = order.iter().take_while(|e| **e != &own).count();
+        let mut st = c.north_state();
+        for (i, ev) in order.into_iter().enumerate() {
+            if i <= before_own {
+                let (early, _) = commit(&st, burn_south(&c, GENUINE));
+                assert!(
+                    !early.blocked_latch.contains(&c.south),
+                    "a second-hand commitment must not arm the burn code"
+                );
+            }
+            st = commit(&st, ev.clone()).0;
+        }
+        let (forged_burn, _) = commit(&st, burn_south(&c, FORGED));
+        assert!(!forged_burn.blocked_latch.contains(&c.south));
+        let (burned, _) = commit(&st, burn_south(&c, GENUINE));
+        assert!(burned.blocked_latch.contains(&c.south));
+        assert!(burned.committed.pq_burn_proofs.contains_key(&c.south));
+    }
+}
+
+#[test]
+fn c16_stolen_key_cannot_disable_or_evict_a_held_commitment() {
+    let c = Cast::new();
+    let mut st = apply_all(
+        c.north_state(),
+        &[
+            vouch_south_with_code(&c, &c.west_kp, &GENUINE),
+            vouch_south_with_code(&c, &c.south_kp, &GENUINE),
+        ],
+    );
+    // Whoever stole South's key signs many other commitments with it.
+    for i in 0..20u8 {
+        st = commit(&st, vouch_south_with_code(&c, &c.south_kp, &[i; 32])).0;
+    }
+    let held = st
+        .committed
+        .self_burn_commits
+        .keys()
+        .filter(|(peer, _)| *peer == c.south)
+        .count();
+    assert_eq!(held, MAX_SELF_BURN_COMMITS_PER_PEER);
+    let (burned, _) = commit(&st, burn_south(&c, GENUINE));
+    assert!(burned.blocked_latch.contains(&c.south));
+}
+
+#[test]
+fn c16_genuine_commitment_is_accepted_after_a_stolen_key_spoke_first() {
+    let c = Cast::new();
+    // Try both byte orders, so the result cannot depend on which signed vouch wins the edge join.
+    for other in [[0x01; 32], [0x02; 32], [0x03; 32], [0x04; 32]] {
+        let st = apply_all(
+            c.north_state(),
+            &[
+                vouch_south_with_code(&c, &c.west_kp, &GENUINE),
+                vouch_south_with_code(&c, &c.south_kp, &other),
+                vouch_south_with_code(&c, &c.south_kp, &GENUINE),
+            ],
+        );
+        let (burned, _) = commit(&st, burn_south(&c, GENUINE));
+        assert!(burned.blocked_latch.contains(&c.south));
+    }
+}
+
+#[test]
+fn c16_commitment_waits_for_the_durable_write_and_survives_restart() {
+    let c = Cast::new();
+    let st = commit(
+        &c.north_state(),
+        vouch_south_with_code(&c, &c.west_kp, &GENUINE),
+    )
+    .0;
+    let own = vouch_south_with_code(&c, &c.south_kp, &GENUINE);
+    let (staged, eff) = step(&st, own.clone());
+    assert_eq!(eff, vec![OpsEffect::PersistOpsDelta]);
+    let (failed, _) = step(&staged, OpsEvent::DiskCommitFail);
+    assert!(failed.committed.self_burn_commits.is_empty());
+
+    let st = commit(&failed, own).0;
+    let key = [7u8; 32];
+    let sealed = seal_committed_snapshot(&st.committed, &st.blocked_latch, &key).unwrap();
+    let rebooted = open_snapshot(&sealed, &key, st.config.clone()).unwrap();
+    assert_eq!(rebooted.committed, st.committed);
+    let (burned, _) = commit(&rebooted, burn_south(&c, GENUINE));
+    assert!(burned.blocked_latch.contains(&c.south));
 }

@@ -35,8 +35,11 @@ fi
 
 mkdir -p "$out_dir"
 cd "$ROOT"
+# Quint's generator is a counter bumped once per draw, so adjacent seeds replay overlapping
+# streams. Space them far apart to get independent traces.
+SEED_STRIDE=$((1 << 32))
 for ((i = 0; i < count; i++)); do
-  seed="$(printf '0x%x' $((first_seed + i)))"
+  seed="$(printf '0x%x' $((first_seed + i * SEED_STRIDE)))"
   log="$out_dir/seed_${seed}.log"
   if ! quint run --backend=typescript docs/spec/ops_spine.qnt --invariant=inv \
     --max-samples=1 --max-steps="$steps" --seed="$seed" \
@@ -47,4 +50,4 @@ for ((i = 0; i < count; i++)); do
   fi
   rm -f "$log"
 done
-echo "generated $count trace(s) in $out_dir (seeds $first_seed..+$((count - 1)), quint $QUINT_VERSION)"
+echo "generated $count trace(s) in $out_dir (first seed $first_seed, stride 2^32, quint $QUINT_VERSION)"
