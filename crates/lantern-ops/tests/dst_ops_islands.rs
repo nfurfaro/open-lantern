@@ -469,17 +469,20 @@ impl DstCluster {
                 }
             }
             _ => {
-                // Coordinator ClearQuarantine or multi-atom MemberCheckIn + PinBlob (`P4`).
+                // Coordinator guest disposition or multi-atom MemberCheckIn + PinBlob (`P4`).
                 if node_idx == 3 && rng.gen_bool(0.5) {
-                    let action = if rng.gen_bool(0.6) {
-                        ClearQuarantineAction::Keep
+                    let keep = rng.gen_bool(0.6);
+                    let (hub, slot) = (self.peers[4], rng.gen_range(0..4));
+                    atoms.push(if keep {
+                        OpsAtom::SetGuestDisposition {
+                            action: ClearQuarantineAction::Keep,
+                            hub,
+                            slot,
+                            target_inc: 1,
+                            target_seq: rng.gen_range(1..=16),
+                        }
                     } else {
-                        ClearQuarantineAction::Dismiss
-                    };
-                    atoms.push(OpsAtom::ClearQuarantine {
-                        action,
-                        hub: self.peers[4],
-                        slot: rng.gen_range(0..4),
+                        OpsAtom::DismissQuarantined { hub, slot }
                     });
                 } else {
                     atoms.push(OpsAtom::MemberCheckIn {

@@ -1190,7 +1190,7 @@ async fn dst_r8_s2_transitive_4hub_1tap_strict_pq_mac_lnti_v3_and_live_http_desk
     let desk_csrf = extract_csrf(&desk_html);
 
     // Active-Hub `0x0C` dismissal of `H2Fam00` on `Pine East` (Hall 2) + slot reuse check (`F-05`):
-    let east_slot0 = {
+    let (east_slot0, east_inc, east_seq) = {
         let g = halls[0].state.lock().unwrap();
         let row = g
             .runtime
@@ -1202,7 +1202,7 @@ async fn dst_r8_s2_transitive_4hub_1tap_strict_pq_mac_lnti_v3_and_live_http_desk
         match row.subject {
             SubjectKey::Guest { hub, slot } => {
                 assert_eq!(hub, id2);
-                slot
+                (slot, row.inc, row.seq)
             }
             _ => panic!("expected guest"),
         }
@@ -1211,7 +1211,7 @@ async fn dst_r8_s2_transitive_4hub_1tap_strict_pq_mac_lnti_v3_and_live_http_desk
         &halls[0].state,
         "/desk/resolve-guest",
         &format!(
-            "csrf={desk_csrf}&hub={}&slot={east_slot0}&action=dismiss&redirect=/roll",
+            "csrf={desk_csrf}&hub={}&slot={east_slot0}&inc={east_inc}&seq={east_seq}&action=dismiss&redirect=/roll",
             id2.to_hex()
         ),
         Some(&desk_cookie),

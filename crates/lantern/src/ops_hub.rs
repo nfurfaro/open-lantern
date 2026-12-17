@@ -3977,9 +3977,11 @@ fn render_desk_guest_actions(row: &CheckInView, ctx: &PageCtx<'_>, redirect: &st
         return String::new();
     };
     let hidden = format!(
-        "<input type=hidden name=csrf value=\"{}\"><input type=hidden name=hub value=\"{}\"><input type=hidden name=slot value=\"{slot}\"><input type=hidden name=redirect value=\"{redirect}\">",
+        "<input type=hidden name=csrf value=\"{}\"><input type=hidden name=hub value=\"{}\"><input type=hidden name=slot value=\"{slot}\"><input type=hidden name=inc value={}><input type=hidden name=seq value={}><input type=hidden name=redirect value=\"{redirect}\">",
         html_escape(ctx.csrf_nonce),
         hub.to_hex(),
+        row.inc,
+        row.seq,
     );
     let mut out = String::from("<div class=ra>");
     if hub == ctx.rights.hub_id && row.status == WelfareStatus::Help {
@@ -8561,18 +8563,33 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 Some("/roll") => "/roll",
                 _ => "/?notice=resolved",
             };
+            let (Some(target_inc), Some(target_seq)) = (
+                form.get("inc").and_then(|s| s.parse::<u32>().ok()),
+                form.get("seq").and_then(|s| s.parse::<u64>().ok()),
+            ) else {
+                return HttpResponse::html_error("400 Bad Request", "Invalid entry version.");
+            };
+            let Some(existing) = state
+                .runtime
+                .state
+                .committed
+                .roll_call
+                .get(&SubjectKey::Guest { hub, slot })
+                .filter(|r| r.has_checkin())
+                .cloned()
+            else {
+                return HttpResponse::html_error("404 Not Found", "Check-in row not found.");
+            };
+            // C15: act only on the exact entry staff were looking at. The slot may have been
+            // reused for another guest since the page was loaded.
+            if (existing.inc, existing.seq) != (target_inc, target_seq) {
+                return HttpResponse::html_error(
+                    "409 Conflict",
+                    "This entry changed after you opened the page, so nothing was done. Go back to the Roll Call, refresh, and check it again.",
+                );
+            }
             let self_id = state.runtime.state.config.self_id;
             let atom = if action == "safe" && hub == self_id {
-                let Some(existing) = state
-                    .runtime
-                    .state
-                    .committed
-                    .roll_call
-                    .get(&SubjectKey::Guest { hub, slot })
-                    .cloned()
-                else {
-                    return HttpResponse::html_error("404 Not Found", "Check-in row not found.");
-                };
                 let note = if existing.note.is_empty() {
                     "Resolved at desk".to_string()
                 } else {
@@ -8590,36 +8607,12 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 } else {
                     ClearQuarantineAction::Dismiss
                 };
-                let existing = state
-                    .runtime
-                    .state
-                    .committed
-                    .roll_call
-                    .get(&SubjectKey::Guest { hub, slot });
-                let target_inc = form
-                    .get("inc")
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .or_else(|| existing.map(|r| r.inc))
-                    .unwrap_or(0);
-                let target_seq = form
-                    .get("seq")
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .or_else(|| existing.map(|r| r.seq))
-                    .unwrap_or(0);
-                if target_inc > 0 && target_seq > 0 {
-                    OpsAtom::SetGuestDisposition {
-                        action: disp_action,
-                        hub,
-                        slot,
-                        target_inc,
-                        target_seq,
-                    }
-                } else {
-                    OpsAtom::ClearQuarantine {
-                        action: disp_action,
-                        hub,
-                        slot,
-                    }
+                OpsAtom::SetGuestDisposition {
+                    action: disp_action,
+                    hub,
+                    slot,
+                    target_inc,
+                    target_seq,
                 }
             } else {
                 return HttpResponse::html_error("400 Bad Request", "Unsupported resolve action.");
@@ -10991,7 +10984,7 @@ pub fn tx_triage_tier(tx: &SignedOpsTxV1) -> u8 {
             OpsAtomWire::TeamCheckIn { .. }
             | OpsAtomWire::MarkAnswered { .. }
             | OpsAtomWire::ClosePost { .. }
-            | OpsAtomWire::ClearQuarantine { .. }
+            | OpsAtomWire::DismissQuarantined { .. }
             | OpsAtomWire::SetGuestDisposition { .. } => 4,
             OpsAtomWire::MemberCheckIn { .. }
             | OpsAtomWire::GuestCheckIn { .. }

@@ -1007,8 +1007,7 @@ fn build_seed_wire_corpus(rng: &mut ChaCha8Rng, mac_key: &[u8; 32]) -> Vec<Vec<u
             kind: 1,
             filename: "pine-ridge.pmtiles".into(),
         }],
-        vec![OpsAtomWire::ClearQuarantine {
-            action: ClearQuarantineAction::Keep,
+        vec![OpsAtomWire::DismissQuarantined {
             hub_prefix: pk_b.prefix8(),
             slot: 0,
         }],
@@ -2373,7 +2372,7 @@ fn fuzz_f05_300_seeds_guest_disposition_0x0c_ooo_slot_rotations_active_hub_and_b
         ));
 
         // 4. Quarantined `hub2` (blocked via `BlockPeer(hub2)`):
-        //    - Slot 0 at (1, 1) ("QuarGuest0"): rogue `eve` sends legacy `0x07 ClearQuarantine(Dismiss)` AND `0x0C Keep(1, 1)`.
+        //    - Slot 0 at (1, 1) ("QuarGuest0"): rogue `eve` sends slot-wide `0x07 DismissQuarantined` AND `0x0C Keep(1, 1)`.
         //      Verify `0x07 Dismiss` did NOT leak into `cleared_by`, and after `BlockPeer(eve)` + `BlockPeer(hub2)`,
         //      "QuarGuest0" is `TrustBadge::Quarantined` (neither dismissed nor cleared!).
         //    - Slot 1 at (1, 2) ("ClearedGuest1"): honest `dana` sends `0x0C Keep(1, 2)` (arriving OOO before/after `GuestCheckIn`) ->
@@ -2394,8 +2393,7 @@ fn fuzz_f05_300_seeds_guest_disposition_0x0c_ooo_slot_rotations_active_hub_and_b
             1,
             2,
             vec![
-                OpsAtomWire::ClearQuarantine {
-                    action: ClearQuarantineAction::Dismiss,
+                OpsAtomWire::DismissQuarantined {
                     hub_prefix: hub2.prefix8(),
                     slot: 0,
                 },
@@ -2432,7 +2430,7 @@ fn fuzz_f05_300_seeds_guest_disposition_0x0c_ooo_slot_rotations_active_hub_and_b
             }],
         ));
 
-        // Also explicitly verify `0x07 ClearQuarantine(Dismiss)` by an HONEST coordinator does NOT insert into `cleared_by`:
+        // Also explicitly verify `0x07 DismissQuarantined` by an HONEST coordinator never counts as a Keep:
         if seed == 0 {
             let mut probe = make_node(bo);
             let h2_g = sign(
@@ -2450,8 +2448,7 @@ fn fuzz_f05_300_seeds_guest_disposition_0x0c_ooo_slot_rotations_active_hub_and_b
                 &bo_kp,
                 1,
                 9,
-                vec![OpsAtomWire::ClearQuarantine {
-                    action: ClearQuarantineAction::Dismiss,
+                vec![OpsAtomWire::DismissQuarantined {
                     hub_prefix: hub2.prefix8(),
                     slot: 3,
                 }],
@@ -2459,8 +2456,8 @@ fn fuzz_f05_300_seeds_guest_disposition_0x0c_ooo_slot_rotations_active_hub_and_b
             ingest_and_compact(&mut probe, bo, vec![h2_g, bo_dis_v1]);
             let rec = &probe.committed.roll_call[&SubjectKey::Guest { hub: hub2, slot: 3 }];
             assert!(
-                !rec.cleared_by.contains(&bo),
-                "F-05 regression: 0x07 ClearQuarantine(Dismiss) must NOT insert signer into cleared_by"
+                rec.ver_cleared_by.is_empty(),
+                "C15: a slot-wide dismissal must never lift quarantine"
             );
             assert!(rec.dismissed_by.contains(&bo));
         }

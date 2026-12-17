@@ -73,7 +73,7 @@ module ops_spine {
     status: WelfareStatus,
     epoch_day: int,
     signer: str,
-    cleared_by: Set[str],
+    dismissed_by: Set[str],
     ver_cleared_by: Set[str],
     ver_dismissed_by: Set[str],
   }
@@ -135,7 +135,7 @@ module ops_spine {
     | AtomMarkAnswered({ target_author: str, slot: int, slot_inc: int, slot_seq: int })
     | AtomClosePost({ target_author: str, slot: int, slot_inc: int, slot_seq: int })
     | AtomPinBlob({ blob_id: str })
-    | AtomClearGuestQuarantine({ hub: str, slot: int })
+    | AtomDismissQuarantined({ hub: str, slot: int })
     | AtomSetGuestDisposition({
         disp_action: GuestDispositionAction,
         hub: str,
@@ -240,7 +240,7 @@ module ops_spine {
   type SupportFactKey =
     | FactMemberCheckIn(str)
     | FactGuestCheckIn({ hub: str, slot: int })
-    | FactQuarantineClear({ hub: str, slot: int, coord: str })
+    | FactQuarantineDismiss({ hub: str, slot: int, coord: str })
     | FactGuestVerClear({ hub: str, slot: int, coord: str })
     | FactGuestVerDismiss({ hub: str, slot: int, coord: str })
     | FactBoardOpen(BoardKey)
@@ -436,7 +436,7 @@ module ops_spine {
     else if (id == "hub1_spoof_ana") 12
     else if (id == "hub1_g0_help") 13
     else if (id == "hub1_g1_safe") 14
-    else if (id == "eve_clear_hub1_g0") 15
+    else if (id == "eve_dismiss_hub1_g0") 15
     else if (id == "dana_bulletin_water") 16
     else if (id == "eve_bulletin_boil") 17
     else if (id == "eve_bulletin_tie") 18
@@ -463,6 +463,7 @@ module ops_spine {
     else if (id == "eve_close_ana_0_1") 114
     else if (id == "hub1_bad_pin_fw") 115
     else if (id == "ana_pin_fw_v2") 116
+    else if (id == "hub2_g0_s4_help") 117
     else 0
 
   // C8: Deterministic coordinator tie-break for equal Lamport counters. Mirrors Rust's
@@ -502,7 +503,9 @@ module ops_spine {
 
     val rc_keys = st.roll_call.keys().filter(subj => {
       val r = st.roll_call.get(subj)
-      r.has_body and (r.ver_dismissed_by.exclude(blk).size() == 0)
+      // C15: a slot-wide dismissal hides the row only while its Hub is revoked.
+      val slot_dismissed = blk.contains(r.signer) and (r.dismissed_by.exclude(blk).size() > 0)
+      r.has_body and (r.ver_dismissed_by.exclude(blk).size() == 0) and not(slot_dismissed)
     })
     val rc_view = rc_keys.mapBy(subj => {
       val rec = st.roll_call.get(subj)
@@ -511,7 +514,7 @@ module ops_spine {
             if (blk.contains(p)) TrustQuarantined else TrustVerified
         | SubjGuest(g) =>
             if (rec.ver_cleared_by.exclude(blk).size() > 0) TrustGuestViaHub
-            else if (blk.contains(g.hub) and (rec.cleared_by.exclude(blk).size() == 0)) TrustQuarantined
+            else if (blk.contains(g.hub)) TrustQuarantined
             else TrustGuestViaHub
       }
       val clk = project_clock(rec.epoch_day, st.epoch_floor)
@@ -601,7 +604,7 @@ module ops_spine {
           POST_SLOTS.contains(c.slot) and (c.slot_inc >= 1) and (c.slot_seq >= 1)
       | AtomPinBlob(b) =>
           r.members.contains(signer) and KNOWN_BLOBS.contains(b.blob_id)
-      | AtomClearGuestQuarantine(cq) =>
+      | AtomDismissQuarantined(cq) =>
           r.coords.contains(signer) and r.hubs.contains(cq.hub) and GUEST_SLOTS.contains(cq.slot)
       | AtomSetGuestDisposition(gd) =>
           // F-05: Version-bound guest Keep | Dismiss disposition authorized only for Coordinators.
@@ -646,7 +649,7 @@ module ops_spine {
             status: mc.status,
             epoch_day: op.epoch_day,
             signer: op.signer,
-            cleared_by: Set(),
+            dismissed_by: Set(),
             ver_cleared_by: Set(),
             ver_dismissed_by: Set(),
           }
@@ -686,7 +689,7 @@ module ops_spine {
             status: gc.status,
             epoch_day: op.epoch_day,
             signer: op.signer,
-            cleared_by: Set(),
+            dismissed_by: Set(),
             ver_cleared_by: Set(),
             ver_dismissed_by: Set(),
           }
@@ -699,7 +702,7 @@ module ops_spine {
                 // F-05: Reset version-bound dispositions cleanly on slot reuse so new guests are never poisoned!
                 val reset_rec: CheckInRecord = {
                   ...incoming,
-                  cleared_by: cur.cleared_by,
+                  dismissed_by: cur.dismissed_by,
                   ver_cleared_by: Set(),
                   ver_dismissed_by: Set(),
                 }
@@ -806,24 +809,24 @@ module ops_spine {
           { ...store, blob_pins: store.blob_pins.put(pb.blob_id, cur_p.union(Set(op.signer))) }
         }
 
-      | AtomClearGuestQuarantine(cq) => {
+      | AtomDismissQuarantined(cq) => {
           val subj = SubjGuest({ hub: cq.hub, slot: cq.slot })
           if (store.roll_call.keys().contains(subj)) {
             val cur = store.roll_call.get(subj)
-            { ...store, roll_call: store.roll_call.put(subj, { ...cur, cleared_by: cur.cleared_by.union(Set(op.signer)) }) }
+            { ...store, roll_call: store.roll_call.put(subj, { ...cur, dismissed_by: cur.dismissed_by.union(Set(op.signer)) }) }
           } else {
-            val pre_clear: CheckInRecord = {
+            val pre_dismiss: CheckInRecord = {
               inc: 0,
               seq: 0,
               has_body: false,
               status: StatusSafe,
               epoch_day: 0,
               signer: cq.hub,
-              cleared_by: Set(op.signer),
+              dismissed_by: Set(op.signer),
               ver_cleared_by: Set(),
               ver_dismissed_by: Set(),
             }
-            { ...store, roll_call: store.roll_call.put(subj, pre_clear) }
+            { ...store, roll_call: store.roll_call.put(subj, pre_dismiss) }
           }
         }
 
@@ -839,7 +842,7 @@ module ops_spine {
               status: StatusSafe,
               epoch_day: 0,
               signer: gd.hub,
-              cleared_by: Set(),
+              dismissed_by: Set(),
               ver_cleared_by: add_clr,
               ver_dismissed_by: add_dis,
             }
@@ -856,7 +859,7 @@ module ops_spine {
                 status: StatusSafe,
                 epoch_day: 0,
                 signer: gd.hub,
-                cleared_by: cur.cleared_by,
+                dismissed_by: cur.dismissed_by,
                 ver_cleared_by: add_clr,
                 ver_dismissed_by: add_dis,
               }
@@ -1036,10 +1039,10 @@ module ops_spine {
           } else {
             Set()
           }
-      | AtomClearGuestQuarantine(cq) => {
+      | AtomDismissQuarantined(cq) => {
           val subj = SubjGuest({ hub: cq.hub, slot: cq.slot })
-          if (store.roll_call.keys().contains(subj) and store.roll_call.get(subj).cleared_by.contains(op.signer)) {
-            Set(FactQuarantineClear({ hub: cq.hub, slot: cq.slot, coord: op.signer }))
+          if (store.roll_call.keys().contains(subj) and store.roll_call.get(subj).dismissed_by.contains(op.signer)) {
+            Set(FactQuarantineDismiss({ hub: cq.hub, slot: cq.slot, coord: op.signer }))
           } else {
             Set()
           }
@@ -1664,13 +1667,13 @@ module ops_spine {
     author_sig_valid: true,
   }
 
-  pure val OP_EVE_CLEAR_HUB1_G0: SignedCanonicalOp = {
-    op_id: "eve_clear_hub1_g0",
+  pure val OP_EVE_DISMISS_HUB1_G0: SignedCanonicalOp = {
+    op_id: "eve_dismiss_hub1_g0",
     signer: "eve",
     inc: 1,
     seq: 3,
     epoch_day: 100,
-    atoms: [AtomClearGuestQuarantine({ hub: "hub1", slot: 0 })],
+    atoms: [AtomDismissQuarantined({ hub: "hub1", slot: 0 })],
     author_sig_valid: true,
   }
 
@@ -1801,6 +1804,16 @@ module ops_spine {
     author_sig_valid: true,
   }
 
+  pure val OP_HUB2_G0_SEQ4_HELP_REUSE: SignedCanonicalOp = {
+    op_id: "hub2_g0_s4_help",
+    signer: "hub2",
+    inc: 1,
+    seq: 4,
+    epoch_day: 100,
+    atoms: [AtomGuestCheckIn({ slot: 0, status: StatusHelp })],
+    author_sig_valid: true,
+  }
+
   pure val OP_HUB2_G1_SEQ1_AWAY: SignedCanonicalOp = {
     op_id: "hub2_g1_s1",
     signer: "hub2",
@@ -1899,7 +1912,7 @@ module ops_spine {
     OP_ANA_PIN_FW_V2,
     OP_HUB1_GUEST0_HELP,
     OP_HUB1_GUEST1_SAFE,
-    OP_EVE_CLEAR_HUB1_G0,
+    OP_EVE_DISMISS_HUB1_G0,
     OP_DANA_BULLETIN_WATER,
     OP_EVE_BULLETIN_BOIL,
     OP_EVE_BULLETIN_TIE,
@@ -2198,7 +2211,9 @@ module ops_spine {
             seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
             seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
             seen_c5_slot_reuse_and_anti_zombie' = (seen_c5_slot_reuse_and_anti_zombie or (
-              was_closed_before and op.op_id == "ana_need_0_1" and not(zombie_bug)
+              // The late open must really be applied, not dropped as busy or badly signed.
+              was_closed_before and op.op_id == "ana_need_0_1" and not(zombie_bug) and
+              (target.staged == StagedOpsNone) and (next_node.staged != StagedOpsNone)
             )),
             seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
             seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
@@ -2267,14 +2282,14 @@ module ops_spine {
                 hardening_obs' = hardening_obs,
               }
             },
-            // Out-of-order GuestCheckIn vs ClearGuestQuarantine across East (causal) and West (reverse) (`C10`, `C2`, `P1`)
+            // Out-of-order GuestCheckIn vs DismissQuarantined across East (causal) and West (reverse) (`C15`, `C2`, `P1`)
             {
               nondet causal_east = oneOf(Set(true, false))
               val res =
                 if (causal_east) {
-                  node_receive_batch(east, "eve", true, [OP_HUB1_GUEST0_HELP, OP_HUB1_GUEST1_SAFE, OP_EVE_CLEAR_HUB1_G0])
+                  node_receive_batch(east, "eve", true, [OP_HUB1_GUEST0_HELP, OP_HUB1_GUEST1_SAFE, OP_EVE_DISMISS_HUB1_G0])
                 } else {
-                  node_receive_batch(west, "eve", true, [OP_EVE_CLEAR_HUB1_G0, OP_HUB1_GUEST1_SAFE, OP_HUB1_GUEST0_HELP])
+                  node_receive_batch(west, "eve", true, [OP_EVE_DISMISS_HUB1_G0, OP_HUB1_GUEST1_SAFE, OP_HUB1_GUEST0_HELP])
                 }
               all {
                 east' = if (causal_east) res._1 else east,
@@ -2617,7 +2632,7 @@ module ops_spine {
             v_before.roll_call_view.keys().contains(g0) and
             v_before.roll_call_view.keys().contains(g1) and
             v_before.roll_call_view.get(g0).status == StatusHelp and
-            (east.committed.roll_call.get(g0).cleared_by.exclude(node_roster(east).revoked).size() == 0)
+            (east.committed.roll_call.get(g0).dismissed_by.exclude(node_roster(east).revoked).size() == 0)
 
           val r_e = node_block_peer(east, bad_peer)
           val r_w = node_block_peer(west, bad_peer)
@@ -2963,7 +2978,7 @@ module ops_spine {
 
             // Sub-arm 8b: F-05 version-bound guest Dismiss | Keep across out-of-order arrivals & slot reuse
             {
-              nondet mode_f05 = oneOf(Set(0, 1, 2))
+              nondet mode_f05 = oneOf(Set(0, 1, 2, 3))
               val g2_0 = SubjGuest({ hub: "hub2", slot: 0 })
               val g2_1 = SubjGuest({ hub: "hub2", slot: 1 })
               val res =
@@ -2983,9 +2998,12 @@ module ops_spine {
                     true,
                     [OP_EVE_DISMISS_HUB2_G0_SEQ1, OP_HUB2_G0_SEQ1_SAFE, OP_HUB2_G1_SEQ3_HELP_REUSE, OP_DANA_DISMISS_HUB2_G1_SEQ1, OP_HUB2_G1_SEQ1_AWAY]
                   )
-                } else {
+                } else if (mode_f05 == 2) {
                   // Version-bound DispKeep on (hub2, 0)
                   node_receive_batch(east, "dana", true, [OP_HUB2_G0_SEQ1_SAFE, OP_DANA_KEEP_HUB2_G0_SEQ1])
+                } else {
+                  // C15: the kept slot is reused for another guest, who must not inherit the Keep
+                  node_receive_batch(east, "dana", true, [OP_HUB2_G0_SEQ1_SAFE, OP_DANA_KEEP_HUB2_G0_SEQ1, OP_HUB2_G0_SEQ4_HELP_REUSE])
                 }
               val to_east = (mode_f05 != 1)
               val ve_now = project_view(east)
@@ -3379,14 +3397,15 @@ module ops_spine {
       ve.blob_view.get(bid).active_pinners.intersect(rv_e).size() == 0 and
       ((ve.blob_view.get(bid).active_pinners.size() == 0) implies (ve.blob_view.get(bid).trust == TrustQuarantined))
     ) and
-    // Blocked Hub guests are Quarantined unless explicitly cleared by an UNBLOCKED Coordinator (`C2`, `C6`, `C10`, `F-05`)
+    // Blocked Hub guests are Quarantined unless explicitly kept by an UNBLOCKED Coordinator (`C2`, `C6`, `C15`, `F-05`)
     east.committed.roll_call.keys().forall(subj => match subj {
       | SubjGuest(g) => {
           val rec = east.committed.roll_call.get(subj)
-          val live_dismissed = rec.ver_dismissed_by.exclude(rv_e).size() > 0
-          val live_cleared =
-            (rec.cleared_by.exclude(rv_e).size() > 0) or
-            (rec.ver_cleared_by.exclude(rv_e).size() > 0)
+          val live_dismissed =
+            (rec.ver_dismissed_by.exclude(rv_e).size() > 0) or
+            (rv_e.contains(g.hub) and (rec.dismissed_by.exclude(rv_e).size() > 0))
+          // C15: only a Keep bound to this exact version (`node_guest_disp_sound`) counts.
+          val live_cleared = rec.ver_cleared_by.exclude(rv_e).size() > 0
           if (not(rec.has_body) or live_dismissed) {
             not(ve.roll_call_view.keys().contains(subj))
           } else {
@@ -3474,7 +3493,9 @@ module ops_spine {
       | SubjMember(_) => true
       | SubjGuest(g) => {
           val rec = st.roll_call.get(subj)
-          val dis_live = rec.ver_dismissed_by.exclude(blk).size() > 0
+          val dis_live =
+            (rec.ver_dismissed_by.exclude(blk).size() > 0) or
+            (blk.contains(g.hub) and (rec.dismissed_by.exclude(blk).size() > 0))
           val vis_ok =
             if (rec.has_body and not(dis_live)) v.roll_call_view.keys().contains(subj)
             else not(v.roll_call_view.keys().contains(subj))
@@ -3735,16 +3756,27 @@ module ops_spine {
     east.committed.bulletins.keys().contains("eve") and
     project_view(east).bulletin == Pinned({ author: "dana", lamport: 1, msg: "water" })
 
-  // C10 witness: a blocked Hub's guest row cleared by an unblocked coordinator projects
-  // TrustGuestViaHub, and blocking that coordinator re-quarantines the row (`C6` + `C10`).
-  val wit_c10_clear_quarantine_and_coord_revoke: bool = {
+  // C15 + F4 witness: a Hub is burned after a live coordinator kept one exact guest entry. That
+  // entry stays trusted.
+  pure def c15_kept(n: NodeState): bool = {
+    val g0 = SubjGuest({ hub: "hub2", slot: 0 })
+    val v = project_view(n)
+    node_roster(n).revoked.contains("hub2") and
+    v.roll_call_view.keys().contains(g0) and
+    v.roll_call_view.get(g0).trust == TrustGuestViaHub
+  }
+  val wit_c15_exact_keep_outlives_hub_burn: bool = c15_kept(east) or c15_kept(west)
+
+  // C15 witness: a blocked Hub's slot was dismissed by a coordinator who was then blocked too, so
+  // the row is visible again, as Quarantined (`C6`).
+  val wit_c15_slot_dismiss_and_coord_revoke: bool = {
     val g0 = SubjGuest({ hub: "hub1", slot: 0 })
     east.blocked_latch.contains("hub1") and
     east.blocked_latch.contains("eve") and
     east.committed.roll_call.keys().contains(g0) and
     east.committed.roll_call.get(g0).has_body and
     (east.committed.roll_call.get(g0).ver_dismissed_by.exclude(east.blocked_latch).size() == 0) and
-    east.committed.roll_call.get(g0).cleared_by.contains("eve") and
+    east.committed.roll_call.get(g0).dismissed_by.contains("eve") and
     project_view(east).roll_call_view.get(g0).trust == TrustQuarantined
   }
 

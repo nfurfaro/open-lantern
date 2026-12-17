@@ -269,7 +269,6 @@ pub(crate) fn resolve_prefix8(set: &BTreeSet<PeerId>, prefix: &[u8; 8]) -> Optio
 enum SupportFactKey {
     MemberCheckIn(PeerId),
     GuestCheckIn(PeerId, u16),
-    QuarantineClear(PeerId, u16, PeerId),
     QuarantineDismiss(PeerId, u16, PeerId),
     GuestDispositionClear(PeerId, u16, PeerId),
     GuestDispositionDismiss(PeerId, u16, PeerId),
@@ -433,26 +432,12 @@ fn collect_supporting_facts(
                     out.push(SupportFactKey::BlobPin(*blob_hash, tx.signer));
                 }
             }
-            OpsAtomWire::ClearQuarantine {
-                action,
-                hub_prefix,
-                slot,
-            } => {
+            OpsAtomWire::DismissQuarantined { hub_prefix, slot } => {
                 if let Some(hub) = resolve_prefix8(&config.hub_relays, hub_prefix)
                     && let Some(rec) = store.roll_call.get(&SubjectKey::Guest { hub, slot: *slot })
+                    && rec.dismissed_by.contains(&tx.signer)
                 {
-                    match action {
-                        ClearQuarantineAction::Keep => {
-                            if rec.cleared_by.contains(&tx.signer) || rec.cleared_quarantine {
-                                out.push(SupportFactKey::QuarantineClear(hub, *slot, tx.signer));
-                            }
-                        }
-                        ClearQuarantineAction::Dismiss => {
-                            if rec.dismissed_by.contains(&tx.signer) || rec.dismissed {
-                                out.push(SupportFactKey::QuarantineDismiss(hub, *slot, tx.signer));
-                            }
-                        }
-                    }
+                    out.push(SupportFactKey::QuarantineDismiss(hub, *slot, tx.signer));
                 }
             }
             OpsAtomWire::SetBulletin { lamport, body } => {

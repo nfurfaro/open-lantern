@@ -233,7 +233,6 @@ fn store_principals(store: &CommittedOpsStore) -> BTreeSet<PeerId> {
             SubjectKey::Guest { hub, .. } => out.insert(*hub),
         };
         out.insert(rec.signer);
-        out.extend(rec.cleared_by.iter().copied());
         out.extend(rec.dismissed_by.iter().copied());
         out.extend(rec.ver_cleared_by.iter().copied());
         out.extend(rec.ver_dismissed_by.iter().copied());
@@ -777,20 +776,12 @@ fn resolve_and_authorize_atom(
                 filename: filename.clone(),
             })
         }
-        OpsAtomWire::ClearQuarantine {
-            action,
-            hub_prefix,
-            slot,
-        } => {
+        OpsAtomWire::DismissQuarantined { hub_prefix, slot } => {
             if !config.coordinators.contains(&signer) || *slot > MAX_WIRE_GUEST_SLOT {
                 return None;
             }
             let hub = resolve_prefix8(&config.hub_relays, hub_prefix)?;
-            Some(OpsAtom::ClearQuarantine {
-                action: *action,
-                hub,
-                slot: *slot,
-            })
+            Some(OpsAtom::DismissQuarantined { hub, slot: *slot })
         }
         OpsAtomWire::SetBulletin { lamport, body } => {
             // C8: ONLY designated Coordinators can pin or clear the bulletin.
@@ -969,9 +960,6 @@ fn apply_atom(
                 note: note.clone(),
                 epoch_day: tx.epoch_day,
                 signer: tx.signer,
-                cleared_quarantine: false,
-                dismissed: false,
-                cleared_by: BTreeSet::new(),
                 dismissed_by: BTreeSet::new(),
                 ver_cleared_by: BTreeSet::new(),
                 ver_dismissed_by: BTreeSet::new(),
@@ -995,9 +983,6 @@ fn apply_atom(
                                 );
                         if replace_body {
                             let merged = CheckInRecord {
-                                cleared_quarantine: cur.cleared_quarantine,
-                                dismissed: cur.dismissed,
-                                cleared_by: cur.cleared_by.clone(),
                                 dismissed_by: cur.dismissed_by.clone(),
                                 ver_cleared_by: cur.ver_cleared_by.clone(),
                                 ver_dismissed_by: cur.ver_dismissed_by.clone(),
@@ -1029,9 +1014,6 @@ fn apply_atom(
                 note: note.clone(),
                 epoch_day: tx.epoch_day,
                 signer: tx.signer,
-                cleared_quarantine: false,
-                dismissed: false,
-                cleared_by: BTreeSet::new(),
                 dismissed_by: BTreeSet::new(),
                 ver_cleared_by: BTreeSet::new(),
                 ver_dismissed_by: BTreeSet::new(),
@@ -1041,10 +1023,7 @@ fn apply_atom(
                     store.roll_call.insert(subj, incoming);
                 }
                 Some(cur) => {
-                    // P1 + C2 + C10: Preserve legacy slot-wide `0x07` `cleared_by` / `dismissed_by` sets.
-                    incoming.cleared_quarantine = cur.cleared_quarantine;
-                    incoming.dismissed = cur.dismissed;
-                    incoming.cleared_by = cur.cleared_by.clone();
+                    // P1 + C2 + C15: slot-wide `0x07` dismissals outlive slot reuse.
                     incoming.dismissed_by = cur.dismissed_by.clone();
                     if pair_gt_u64(incoming.inc, incoming.seq, cur.inc, cur.seq) {
                         // F-05: Strictly newer `(inc', seq') > (cur.inc, cur.seq)` resets
@@ -1303,26 +1282,19 @@ fn apply_atom(
                 }
             }
         }
-        OpsAtom::ClearQuarantine { action, hub, slot } => {
+        OpsAtom::DismissQuarantined { hub, slot } => {
             let subj = SubjectKey::Guest {
                 hub: *hub,
                 slot: *slot,
             };
-            // P1 + C2 + C6 + F-05: Pre-stage `(inc = 0, seq = 0)` sentinel when `ClearQuarantine`
-            // arrives ahead of `GuestCheckIn`, and record coordinator identity in `cleared_by`
-            // ONLY on `Keep` and `dismissed_by` ONLY on `Dismiss`.
-            let cur = store
+            // P1 + C2 + C6 + C15: pre-stage an `(inc = 0, seq = 0)` sentinel when this arrives
+            // ahead of `GuestCheckIn`.
+            store
                 .roll_call
                 .entry(subj)
-                .or_insert_with(|| CheckInRecord::empty_pre_clear(*hub));
-            match action {
-                ClearQuarantineAction::Keep => {
-                    cur.cleared_by.insert(tx.signer);
-                }
-                ClearQuarantineAction::Dismiss => {
-                    cur.dismissed_by.insert(tx.signer);
-                }
-            }
+                .or_insert_with(|| CheckInRecord::empty_placeholder(*hub))
+                .dismissed_by
+                .insert(tx.signer);
         }
         OpsAtom::SetBulletin { lamport, body } => {
             let incoming = BulletinRecord {
@@ -1588,7 +1560,7 @@ fn apply_atom(
             let cur = store
                 .roll_call
                 .entry(subj)
-                .or_insert_with(|| CheckInRecord::empty_pre_clear(*hub));
+                .or_insert_with(|| CheckInRecord::empty_placeholder(*hub));
             if cur.inc > 0 && pair_lt_u64(*target_inc, *target_seq, cur.inc, cur.seq) {
                 // Stale disposition targeting an already-superseded occupant of `(hub, slot)`.
                 return;
@@ -1606,9 +1578,6 @@ fn apply_atom(
                     note: String::new(),
                     epoch_day: 0,
                     signer: *hub,
-                    cleared_quarantine: cur.cleared_quarantine,
-                    dismissed: cur.dismissed,
-                    cleared_by: cur.cleared_by.clone(),
                     dismissed_by: cur.dismissed_by.clone(),
                     ver_cleared_by: BTreeSet::new(),
                     ver_dismissed_by: BTreeSet::new(),
@@ -2326,7 +2295,7 @@ mod tests {
 
         // Unused guest slots chosen in order 0, then 1.
         assert_eq!(select_hub_guest_slot(&store, hub, 2), 0);
-        let mut r0 = CheckInRecord::empty_pre_clear(hub);
+        let mut r0 = CheckInRecord::empty_placeholder(hub);
         r0.inc = 1;
         r0.seq = 2;
         r0.has_body = true;
@@ -2337,7 +2306,7 @@ mod tests {
         assert_eq!(select_hub_guest_slot(&store, hub, 2), 1);
 
         // Two Safe guest slots: strictly lower (inc, seq) wins (slot 1 at (1, 1) < slot 0 at (1, 2)).
-        let mut r1 = CheckInRecord::empty_pre_clear(hub);
+        let mut r1 = CheckInRecord::empty_placeholder(hub);
         r1.inc = 1;
         r1.seq = 1;
         r1.has_body = true;

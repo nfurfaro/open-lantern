@@ -176,7 +176,7 @@ run_mutant() {
   fi
 }
 
-echo "=== Open Lantern Spine 5 (lantern-ops) Mutation Suite (58 Mutants, jobs=$MUTATE_JOBS) ==="
+echo "=== Open Lantern Spine 5 (lantern-ops) Mutation Suite (61 Mutants, jobs=$MUTATE_JOBS) ==="
 
 run_mutant "OM01_broadcast_before_wal_commit" \
   "P4: Emit BroadcastOpsFrame immediately on LocalPublishTx before DiskCommitOk" \
@@ -192,7 +192,8 @@ run_mutant "OM03_regular_member_closes_others_post" \
 
 run_mutant "OM04_hub_spoofs_member_checkin" \
   "P2: Allow Shelter Hub keys to publish keyed Member Roll Call rows" \
-  '("| AtomMemberCheckIn(_) =>\n          // P2: Only keyed Flock members can update Member Roll Call rows; Hubs cannot!\n          r.members.contains(signer)", "| AtomMemberCheckIn(_) =>\n          r.members.union(r.hubs).contains(signer)")'
+  '("| AtomMemberCheckIn(_) =>\n          // P2: Only keyed Flock members can update Member Roll Call rows; Hubs cannot!\n          r.members.contains(signer)", "| AtomMemberCheckIn(_) =>\n          r.members.union(r.hubs).contains(signer)")' \
+  inv 8000:45
 
 run_mutant "OM05_hub_evicts_help_guest_before_safe" \
   "C2 / P5: Overwrite active Help guest slot when a Safe guest slot is available on the same Hub" \
@@ -200,7 +201,7 @@ run_mutant "OM05_hub_evicts_help_guest_before_safe" \
 
 run_mutant "OM06_hub_block_leaves_guests_unquarantined" \
   "C2 / P6: BlockPeer(hub) fails to quarantine prior [Guest via Hub] rows" \
-  '("if (blk.contains(g.hub) and (rec.cleared_by.exclude(blk).size() == 0)) TrustQuarantined", "if (false and blk.contains(g.hub) and (rec.cleared_by.exclude(blk).size() == 0)) TrustQuarantined")'
+  '("else if (blk.contains(g.hub)) TrustQuarantined", "else if (false) TrustQuarantined")'
 
 run_mutant "OM07_carrier_sig_accepted_without_author_sig" \
   "C3 / P2: Trust valid outer carrier signature without verifying inner author_sig_valid" \
@@ -258,17 +259,17 @@ run_mutant "OM18_oldest_bulletin_wins" \
 run_mutant "OM19_clear_falls_back_to_older_bulletin" \
   "C8: A winning clear falls back to an older non-empty bulletin instead of hiding it" \
   '("val live_bulletin_authors = st.bulletins.keys().exclude(blk)", "val live_bulletin_authors = st.bulletins.keys().exclude(blk).filter(a => st.bulletins.get(a).msg != \"\")")' \
-  inv 3000:45
-
-# C10 out-of-order ClearQuarantine commutativity (`P1`) & blocked-coordinator clear strip (`C6`).
-run_mutant "OM20_ooo_clear_quarantine_dropped" \
-  "C10 / P1: Drop ClearGuestQuarantine when arriving before GuestCheckIn instead of pre-staging" \
-  '("{ ...store, roll_call: store.roll_call.put(subj, pre_clear) }", "store")' \
   inv 8000:45
 
-run_mutant "OM21_blocked_coord_clear_keeps_counting" \
-  "C10 / C6: Keep counting a blocked Coordinator's ClearGuestQuarantine vouch" \
-  '("if (blk.contains(g.hub) and (rec.cleared_by.exclude(blk).size() == 0)) TrustQuarantined", "if (blk.contains(g.hub) and (rec.cleared_by.size() == 0)) TrustQuarantined")' \
+# C15 slot-wide guest dismissal: arrival order (`P1`) & blocked-coordinator strip (`C6`).
+run_mutant "OM20_ooo_slot_dismiss_dropped" \
+  "C15 / P1: Drop DismissQuarantined when arriving before GuestCheckIn instead of pre-staging" \
+  '("{ ...store, roll_call: store.roll_call.put(subj, pre_dismiss) }", "store")' \
+  inv 8000:45
+
+run_mutant "OM21_blocked_coord_slot_dismiss_keeps_counting" \
+  "C15 / C6: Keep counting a blocked Coordinator's slot-wide dismissal" \
+  '("val slot_dismissed = blk.contains(r.signer) and (r.dismissed_by.exclude(blk).size() > 0)", "val slot_dismissed = blk.contains(r.signer) and (r.dismissed_by.size() > 0)")' \
   inv 1500:45
 
 # D14 Post-Quantum Burn (`0x25`) & Strict PQ-PSK Channel MAC (`0x26`) safety mutants.
@@ -300,7 +301,7 @@ run_mutant "OM26_compact_drops_winning_equivocation_tx" \
 
 run_mutant "OM27_dismiss_poisons_reused_guest_slot" \
   "F-05 / C2+P1: Newer (inc, seq) AtomGuestCheckIn inherits prior occupant ver_dismissed_by on slot reuse" \
-  '("cleared_by: cur.cleared_by,\n                  ver_cleared_by: Set(),\n                  ver_dismissed_by: Set(),", "cleared_by: cur.cleared_by,\n                  ver_cleared_by: Set(),\n                  ver_dismissed_by: cur.ver_dismissed_by,")' \
+  '("dismissed_by: cur.dismissed_by,\n                  ver_cleared_by: Set(),\n                  ver_dismissed_by: Set(),", "dismissed_by: cur.dismissed_by,\n                  ver_cleared_by: Set(),\n                  ver_dismissed_by: cur.ver_dismissed_by,")' \
   inv 1000:45
 
 run_mutant "OM28_blocked_coord_dismiss_stays_hidden" \
@@ -456,6 +457,24 @@ run_mutant "OM57_first_burn_commit_wins" \
 run_mutant "OM58_burn_commit_dropped_when_edge_is_unchanged" \
   "C16: a self-signed commitment is lost when its vouch does not change the edge set" \
   '("if (next_edges == node.committed.roster_vouches and next_commits == node.committed.self_burn_commits) {", "if (next_edges == node.committed.roster_vouches) {")'
+
+# ---------------------------------------------------------------------------
+# C15 guest dispositions (OM59+)
+# ---------------------------------------------------------------------------
+run_mutant "OM59_keep_inherited_by_next_guest_in_slot" \
+  "C15 / C2: a Keep for one guest entry also trusts the next guest in the same slot" \
+  '("dismissed_by: cur.dismissed_by,\n                  ver_cleared_by: Set(),\n                  ver_dismissed_by: Set(),", "dismissed_by: cur.dismissed_by,\n                  ver_cleared_by: cur.ver_cleared_by,\n                  ver_dismissed_by: Set(),")' \
+  inv 8000:45
+
+run_mutant "OM60_slot_dismiss_lifts_quarantine" \
+  "C15: a slot-wide disposition makes a revoked Hub's row look trusted" \
+  '("else if (blk.contains(g.hub)) TrustQuarantined", "else if (blk.contains(g.hub) and (rec.dismissed_by.size() == 0)) TrustQuarantined")' \
+  inv 8000:45
+
+run_mutant "OM61_slot_dismiss_hides_active_hub_rows" \
+  "C15 / C2: a slot-wide dismissal hides guests of a Hub that is not revoked" \
+  '("val slot_dismissed = blk.contains(r.signer) and", "val slot_dismissed = true and")' \
+  inv 8000:45
 
 if [[ "$MUTATE_JOBS" -gt 1 ]]; then
   reap_until_below 1

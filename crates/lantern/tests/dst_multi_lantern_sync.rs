@@ -24,8 +24,8 @@
 //!    duplicate storm!) via Trickle overhear cancellation, AND `4` Lanterns hearing `1` citizen
 //!    `ch0` broadcast render/count `1` `HELP` tile + `1` `NEED` post (`MeshCoreBridgeMode::SyncOnly`
 //!    also verified).
-//! 7. **B7 Hardened (`100/100` Seeds Spine 5 `P1` Out-of-Order `ClearQuarantine` + Coord Revoke):**
-//!    `[ClearQuarantine, GuestCheckIn]` and `[GuestCheckIn, ClearQuarantine]` converge identically,
+//! 7. **B7 Hardened (`100/100` Seeds Spine 5 `P1` Out-of-Order Guest Disposition + Coord Revoke):**
+//!    `[Disposition, GuestCheckIn]` and `[GuestCheckIn, Disposition]` converge identically,
 //!    single-pass `.bfferry` bundles preserve `Dismiss`/`Keep`, and `BlockPeer(coord)` revokes rogue clears.
 //! 8. **B8 Hardened (Spine 5 `P5` Canonical `compact_op_log` Dedup + Per-Member `top_K` `blob_pins`):**
 //!    `100` repeated re-pins / `MarkAnswered` / `ClosePost` compact to `1` tx per fact, and `200`
@@ -1070,7 +1070,7 @@ async fn dst_b5_b6_hardened_trickle_suppression_and_echo_dedup() {
 }
 
 // ============================================================================
-// 6. B7 Hardened: 100/100 Seeds Spine 5 `P1` Out-of-Order `ClearQuarantine` + Coord Revoke
+// 6. B7 Hardened: 100/100 Seeds Spine 5 `P1` Out-of-Order Guest Disposition + Coord Revoke
 // ============================================================================
 
 #[test]
@@ -1105,24 +1105,25 @@ fn dst_b7_hardened_clear_quarantine_commutes_in_all_orders_and_strips_blocked_co
                 "flood".to_string(),
             )
             .unwrap();
-        let action = if seed % 2 == 0 {
-            ClearQuarantineAction::Dismiss
+        let atom = if seed % 2 == 0 {
+            OpsAtom::DismissQuarantined {
+                hub: hub_id,
+                slot: 0,
+            }
         } else {
-            ClearQuarantineAction::Keep
+            OpsAtom::SetGuestDisposition {
+                action: ClearQuarantineAction::Keep,
+                hub: hub_id,
+                slot: 0,
+                target_inc: tx_guest.inc,
+                target_seq: tx_guest.seq,
+            }
         };
         let tx_clear = node_a
-            .build_local_tx(
-                &coord_kp,
-                EPOCH_DAY,
-                &[OpsAtom::ClearQuarantine {
-                    action,
-                    hub: hub_id,
-                    slot: 0,
-                }],
-            )
+            .build_local_tx(&coord_kp, EPOCH_DAY, &[atom])
             .unwrap();
 
-        // Node A: `[GuestCheckIn, ClearQuarantine]`, Node B: `[ClearQuarantine, GuestCheckIn]`.
+        // Node A: `[GuestCheckIn, Disposition]`, Node B: `[Disposition, GuestCheckIn]`.
         node_a = commit_batch(node_a, coord_id, vec![tx_guest.clone()]);
         node_a = commit_batch(node_a, coord_id, vec![tx_clear.clone()]);
         let (node_a, _) = step(&node_a, OpsEvent::BlockPeer { peer: hub_id });

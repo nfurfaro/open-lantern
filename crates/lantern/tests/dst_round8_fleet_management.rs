@@ -13,7 +13,7 @@
 //! - **`R8-S2` (`FAQ-002` — Heterogeneous `--max-guests` Across Synced Halls):**
 //!   3-hall fleet configured with mismatched `--max-guests` (`128`, `1024`, `256`) under heavy
 //!   guest churn past `320` slots, pinned `HELP` rows in high slots (`130`, `200`, `305`),
-//!   high-slot `ClearQuarantine`, and anti-entropy repair syncs — verifies zero dropped `HELP`
+//!   high-slot `DismissQuarantined`, and anti-entropy repair syncs — verifies zero dropped `HELP`
 //!   rows, bounded convergence, and zero endless digest flapping.
 //! - **`R8-S3` (Mid-Flight `Adopt & Merge` + Concurrent Revocation / PQ Burn + 30% Loss + WAL Faults):**
 //!   Two islands independently accumulating check-ins, Needs/Offers, and Official Notices, then
@@ -46,11 +46,10 @@ use lantern::ops_hub::{
 use lantern::ops_runtime::OpsRuntimeError;
 use lantern_meshcore::meshcore::{MAX_RAW_PAYLOAD_LEN, MeshCoreEvent};
 use lantern_ops::{
-    ChannelAuthMode, ClearQuarantineAction, ClockBadge, GeoPoint, HubBeaconV1, HubLinkGrantV1,
-    MAX_SNAPSHOT_PAYLOAD_LEN, OpsAtom, OpsEvent, OpsWireFrame, PeerId, PostKind, QCode, TrustBadge,
-    Urgency, WelfareStatus, compute_sync_digest, decode_wire_frame_with_auth,
-    deterministic_link_winner_with_peers, encode_tx_for_mtu_pq, project_view,
-    seal_committed_snapshot,
+    ChannelAuthMode, ClockBadge, GeoPoint, HubBeaconV1, HubLinkGrantV1, MAX_SNAPSHOT_PAYLOAD_LEN,
+    OpsAtom, OpsEvent, OpsWireFrame, PeerId, PostKind, QCode, TrustBadge, Urgency, WelfareStatus,
+    compute_sync_digest, decode_wire_frame_with_auth, deterministic_link_winner_with_peers,
+    encode_tx_for_mtu_pq, project_view, seal_committed_snapshot,
 };
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
@@ -788,13 +787,12 @@ fn dst_r8_s2_heterogeneous_max_guests_churn_pinned_help_no_flapping() {
         assert_ne!(slot, 250, "Hub 2 must never evict active HELP slot 250");
     }
 
-    // Also test a coordinator ClearQuarantine on a high slot (305 > 128) on Hub 1.
+    // Also test a coordinator DismissQuarantined on a high slot (305 > 128) on Hub 1.
     let hub1_id = hubs[1].hub_id;
     publish_local(
         &mut hubs[1],
         EPOCH_DAY,
-        &[OpsAtom::ClearQuarantine {
-            action: ClearQuarantineAction::Keep,
+        &[OpsAtom::DismissQuarantined {
             hub: hub1_id,
             slot: 305,
         }],

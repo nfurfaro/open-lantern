@@ -160,7 +160,7 @@ impl PeerId {
     }
 
     /// 8-byte compact wire prefix (`self.0[0..8]`) carried in `MarkAnswered`, `ClosePost`,
-    /// and `ClearQuarantine` atoms.
+    /// and `DismissQuarantined` atoms.
     pub const fn prefix8(&self) -> [u8; 8] {
         [
             self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5], self.0[6], self.0[7],
@@ -454,7 +454,7 @@ impl PostKind {
     }
 }
 
-/// Coordinator quarantine resolution action (`0x07 ClearQuarantine`).
+/// What a version-bound `0x0C SetGuestDisposition` does to the guest row it names (`C15`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClearQuarantineAction {
@@ -527,7 +527,7 @@ const fn default_has_body_true() -> bool {
 
 /// Committed Roll Call register record (`ops_spine.qnt` `CheckInRecord`).
 ///
-/// An `inc == 0` record represents a pre-staged quarantine review (`ClearQuarantine` arriving
+/// An `inc == 0` record represents a pre-staged slot-wide `0x07 DismissQuarantined` (arriving
 /// out-of-order ahead of `GuestCheckIn` per `P1`), and a `has_body == false` (`inc >= 1`) record
 /// represents a version-bound pre-staged `0x0C SetGuestDisposition` placeholder; `has_checkin()`
 /// becomes `true` once any valid `inc >= 1` check-in body arrives and joins commutatively.
@@ -543,15 +543,8 @@ pub struct CheckInRecord {
     pub note: String,
     pub epoch_day: u32,
     pub signer: PeerId,
-    #[serde(default)]
-    pub cleared_quarantine: bool,
-    #[serde(default)]
-    pub dismissed: bool,
-    /// Unblocked-filterable set of coordinators who cleared quarantine on this guest slot (`C2`, `C6`, `P1`).
-    #[serde(default)]
-    pub cleared_by: BTreeSet<PeerId>,
-    /// Unblocked-filterable set of coordinators who dismissed this guest slot (`C2`, `C6`, `P1`).
-    #[serde(default)]
+    /// Coordinators who dismissed this whole guest slot. Counts only while its Hub is revoked
+    /// (`C15`), and only for coordinators who are not (`C6`).
     pub dismissed_by: BTreeSet<PeerId>,
     /// Version-bound (`(inc, seq)`) set of coordinators who kept/cleared quarantine via `0x0C SetGuestDisposition`.
     #[serde(default)]
@@ -562,8 +555,8 @@ pub struct CheckInRecord {
 }
 
 impl CheckInRecord {
-    /// Pre-staged sentinel created when `ClearQuarantine` arrives before any `GuestCheckIn` (`inc == 0`).
-    pub fn empty_pre_clear(hub: PeerId) -> Self {
+    /// Placeholder for a disposition that arrives before any `GuestCheckIn` (`inc == 0`).
+    pub fn empty_placeholder(hub: PeerId) -> Self {
         Self {
             inc: 0,
             seq: 0,
@@ -574,9 +567,6 @@ impl CheckInRecord {
             note: String::new(),
             epoch_day: 0,
             signer: hub,
-            cleared_quarantine: false,
-            dismissed: false,
-            cleared_by: BTreeSet::new(),
             dismissed_by: BTreeSet::new(),
             ver_cleared_by: BTreeSet::new(),
             ver_dismissed_by: BTreeSet::new(),
@@ -589,25 +579,24 @@ impl CheckInRecord {
         self.inc > 0 && self.has_body
     }
 
-    /// True if an unblocked coordinator (or legacy snapshot flag) cleared quarantine on this row.
+    /// True if an unblocked coordinator kept this exact row version (`C15`, `F4`). Nothing
+    /// slot-wide can lift quarantine: the slot may have been reused since.
     pub fn is_cleared_live(&self, blocked: &BTreeSet<PeerId>) -> bool {
-        self.cleared_quarantine
-            || self.cleared_by.iter().any(|c| !blocked.contains(c))
-            || self.ver_cleared_by.iter().any(|c| !blocked.contains(c))
+        self.ver_cleared_by.iter().any(|c| !blocked.contains(c))
     }
 
     /// True if an unblocked coordinator dismissed this row:
-    /// - Legacy `0x07 ClearQuarantine(Dismiss)` (`dismissed` / `dismissed_by`) applies only when
+    /// - Slot-wide `0x07 DismissQuarantined` (`dismissed_by`) applies only when
     ///   `self.signer` is quarantined (`blocked.contains(&self.signer)`), so unversioned slot-wide
     ///   marks never poison reusable slots on an active Hub.
     /// - Version-bound `0x0C SetGuestDisposition(Dismiss)` (`ver_dismissed_by`) applies on BOTH
     ///   active and quarantined Hubs for the exact `(inc, seq)` occupant, reversing immediately if
     ///   the dismissing coordinator is blocked (`C6`) and resetting when `(inc', seq') > (inc, seq)`.
     pub fn is_dismissed_live(&self, blocked: &BTreeSet<PeerId>) -> bool {
-        let legacy_quarantine_dismissed = blocked.contains(&self.signer)
-            && (self.dismissed || self.dismissed_by.iter().any(|c| !blocked.contains(c)));
+        let slot_dismissed = blocked.contains(&self.signer)
+            && self.dismissed_by.iter().any(|c| !blocked.contains(c));
         let version_dismissed = self.ver_dismissed_by.iter().any(|c| !blocked.contains(c));
-        legacy_quarantine_dismissed || version_dismissed
+        slot_dismissed || version_dismissed
     }
 }
 
@@ -1084,11 +1073,9 @@ pub enum OpsAtom {
         kind: u8,
         filename: String,
     },
-    ClearQuarantine {
-        action: ClearQuarantineAction,
-        hub: PeerId,
-        slot: u16,
-    },
+    /// Coordinator hides every row of one guest slot while its Hub is revoked (`0x07`, `C15`).
+    /// There is no slot-wide Keep: only [`OpsAtom::SetGuestDisposition`] can lift quarantine.
+    DismissQuarantined { hub: PeerId, slot: u16 },
     /// Coordinator-only pinned bulletin (`C8`). `lamport >= 1`; empty `body` clears the pin.
     SetBulletin { lamport: u32, body: String },
     /// Extended Need/Offer post (`0x09`) with urgency, confirmed flag, plain landmark, optional contact, and optional geo pin.
@@ -1238,8 +1225,8 @@ mod tests {
         let coord_live = peer(0x20);
         let coord_blocked = peer(0x30);
 
-        let mut rec = CheckInRecord::empty_pre_clear(hub);
-        rec.cleared_by.insert(coord_live);
+        let mut rec = CheckInRecord::empty_placeholder(hub);
+        rec.ver_cleared_by.insert(coord_live);
         assert!(!rec.has_checkin());
         rec.has_body = true;
         assert!(
@@ -1254,9 +1241,6 @@ mod tests {
         blocked.insert(coord_live);
         assert!(!rec.is_cleared_live(&blocked));
 
-        rec.cleared_quarantine = true;
-        assert!(rec.is_cleared_live(&blocked));
-        rec.cleared_quarantine = false;
         rec.ver_cleared_by.insert(coord_blocked);
         blocked.insert(coord_blocked);
         assert!(!rec.is_cleared_live(&blocked));
@@ -1264,14 +1248,13 @@ mod tests {
         rec.ver_cleared_by.insert(coord_live2);
         assert!(rec.is_cleared_live(&blocked));
 
-        // Legacy slot-wide dismissal only applies when hub signer itself is blocked.
-        rec.dismissed = true;
+        // Slot-wide dismissal only applies when hub signer itself is blocked.
+        rec.dismissed_by.insert(coord_live2);
         assert!(!rec.is_dismissed_live(&blocked));
         blocked.insert(hub);
         assert!(rec.is_dismissed_live(&blocked));
 
-        rec.dismissed = false;
-        rec.dismissed_by.insert(coord_blocked);
+        rec.dismissed_by = BTreeSet::from([coord_blocked]);
         assert!(!rec.is_dismissed_live(&blocked));
         rec.dismissed_by.insert(coord_live2);
         assert!(rec.is_dismissed_live(&blocked));

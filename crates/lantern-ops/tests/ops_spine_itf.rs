@@ -349,7 +349,7 @@ enum CanonicalAtom {
         blob_id: String,
         blob_hash: BlobHash,
     },
-    ClearGuestQuarantine {
+    DismissQuarantined {
         hub: PeerId,
         slot: u8,
     },
@@ -423,8 +423,7 @@ impl CanonicalAtom {
                 kind: 0,
                 filename: blob_id.clone(),
             },
-            Self::ClearGuestQuarantine { hub, slot } => OpsAtomWire::ClearQuarantine {
-                action: ClearQuarantineAction::Keep,
+            Self::DismissQuarantined { hub, slot } => OpsAtomWire::DismissQuarantined {
                 hub_prefix: hub.prefix8(),
                 slot: u16::from(*slot),
             },
@@ -506,9 +505,7 @@ impl CanonicalAtom {
                 blob_id: filename.clone(),
                 blob_hash: *blob_hash,
             },
-            OpsAtomWire::ClearQuarantine {
-                hub_prefix, slot, ..
-            } => Self::ClearGuestQuarantine {
+            OpsAtomWire::DismissQuarantined { hub_prefix, slot } => Self::DismissQuarantined {
                 hub: resolve(hub_prefix),
                 slot: u8::try_from(*slot).expect("Quint Spine 5 guest slot fits u8"),
             },
@@ -577,7 +574,7 @@ struct CanonicalCheckIn {
     status: WelfareStatus,
     epoch_day: u32,
     signer: PeerId,
-    cleared_by: BTreeSet<PeerId>,
+    dismissed_by: BTreeSet<PeerId>,
     ver_cleared_by: BTreeSet<PeerId>,
     ver_dismissed_by: BTreeSet<PeerId>,
 }
@@ -721,7 +718,7 @@ impl CanonicalNode {
                             status: r.status,
                             epoch_day: r.epoch_day,
                             signer: r.signer,
-                            cleared_by: r.cleared_by.clone(),
+                            dismissed_by: r.dismissed_by.clone(),
                             ver_cleared_by: r.ver_cleared_by.clone(),
                             ver_dismissed_by: r.ver_dismissed_by.clone(),
                         },
@@ -857,11 +854,15 @@ impl CanonicalNode {
 
         let live = |set: &BTreeSet<PeerId>| set.iter().any(|c| !blk.contains(c));
         // `ops_spine.qnt` `project_view` (`F-05`): only rows with a check-in body and no live
-        // version-bound dismissal are visible; a live version-bound Keep overrides Hub quarantine.
+        // dismissal are visible (`C15`: slot-wide ones count only while the Hub is revoked); a live version-bound Keep overrides Hub quarantine.
         let roll_call_view = st
             .roll_call
             .iter()
-            .filter(|(_, rec)| rec.has_body && !live(&rec.ver_dismissed_by))
+            .filter(|(_, rec)| {
+                rec.has_body
+                    && !live(&rec.ver_dismissed_by)
+                    && !(blk.contains(&rec.signer) && live(&rec.dismissed_by))
+            })
             .map(|(&subj, rec)| {
                 let trust = match subj {
                     SubjectKey::Member(p) => {
@@ -874,7 +875,7 @@ impl CanonicalNode {
                     SubjectKey::Guest { hub, .. } => {
                         if live(&rec.ver_cleared_by) {
                             TrustBadge::GuestViaHub
-                        } else if blk.contains(&hub) && !live(&rec.cleared_by) {
+                        } else if blk.contains(&hub) {
                             TrustBadge::Quarantined
                         } else {
                             TrustBadge::GuestViaHub
@@ -1110,7 +1111,7 @@ fn decode_atom(v: &Value, bank: &QuintOpsKeyBank) -> CanonicalAtom {
             let blob_hash = BlobHash::from_label(&blob_id);
             CanonicalAtom::PinBlob { blob_id, blob_hash }
         }
-        "AtomClearGuestQuarantine" => CanonicalAtom::ClearGuestQuarantine {
+        "AtomDismissQuarantined" => CanonicalAtom::DismissQuarantined {
             hub: bank.peer(val["hub"].as_str().expect("hub")),
             slot: itf_bigint_u8(&val["slot"]),
         },
@@ -1161,7 +1162,7 @@ fn decode_store(v: &Value, bank: &QuintOpsKeyBank) -> CanonicalStore {
                 status: decode_welfare_status(&r["status"]),
                 epoch_day: itf_bigint_u32(&r["epoch_day"]),
                 signer: bank.peer(r["signer"].as_str().expect("signer")),
-                cleared_by: decode_peer_set(&r["cleared_by"], bank),
+                dismissed_by: decode_peer_set(&r["dismissed_by"], bank),
                 ver_cleared_by: decode_peer_set(&r["ver_cleared_by"], bank),
                 ver_dismissed_by: decode_peer_set(&r["ver_dismissed_by"], bank),
             },
@@ -1373,7 +1374,7 @@ impl ReplayStats {
                 OpsAtomWire::MarkAnswered { .. } => "atom:MarkAnswered",
                 OpsAtomWire::ClosePost { .. } => "atom:ClosePost",
                 OpsAtomWire::PinBlob { .. } => "atom:PinBlob",
-                OpsAtomWire::ClearQuarantine { .. } => "atom:ClearQuarantine",
+                OpsAtomWire::DismissQuarantined { .. } => "atom:DismissQuarantined",
                 OpsAtomWire::SetBulletin { .. } => "atom:SetBulletin",
                 OpsAtomWire::SetGuestDisposition { .. } => "atom:SetGuestDisposition",
                 OpsAtomWire::OpenPostV2 { .. }
@@ -1886,21 +1887,23 @@ fn replay_single_node_step(
                 "{label} step {step_idx}: expected empty repair when bucket digests match"
             );
         }
+        let peer_ops: BTreeSet<CanonicalOp> = peer_rust
+            .committed
+            .op_log
+            .values()
+            .map(|tx| CanonicalOp::from_tx(tx, bank))
+            .collect();
         if expected_missing.is_empty() {
             // Symmetric 8-bucket XOR sketch may differ if `peer_rust` holds extra ops in bucket `k`;
             // in that case any sent op from `cur_rust` MUST already be known to `peer_rust` (idempotent).
-            let peer_ops: BTreeSet<CanonicalOp> = peer_rust
-                .committed
-                .op_log
-                .values()
-                .map(|tx| CanonicalOp::from_tx(tx, bank))
-                .collect();
             assert!(
                 sent.is_subset(&peer_ops),
                 "{label} step {step_idx}: unexpected non-subset repair when expected_missing is empty"
             );
         } else {
-            for op in expected_missing {
+            // Quint names ops by `op_id`, so one signed message can have two names there
+            // (`ana_inc2_help_0` and `ana_local_sos`). Rust never resends what the peer holds.
+            for op in expected_missing.difference(&peer_ops) {
                 assert!(
                     sent.contains(op),
                     "{label} step {step_idx}: salted SyncDigestV1 repair missed required op {op:?}"
@@ -2514,8 +2517,12 @@ const WITNESS_TRACES: &[(&str, &[&str])] = &[
         &["atom:SetBulletin", "block_peer|receive_pq_burn"],
     ),
     (
-        "wit_c10_clear_quarantine_and_coord_revoke",
-        &["atom:ClearQuarantine", "block_peer|receive_pq_burn"],
+        "wit_c15_slot_dismiss_and_coord_revoke",
+        &["atom:DismissQuarantined", "block_peer|receive_pq_burn"],
+    ),
+    (
+        "wit_c15_exact_keep_outlives_hub_burn",
+        &["atom:SetGuestDisposition", "receive_pq_burn"],
     ),
     (
         "wit_d14_pq_burn_and_mac_verified",
