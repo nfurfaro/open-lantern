@@ -15,7 +15,7 @@ use lantern::lantern_vault::{
 };
 use lantern::ops_hub::{
     HubConfig, HubServerState, LinkOutcome, MeshCoreBridgeMode, RosterVouchOutcome,
-    block_peer_durable, ingest_meshcore_event_with_mode,
+    ingest_meshcore_event_with_mode,
 };
 use lantern_crypto::{MaskKeypair, derive_key};
 use lantern_meshcore::meshcore::MeshCoreEvent;
@@ -220,7 +220,7 @@ fn d15_d16_vouch_is_durable_relayed_verbatim_and_revoked_with_its_voucher() {
     );
 
     // 4. Blocking the voucher revokes the sockpuppet it alone vouched for, durably.
-    block_peer_durable(&mut w.state, l.id).unwrap();
+    w.state.block_peer(l.id).unwrap();
     let eff = w.state.runtime.state.effective_roster();
     assert!(eff.revoked.contains(&mallory));
     assert!(

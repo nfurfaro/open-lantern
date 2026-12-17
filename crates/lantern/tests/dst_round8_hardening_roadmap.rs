@@ -318,10 +318,10 @@ fn dst_r8_s1_multihop_meshcore_repeater_out_path_toa_pacing_and_triage_priority_
     //   - Tier 1: 1 Official `SetBulletin` ("Boil-water notice in Pine Ridge")
     {
         let mut g = pine_hub.lock().unwrap();
-        assert!(
-            g.trigger_local_pq_burn(hilltop_id, hilltop_preimage, now0)
-                .unwrap()
-        );
+        assert!(matches!(
+            g.trigger_local_pq_burn(hilltop_id, hilltop_preimage, now0),
+            lantern::ops_hub::PqBurnOutcome::Applied(_)
+        ));
         let _ = g.drain_rf_control_frames_for(slot_pine);
 
         let batched_guests: Vec<(u16, WelfareStatus, String, String)> = (0..200u16)
@@ -1701,10 +1701,10 @@ fn dst_r8_s4_airgapped_qr_fountain_lossy_recovery_and_25k_driver_shell_byte_fuzz
     //    of `Hilltop`, export `.lantern-sync` ferry bytes, stream through `FountainEncoder` (`<= 256B`
     //    QR droplets) starting mid-carousel (`seed = 77`) under **35% random droplet loss**, decode via
     //    `FountainDecoder`, and import into air-gapped `Mountain Annex`!
-    assert!(
-        pine.trigger_local_pq_burn(hilltop_id, hilltop_pre, now)
-            .unwrap()
-    );
+    assert!(matches!(
+        pine.trigger_local_pq_burn(hilltop_id, hilltop_pre, now),
+        lantern::ops_hub::PqBurnOutcome::Applied(_)
+    ));
     for i in 0..60usize {
         pine.runtime
             .publish_guest_checkin(

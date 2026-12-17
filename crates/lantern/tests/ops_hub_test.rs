@@ -969,6 +969,8 @@ fn match_groups_only_pair_open_verified_tagged_posts() {
         coordinator_name: None,
         remote_peers: &[],
         discovered_hubs: &[],
+        unsaved_blocks: &[],
+        unsaved_burns: &[],
     };
     let page = render_matches_html(&ctx, &view);
     assert_eq!(page.matches("can be met by").count(), 2, "{page}");
@@ -3598,10 +3600,10 @@ async fn stage1_f03_strict_pq_mac_no_downgrade_burn_preservation_and_1tap_promot
         .unwrap()
         .try_into()
         .unwrap();
-    assert!(
-        pine.trigger_local_pq_burn(stolen_id, stolen_preimage, now)
-            .unwrap()
-    );
+    assert!(matches!(
+        pine.trigger_local_pq_burn(stolen_id, stolen_preimage, now),
+        lantern::ops_hub::PqBurnOutcome::Applied(_)
+    ));
     assert!(pine.runtime.state.blocked_latch.contains(&stolen_id));
     assert_eq!(
         pine.runtime
@@ -4276,10 +4278,10 @@ fn stage1_f07_trickle_repairs_triage_priority_salted_rank_and_bounds() {
         .unwrap()
         .try_into()
         .unwrap();
-    assert!(
-        pine.trigger_local_pq_burn(stolen_id, stolen_pre, now)
-            .unwrap()
-    );
+    assert!(matches!(
+        pine.trigger_local_pq_burn(stolen_id, stolen_pre, now),
+        lantern::ops_hub::PqBurnOutcome::Applied(_)
+    ));
     let _ = pine.drain_rf_control_frames();
 
     // Seed 96 low-priority Tier 5 Safe check-ins (~12 per bucket, so every bucket has > 4 ops!).

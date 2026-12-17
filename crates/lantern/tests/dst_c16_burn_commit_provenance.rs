@@ -11,7 +11,7 @@ use std::time::Instant;
 use lantern::lantern_vault::{
     LanternVaultPersistence, generate_fleet_kits, load_lantern_vault_with_session_key,
 };
-use lantern::ops_hub::{HubConfig, HubServerState, block_peer_durable};
+use lantern::ops_hub::{HubConfig, HubServerState};
 use lantern_crypto::{MaskKeypair, derive_key, derive_pq_burn_commit};
 use lantern_ops::{PeerId, RosterVouchV1};
 use rand::SeedableRng;
@@ -123,7 +123,7 @@ fn c16_stolen_voucher_cannot_disable_the_genuine_burn_code() {
     w.deliver(west);
     w.deliver(own);
     let east_id = w.east.runtime.state.config.self_id;
-    block_peer_durable(&mut w.north, east_id).unwrap();
+    w.north.block_peer(east_id).unwrap();
     w.reboot_north();
     assert!(
         w.burn(GENUINE),

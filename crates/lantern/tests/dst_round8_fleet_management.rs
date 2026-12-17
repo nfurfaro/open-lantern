@@ -1114,12 +1114,12 @@ fn dst_r8_s3_mid_flight_adopt_merge_concurrent_revocation_pq_burn_loss_and_wal_f
 
     // 4. Concurrently: Hub C is compromised! Hub A triggers 0x25 PQ Burn for C, while C keeps
     //    injecting post-burn malicious ops AND Hub B retries Adopt & Merge under 30% packet loss!
-    assert!(
+    assert!(matches!(
         island1[0]
             .state
-            .trigger_local_pq_burn(pk_c, burn_preimage_c, now)
-            .unwrap()
-    );
+            .trigger_local_pq_burn(pk_c, burn_preimage_c, now),
+        lantern::ops_hub::PqBurnOutcome::Applied(_)
+    ));
     assert!(island1[0].state.runtime.state.blocked_latch.contains(&pk_c));
 
     // Stolen Hub C emits post-burn forged/stolen-key check-ins & bulletin.

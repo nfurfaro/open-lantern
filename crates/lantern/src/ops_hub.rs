@@ -1484,7 +1484,8 @@ impl HubServerState {
                             }
                         }
                         OpsWireFrame::PqBurn(burn) => {
-                            if let Some(wrapped) = self.ingest_pq_burn(burn, now)? {
+                            if let PqBurnOutcome::Applied(wrapped) = self.ingest_pq_burn(burn, now)
+                            {
                                 self.push_rf_control_for_other_transports(
                                     transport_id,
                                     wrapped.clone(),
@@ -2784,57 +2785,110 @@ impl HubServerState {
     }
 
     /// Verify and apply an inbound or operator-issued `0x25 PqBurnRevocationV1` through the
-    /// `P4` WAL gate (`D14`, `PQ-1`). Returns the `0x26`-wrapped (or bare) `0x25` frame if this
-    /// Hub newly committed the revocation and should relay it across transports.
-    pub fn ingest_pq_burn(
-        &mut self,
-        burn: PqBurnRevocationV1,
-        now: Instant,
-    ) -> Result<Option<Vec<u8>>, OpsRuntimeError> {
+    /// `P4` WAL gate (`D14`, `PQ-1`).
+    pub fn ingest_pq_burn(&mut self, burn: PqBurnRevocationV1, now: Instant) -> PqBurnOutcome {
         if burn.flock_tag != FlockTag::derive(&self.runtime.state.config.channel_id) {
-            return Ok(None);
+            return PqBurnOutcome::Rejected;
         }
+        let (target, preimage) = (burn.target, burn.preimage);
         let fid = self.runtime.flock_id_hex.clone();
         let persistence = &mut self.persistence;
-        let _ = self.runtime.drive_event_with_persist(
-            OpsEvent::ReceivePqBurn {
-                target: burn.target,
-                preimage: burn.preimage,
-            },
+        let res = self.runtime.drive_event_with_persist(
+            OpsEvent::ReceivePqBurn { target, preimage },
             |pending| {
                 if let Some(p) = persistence.as_mut() {
                     p.save_pending_ops(&fid, pending)?;
                 }
                 Ok(())
             },
-        )?;
-        let burns = self.runtime.drain_outbound_pq_burns();
-        if burns.is_empty() {
-            return Ok(None);
+        );
+        if let Err(e) = res {
+            log_unsaved_block(target, &e);
+            return PqBurnOutcome::NotSavedYet;
         }
-        if let Some(p) = self.persistence.as_mut() {
-            p.sync_runtime(&self.runtime)?;
+        if let Some(released) = self.runtime.drain_outbound_pq_burns().first() {
+            self.link.note_heard(now);
+            return PqBurnOutcome::Applied(self.wrap_wire_frame(released.encode().to_vec()));
         }
-        self.link.note_heard(now);
-        let wrapped = self.wrap_wire_frame(burns[0].encode().to_vec());
-        Ok(Some(wrapped))
+        if self.runtime.state.committed.pq_burn_proofs.get(&target) == Some(&preimage) {
+            PqBurnOutcome::AlreadyApplied
+        } else {
+            PqBurnOutcome::Rejected
+        }
     }
 
-    /// Apply a local operator-initiated PQ emergency burn (`--pq-burn` or `/desk`) and enqueue
-    /// immediate `0x25` broadcast across all attached radios + UDP peers (`D14`, `P4`).
+    /// Apply a local operator-initiated PQ emergency burn (`/desk` or a `C17` retry) and, once it
+    /// is saved, enqueue its `0x25` broadcast across all attached radios + UDP peers (`D14`, `P4`).
     pub fn trigger_local_pq_burn(
         &mut self,
         target: PeerId,
         preimage: [u8; 32],
         now: Instant,
-    ) -> Result<bool, OpsRuntimeError> {
+    ) -> PqBurnOutcome {
         let burn = PqBurnRevocationV1::new(&self.runtime.state.config.channel_id, target, preimage);
-        if let Some(wrapped) = self.ingest_pq_burn(burn, now)? {
+        let outcome = self.ingest_pq_burn(burn, now);
+        if let PqBurnOutcome::Applied(wrapped) = &outcome {
             self.push_rf_control(wrapped.clone());
-            self.push_udp_control(None, wrapped);
-            return Ok(true);
+            self.push_udp_control(None, wrapped.clone());
         }
-        Ok(false)
+        outcome
+    }
+
+    /// Permanently block `peer` (`P6`). The block is active on return; [`BlockOutcome`] says
+    /// whether it also reached the disk (`C17`). Errors only if nothing was blocked.
+    pub fn block_peer(&mut self, peer: PeerId) -> Result<BlockOutcome, OpsRuntimeError> {
+        if peer == self.runtime.state.config.self_id {
+            return Err(OpsRuntimeError::Operation(
+                "cannot block this Hub's own key".into(),
+            ));
+        }
+        let fid = self.runtime.flock_id_hex.clone();
+        let persistence = &mut self.persistence;
+        let res = self
+            .runtime
+            .drive_event_with_persist(OpsEvent::BlockPeer { peer }, |pending| {
+                if let Some(p) = persistence.as_mut() {
+                    p.save_pending_ops(&fid, pending)?;
+                }
+                Ok(())
+            });
+        if let Err(e) = res
+            && (self.runtime.unsaved_blocks().contains(&peer)
+                || self.runtime.unsaved_burns().contains_key(&peer))
+        {
+            log_unsaved_block(peer, &e);
+            return Ok(BlockOutcome::NotSavedYet);
+        }
+        Ok(BlockOutcome::Saved)
+    }
+
+    /// Retry every block and burn whose write failed (`C17`). A burn that gets saved is broadcast
+    /// then, not before (`P4`). Returns how many are still unsaved.
+    pub fn retry_unsaved_blocks(&mut self, now: Instant) -> usize {
+        let blocks: Vec<PeerId> = self.runtime.unsaved_blocks().iter().copied().collect();
+        for peer in blocks {
+            if matches!(self.block_peer(peer), Ok(BlockOutcome::Saved)) {
+                eprintln!("lantern: block of {} is now saved", peer.to_hex());
+            }
+        }
+        let burns: Vec<(PeerId, [u8; 32])> = self
+            .runtime
+            .unsaved_burns()
+            .iter()
+            .map(|(p, pre)| (*p, *pre))
+            .collect();
+        for (target, preimage) in burns {
+            if matches!(
+                self.trigger_local_pq_burn(target, preimage, now),
+                PqBurnOutcome::Applied(_)
+            ) {
+                eprintln!(
+                    "lantern: emergency revoke of {} is now saved and sent",
+                    target.to_hex()
+                );
+            }
+        }
+        self.runtime.unsaved_blocks().len() + self.runtime.unsaved_burns().len()
     }
 
     /// Build `0x26`-wrapped (or bare) `0x28 RosterVouchV1` frames (`F-04`, `D15`):
@@ -3463,26 +3517,48 @@ pub fn sync_blob_dir_pins(
     Ok(newly_pinned)
 }
 
-/// Permanently block `peer` on this Hub, flushing `blocked_latch` durably to `LNVT1` (`P6`).
-pub fn block_peer_durable(state: &mut HubServerState, peer: PeerId) -> Result<(), OpsRuntimeError> {
-    if peer == state.runtime.state.config.self_id {
-        return Err(OpsRuntimeError::Operation(
-            "cannot block this Hub's own key".into(),
-        ));
+/// Result of blocking a peer (`C17`). The block is active either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockOutcome {
+    Saved,
+    /// The write failed. A restart before a retry succeeds forgets the block.
+    NotSavedYet,
+}
+
+/// Result of applying a `0x25` emergency burn (`D14`, `C17`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PqBurnOutcome {
+    /// Wrong channel, or the preimage opens no accepted commitment. Nothing changed.
+    Rejected,
+    /// This exact burn was already saved. Nothing to relay.
+    AlreadyApplied,
+    /// Newly applied and saved. Carries the wrapped `0x25` frame to relay.
+    Applied(Vec<u8>),
+    /// The block is active, but the write failed, so nothing may be relayed yet (`P4`).
+    NotSavedYet,
+}
+
+fn log_unsaved_block(peer: PeerId, err: &OpsRuntimeError) {
+    eprintln!(
+        "lantern: {} is blocked but NOT SAVED, a restart would forget it; will retry: {err}",
+        peer.to_hex()
+    );
+}
+
+/// How often [`run_block_retry_loop`] retries blocks that could not be saved.
+pub const UNSAVED_BLOCK_RETRY: Duration = Duration::from_secs(10);
+
+/// Retry unsaved blocks every `period` until cancelled (`C17`). Idle ticks touch no storage.
+pub async fn run_block_retry_loop(state: Arc<Mutex<HubServerState>>, period: Duration) {
+    let mut interval = tokio::time::interval(period);
+    loop {
+        interval.tick().await;
+        let mut guard = match state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.retry_unsaved_blocks(Instant::now());
     }
-    let mut persistence = state.persistence.take();
-    let fid = state.runtime.flock_id_hex.clone();
-    let res = state
-        .runtime
-        .drive_event_with_persist(OpsEvent::BlockPeer { peer }, |pending| {
-            if let Some(ref mut p) = persistence {
-                p.save_pending_ops(&fid, pending)?;
-            }
-            Ok(())
-        });
-    state.persistence = persistence;
-    res?;
-    Ok(())
 }
 
 /// Per-request context shared by every page renderer.
@@ -3512,6 +3588,10 @@ pub struct PageCtx<'a> {
     pub remote_peers: &'a [PeerId],
     /// Nearby unlinked Hubs heard over radio/UDP (`0x23 HubBeaconV1`, `D13`), shown on `/desk`.
     pub discovered_hubs: &'a [DiscoveredHub],
+    /// Hubs blocked in memory whose write failed, shown on `/desk` (`C17`).
+    pub unsaved_blocks: &'a [PeerId],
+    /// Hubs burned in memory whose write failed, so other halls weren't told (`C17`).
+    pub unsaved_burns: &'a [PeerId],
 }
 
 impl PageCtx<'_> {
@@ -6521,6 +6601,8 @@ fn page_ctx<'a>(
         coordinator_name,
         remote_peers,
         discovered_hubs: &[],
+        unsaved_blocks: &[],
+        unsaved_burns: &[],
     }
 }
 
@@ -6655,16 +6737,25 @@ pub enum DeskNotice {
     None,
     WrongPin,
     LockedOut,
-    FerryImported { added: usize, total: usize },
+    FerryImported {
+        added: usize,
+        total: usize,
+    },
     FerryInvalid,
-    PeersPaired { added: usize },
+    PeersPaired {
+        added: usize,
+    },
     PairInvalid,
     BulletinUpdated,
     BulletinCleared,
     BulletinInvalid,
-    BlobsRescanned { pinned: usize },
+    BlobsRescanned {
+        pinned: usize,
+    },
     BlobsNoDir,
     PeerBlocked,
+    /// Blocked, but the write failed; the page's own warning says what is still unsaved (`C17`).
+    PeerBlockActive,
     PeerBlockInvalid,
     PqBurned,
     PqBurnInvalid,
@@ -6709,6 +6800,7 @@ pub fn parse_desk_notice(raw_query: &str) -> Result<DeskNotice, HubQueryError> {
                 Ok(DeskNotice::BlobsRescanned { pinned })
             }
             "blocked" => Ok(DeskNotice::PeerBlocked),
+            "block_active" => Ok(DeskNotice::PeerBlockActive),
             "pq_burn" => Ok(DeskNotice::PqBurned),
             "scan" => Ok(DeskNotice::HubScanSent),
             "link_wait" => Ok(DeskNotice::HubLinkWaiting),
@@ -6774,6 +6866,7 @@ fn desk_notice_banner(notice: DeskNotice) -> Option<(bool, String)> {
         DeskNotice::PeerBlocked => {
             ok("✓ Hub revoked: its future updates will be dropped and its rows marked unverified.")
         }
+        DeskNotice::PeerBlockActive => ok("✓ That Hub is blocked here now."),
         DeskNotice::PeerBlockInvalid => bad("Could not revoke that Hub ID."),
         DeskNotice::PqBurned => ok(
             "✓ Emergency revoke sent: the stolen Hub is permanently quarantined across radio, Wi-Fi and sync files.",
@@ -6790,6 +6883,33 @@ fn desk_notice_banner(notice: DeskNotice) -> Option<(bool, String)> {
         DeskNotice::HubLinked => ok("✓ Hall linked: boards and check-ins are merging now."),
         DeskNotice::HubLinkInvalid => bad("Could not link that nearby Hub. Scan again and retry."),
     }
+}
+
+/// Desk warnings for blocks that are active but not on disk yet (`C17`). Rendered from live state,
+/// so they stay on the page until a retry succeeds.
+fn unsaved_block_warnings(ctx: &PageCtx<'_>) -> String {
+    // One paragraph per kind, however many Hubs, to stay inside the first-load budget.
+    let names = |peers: &[PeerId]| {
+        peers
+            .iter()
+            .map(|p| html_escape(&short_peer(p, ctx.petnames)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut out = String::new();
+    if !ctx.unsaved_blocks.is_empty() {
+        out.push_str(&format!(
+            "<p class=bad role=alert>Blocked, but not saved yet: <b>{}</b>. This Hub can&#39;t write to its storage and keeps retrying. If it restarts before the save works, block them again.</p>",
+            names(ctx.unsaved_blocks)
+        ));
+    }
+    if !ctx.unsaved_burns.is_empty() {
+        out.push_str(&format!(
+            "<p class=bad role=alert>Emergency revoke active here, but not saved yet: <b>{}</b>. Other halls haven&#39;t been told. This Hub can&#39;t write to its storage and keeps retrying. Keep the burn code: if the Hub restarts before the save works, enter it again.</p>",
+            names(ctx.unsaved_burns)
+        ));
+    }
+    out
 }
 
 /// Render `GET /desk`: the PIN form, or the signed-in desk tools, grouped by how often they are
@@ -6836,7 +6956,8 @@ pub fn render_desk_page_html(
         "any post made at this Hub (posts from the mesh can only be closed by their author, because this Hub isn&#39;t a coordinator)"
     };
     out.push_str(&format!(
-        "<h1>Desk tools</h1>{banner}<p class=hint>Desk mode is on in this browser. You can close {scope}. It turns off by itself after {} hours, or when you sign out.</p>",
+        "<h1>Desk tools</h1>{banner}{}<p class=hint>Desk mode is on in this browser. You can close {scope}. It turns off by itself after {} hours, or when you sign out.</p>",
+        unsaved_block_warnings(ctx),
         DESK_SESSION_TTL.as_secs() / 3600
     ));
 
@@ -7351,6 +7472,12 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 now,
             );
             ctx.discovered_hubs = &discovered;
+            let unsaved_blocks: Vec<PeerId> =
+                state.runtime.unsaved_blocks().iter().copied().collect();
+            let unsaved_burns: Vec<PeerId> =
+                state.runtime.unsaved_burns().keys().copied().collect();
+            ctx.unsaved_blocks = &unsaved_blocks;
+            ctx.unsaved_burns = &unsaved_burns;
             HttpResponse::html(render_desk_page_html(&ctx, &view, notice))
         }
         ("GET", "/s.css") => {
@@ -8534,8 +8661,9 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
             else {
                 return HttpResponse::redirect("/desk?e=block");
             };
-            match block_peer_durable(state, peer) {
-                Ok(()) => HttpResponse::redirect("/desk?ok=blocked"),
+            match state.block_peer(peer) {
+                Ok(BlockOutcome::Saved) => HttpResponse::redirect("/desk?ok=blocked"),
+                Ok(BlockOutcome::NotSavedYet) => HttpResponse::redirect("/desk?ok=block_active"),
                 Err(_) => HttpResponse::redirect("/desk?e=block"),
             }
         }
@@ -8559,18 +8687,13 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 return HttpResponse::redirect("/desk?e=pq_burn");
             }
             let outcome = state.trigger_local_pq_burn(target, preimage, now);
-            let already_burned = state
-                .runtime
-                .state
-                .committed
-                .pq_burn_proofs
-                .get(&target)
-                .is_some_and(|p| p == &preimage);
             zeroize::Zeroize::zeroize(&mut preimage);
             match outcome {
-                Ok(true) => HttpResponse::redirect("/desk?ok=pq_burn"),
-                Ok(false) if already_burned => HttpResponse::redirect("/desk?ok=pq_burn"),
-                _ => HttpResponse::redirect("/desk?e=pq_burn"),
+                PqBurnOutcome::Applied(_) | PqBurnOutcome::AlreadyApplied => {
+                    HttpResponse::redirect("/desk?ok=pq_burn")
+                }
+                PqBurnOutcome::NotSavedYet => HttpResponse::redirect("/desk?ok=block_active"),
+                PqBurnOutcome::Rejected => HttpResponse::redirect("/desk?e=pq_burn"),
             }
         }
         ("GET", path) if is_captive_portal_probe_path(path) => HttpResponse {
@@ -10777,7 +10900,7 @@ pub fn ingest_meshcore_event_with_mode(
                         outbound_raw.extend(replies);
                     }
                     OpsWireFrame::PqBurn(burn) => {
-                        if let Some(wrapped) = state.ingest_pq_burn(burn, now)? {
+                        if let PqBurnOutcome::Applied(wrapped) = state.ingest_pq_burn(burn, now) {
                             state.push_udp_control(None, wrapped.clone());
                             outbound_raw.push(wrapped);
                         }
@@ -11422,7 +11545,7 @@ pub fn ingest_udp_datagram(
             }
         }
         OpsWireFrame::PqBurn(burn) => {
-            if let Some(wrapped) = state.ingest_pq_burn(burn, now)? {
+            if let PqBurnOutcome::Applied(wrapped) = state.ingest_pq_burn(burn, now) {
                 peer_table.touch(src, now);
                 state.push_rf_control(wrapped.clone());
                 for peer_addr in peer_table.active_addrs(now) {
@@ -12369,6 +12492,11 @@ pub fn run_meshcore_civic_hub<R: RngCore + rand::CryptoRng>(
                 }
             });
         }
+
+        tokio::spawn(run_block_retry_loop(
+            Arc::clone(&hub_state),
+            UNSAVED_BLOCK_RETRY,
+        ));
 
         // Optional shared-state Wi-Fi / Wi-Fi HaLow multi-peer bidirectional UDP sync task.
         if let Some(udp_bind) = civic.udp_bind.clone() {

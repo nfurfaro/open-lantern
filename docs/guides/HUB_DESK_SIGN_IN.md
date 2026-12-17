@@ -65,6 +65,7 @@ Desk mode turns on only in **that one browser**. Every staff phone or laptop sig
 - **Field Teams:** Open **Desk** → **Field Team Check-In** to record team name, area, number of people, status, and expected check-in interval. Overdue teams automatically highlight at the top of the board.
 - **1-Tap Nearby Hub Linking:** Open **Desk** → **Nearby Hubs** and tap **Scan Nearby Hubs**. When another hall's Hub responds over LoRa or local Wi-Fi/HaLow, compare the two **Match words** (for example, `AMBER SPRUCE`) by voice or radio, then have both coordinators tap **Link & Sync**. Both halls automatically merge their check-ins and posts with zero codes to type. You can also link out-of-range halls via **Team Hubs** (`lantern1:...` invite) or carry updates on a USB stick/phone using **USB / Phone Sync File** (`.lantern-sync`; legacy `.bfferry` uploads are also accepted).
 - **Revoke a lost or compromised Hub:** Under **Desk** → **Team Hubs**, tap **Revoke Hub** next to the compromised hall. Its future updates are permanently dropped and its existing entries are marked **Unverified**.
+- **If it says "not saved yet":** the block is already active, but this Hub couldn't write to its storage. It retries every 10 seconds and the warning clears once the save works. If the Hub restarts before then, revoke again. An emergency revoke is passed on to other halls only after it is saved, so keep the burn code.
 
 ---
 
