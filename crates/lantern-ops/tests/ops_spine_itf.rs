@@ -16,14 +16,22 @@ use std::path::{Path, PathBuf};
 
 use lantern_crypto::{MaskKeypair, derive_key, derive_pq_burn_commit};
 use lantern_ops::{
-    BlobHash, BoardKey, ChannelAuthMode, ClearQuarantineAction, ClockBadge, CommittedOpsStore,
-    OpsAlarmReason, OpsAtom, OpsAtomWire, OpsConfig, OpsEffect, OpsEvent, OpsState, PeerId,
-    PostKind, PostLifecycleView, ProjectedView, QCode, RosterVouchV1, SignedOpsTxV1, SubjectKey,
-    TrustBadge, WelfareStatus, WireError, compact_op_log, compute_sync_digest,
-    decode_wire_frame_with_auth, project_clock, project_view, seal_pq_auth_frame, step as step_ops,
+    BlobHash, BoardKey, ChannelAuthMode, ClearQuarantineAction, CommittedOpsStore, OpsAlarmReason,
+    OpsAtom, OpsAtomWire, OpsConfig, OpsEffect, OpsEvent, OpsState, PeerId, PostKind,
+    ProjectedView, QCode, RosterVouchV1, SignedOpsTxV1, SubjectKey, WelfareStatus, WireError,
+    compact_op_log, compute_sync_digest, decode_wire_frame_with_auth, project_view,
+    seal_pq_auth_frame, step as step_ops,
 };
 use serde::Deserialize;
 use serde_json::Value;
+
+#[path = "common/quint_oracle.rs"]
+mod quint_oracle;
+
+use quint_oracle::{
+    CanonicalBulletin, CanonicalCheckIn, CanonicalPostSlot, CanonicalProjectedView, CanonicalVouch,
+    SpecAnchors, SpecRows, canonical_vouches, spec_project_view, spec_roster,
+};
 
 /// Canonical Spine 5 (`lantern-ops`) effect names locked against `docs/spec/ops_spine.qnt`.
 const OPS_ITF_EFFECTS: &[&str] = &[
@@ -567,50 +575,6 @@ impl CanonicalOp {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CanonicalCheckIn {
-    inc: u32,
-    seq: u64,
-    has_body: bool,
-    status: WelfareStatus,
-    epoch_day: u32,
-    signer: PeerId,
-    dismissed_by: BTreeSet<PeerId>,
-    ver_cleared_by: BTreeSet<PeerId>,
-    ver_dismissed_by: BTreeSet<PeerId>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CanonicalPostSlot {
-    slot_inc: u32,
-    slot_seq: u32,
-    has_open_body: bool,
-    post_kind: PostKind,
-    q_code: u8,
-    epoch_day: u32,
-    responders: BTreeSet<PeerId>,
-    author_closed: bool,
-    coord_closers: BTreeSet<PeerId>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CanonicalBulletin {
-    inc: u32,
-    seq: u64,
-    lamport: u32,
-    msg: String,
-}
-
-/// `D15` lineage edge as stored (signature verified on receipt).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct CanonicalVouch {
-    voucher: PeerId,
-    peer: PeerId,
-    is_coord: bool,
-    is_hub: bool,
-    pq_burn_commit: Option<[u8; 32]>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct CanonicalStore {
     epoch_floor: u32,
     local_inc: u32,
@@ -666,125 +630,27 @@ enum CanonicalEffect {
     EmitOpsAlarm(OpsAlarmReason),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CanonicalCheckInView {
-    status: WelfareStatus,
-    trust: TrustBadge,
-    clock: ClockBadge,
-    help_pinned_top: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CanonicalPostView {
-    post_kind: PostKind,
-    q_code: u8,
-    lifecycle: PostLifecycleView,
-    trust: TrustBadge,
-    clock: ClockBadge,
-    unanswered_need_top: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CanonicalBlobView {
-    active_pinners: BTreeSet<PeerId>,
-    trust: TrustBadge,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CanonicalProjectedView {
-    roll_call_view: BTreeMap<SubjectKey, CanonicalCheckInView>,
-    board_view: BTreeMap<BoardKey, CanonicalPostView>,
-    blob_view: BTreeMap<BlobHash, CanonicalBlobView>,
-    /// `(author, lamport, msg)` of the pinned bulletin (`C8`).
-    bulletin: Option<(PeerId, u32, String)>,
-}
-
 impl CanonicalNode {
     fn from_rust(state: &OpsState, bank: &QuintOpsKeyBank) -> Self {
-        let to_store = |st: &CommittedOpsStore| CanonicalStore {
-            epoch_floor: st.epoch_floor,
-            local_inc: st.local_inc,
-            local_seq: st.local_seq,
-            roll_call: st
-                .roll_call
-                .iter()
-                .map(|(&k, r)| {
-                    (
-                        k,
-                        CanonicalCheckIn {
-                            inc: r.inc,
-                            seq: r.seq,
-                            has_body: r.has_body,
-                            status: r.status,
-                            epoch_day: r.epoch_day,
-                            signer: r.signer,
-                            dismissed_by: r.dismissed_by.clone(),
-                            ver_cleared_by: r.ver_cleared_by.clone(),
-                            ver_dismissed_by: r.ver_dismissed_by.clone(),
-                        },
-                    )
-                })
-                .collect(),
-            board: st
-                .board
-                .iter()
-                .map(|(&k, r)| {
-                    (
-                        k,
-                        CanonicalPostSlot {
-                            slot_inc: r.slot_inc,
-                            slot_seq: r.slot_seq,
-                            has_open_body: r.has_open_body,
-                            post_kind: r.post_kind,
-                            q_code: r.q_code.to_byte(),
-                            epoch_day: r.epoch_day,
-                            responders: r.responders.clone(),
-                            author_closed: r.author_closed,
-                            coord_closers: r.coord_closers.clone(),
-                        },
-                    )
-                })
-                .collect(),
-            blob_pins: st
-                .blob_pins
-                .iter()
-                .map(|(&h, r)| (h, r.pinners.clone()))
-                .collect(),
-            bulletins: st
-                .bulletins
-                .iter()
-                .map(|(&a, r)| {
-                    (
-                        a,
-                        CanonicalBulletin {
-                            inc: r.inc,
-                            seq: r.seq,
-                            lamport: r.lamport,
-                            msg: r.body.clone(),
-                        },
-                    )
-                })
-                .collect(),
-            pq_burn_proofs: st.pq_burn_proofs.clone(),
-            roster_vouches: st
-                .roster_vouches
-                .iter()
-                .flat_map(|(&voucher, edges)| {
-                    edges.iter().map(move |(&peer, v)| CanonicalVouch {
-                        voucher,
-                        peer,
-                        is_coord: v.is_coord,
-                        is_hub: v.is_hub,
-                        pq_burn_commit: v.pq_burn_commit,
-                    })
-                })
-                .collect(),
-            self_burn_commits: st.self_burn_commits.keys().copied().collect(),
-            op_log: st
-                .op_log
-                .values()
-                .map(|tx| CanonicalOp::from_tx(tx, bank))
-                .collect(),
+        let to_store = |st: &CommittedOpsStore| {
+            let rows = SpecRows::from_rust(st);
+            CanonicalStore {
+                epoch_floor: rows.epoch_floor,
+                local_inc: st.local_inc,
+                local_seq: st.local_seq,
+                roll_call: rows.roll_call,
+                board: rows.board,
+                blob_pins: rows.blob_pins,
+                bulletins: rows.bulletins,
+                pq_burn_proofs: st.pq_burn_proofs.clone(),
+                roster_vouches: canonical_vouches(st),
+                self_burn_commits: st.self_burn_commits.keys().copied().collect(),
+                op_log: st
+                    .op_log
+                    .values()
+                    .map(|tx| CanonicalOp::from_tx(tx, bank))
+                    .collect(),
+            }
         };
 
         let staged = state.staged.as_ref().map(|sd| CanonicalStaged {
@@ -802,239 +668,39 @@ impl CanonicalNode {
         }
     }
 
-    /// Spec mirror of `ops_spine.qnt` `effective_roster(...).revoked`, written independently of
-    /// `lantern_ops::roster` so the code under test is not its own oracle (`D15`).
+    /// `ops_spine.qnt` `effective_roster(...).revoked`, from the shared spec mirror (`D15`).
     fn quint_revoked(&self, bank: &QuintOpsKeyBank) -> BTreeSet<PeerId> {
-        let edges = &self.committed.roster_vouches;
-        let blk = &self.blocked_latch;
-        if edges.is_empty() {
-            return blk.clone();
-        }
-        let ids =
-            |names: &[&str]| -> BTreeSet<PeerId> { names.iter().map(|n| bank.peer(n)).collect() };
-        let mut members = ids(QUINT_MEMBERS);
-        let mut coords = ids(QUINT_COORDINATORS);
-        let mut hubs = ids(QUINT_HUB_RELAYS);
-        loop {
-            let mut changed = false;
-            for e in edges {
-                if blk.contains(&e.voucher) || !coords.contains(&e.voucher) || blk.contains(&e.peer)
-                {
-                    continue;
-                }
-                changed |= members.insert(e.peer);
-                if e.is_coord {
-                    changed |= coords.insert(e.peer);
-                }
-                if e.is_hub {
-                    changed |= hubs.insert(e.peer);
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        let mut revoked = blk.clone();
-        let candidates = ids(QUINT_VOUCH_CANDIDATES)
-            .into_iter()
-            .chain(edges.iter().flat_map(|e| [e.voucher, e.peer]));
-        for p in candidates {
-            if !(members.contains(&p) || hubs.contains(&p) || coords.contains(&p)) {
-                revoked.insert(p);
-            }
-        }
-        revoked
+        let ids = |names: &[&str]| names.iter().map(|n| bank.peer(n)).collect();
+        let anchors = SpecAnchors {
+            members: ids(QUINT_MEMBERS),
+            coordinators: ids(QUINT_COORDINATORS),
+            hub_relays: ids(QUINT_HUB_RELAYS),
+            vouch_candidates: ids(QUINT_VOUCH_CANDIDATES),
+        };
+        spec_roster(
+            &anchors,
+            &self.committed.roster_vouches,
+            &self.blocked_latch,
+        )
+        .revoked
     }
 
     /// Reference Quint `project_view` computed directly on a decoded Quint `CanonicalNode`.
     fn quint_project_view(&self, bank: &QuintOpsKeyBank) -> CanonicalProjectedView {
         let st = &self.committed;
-        let revoked = self.quint_revoked(bank);
-        let blk = &revoked;
-
-        let live = |set: &BTreeSet<PeerId>| set.iter().any(|c| !blk.contains(c));
-        // `ops_spine.qnt` `project_view` (`F-05`): only rows with a check-in body and no live
-        // dismissal are visible (`C15`: slot-wide ones count only while the Hub is revoked); a live version-bound Keep overrides Hub quarantine.
-        let roll_call_view = st
-            .roll_call
-            .iter()
-            .filter(|(_, rec)| {
-                rec.has_body
-                    && !live(&rec.ver_dismissed_by)
-                    && !(blk.contains(&rec.signer) && live(&rec.dismissed_by))
-            })
-            .map(|(&subj, rec)| {
-                let trust = match subj {
-                    SubjectKey::Member(p) => {
-                        if blk.contains(&p) {
-                            TrustBadge::Quarantined
-                        } else {
-                            TrustBadge::Verified
-                        }
-                    }
-                    SubjectKey::Guest { hub, .. } => {
-                        if live(&rec.ver_cleared_by) {
-                            TrustBadge::GuestViaHub
-                        } else if blk.contains(&hub) {
-                            TrustBadge::Quarantined
-                        } else {
-                            TrustBadge::GuestViaHub
-                        }
-                    }
-                };
-                let clock = project_clock(rec.epoch_day, st.epoch_floor);
-                (
-                    subj,
-                    CanonicalCheckInView {
-                        status: rec.status,
-                        trust,
-                        clock,
-                        help_pinned_top: rec.status == WelfareStatus::Help
-                            && trust != TrustBadge::Quarantined,
-                    },
-                )
-            })
-            .collect();
-
-        let board_view = st
-            .board
-            .iter()
-            .filter(|(_, rec)| rec.has_open_body)
-            .map(|(&bkey, rec)| {
-                let live_coords: BTreeSet<PeerId> = rec
-                    .coord_closers
-                    .iter()
-                    .copied()
-                    .filter(|c| !blk.contains(c))
-                    .collect();
-                let live_resps: BTreeSet<PeerId> = rec
-                    .responders
-                    .iter()
-                    .copied()
-                    .filter(|r| !blk.contains(r))
-                    .collect();
-                let is_closed = rec.author_closed || !live_coords.is_empty();
-                let lifecycle = if is_closed {
-                    PostLifecycleView::Closed
-                } else if !live_resps.is_empty() {
-                    PostLifecycleView::Answered(live_resps)
-                } else {
-                    PostLifecycleView::Open
-                };
-                let trust = if blk.contains(&bkey.author) {
-                    TrustBadge::Quarantined
-                } else {
-                    TrustBadge::Verified
-                };
-                (
-                    bkey,
-                    CanonicalPostView {
-                        post_kind: rec.post_kind,
-                        q_code: rec.q_code,
-                        lifecycle: lifecycle.clone(),
-                        trust,
-                        clock: project_clock(rec.epoch_day, st.epoch_floor),
-                        unanswered_need_top: rec.post_kind == PostKind::Need
-                            && lifecycle == PostLifecycleView::Open
-                            && trust == TrustBadge::Verified,
-                    },
-                )
-            })
-            .collect();
-
-        let blob_view = st
-            .blob_pins
-            .iter()
-            .map(|(&bh, pinners)| {
-                let active_pinners: BTreeSet<PeerId> = pinners
-                    .iter()
-                    .copied()
-                    .filter(|p| !blk.contains(p))
-                    .collect();
-                let trust = if active_pinners.is_empty() {
-                    TrustBadge::Quarantined
-                } else {
-                    TrustBadge::Verified
-                };
-                (
-                    bh,
-                    CanonicalBlobView {
-                        active_pinners,
-                        trust,
-                    },
-                )
-            })
-            .collect();
-
-        // Quint `project_view` C8: max `(lamport, coord_rank)` over unblocked coordinators; a
-        // winning empty `msg` is a clear. `coord_rank` order == `PeerId` order (asserted in the bank).
-        let bulletin = st
-            .bulletins
-            .iter()
-            .filter(|(a, _)| !blk.contains(a))
-            .max_by(|(a1, r1), (a2, r2)| r1.lamport.cmp(&r2.lamport).then_with(|| a1.cmp(a2)))
-            .filter(|(_, r)| !r.msg.is_empty())
-            .map(|(&a, r)| (a, r.lamport, r.msg.clone()));
-
-        CanonicalProjectedView {
-            roll_call_view,
-            board_view,
-            blob_view,
-            bulletin,
-        }
+        let rows = SpecRows {
+            epoch_floor: st.epoch_floor,
+            roll_call: st.roll_call.clone(),
+            board: st.board.clone(),
+            blob_pins: st.blob_pins.clone(),
+            bulletins: st.bulletins.clone(),
+        };
+        spec_project_view(&rows, &self.quint_revoked(bank))
     }
 }
 
 fn rust_projected_view(state: &OpsState) -> CanonicalProjectedView {
-    let pv = project_view(state);
-    CanonicalProjectedView {
-        roll_call_view: pv
-            .roll_call_view
-            .into_iter()
-            .map(|(k, v)| {
-                (
-                    k,
-                    CanonicalCheckInView {
-                        status: v.status,
-                        trust: v.trust,
-                        clock: v.clock,
-                        help_pinned_top: v.help_pinned_top,
-                    },
-                )
-            })
-            .collect(),
-        board_view: pv
-            .board_view
-            .into_iter()
-            .map(|(k, v)| {
-                (
-                    k,
-                    CanonicalPostView {
-                        post_kind: v.post_kind,
-                        q_code: v.q_code.to_byte(),
-                        lifecycle: v.lifecycle,
-                        trust: v.trust,
-                        clock: v.clock,
-                        unanswered_need_top: v.unanswered_need_top,
-                    },
-                )
-            })
-            .collect(),
-        blob_view: pv
-            .blob_view
-            .into_iter()
-            .map(|(k, v)| {
-                (
-                    k,
-                    CanonicalBlobView {
-                        active_pinners: v.active_pinners,
-                        trust: v.trust,
-                    },
-                )
-            })
-            .collect(),
-        bulletin: pv.bulletin.map(|b| (b.author, b.lamport, b.body)),
-    }
+    CanonicalProjectedView::from_rust(project_view(state))
 }
 
 // ============================================================================
