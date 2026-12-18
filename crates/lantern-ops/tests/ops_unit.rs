@@ -954,13 +954,20 @@ fn c1_c5_c6_board_lifecycle_slot_reuse_anti_zombie_and_vouch_strip() {
         1,
         1,
         100,
+        &[OpsAtom::MarkAnswered {
+            target_author: r.ana,
+            slot: 0,
+            slot_inc: 1,
+            slot_seq: 1,
+        }],
+    );
+    // The pins go in a transaction of their own: they mark nobody's entry (`C21`).
+    let bo_pins = sign_tx(
+        &r.bo_kp,
+        1,
+        2,
+        100,
         &[
-            OpsAtom::MarkAnswered {
-                target_author: r.ana,
-                slot: 0,
-                slot_inc: 1,
-                slot_seq: 1,
-            },
             OpsAtom::PinBlob {
                 blob_hash: blob1,
                 size: 1000,
@@ -1023,6 +1030,7 @@ fn c1_c5_c6_board_lifecycle_slot_reuse_anti_zombie_and_vouch_strip() {
             carrier_sig_valid: true,
             ops: vec![
                 bo_ans,
+                bo_pins,
                 dana_cosign_blob2,
                 ana_open_need.clone(),
                 ana_open_offer,

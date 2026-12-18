@@ -1460,8 +1460,12 @@ impl DstCluster {
             }
         }
 
+        // One transaction carries only atoms that wait on the same things (`C21`). A node has
+        // one write in flight at a time, so this publishes the first such group; the kinds in
+        // the other groups all have arms of their own.
+        let groups = lantern_ops::split_by_standing(&self.peers[node_idx], &atoms);
         let tx = st
-            .build_local_tx(&self.keypairs[node_idx], epoch_day, &atoms)
+            .build_local_tx(&self.keypairs[node_idx], epoch_day, &groups[0])
             .expect("local tx must build");
         self.drive_event(node_idx, OpsEvent::LocalPublishTx { tx }, rng);
     }

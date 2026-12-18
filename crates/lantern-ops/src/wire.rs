@@ -256,6 +256,8 @@ pub enum WireError {
     InvalidSlotVersion,
     #[error("invalid bulletin Lamport counter (must be >= 1)")]
     InvalidBulletinLamport,
+    #[error("atoms that wait on different roles or peers cannot share a transaction")]
+    MixedStanding,
     #[error("invalid urgency or task state bits 0x{0:02x}")]
     InvalidFlags(u8),
     #[error("invalid geo coordinate out of WGS84/NAD83 bounds")]
@@ -1664,46 +1666,84 @@ pub struct SignedOpsTxV1 {
     pub author_sig: [u8; 64],
 }
 
+/// What an atom needs, beyond a live signer, in order to count (`C20`, `C21`). Decided from the
+/// bytes alone, so every node agrees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtomStanding {
+    /// Only a coordinator may sign it: every coordinator-only kind, and a close of someone
+    /// else's post.
+    pub needs_coordinator: bool,
+    /// Prefix of the other peer whose entry it marks, if any.
+    pub marks_entry_of: Option<[u8; 8]>,
+}
+
 impl OpsAtomWire {
-    /// True if only a coordinator may sign this atom: every coordinator-only kind, and a close of
-    /// someone else's post. Decided from the bytes alone, so every node agrees.
-    pub(crate) fn needs_coordinator(&self, signer: &PeerId) -> bool {
+    /// See [`AtomStanding`].
+    pub fn standing(&self, signer: &PeerId) -> AtomStanding {
+        let other = |prefix: &[u8; 8]| (*prefix != signer.prefix8()).then_some(*prefix);
         match self {
-            OpsAtomWire::DismissQuarantined { .. }
-            | OpsAtomWire::SetBulletin { .. }
-            | OpsAtomWire::AssignPost { .. }
-            | OpsAtomWire::SetGuestDisposition { .. } => true,
+            OpsAtomWire::MarkAnswered {
+                target_author_prefix,
+                ..
+            } => AtomStanding {
+                needs_coordinator: false,
+                marks_entry_of: other(target_author_prefix),
+            },
             OpsAtomWire::ClosePost {
                 target_author_prefix,
                 ..
-            } => *target_author_prefix != signer.prefix8(),
+            } => AtomStanding {
+                needs_coordinator: other(target_author_prefix).is_some(),
+                marks_entry_of: other(target_author_prefix),
+            },
+            OpsAtomWire::AssignPost {
+                target_author_prefix,
+                ..
+            } => AtomStanding {
+                needs_coordinator: true,
+                marks_entry_of: other(target_author_prefix),
+            },
+            OpsAtomWire::DismissQuarantined { hub_prefix, .. }
+            | OpsAtomWire::SetGuestDisposition { hub_prefix, .. } => AtomStanding {
+                needs_coordinator: true,
+                marks_entry_of: other(hub_prefix),
+            },
+            OpsAtomWire::SetBulletin { .. } => AtomStanding {
+                needs_coordinator: true,
+                marks_entry_of: None,
+            },
             OpsAtomWire::MemberCheckIn { .. }
             | OpsAtomWire::GuestCheckIn { .. }
             | OpsAtomWire::OpenPost { .. }
-            | OpsAtomWire::MarkAnswered { .. }
             | OpsAtomWire::PinBlob { .. }
             | OpsAtomWire::OpenPostV2 { .. }
-            | OpsAtomWire::TeamCheckIn { .. } => false,
+            | OpsAtomWire::TeamCheckIn { .. } => AtomStanding {
+                needs_coordinator: false,
+                marks_entry_of: None,
+            },
         }
     }
 }
 
 impl SignedOpsTxV1 {
     /// True if this transaction acts as a coordinator (`C20`): it carries an atom only a
-    /// coordinator may sign. Such a transaction counts only while its signer is a live
-    /// coordinator, so it may carry nothing else but closes, and those are coordinator closes
-    /// even on the signer's own post.
+    /// coordinator may sign, and so counts only while its signer is a live coordinator.
     pub fn acts_as_coordinator(&self) -> bool {
-        self.atoms.iter().any(|a| a.needs_coordinator(&self.signer))
+        self.atoms
+            .iter()
+            .any(|a| a.standing(&self.signer).needs_coordinator)
     }
 
-    /// False if this transaction mixes coordinator atoms with atoms that would count without
-    /// the role. One signature covers all atoms, so they must stand or fall together (`C20`).
-    pub(crate) fn roles_are_separate(&self) -> bool {
-        !self.acts_as_coordinator()
-            || self.atoms.iter().all(|a| {
-                a.needs_coordinator(&self.signer) || matches!(a, OpsAtomWire::ClosePost { .. })
-            })
+    /// The standing every atom of this transaction shares, or `None` if they differ.
+    ///
+    /// One signature covers all atoms, and a node holds a transaction back whole while its
+    /// signer lacks the coordinator role (`C20`) or the peer whose entry it marks has no lineage
+    /// (`C19`). So all atoms must wait on the same things; otherwise part of a transaction
+    /// would be visible on one node and never reach another (`C21`).
+    pub fn standing(&self) -> Option<AtomStanding> {
+        let mut atoms = self.atoms.iter().map(|a| a.standing(&self.signer));
+        let first = atoms.next()?;
+        atoms.all(|s| s == first).then_some(first)
     }
 
     /// Encode the unsigned `50 + M` header+atoms prefix (`bytes[0..50+M]`).

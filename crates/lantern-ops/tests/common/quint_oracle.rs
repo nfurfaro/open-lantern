@@ -564,13 +564,40 @@ pub fn spec_acts_as_coordinator(tx: &SignedOpsTxV1) -> bool {
     tx.atoms.iter().any(|a| needs_coordinator(&tx.signer, a))
 }
 
-/// `ops_spine.qnt` `op_roles_separate` (`C20`).
-fn spec_roles_separate(tx: &SignedOpsTxV1) -> bool {
-    !spec_acts_as_coordinator(tx)
-        || tx
-            .atoms
-            .iter()
-            .all(|a| needs_coordinator(&tx.signer, a) || matches!(a, OpsAtomWire::ClosePost { .. }))
+/// `ops_spine.qnt` `atom_marks_entry_of` (`C21`): the other peer whose entry an atom marks.
+fn marks_entry_of(signer: &PeerId, atom: &OpsAtomWire) -> Option<[u8; 8]> {
+    let prefix = match atom {
+        OpsAtomWire::MarkAnswered {
+            target_author_prefix,
+            ..
+        }
+        | OpsAtomWire::ClosePost {
+            target_author_prefix,
+            ..
+        }
+        | OpsAtomWire::AssignPost {
+            target_author_prefix,
+            ..
+        } => target_author_prefix,
+        OpsAtomWire::DismissQuarantined { hub_prefix, .. }
+        | OpsAtomWire::SetGuestDisposition { hub_prefix, .. } => hub_prefix,
+        _ => return None,
+    };
+    (*prefix != signer.prefix8()).then_some(*prefix)
+}
+
+/// `ops_spine.qnt` `op_one_standing` (`C21`): every atom waits on the same things.
+fn spec_one_standing(tx: &SignedOpsTxV1) -> bool {
+    let of = |a: &OpsAtomWire| {
+        (
+            needs_coordinator(&tx.signer, a),
+            marks_entry_of(&tx.signer, a),
+        )
+    };
+    tx.atoms.first().is_none_or(|first| {
+        let want = of(first);
+        tx.atoms.iter().all(|a| of(a) == want)
+    })
 }
 
 /// `ops_spine.qnt` `op_dormant` (`C19`, `C20`): signed by, or marking an entry of, a peer that
@@ -625,7 +652,7 @@ pub fn spec_authorizes(r: &SpecRoster, cfg: &OpsConfig, tx: &SignedOpsTxV1) -> b
         && tx.seq > 0
         && (1..=4).contains(&tx.atoms.len())
         && tx.verify(&cfg.channel_id).is_ok()
-        && spec_roles_separate(tx)
+        && spec_one_standing(tx)
         && tx.atoms.iter().all(|atom| match atom {
             OpsAtomWire::MemberCheckIn { .. } | OpsAtomWire::PinBlob { .. } => {
                 r.members.contains(&s)
@@ -736,8 +763,7 @@ fn atom_took_effect(
             slot_seq,
         } => resolve(known, target_author_prefix).is_some_and(|a| {
             post(a, *slot, (*slot_inc, *slot_seq), &|r| {
-                // C20: a close inside a coordinator transaction is a coordinator close.
-                let v = if a == s && !spec_acts_as_coordinator(tx) {
+                let v = if a == s {
                     r.author_closed.as_ref()
                 } else {
                     r.coord_closers.get(&s)

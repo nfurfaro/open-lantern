@@ -213,9 +213,9 @@ fn dst_r6_s1_leaderless_clockless_crdt_dead_rtc_and_25_random_permutations() {
     ));
 
     // 3. Hub 2 (10 days slow) answers Hub 0's post, assigns Engine 2, and pins a newer Notice (lamport 2).
-    all_txs.push(publish_atoms(
-        &mut producers[2],
-        BASE_EPOCH - 10,
+    // An answer and an assignment wait on different roles, so each gets its own transaction.
+    for group in lantern_ops::split_by_standing(
+        &ids[2],
         &[
             OpsAtom::MarkAnswered {
                 target_author: ids[0],
@@ -234,7 +234,9 @@ fn dst_r6_s1_leaderless_clockless_crdt_dead_rtc_and_25_random_permutations() {
                 unit: "Engine 2".into(),
             },
         ],
-    ));
+    ) {
+        all_txs.push(publish_atoms(&mut producers[2], BASE_EPOCH - 10, &group));
+    }
     all_txs.push(publish_atoms(
         &mut producers[2],
         BASE_EPOCH - 10,

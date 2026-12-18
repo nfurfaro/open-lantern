@@ -2583,6 +2583,18 @@ fn fuzz_f05_300_seeds_guest_disposition_0x0c_ooo_slot_rotations_active_hub_and_b
 //    Recovery After Rogue `u32::MAX - 1` Inflation + Honest Counter + `BlockPeer`
 // =============================================================================
 
+/// One transaction per atom, with consecutive sequence numbers from `first_seq`. Atoms that
+/// wait on different roles or peers cannot share a signature (`C21`).
+fn sign_each(kp: &MaskKeypair, first_seq: u64, atoms: Vec<OpsAtomWire>) -> Vec<SignedOpsTxV1> {
+    atoms
+        .into_iter()
+        .zip(first_seq..)
+        .map(|(atom, seq)| {
+            SignedOpsTxV1::sign(kp, &FUZZ_CHANNEL_ID, 1, seq, BASE_EPOCH_DAY, vec![atom]).unwrap()
+        })
+        .collect()
+}
+
 #[test]
 fn fuzz_f06_200_seeds_self_excluding_bulletin_and_assign_lamport_recovery_permutations() {
     const SEEDS: u64 = 200;
@@ -2645,12 +2657,9 @@ fn fuzz_f06_200_seeds_self_excluding_bulletin_and_assign_lamport_recovery_permut
             }],
         )
         .unwrap();
-        let tx_dana_init = SignedOpsTxV1::sign(
+        let tx_dana_init = sign_each(
             &dana_kp,
-            &FUZZ_CHANNEL_ID,
             1,
-            1,
-            BASE_EPOCH_DAY,
             vec![
                 OpsAtomWire::SetBulletin {
                     lamport: dana_base_lamport,
@@ -2667,16 +2676,12 @@ fn fuzz_f06_200_seeds_self_excluding_bulletin_and_assign_lamport_recovery_permut
                     unit: "Dana-1".into(),
                 },
             ],
-        )
-        .unwrap();
+        );
 
         // 2. Rogue coordinator `eve` jumps straight to `u32::MAX - 1` on both Bulletin & AssignPost!
-        let tx_eve_rogue = SignedOpsTxV1::sign(
+        let tx_eve_rogue = sign_each(
             &eve_kp,
-            &FUZZ_CHANNEL_ID,
             1,
-            1,
-            BASE_EPOCH_DAY,
             vec![
                 OpsAtomWire::SetBulletin {
                     lamport: u32::MAX - 1,
@@ -2693,17 +2698,17 @@ fn fuzz_f06_200_seeds_self_excluding_bulletin_and_assign_lamport_recovery_permut
                     unit: "RogueHold".into(),
                 },
             ],
-        )
-        .unwrap();
+        );
 
         ingest_and_compact(
             &mut st_bo,
             ana,
-            vec![
-                tx_ana_open.clone(),
+            [
+                vec![tx_ana_open.clone()],
                 tx_dana_init.clone(),
                 tx_eve_rogue.clone(),
-            ],
+            ]
+            .concat(),
         );
 
         // 3. Honest coordinator `bo` counters `eve` BEFORE `eve` is blocked -> signs `u32::MAX`!
@@ -2713,35 +2718,31 @@ fn fuzz_f06_200_seeds_self_excluding_bulletin_and_assign_lamport_recovery_permut
             st_bo.committed.board[&bkey].next_assign_lamport_for(bo, &st_bo.blocked_latch),
             Ok(u32::MAX)
         );
-        let tx_bo_counter = st_bo
-            .build_local_tx(
-                &bo_kp,
-                BASE_EPOCH_DAY,
-                &[
-                    OpsAtom::SetBulletin {
-                        lamport: u32::MAX,
-                        body: "IGNORE FAKE NOTICE — STAY AT PINE RIDGE".into(),
-                    },
-                    OpsAtom::AssignPost {
-                        target_author: ana,
-                        slot: 0,
-                        slot_inc: 1,
-                        slot_seq: 1,
-                        lamport: u32::MAX,
-                        state: TaskState::Assigned,
-                        confirmed: true,
-                        unit: "Bo-Override".into(),
-                    },
-                ],
-            )
-            .unwrap();
-        let (s1, _) = step(
-            &st_bo,
-            OpsEvent::LocalPublishTx {
-                tx: tx_bo_counter.clone(),
+        // A bulletin and an assignment wait on different peers: one transaction each (`C21`).
+        let mut tx_bo_counter = Vec::new();
+        for atom in [
+            OpsAtom::SetBulletin {
+                lamport: u32::MAX,
+                body: "IGNORE FAKE NOTICE — STAY AT PINE RIDGE".into(),
             },
-        );
-        st_bo = step(&s1, OpsEvent::DiskCommitOk).0;
+            OpsAtom::AssignPost {
+                target_author: ana,
+                slot: 0,
+                slot_inc: 1,
+                slot_seq: 1,
+                lamport: u32::MAX,
+                state: TaskState::Assigned,
+                confirmed: true,
+                unit: "Bo-Override".into(),
+            },
+        ] {
+            let tx = st_bo
+                .build_local_tx(&bo_kp, BASE_EPOCH_DAY, &[atom])
+                .unwrap();
+            let (s1, _) = step(&st_bo, OpsEvent::LocalPublishTx { tx: tx.clone() });
+            st_bo = step(&s1, OpsEvent::DiskCommitOk).0;
+            tx_bo_counter.push(tx);
+        }
 
         // 4. Now `eve` is identified and blocked!
         //    Because `bo` holds `u32::MAX`, `dana` cannot outbid `u32::MAX` UNTIL `bo` self-heals,
@@ -2759,35 +2760,31 @@ fn fuzz_f06_200_seeds_self_excluding_bulletin_and_assign_lamport_recovery_permut
             .expect("F-06: self-excluding next_assign_lamport_for must NOT self-pin at u32::MAX");
         assert_eq!(healed_assign_lamport, dana_base_lamport + 1);
 
-        let tx_bo_heal = st_bo
-            .build_local_tx(
-                &bo_kp,
-                BASE_EPOCH_DAY,
-                &[
-                    OpsAtom::SetBulletin {
-                        lamport: healed_bo_lamport,
-                        body: format!("Pine Ridge normal ops restored #{seed}"),
-                    },
-                    OpsAtom::AssignPost {
-                        target_author: ana,
-                        slot: 0,
-                        slot_inc: 1,
-                        slot_seq: 1,
-                        lamport: healed_assign_lamport,
-                        state: TaskState::Matched,
-                        confirmed: true,
-                        unit: "Fuel-Truck-1".into(),
-                    },
-                ],
-            )
-            .unwrap();
-        let (s2, _) = step(
-            &st_bo,
-            OpsEvent::LocalPublishTx {
-                tx: tx_bo_heal.clone(),
+        // A bulletin and an assignment wait on different peers: one transaction each (`C21`).
+        let mut tx_bo_heal = Vec::new();
+        for atom in [
+            OpsAtom::SetBulletin {
+                lamport: healed_bo_lamport,
+                body: format!("Pine Ridge normal ops restored #{seed}"),
             },
-        );
-        st_bo = step(&s2, OpsEvent::DiskCommitOk).0;
+            OpsAtom::AssignPost {
+                target_author: ana,
+                slot: 0,
+                slot_inc: 1,
+                slot_seq: 1,
+                lamport: healed_assign_lamport,
+                state: TaskState::Matched,
+                confirmed: true,
+                unit: "Fuel-Truck-1".into(),
+            },
+        ] {
+            let tx = st_bo
+                .build_local_tx(&bo_kp, BASE_EPOCH_DAY, &[atom])
+                .unwrap();
+            let (s2, _) = step(&st_bo, OpsEvent::LocalPublishTx { tx: tx.clone() });
+            st_bo = step(&s2, OpsEvent::DiskCommitOk).0;
+            tx_bo_heal.push(tx);
+        }
 
         // 5. Now `dana` is ALSO un-wedged and can publish a subsequent update at `healed + 1`!
         assert_eq!(
@@ -2798,12 +2795,9 @@ fn fuzz_f06_200_seeds_self_excluding_bulletin_and_assign_lamport_recovery_permut
             st_bo.committed.board[&bkey].next_assign_lamport_for(dana, &st_bo.blocked_latch),
             Ok(healed_assign_lamport + 1)
         );
-        let tx_dana_next = SignedOpsTxV1::sign(
+        let tx_dana_next = sign_each(
             &dana_kp,
-            &FUZZ_CHANNEL_ID,
-            1,
-            2,
-            BASE_EPOCH_DAY,
+            3,
             vec![
                 OpsAtomWire::SetBulletin {
                     lamport: healed_bo_lamport + 1,
@@ -2820,20 +2814,20 @@ fn fuzz_f06_200_seeds_self_excluding_bulletin_and_assign_lamport_recovery_permut
                     unit: "Fuel-Delivered".into(),
                 },
             ],
-        )
-        .unwrap();
-        ingest_and_compact(&mut st_bo, dana, vec![tx_dana_next.clone()]);
+        );
+        ingest_and_compact(&mut st_bo, dana, tx_dana_next.clone());
 
         // 6. Replay all txs + `BlockPeer(eve)` in random permutation with interleaved compaction
         //    and sync to a cold late-joining replica!
-        let mut all_ops = vec![
-            tx_ana_open,
+        let mut all_ops = [
+            vec![tx_ana_open],
             tx_dana_init,
             tx_eve_rogue,
             tx_bo_counter,
             tx_bo_heal,
             tx_dana_next,
-        ];
+        ]
+        .concat();
         all_ops.shuffle(&mut rng);
 
         let mut replica = make_node(ana);

@@ -821,29 +821,39 @@ fn f06_self_excluding_lamport_recovers_from_blocked_rogue_u32_max_minus_1() {
         1,
         1,
         100,
-        &[
-            OpsAtom::SetBulletin {
-                lamport: u32::MAX - 1,
-                body: "FAKE ALL CLEAR".into(),
-            },
-            OpsAtom::AssignPost {
-                target_author: r.frank,
-                slot: 0,
-                slot_inc: 1,
-                slot_seq: 1,
-                lamport: u32::MAX - 1,
-                state: TaskState::Hold,
-                confirmed: false,
-                unit: "ROGUE".into(),
-            },
-        ],
+        &[OpsAtom::SetBulletin {
+            lamport: u32::MAX - 1,
+            body: "FAKE ALL CLEAR".into(),
+        }],
+    );
+    // A bulletin marks nobody's entry and an assignment marks Frank's: one transaction each.
+    let rogue_eve_assign = sign_tx(
+        &r.eve_kp,
+        1,
+        2,
+        100,
+        &[OpsAtom::AssignPost {
+            target_author: r.frank,
+            slot: 0,
+            slot_inc: 1,
+            slot_seq: 1,
+            lamport: u32::MAX - 1,
+            state: TaskState::Hold,
+            confirmed: false,
+            unit: "ROGUE".into(),
+        }],
     );
     (st_dana, _) = commit(
         &st_dana,
         OpsEvent::ReceiveOpsBatch {
             carrier: r.frank,
             carrier_sig_valid: true,
-            ops: vec![frank_post.clone(), frank_bul.clone(), rogue_eve.clone()],
+            ops: vec![
+                frank_post.clone(),
+                frank_bul.clone(),
+                rogue_eve.clone(),
+                rogue_eve_assign.clone(),
+            ],
         },
     );
 
@@ -861,28 +871,38 @@ fn f06_self_excluding_lamport_recovers_from_blocked_rogue_u32_max_minus_1() {
         .build_local_tx(
             &r.dana_kp,
             100,
-            &[
-                OpsAtom::SetBulletin {
-                    lamport: u32::MAX,
-                    body: "IGNORE FAKE NOTICE - STAY SHELTERED".into(),
-                },
-                OpsAtom::AssignPost {
-                    target_author: r.frank,
-                    slot: 0,
-                    slot_inc: 1,
-                    slot_seq: 1,
-                    lamport: u32::MAX,
-                    state: TaskState::Assigned,
-                    confirmed: true,
-                    unit: "Team-A".into(),
-                },
-            ],
+            &[OpsAtom::SetBulletin {
+                lamport: u32::MAX,
+                body: "IGNORE FAKE NOTICE - STAY SHELTERED".into(),
+            }],
         )
         .unwrap();
     (st_dana, _) = commit(
         &st_dana,
         OpsEvent::LocalPublishTx {
             tx: dana_counter.clone(),
+        },
+    );
+    let dana_counter_assign = st_dana
+        .build_local_tx(
+            &r.dana_kp,
+            100,
+            &[OpsAtom::AssignPost {
+                target_author: r.frank,
+                slot: 0,
+                slot_inc: 1,
+                slot_seq: 1,
+                lamport: u32::MAX,
+                state: TaskState::Assigned,
+                confirmed: true,
+                unit: "Team-A".into(),
+            }],
+        )
+        .unwrap();
+    (st_dana, _) = commit(
+        &st_dana,
+        OpsEvent::LocalPublishTx {
+            tx: dana_counter_assign.clone(),
         },
     );
 
@@ -902,28 +922,38 @@ fn f06_self_excluding_lamport_recovers_from_blocked_rogue_u32_max_minus_1() {
         .build_local_tx(
             &r.dana_kp,
             101,
-            &[
-                OpsAtom::SetBulletin {
-                    lamport: 3,
-                    body: "Pine Ridge water truck arrived".into(),
-                },
-                OpsAtom::AssignPost {
-                    target_author: r.frank,
-                    slot: 0,
-                    slot_inc: 1,
-                    slot_seq: 1,
-                    lamport: 3,
-                    state: TaskState::Matched,
-                    confirmed: true,
-                    unit: "Water-1".into(),
-                },
-            ],
+            &[OpsAtom::SetBulletin {
+                lamport: 3,
+                body: "Pine Ridge water truck arrived".into(),
+            }],
         )
         .unwrap();
     (st_dana, _) = commit(
         &st_dana,
         OpsEvent::LocalPublishTx {
             tx: dana_heal.clone(),
+        },
+    );
+    let dana_heal_assign = st_dana
+        .build_local_tx(
+            &r.dana_kp,
+            101,
+            &[OpsAtom::AssignPost {
+                target_author: r.frank,
+                slot: 0,
+                slot_inc: 1,
+                slot_seq: 1,
+                lamport: 3,
+                state: TaskState::Matched,
+                confirmed: true,
+                unit: "Water-1".into(),
+            }],
+        )
+        .unwrap();
+    (st_dana, _) = commit(
+        &st_dana,
+        OpsEvent::LocalPublishTx {
+            tx: dana_heal_assign.clone(),
         },
     );
 
@@ -937,7 +967,14 @@ fn f06_self_excluding_lamport_recovers_from_blocked_rogue_u32_max_minus_1() {
     // Order-independence check on another replica receiving `[dana_heal, dana_counter, frank_bul]` + BlockPeer(eve):
     let mut st_other = OpsState::new(r.config(r.ana), 101);
     (st_other, _) = commit(&st_other, OpsEvent::BlockPeer { peer: r.eve });
-    for tx in [&dana_heal, &dana_counter, &frank_post, &frank_bul] {
+    for tx in [
+        &dana_heal_assign,
+        &dana_heal,
+        &dana_counter,
+        &dana_counter_assign,
+        &frank_post,
+        &frank_bul,
+    ] {
         (st_other, _) = commit(
             &st_other,
             OpsEvent::ReceiveOpsBatch {

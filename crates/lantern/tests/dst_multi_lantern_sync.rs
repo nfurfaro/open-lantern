@@ -1210,33 +1210,38 @@ fn dst_b8_hardened_compact_op_log_dedup_and_bounded_blob_pins_converge() {
     st = commit_batch(st, ana, vec![tx_open]);
 
     let same_hash = BlobHash::from_label("lantern-pack-v1");
+    let pin_and_answer = [
+        OpsAtom::PinBlob {
+            blob_hash: same_hash,
+            size: 1024,
+            kind: 1,
+            filename: "lantern-pack.json".to_string(),
+        },
+        OpsAtom::MarkAnswered {
+            target_author: ana,
+            slot: 0,
+            slot_inc: 1,
+            slot_seq: 1,
+        },
+    ];
+    // A pin and an answer wait on different peers, so they cannot share a signature (`C21`).
+    assert!(
+        st.build_local_tx(&bo_kp, EPOCH_DAY, &pin_and_answer)
+            .is_err()
+    );
     for _ in 0..100 {
-        let tx = st
-            .build_local_tx(
-                &bo_kp,
-                EPOCH_DAY,
-                &[
-                    OpsAtom::PinBlob {
-                        blob_hash: same_hash,
-                        size: 1024,
-                        kind: 1,
-                        filename: "lantern-pack.json".to_string(),
-                    },
-                    OpsAtom::MarkAnswered {
-                        target_author: ana,
-                        slot: 0,
-                        slot_inc: 1,
-                        slot_seq: 1,
-                    },
-                ],
-            )
-            .unwrap();
-        let (s1, _) = step(&st, OpsEvent::LocalPublishTx { tx });
-        st = step(&s1, OpsEvent::DiskCommitOk).0;
+        for atom in &pin_and_answer {
+            let tx = st
+                .build_local_tx(&bo_kp, EPOCH_DAY, std::slice::from_ref(atom))
+                .unwrap();
+            let (s1, _) = step(&st, OpsEvent::LocalPublishTx { tx });
+            st = step(&s1, OpsEvent::DiskCommitOk).0;
+        }
     }
 
-    // 100 duplicate re-pins / re-answers compacted cleanly to 2 total txs (Ana's OpenPost + Bo's latest)!
-    assert_eq!(st.committed.op_log.len(), 2);
+    // 100 duplicate re-pins and re-answers compact to 3 txs: Ana's OpenPost, Bo's latest pin and
+    // Bo's latest answer.
+    assert_eq!(st.committed.op_log.len(), 3);
 
     // Ana pins 60 distinct hashes -> strictly bounded to `max_blobs_per_member = 4`, AND order-independent!
     let mut ana_pin_txs = Vec::new();
@@ -1269,9 +1274,10 @@ fn dst_b8_hardened_compact_op_log_dedup_and_bounded_blob_pins_converge() {
         st_rev = commit_batch(st_rev, ana, vec![tx.clone()]);
     }
 
-    // 1 bo pin + 4 top-K ana pins = 5 total blob_pins, 6 total op_log entries, 100% identical forward vs reverse!
+    // 1 bo pin + 4 top-K ana pins = 5 total blob_pins, 7 total op_log entries (those five, Ana's
+    // post and Bo's answer), 100% identical forward vs reverse!
     assert_eq!(st_fwd.committed.blob_pins.len(), 5);
-    assert_eq!(st_fwd.committed.op_log.len(), 6);
+    assert_eq!(st_fwd.committed.op_log.len(), 7);
     assert_eq!(project_view(&st_fwd), project_view(&st_rev));
     assert_eq!(
         compute_sync_digest(&st_fwd, 99).bucket_digests,

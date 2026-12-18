@@ -523,15 +523,17 @@ run_mutant "OM70_demoted_coordinator_op_still_offered" \
   "C20 / P7: an op that acts as coordinator is still offered to other nodes after its signer lost the role" \
   '("    (op_acts_as_coordinator(op) and sidelined(r).contains(op.signer))", "    false")'
 
-run_mutant "OM71_coordinator_op_mixes_member_atoms" \
-  "C20 / P1: an op may mix coordinator atoms with a check-in, so half of it outlives the role" \
-  '("    op_roles_separate(op) and\n", "")' \
-  inv 8000:45
+run_mutant "OM71_op_atoms_wait_on_different_things" \
+  "C21 / P1: an op may mix a coordinator close with a check-in, or answer two authors, so part of it shows on one node and never reaches another" \
+  '("    op_one_standing(op) and\n", "")'
 
-run_mutant "OM72_own_close_in_coordinator_op_is_author_close" \
-  "C20: a close of one own post inside a coordinator op counts as an author close, outliving the role" \
-  '("val is_auth = (op.signer == cl.target_author) and not(op_acts_as_coordinator(op))", "val is_auth = (op.signer == cl.target_author)")' \
-  inv 8000:45
+run_mutant "OM72_op_may_mark_two_authors" \
+  "C21 / P1: an op may mark the entries of two different peers" \
+  '("        (atom_marks_entry_of(op.signer, at) == atom_marks_entry_of(op.signer, first)))", "        true)")'
+
+run_mutant "OM73_op_may_mix_roles" \
+  "C21 / C20: an op may mix atoms that need the coordinator role with atoms that do not" \
+  '("        (atom_needs_coordinator(op.signer, at) == atom_needs_coordinator(op.signer, first)) and\n", "")'
 
 if [[ "$MUTATE_JOBS" -gt 1 ]]; then
   reap_until_below 1

@@ -376,14 +376,19 @@ impl OpsState {
         atoms: &[OpsAtom],
     ) -> Result<SignedOpsTxV1, WireError> {
         let wire_atoms: Vec<OpsAtomWire> = atoms.iter().map(OpsAtomWire::from).collect();
-        SignedOpsTxV1::sign(
+        let tx = SignedOpsTxV1::sign(
             keypair,
             &self.config.channel_id,
             self.committed.local_inc,
             self.committed.local_seq.saturating_add(1),
             epoch_day,
             wire_atoms,
-        )
+        )?;
+        // `C21`: every node would refuse it, this one included. Use [`split_by_standing`].
+        if tx.standing().is_none() {
+            return Err(WireError::MixedStanding);
+        }
+        Ok(tx)
     }
 
     /// Allocate a bounded guest slot for `hub_keypair` (`C2`) and sign a `GuestCheckIn` tx.
@@ -611,6 +616,20 @@ pub fn sidelined_peers(config: &OpsConfig, revoked: &BTreeSet<PeerId>) -> BTreeS
             .filter(|p| !config.coordinators.contains(p)),
     );
     out
+}
+
+/// Split `atoms` into the groups that may each travel in one transaction signed by `signer`
+/// (`C21`): atoms that share a standing, in first-appearance order.
+pub fn split_by_standing(signer: &PeerId, atoms: &[OpsAtom]) -> Vec<Vec<OpsAtom>> {
+    let mut groups: Vec<(crate::wire::AtomStanding, Vec<OpsAtom>)> = Vec::new();
+    for atom in atoms {
+        let standing = OpsAtomWire::from(atom).standing(signer);
+        match groups.iter_mut().find(|(s, _)| *s == standing) {
+            Some((_, group)) => group.push(atom.clone()),
+            None => groups.push((standing, vec![atom.clone()])),
+        }
+    }
+    groups.into_iter().map(|(_, group)| group).collect()
 }
 
 /// Reuse priority for board slots (`C5`, `D8`):
@@ -968,9 +987,8 @@ fn validate_and_resolve_tx(
     {
         return None;
     }
-    if !tx.roles_are_separate() {
-        return None;
-    }
+    // `C21`: every atom must wait on the same standing.
+    tx.standing()?;
     tx.verify(&config.channel_id).ok()?;
     let op_hash = tx.op_hash().ok()?;
 
@@ -1175,9 +1193,7 @@ fn apply_atom(
             if version < rec.version() {
                 return;
             }
-            // `C20`: inside a coordinator transaction even a close of one's own post is a
-            // coordinator close, so the whole transaction stands or falls with the role.
-            if tx.signer == *target_author && !tx.acts_as_coordinator() {
+            if tx.signer == *target_author {
                 rec.author_closed = rec.author_closed.max(Some(version));
             } else {
                 raise_mark(&mut rec.coord_closers, tx.signer, version);

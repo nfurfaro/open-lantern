@@ -386,37 +386,39 @@ fn dst_r8_s1_multihop_meshcore_repeater_out_path_toa_pacing_and_triage_priority_
                 |_| Ok(()),
             )
             .unwrap();
-        g.runtime
-            .publish_local_atoms(
-                EPOCH_DAY,
-                &[
-                    OpsAtom::OpenPostV2 {
-                        slot: 0,
-                        slot_inc: 1,
-                        slot_seq: 1,
-                        post_kind: PostKind::Need,
-                        q_code: QCode::Med,
-                        urgency: Urgency::Emergency,
-                        confirmed: true,
-                        geo: GeoPoint::new(49_51234, -117_29456),
-                        place: "Pine Ridge Clinic".into(),
-                        body: "Emergency pediatric oxygen & nebulizer needed".into(),
-                        contact: "Dr. Lin".into(),
-                    },
-                    OpsAtom::AssignPost {
-                        target_author: pine_id,
-                        slot: 0,
-                        slot_inc: 1,
-                        slot_seq: 1,
-                        lamport: 1,
-                        state: TaskState::Assigned,
-                        confirmed: true,
-                        unit: "Medic-1".into(),
-                    },
-                ],
-                |_| Ok(()),
-            )
-            .unwrap();
+        // A post and its assignment wait on different roles: one transaction each.
+        for group in lantern_ops::split_by_standing(
+            &pine_id,
+            &[
+                OpsAtom::OpenPostV2 {
+                    slot: 0,
+                    slot_inc: 1,
+                    slot_seq: 1,
+                    post_kind: PostKind::Need,
+                    q_code: QCode::Med,
+                    urgency: Urgency::Emergency,
+                    confirmed: true,
+                    geo: GeoPoint::new(49_51234, -117_29456),
+                    place: "Pine Ridge Clinic".into(),
+                    body: "Emergency pediatric oxygen & nebulizer needed".into(),
+                    contact: "Dr. Lin".into(),
+                },
+                OpsAtom::AssignPost {
+                    target_author: pine_id,
+                    slot: 0,
+                    slot_inc: 1,
+                    slot_seq: 1,
+                    lamport: 1,
+                    state: TaskState::Assigned,
+                    confirmed: true,
+                    unit: "Medic-1".into(),
+                },
+            ],
+        ) {
+            g.runtime
+                .publish_local_atoms(EPOCH_DAY, &group, |_| Ok(()))
+                .unwrap();
+        }
         for (slot, handle) in [(212u16, "Elena SOS"), (213u16, "Marcus SOS")] {
             g.runtime
                 .publish_local_atoms(

@@ -722,51 +722,63 @@ fn close_post(author: PeerId) -> OpsAtom {
     }
 }
 
-/// `C20`: one signature covers a whole transaction, so one that acts as coordinator carries
-/// nothing that would count without the role.
+/// `C21`: one signature covers a whole transaction, so all its atoms must wait on the same
+/// things: the same role, and the same other peer whose entry they mark.
 #[test]
-fn c20_coordinator_atoms_do_not_share_a_transaction_with_member_atoms() {
+fn c21_atoms_that_wait_on_different_things_do_not_share_a_transaction() {
     let c = Cast::new();
-    let st = commit(
-        &c.north_state(),
-        batch(c.west, sign(&c.west_kp, 1, &[open_post(false)])),
-    )
-    .0;
-    let mixed = sign(
-        &c.east_kp,
-        1,
+    let st = apply_all(
+        c.north_state(),
         &[
-            close_post(c.west),
-            OpsAtom::MemberCheckIn {
-                status: WelfareStatus::Safe,
-                q_code: QCode::Med,
-                note: "pine ridge".into(),
-            },
+            batch(c.west, sign(&c.west_kp, 1, &[open_post(false)])),
+            batch(c.east, sign(&c.east_kp, 1, &[open_post(false)])),
         ],
     );
-    let (after, effects) = step(&st, batch(c.east, mixed));
-    assert_eq!(after, st);
-    assert!(effects.is_empty());
+    let check_in = OpsAtom::MemberCheckIn {
+        status: WelfareStatus::Safe,
+        q_code: QCode::Med,
+        note: "pine ridge".into(),
+    };
+    let answer = |author: PeerId| OpsAtom::MarkAnswered {
+        target_author: author,
+        slot: 0,
+        slot_inc: 1,
+        slot_seq: 1,
+    };
+    let refused: [&[OpsAtom]; 4] = [
+        // A coordinator close with a check-in.
+        &[close_post(c.west), check_in.clone()],
+        // Marks on two different authors' posts.
+        &[answer(c.west), answer(c.north)],
+        // An answer (any member) with a close (coordinators only) of the same post.
+        &[answer(c.west), close_post(c.west)],
+        // A coordinator close of another's post with a close of one's own.
+        &[close_post(c.west), close_post(c.east)],
+    ];
+    for atoms in refused {
+        let (after, effects) = step(&st, batch(c.east, sign(&c.east_kp, 2, atoms)));
+        assert_eq!(after, st, "{atoms:?}");
+        assert!(effects.is_empty());
+        // Sent as one transaction per standing, each part is accepted.
+        let parts = lantern_ops::split_by_standing(&c.east, atoms);
+        assert_eq!(parts.len(), 2, "{atoms:?}");
+        let mut cur = st.clone();
+        for (i, part) in parts.iter().enumerate() {
+            let next = commit(&cur, batch(c.east, sign(&c.east_kp, 2 + i as u64, part))).0;
+            assert_ne!(next, cur, "{part:?}");
+            cur = next;
+        }
+    }
 
-    // The close alone is fine.
-    let alone = commit(
-        &st,
-        batch(c.east, sign(&c.east_kp, 1, &[close_post(c.west)])),
-    )
-    .0;
-    let post = project_view(&alone)
-        .board_view
-        .into_values()
-        .next()
-        .unwrap();
-    assert_eq!(post.lifecycle, lantern_ops::PostLifecycleView::Closed);
+    // Atoms that wait on the same things still travel together.
+    let together = sign(&c.east_kp, 2, &[check_in, close_post(c.east)]);
+    assert_ne!(commit(&st, batch(c.east, together)).0, st);
 }
 
-/// `C20`: a close of one's own post inside a coordinator transaction, and a `confirmed` flag set
-/// at open, both stop counting when the signer is no longer a coordinator, and count again when
-/// the role returns.
+/// `C20`: a coordinator's close of another's post, and a `confirmed` flag set at open, stop
+/// counting when the signer is no longer a coordinator, and count again when the role returns.
 #[test]
-fn c20_own_close_and_confirmed_flag_follow_the_coordinator_role() {
+fn c20_coordinator_close_and_confirmed_flag_follow_the_role() {
     let c = Cast::new();
     let south_as = |by: &MaskKeypair, coord: bool| OpsEvent::ReceiveRosterVouch {
         vouch: RosterVouchV1::sign(by, &CH, c.south, coord, false, None).unwrap(),
@@ -778,26 +790,23 @@ fn c20_own_close_and_confirmed_flag_follow_the_coordinator_role() {
             south_as(&c.west_kp, false),
             batch(c.west, sign(&c.west_kp, 1, &[open_post(false)])),
             batch(c.south, sign(&c.south_kp, 1, &[open_post(true)])),
+            batch(c.south, sign(&c.south_kp, 2, &[close_post(c.west)])),
         ],
     );
-    let own = |s: &OpsState| {
-        project_view(s)
-            .board_view
-            .into_iter()
-            .find(|(k, _)| k.author == c.south)
-            .map(|(_, p)| (p.confirmed, p.lifecycle))
-            .unwrap()
+    let seen = |s: &OpsState| {
+        let view = project_view(s).board_view;
+        let of = |p: PeerId| view.iter().find(|(k, _)| k.author == p).unwrap().1;
+        (of(c.south).confirmed, of(c.west).lifecycle.clone())
     };
-    assert_eq!(own(&st), (true, lantern_ops::PostLifecycleView::Open));
+    assert_eq!(seen(&st), (true, lantern_ops::PostLifecycleView::Closed));
 
-    let both = sign(&c.south_kp, 2, &[close_post(c.west), close_post(c.south)]);
-    let closed = commit(&st, batch(c.south, both)).0;
-    assert_eq!(own(&closed), (true, lantern_ops::PostLifecycleView::Closed));
-
-    let demoted = commit(&closed, burn_east(&c)).0;
+    let demoted = commit(&st, burn_east(&c)).0;
     assert!(demoted.effective_roster().is_live_principal(&c.south));
-    assert_eq!(own(&demoted), (false, lantern_ops::PostLifecycleView::Open));
+    assert_eq!(
+        seen(&demoted),
+        (false, lantern_ops::PostLifecycleView::Open)
+    );
 
     let again = commit(&demoted, south_as(&c.west_kp, true)).0;
-    assert_eq!(own(&again), (true, lantern_ops::PostLifecycleView::Closed));
+    assert_eq!(seen(&again), (true, lantern_ops::PostLifecycleView::Closed));
 }

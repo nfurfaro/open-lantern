@@ -8097,24 +8097,28 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                     slot_seq,
                 });
             }
-            let tx = match state.runtime.state.build_local_tx(
-                &state.runtime.local_kp,
-                state.observed_epoch,
-                &atoms,
-            ) {
-                Ok(t) => t,
-                Err(e) => {
+            // One transaction per standing (`C21`): closing the Hub's own post does not need the
+            // coordinator role that assigning does, so the two cannot share a signature.
+            for group in lantern_ops::split_by_standing(&self_id, &atoms) {
+                let tx = match state.runtime.state.build_local_tx(
+                    &state.runtime.local_kp,
+                    state.observed_epoch,
+                    &group,
+                ) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return HttpResponse::html_error(
+                            "400 Bad Request",
+                            &format!("Could not save assignment: {e}"),
+                        );
+                    }
+                };
+                if let Err(e) = commit_hub_local_tx(state, tx) {
                     return HttpResponse::html_error(
-                        "400 Bad Request",
+                        "500 Internal Server Error",
                         &format!("Could not save assignment: {e}"),
                     );
                 }
-            };
-            if let Err(e) = commit_hub_local_tx(state, tx) {
-                return HttpResponse::html_error(
-                    "500 Internal Server Error",
-                    &format!("Could not save assignment: {e}"),
-                );
             }
             if task_state == TaskState::Unassigned {
                 state
@@ -8238,24 +8242,28 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 });
             }
 
-            let tx = match state.runtime.state.build_local_tx(
-                &state.runtime.local_kp,
-                state.observed_epoch,
-                &atoms,
-            ) {
-                Ok(t) => t,
-                Err(e) => {
+            // One transaction per post author (`C21`): a transaction that marked two authors'
+            // posts would be held back whole if either author lost their lineage.
+            for group in lantern_ops::split_by_standing(&self_id, &atoms) {
+                let tx = match state.runtime.state.build_local_tx(
+                    &state.runtime.local_kp,
+                    state.observed_epoch,
+                    &group,
+                ) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return HttpResponse::html_error(
+                            "400 Bad Request",
+                            &format!("Could not lock match: {e}"),
+                        );
+                    }
+                };
+                if let Err(e) = commit_hub_local_tx(state, tx) {
                     return HttpResponse::html_error(
-                        "400 Bad Request",
-                        &format!("Could not lock match: {e}"),
+                        "500 Internal Server Error",
+                        &format!("Could not save match: {e}"),
                     );
                 }
-            };
-            if let Err(e) = commit_hub_local_tx(state, tx) {
-                return HttpResponse::html_error(
-                    "500 Internal Server Error",
-                    &format!("Could not save match: {e}"),
-                );
             }
 
             if !direction.is_empty() {

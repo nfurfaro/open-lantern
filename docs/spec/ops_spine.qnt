@@ -467,7 +467,8 @@ module ops_spine {
     else if (id == "ana_inc2_help_0") 3
     else if (id == "bo_safe_mon") 4
     else if (id == "ana_need_0_1") 5
-    else if (id == "bo_ans_and_pin") 6
+    else if (id == "bo_ans_ana") 6
+    else if (id == "bo_pin_map") 121
     else if (id == "dana_close_ana_0_1") 7
     else if (id == "ana_close_0_1") 8
     else if (id == "ana_reuse_0_2") 9
@@ -675,14 +676,28 @@ module ops_spine {
   pure def op_acts_as_coordinator(op: SignedCanonicalOp): bool =
     op.atoms.foldl(false, (acc, at) => acc or atom_needs_coordinator(op.signer, at))
 
-  // C20: one signature covers all atoms, so an op that acts as coordinator carries nothing that
-  // would count without the role (closes aside, which then are coordinator closes).
-  pure def op_roles_separate(op: SignedCanonicalOp): bool =
-    not(op_acts_as_coordinator(op)) or
-    op.atoms.foldl(true, (acc, at) => acc and (atom_needs_coordinator(op.signer, at) or match at {
-      | AtomClosePost(_) => true
-      | _ => false
-    }))
+  // C21: the other peer whose entry an atom marks ("" if none, or the signer's own).
+  pure def atom_marks_entry_of(signer: str, atom: OpsAtom): str = {
+    val target = match atom {
+      | AtomMarkAnswered(a) => a.target_author
+      | AtomClosePost(c) => c.target_author
+      | AtomDismissQuarantined(cq) => cq.hub
+      | AtomSetGuestDisposition(gd) => gd.hub
+      | _ => ""
+    }
+    if (target == signer) "" else target
+  }
+
+  // C21: one signature covers all atoms, and an op is held back whole while its signer lacks
+  // the coordinator role (`C20`) or the peer whose entry it marks has no lineage (`C19`). So
+  // all its atoms must wait on the same things (Rust `SignedOpsTxV1::standing`).
+  pure def op_one_standing(op: SignedCanonicalOp): bool =
+    (op.atoms.length() == 0) or {
+      val first = op.atoms[0]
+      op.atoms.foldl(true, (acc, at) => acc and
+        (atom_needs_coordinator(op.signer, at) == atom_needs_coordinator(op.signer, first)) and
+        (atom_marks_entry_of(op.signer, at) == atom_marks_entry_of(op.signer, first)))
+    }
 
   pure def op_valid_for_node(r: Roster, op: SignedCanonicalOp): bool =
     // C3 + P2 + P6 + D15: Require valid inner author/hub signature, a LIVE principal of the
@@ -693,7 +708,7 @@ module ops_spine {
     (op.inc >= 1) and
     (op.seq >= 1) and
     (op.atoms.length() >= 1) and
-    op_roles_separate(op) and
+    op_one_standing(op) and
     op.atoms.foldl(true, (acc, at) => acc and atom_authorized(r, op.signer, at))
 
   pure val EMPTY_SLOT_REC: PostSlotRecord = {
@@ -801,9 +816,7 @@ module ops_spine {
           val bkey: BoardKey = { author: cl.target_author, slot: cl.slot }
           val cur = if (store.board.keys().contains(bkey)) store.board.get(bkey) else EMPTY_SLOT_REC
           val ver = (cl.slot_inc, cl.slot_seq)
-          // C20: inside an op that acts as coordinator, even a close of one's own post is a
-          // coordinator close, so the whole op stands or falls with the role.
-          val is_auth = (op.signer == cl.target_author) and not(op_acts_as_coordinator(op))
+          val is_auth = (op.signer == cl.target_author)
           if (ver_lt(ver, post_ver(cur))) {
             store
           } else {
@@ -1551,16 +1564,23 @@ module ops_spine {
     author_sig_valid: true,
   }
 
-  pure val OP_BO_ANSWER_ANA_AND_PIN: SignedCanonicalOp = {
-    op_id: "bo_ans_and_pin",
+  // Two ops, not one: an answer marks `ana`'s entry and a pin marks nobody's (`C21`).
+  pure val OP_BO_ANSWER_ANA: SignedCanonicalOp = {
+    op_id: "bo_ans_ana",
     signer: "bo",
     inc: 1,
     seq: 2,
     epoch_day: 100,
-    atoms: [
-      AtomMarkAnswered({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 }),
-      AtomPinBlob({ blob_id: "map_v1" }),
-    ],
+    atoms: [AtomMarkAnswered({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 })],
+    author_sig_valid: true,
+  }
+  pure val OP_BO_PIN_MAP: SignedCanonicalOp = {
+    op_id: "bo_pin_map",
+    signer: "bo",
+    inc: 1,
+    seq: 3,
+    epoch_day: 100,
+    atoms: [AtomPinBlob({ blob_id: "map_v1" })],
     author_sig_valid: true,
   }
 
@@ -1919,7 +1939,8 @@ module ops_spine {
     OP_ANA_RESTORED_HELP_DEAD_CLOCK,
     OP_BO_SAFE_MON,
     OP_ANA_NEED_INSULIN,
-    OP_BO_ANSWER_ANA_AND_PIN,
+    OP_BO_ANSWER_ANA,
+    OP_BO_PIN_MAP,
     OP_DANA_COORD_CLOSE_ANA,
     OP_EVE_COORD_CLOSE_ANA,
     OP_ANA_SELF_CLOSE_AND_SAFE,
@@ -1964,9 +1985,10 @@ module ops_spine {
     author_sig_valid: true,
   }
 
-  // C20, used by the deterministic order checks only: a post of `mia`'s own, an op that mixes a
-  // coordinator close with a check-in (never valid), and one that closes her own post alongside
-  // `ana`'s (valid for a coordinator; both closes then follow her role).
+  // C20 + C21, used by the deterministic order checks only: a post of `mia`'s own, an op that
+  // mixes a coordinator close with a check-in, one that both answers and closes `ana`'s post,
+  // and one that answers two authors' posts. The last three are never valid: their atoms wait
+  // on different things.
   pure val OP_MIA_NEED: SignedCanonicalOp = {
     op_id: "mia_need_0_1",
     signer: "mia",
@@ -1985,13 +2007,22 @@ module ops_spine {
     atoms: [AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 }), AtomMemberCheckIn({ status: StatusSafe })],
     author_sig_valid: true,
   }
-  pure val OP_MIA_CLOSE_ANA_AND_OWN: SignedCanonicalOp = {
-    op_id: "mia_close_ana_and_own",
+  pure val OP_MIA_ANSWER_AND_CLOSE_ANA: SignedCanonicalOp = {
+    op_id: "mia_ans_and_close_ana",
     signer: "mia",
     inc: 1,
     seq: 5,
     epoch_day: 100,
-    atoms: [AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 }), AtomClosePost({ target_author: "mia", slot: 0, slot_inc: 1, slot_seq: 1 })],
+    atoms: [AtomMarkAnswered({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 }), AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 })],
+    author_sig_valid: true,
+  }
+  pure val OP_BO_ANSWER_ANA_AND_MIA: SignedCanonicalOp = {
+    op_id: "bo_ans_ana_and_mia",
+    signer: "bo",
+    inc: 1,
+    seq: 4,
+    epoch_day: 100,
+    atoms: [AtomMarkAnswered({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 }), AtomMarkAnswered({ target_author: "mia", slot: 0, slot_inc: 1, slot_seq: 1 })],
     author_sig_valid: true,
   }
 
@@ -2044,7 +2075,8 @@ module ops_spine {
     else if (ev == "mia_close") node_receive_batch(n, "dana", true, [OP_MIA_CLOSE_ANA])
     else if (ev == "mia_post") node_receive_batch(n, "dana", true, [OP_MIA_NEED])
     else if (ev == "mia_mixed") node_receive_batch(n, "dana", true, [OP_MIA_CLOSE_ANA_AND_SAFE])
-    else if (ev == "mia_close_both") node_receive_batch(n, "dana", true, [OP_MIA_CLOSE_ANA_AND_OWN])
+    else if (ev == "mia_ans_close") node_receive_batch(n, "dana", true, [OP_MIA_ANSWER_AND_CLOSE_ANA])
+    else if (ev == "bo_ans_both") node_receive_batch(n, "dana", true, [OP_BO_ANSWER_ANA_AND_MIA])
     else if (ev == "vouch_lie") node_receive_roster_vouch(n, V_EVE_MIA_LIE)
     else if (ev == "self") node_receive_roster_vouch(n, V_MIA_SELF)
     else if (ev == "self_stolen") node_receive_roster_vouch(n, V_MIA_SELF_STOLEN)
@@ -2348,10 +2380,11 @@ module ops_spine {
               }
             },
             {
-              nondet b_op = oneOf(Set(OP_BO_ANSWER_ANA_AND_PIN, OP_ANA_NEED_INSULIN, OP_BO_SAFE_MON, OP_DANA_COORD_CLOSE_ANA, OP_EVE_COORD_CLOSE_ANA))
+              // `bo`'s answer and pin are two ops (`C21`) that travel in one batch.
+              nondet b_ops = oneOf(Set([OP_BO_ANSWER_ANA, OP_BO_PIN_MAP], [OP_ANA_NEED_INSULIN], [OP_BO_SAFE_MON], [OP_DANA_COORD_CLOSE_ANA], [OP_EVE_COORD_CLOSE_ANA]))
               nondet to_east_b = oneOf(Set(true, false))
               val target_b = if (to_east_b) east else west
-              val res = node_receive_batch(target_b, b_op.signer, true, [b_op])
+              val res = node_receive_batch(target_b, b_ops[0].signer, true, b_ops)
               all {
                 east' = if (to_east_b) res._1 else east,
                 west' = if (to_east_b) west else res._1,
@@ -3863,22 +3896,23 @@ module ops_spine {
         project_view(again).board_view.get(k_ana0).lifecycle == LifeClosed and
         compute_repair_ops(again, Set()).contains(OP_MIA_CLOSE_ANA)
       }
-    // ... One signature covers a whole op, so an op that acts as coordinator stands or falls as
-    //     a whole: it carries no check-in, and a close of the signer's own post in it follows
-    //     the role too.
-    val k_mia0: BoardKey = { author: "mia", slot: 0 }
-    val both_closed = d15_run(["vouch_coord", "vouch_dana", "ana_post", "mia_post", "mia_close_both"])
+    // (8) C21: one signature covers a whole op, so its atoms must all wait on the same things.
+    //     An op mixing a coordinator close with a check-in, or answering two authors' posts, is
+    //     refused whole; otherwise part of it would show on one node and never reach another.
     val roles_ok =
       d15_all_agree([
         ["vouch_coord", "vouch_dana", "ana_post", "mia_mixed", "burn"],
         ["burn", "vouch_coord", "vouch_dana", "ana_post", "mia_mixed"],
       ]) and
       d15_all_agree([
-        ["vouch_coord", "vouch_dana", "ana_post", "mia_post", "mia_close_both", "burn"],
-        ["burn", "vouch_coord", "vouch_dana", "ana_post", "mia_post", "mia_close_both"],
+        ["vouch_coord", "vouch_dana", "ana_post", "mia_ans_close", "burn"],
+        ["burn", "vouch_coord", "vouch_dana", "ana_post", "mia_ans_close"],
       ]) and
-      project_view(both_closed).board_view.get(k_mia0).lifecycle == LifeClosed and
-      project_view(d15_event(both_closed, "burn")).board_view.get(k_mia0).lifecycle == LifeOpen
+      d15_all_agree([
+        ["vouch", "ana_post", "mia_post", "bo_ans_both", "burn"],
+        ["vouch", "ana_post", "mia_post", "burn", "bo_ans_both"],
+      ]) and
+      project_view(d15_run(["vouch", "ana_post", "mia_post", "bo_ans_both"])).board_view.get(k_ana0).lifecycle == LifeOpen
     six and six_block and burn_revokes and regain_ok and repair_ok and chain_ok and evict and evict_revokes and join_ok and
     blocked_vouch_ok and demote_ok and roles_ok
   }

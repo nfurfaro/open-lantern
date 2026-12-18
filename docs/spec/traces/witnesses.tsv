@@ -1,6 +1,6 @@
 # Spine 5 witness ITF corpus manifest for scripts/harvest-quint-traces.sh (tab-separated).
 # witness	seed	max_samples	max_steps
-wit_c1_ooo_answer_and_close	0x17d78400	5000	45
+wit_c1_ooo_answer_and_close	0x42	10000	45
 wit_c2_hub_cap_and_quarantine	0x42	2000	45
 wit_c3_forged_relay_rejected	0x42	2000	45
 wit_c4_restore_inc_wins	0x42	2000	45
@@ -18,10 +18,10 @@ wit_f01_equiv_compacted_sync	0x42	2000	45
 wit_f05_dismiss_revoke_and_reuse	0x42	2000	45
 wit_f06_lamport_self_healed	0x42	2000	45
 wit_d15_burn_revokes_lineage	0x42	2000	45
-wit_d15_transitive_coordinator_lineage	0x42	5000	45
+wit_d15_transitive_coordinator_lineage	0x200000042	10000	45
 wit_d15_cap_eviction_revokes	0x42	10000	45
 wit_c16_genuine_burn_despite_lie	0x200000042	5000	45
 wit_c18_unseen_answer_waits	0x42	5000	45
 wit_c18_unseen_dismiss_waits	0x42	10000	45
 wit_c19_dormant_op_regained	0x42	5000	45
-wit_c20_demoted_close_waits	0x100000042	10000	45
+wit_c20_demoted_close_waits	0x42	15000	45
