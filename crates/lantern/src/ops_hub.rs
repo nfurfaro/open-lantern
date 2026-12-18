@@ -7233,6 +7233,9 @@ fn parse_post_target_key(
         return Err(bad("invalid close key"));
     }
     let pfx = hex::decode(parts[0]).map_err(|_| bad("invalid author prefix"))?;
+    if pfx.is_empty() {
+        return Err(bad("invalid author prefix"));
+    }
     let slot = parts[1].parse::<u8>().map_err(|_| bad("invalid slot"))?;
     let slot_inc = parts[2]
         .parse::<u32>()
@@ -7240,15 +7243,13 @@ fn parse_post_target_key(
     let slot_seq = parts[3]
         .parse::<u32>()
         .map_err(|_| bad("invalid slot_seq"))?;
-    let author = state
-        .runtime
-        .state
-        .config
-        .members
-        .iter()
-        .find(|p| p.0.starts_with(&pfx))
-        .copied()
-        .ok_or_else(|| HttpResponse::text("404 Not Found", "author not found"))?;
+    let eff_members = state.runtime.state.effective_roster().members;
+    let mut matches = eff_members.iter().filter(|p| p.0.starts_with(&pfx));
+    let author = match (matches.next(), matches.next()) {
+        (Some(&only), None) => only,
+        (Some(_), Some(_)) => return Err(bad("ambiguous author prefix")),
+        (None, _) => return Err(HttpResponse::text("404 Not Found", "author not found")),
+    };
     Ok((author, slot, slot_inc, slot_seq))
 }
 
