@@ -74,7 +74,7 @@ impl PartitionMode {
 
 /// Every `val wit_*` in `docs/spec/ops_spine.qnt` (kept in step by
 /// `witness_list_matches_the_spec`).
-const SPEC_WITNESSES: [&str; 21] = [
+const SPEC_WITNESSES: [&str; 24] = [
     "wit_c1_ooo_answer_and_close",
     "wit_c2_hub_cap_and_quarantine",
     "wit_c3_forged_relay_rejected",
@@ -89,6 +89,9 @@ const SPEC_WITNESSES: [&str; 21] = [
     "wit_c15_exact_keep_outlives_hub_burn",
     "wit_c15_slot_dismiss_and_coord_revoke",
     "wit_c16_genuine_burn_despite_lie",
+    "wit_c18_unseen_answer_waits",
+    "wit_c18_unseen_dismiss_waits",
+    "wit_c19_dormant_op_regained",
     "wit_d14_pq_burn_and_mac_verified",
     "wit_d15_burn_revokes_lineage",
     "wit_d15_cap_eviction_revokes",
@@ -173,8 +176,9 @@ impl WitnessCoverage {
                 };
                 hit(
                     "wit_c1_ooo_answer_and_close",
-                    (old.slot_inc, old.slot_seq) == (new.slot_inc, new.slot_seq)
-                        && !old.has_open_body
+                    // The answer and close waited in a placeholder until the post arrived.
+                    !old.has_open_body()
+                        && new.has_open_body()
                         && !old.responders.is_empty()
                         && !old.coord_closers.is_empty()
                         && view
@@ -195,9 +199,13 @@ impl WitnessCoverage {
                             && new.status == WelfareStatus::Help,
                     ),
                     SubjectKey::Guest { .. } => {
-                        let dismissers: Vec<PeerId> =
-                            old.ver_dismissed_by.difference(blk).copied().collect();
-                        if old.has_body
+                        let dismissers: Vec<PeerId> = old
+                            .ver_dismissed_by
+                            .iter()
+                            .filter(|(c, v)| **v == (old.inc, old.seq) && !blk.contains(c))
+                            .map(|(c, _)| *c)
+                            .collect();
+                        if old.has_checkin()
                             && !dismissers.is_empty()
                             && (new.inc, new.seq) > (old.inc, old.seq)
                             && new.status == WelfareStatus::Help
@@ -251,11 +259,15 @@ impl WitnessCoverage {
                     }
                     let (have, got) = ((old.slot_inc, old.slot_seq), (*slot_inc, *slot_seq));
                     hit("seen_c5_stale_slot", have > got);
-                    let closed =
-                        old.author_closed || old.coord_closers.iter().any(|c| !blk.contains(c));
+                    // A close that was waiting for exactly this version.
+                    let closed = old.author_closed == Some(got)
+                        || old
+                            .coord_closers
+                            .iter()
+                            .any(|(c, v)| *v == got && !blk.contains(c));
                     hit(
                         "seen_c5_late_open",
-                        have == got && closed && !old.has_open_body && t.post.staged.is_some(),
+                        have < got && closed && t.post.staged.is_some(),
                     );
                 }
             }
@@ -384,12 +396,50 @@ impl WitnessCoverage {
             );
         }
 
+        // C18: a mark for a version nobody has published waits while the entry stays on screen.
+        for (k, rec) in &post.board {
+            let version = (rec.slot_inc, rec.slot_seq);
+            hit(
+                "wit_c18_unseen_answer_waits",
+                rec.has_open_body()
+                    && rec.responders.values().any(|v| *v > version)
+                    && view
+                        .board_view
+                        .get(k)
+                        .is_some_and(|p| p.lifecycle == PostLifecycleView::Open),
+            );
+        }
+
+        // C19: a peer is vouched for again and an op it signed before losing lineage is still held.
+        if committed {
+            for &p in &anchors.vouch_candidates {
+                hit(
+                    "wit_c19_dormant_op_regained",
+                    t.pre_ghost.roster.revoked.contains(&p)
+                        && t.ghost.roster.is_live_principal(&p)
+                        && post
+                            .op_log
+                            .iter()
+                            .any(|(h, tx)| tx.signer == p && pre.op_log.contains_key(h)),
+                );
+            }
+        }
+
         // C15
         for (k, rec) in &post.roll_call {
             let SubjectKey::Guest { hub, .. } = k else {
                 continue;
             };
             let trust = view.roll_call_view.get(k).map(|r| r.trust);
+            hit(
+                "wit_c18_unseen_dismiss_waits",
+                rec.has_checkin()
+                    && rec
+                        .ver_dismissed_by
+                        .values()
+                        .any(|v| *v > (rec.inc, rec.seq))
+                    && trust.is_some(),
+            );
             hit(
                 "wit_c15_exact_keep_outlives_hub_burn",
                 blk.contains(hub) && trust == Some(TrustBadge::GuestViaHub),
@@ -974,12 +1024,19 @@ impl DstCluster {
         let (mia, nik) = (self.outsiders[0].id, self.outsiders[1].id);
         let code = self.preimages[&mia];
         let genuine = derive_pq_burn_commit(mia.as_bytes(), &code);
-        // One lineage path per peer and seed, so lineage once lost stays lost. Losing and regaining
-        // it hits the open bug pinned by `regained_lineage_must_not_leave_unsyncable_entries`.
+        // `mia` has two sponsors, so she can lose her lineage through one and regain it through
+        // the other (`C19`). The second one vouches for nobody else: one coordinator vouching
+        // for two peers at the model's cap of one hits the open bug pinned by
+        // `blocked_peer_must_not_crowd_out_a_live_vouch`.
         let sponsor = if self.seed % 8 < 6 { 3 } else { 1 };
+        let mia_sponsor = if rng.gen_bool(0.3) {
+            4 - sponsor
+        } else {
+            sponsor
+        };
         let nik_via_mia = (self.seed / 8).is_multiple_of(2);
         let (kp, peer, is_coord, commit) = match rng.gen_range(0..12) {
-            0..=2 => (&self.keypairs[sponsor], mia, true, None),
+            0..=2 => (&self.keypairs[mia_sponsor], mia, true, None),
             3 | 4 => (&self.keypairs[sponsor], mia, true, Some([0xEE; 32])),
             5..=7 if nik_via_mia => (&self.outsiders[0].kp, nik, false, None),
             5..=7 => (&self.keypairs[sponsor], nik, false, None),
@@ -1068,7 +1125,7 @@ impl DstCluster {
             .roll_call
             .iter()
             .filter_map(|(k, r)| match k {
-                SubjectKey::Guest { hub: h, slot } if *h == hub && r.has_body => {
+                SubjectKey::Guest { hub: h, slot } if *h == hub && r.has_checkin() => {
                     Some((*slot, r.inc, r.seq))
                 }
                 _ => None,
@@ -1244,13 +1301,17 @@ impl DstCluster {
             }
             2 => {
                 // MarkAnswered (possibly targeting an unseen/future or existing post -> OOO `C1`!).
-                let (target_author, slot, slot_inc, slot_seq) =
+                let (target_author, slot, slot_inc, mut slot_seq) =
                     if !self.known_posts.is_empty() && rng.gen_bool(0.75) {
                         self.known_posts[rng.gen_range(0..self.known_posts.len())]
                     } else {
                         self.ooo_board_events += 1;
                         (self.peers[rng.gen_range(0..4)], rng.gen_range(0..3), 1, 1)
                     };
+                // Sometimes a version nobody has published, as a stolen key would sign (`C18`).
+                if rng.gen_bool(0.15) {
+                    slot_seq += rng.gen_range(1..=3);
+                }
                 atoms.push(OpsAtom::MarkAnswered {
                     target_author,
                     slot,
@@ -1260,9 +1321,13 @@ impl DstCluster {
             }
             3 => {
                 // ClosePost (author closing own post OR coordinator `dana` closing any member's post).
-                if let Some(&(target_author, slot, slot_inc, slot_seq)) =
+                if let Some(&(target_author, slot, slot_inc, mut slot_seq)) =
                     self.known_posts.choose(rng)
                 {
+                    // A coordinator sometimes closes a version nobody has published (`C18`).
+                    if target_author != self.peers[node_idx] && rng.gen_bool(0.15) {
+                        slot_seq += rng.gen_range(1..=3);
+                    }
                     if target_author == self.peers[node_idx] || node_idx == 1 || node_idx == 3 {
                         atoms.push(OpsAtom::ClosePost {
                             target_author,
@@ -1330,12 +1395,10 @@ impl DstCluster {
                     let hub = self.peers[4];
                     let guests = self.exact_guests(node_idx, hub);
                     let (slot, target_inc, target_seq) = match guests.choose(rng) {
-                        Some(&exact) if node_idx == 3 || rng.gen_bool(0.8) => exact,
-                        // A version this node has not seen (yet). Only `bo`, who is never
-                        // revoked: from `dana` this hits the open bug pinned by
-                        // `revoked_marks_on_unseen_versions_must_not_hide_live_entries`.
-                        _ if node_idx == 1 => (rng.gen_range(0..4), 1, rng.gen_range(1..=16)),
-                        _ => return,
+                        Some(&exact) if rng.gen_bool(0.8) => exact,
+                        // A version this node has not seen, and maybe nobody ever publishes
+                        // (`C18`).
+                        _ => (rng.gen_range(0..4), 1, rng.gen_range(1..=16)),
                     };
                     atoms.push(match rng.gen_range(0..10) {
                         0..=3 => OpsAtom::SetGuestDisposition {
@@ -1834,11 +1897,12 @@ impl DstCluster {
                     &project_view(&self.nodes[idx]),
                     &self.oracle.ghosts[idx].roster.revoked,
                 );
-                assert_eq!(
-                    live(idx),
-                    ref_live,
-                    "seed {}: P1 live-principal mismatch between node {ref_idx} and node {idx}!",
-                    self.seed
+                let got = live(idx);
+                assert!(
+                    got == ref_live,
+                    "seed {}: P1 live-principal mismatch between node {ref_idx} and node {idx}!{}",
+                    self.seed,
+                    quint_oracle::view_diff(&ref_live, &got)
                 );
             }
             let (p, c, f) = check_bulletin(&self.nodes[ref_idx]);
@@ -2455,8 +2519,12 @@ fn broken_states() -> Vec<(&'static str, Break)> {
                 hub: c.peers[4],
                 slot: 0,
             };
-            let row = c.nodes[0].committed.roll_call.get_mut(&sam);
-            row.expect("Sam's row").ver_dismissed_by.insert(dana);
+            let row = c.nodes[0]
+                .committed
+                .roll_call
+                .get_mut(&sam)
+                .expect("Sam's row");
+            row.ver_dismissed_by.insert(dana, (row.inc, row.seq));
         }),
         ("inv_f06_lamport_recovery", |c| {
             let rec = c.nodes[0].committed.bulletins.get_mut(&c.peers[3]);
@@ -2600,8 +2668,9 @@ fn exported_dst_run_has_the_shape_of_a_quint_trace() {
 }
 
 // ============================================================================
-// Open bugs found by this suite. Each test states the wanted behavior and fails today.
-// Run them with `cargo test -p lantern-ops --test dst_ops_islands -- --ignored`.
+// Bugs this suite found. The first two are fixed (`C18`, `C19`) and stay as regression tests.
+// The `#[ignore]`d ones are still open: each states the wanted behavior and fails today. Run them
+// with `cargo test -p lantern-ops --test dst_ops_islands -- --ignored`.
 // ============================================================================
 
 fn sign_one(kp: &MaskKeypair, seq: u64, atom: &OpsAtom) -> SignedOpsTxV1 {
@@ -2625,10 +2694,9 @@ fn receive(c: &DstCluster, st: &OpsState, tx: SignedOpsTxV1) -> OpsState {
     step(&step(st, ev).0, OpsEvent::DiskCommitOk).0
 }
 
-/// P1 + P6: a mark on a version nobody has published replaces the real entry with an empty
-/// placeholder, and revoking whoever signed it does not bring the entry back.
+/// P1 + P6 + C18: a mark on a version nobody has published used to replace the real entry with
+/// an empty placeholder, and revoking whoever signed it did not bring the entry back.
 #[test]
-#[ignore = "open bug: needs a spec decision (C1, C5, C15)"]
 fn revoked_marks_on_unseen_versions_must_not_hide_live_entries() {
     let c = DstCluster::new(0);
     let (ana, carol, dana, hub) = (c.peers[0], c.peers[2], c.peers[3], c.peers[4]);
@@ -2680,10 +2748,9 @@ fn revoked_marks_on_unseen_versions_must_not_hide_live_entries() {
     assert!(lost.is_empty(), "still hidden after the block: {lost:?}");
 }
 
-/// P1 + P7: losing lineage deletes a peer's signed ops but keeps their rows. When the peer is
-/// vouched for again the rows count as live, yet this node can no longer pass them on.
+/// P1 + P7 + C19: losing lineage used to delete a peer's signed ops but keep their rows. When the
+/// peer was vouched for again the rows counted as live, yet the node could not pass them on.
 #[test]
-#[ignore = "open bug: needs a spec decision (C12, D15)"]
 fn regained_lineage_must_not_leave_unsyncable_entries() {
     let c = DstCluster::new(0);
     let mia = &c.outsiders[0];
@@ -2715,4 +2782,87 @@ fn regained_lineage_must_not_leave_unsyncable_entries() {
         st.committed.op_log.values().any(|tx| tx.signer == mia.id),
         "mia's Help shows as Verified here, but no other hall can ever receive it"
     );
+}
+
+/// P1 + C14: a vouch for a blocked peer is refused, but one stored before the block stays. At the
+/// per-voucher cap that dead edge can crowd out a live one, so whether a peer is trusted depends
+/// on the order in which the block and the vouches arrived.
+#[test]
+#[ignore = "open bug: needs a spec decision (C13, C14)"]
+fn blocked_peer_must_not_crowd_out_a_live_vouch() {
+    let c = DstCluster::new(0);
+    let mut ids = [c.outsiders[0].id, c.outsiders[1].id];
+    ids.sort();
+    let [low, high] = ids;
+    let vouch = |peer: PeerId| OpsEvent::ReceiveRosterVouch {
+        vouch: RosterVouchV1::sign(&c.keypairs[3], &DST_CHANNEL_ID, peer, false, false, None)
+            .unwrap(),
+    };
+    let block = || OpsEvent::BlockPeer { peer: low };
+    let run = |events: [OpsEvent; 3]| {
+        let mut st = c.nodes[0].clone();
+        st.config.max_roster_vouches_per_voucher = 1;
+        for ev in events {
+            st = step(&step(&st, ev).0, OpsEvent::DiskCommitOk).0;
+        }
+        st.effective_roster().is_live_principal(&high)
+    };
+    let vouched_first = run([vouch(low), block(), vouch(high)]);
+    let blocked_first = run([block(), vouch(low), vouch(high)]);
+    assert!(
+        vouched_first && blocked_first,
+        "trusted only in some orders: vouched first {vouched_first}, blocked first {blocked_first}"
+    );
+}
+
+/// P1 + C6 + D15: a peer who is a coordinator through one sponsor and a plain member through
+/// another loses the coordinator role when the first sponsor is blocked. A close they signed
+/// while a coordinator keeps counting on a node that applied it earlier, while a node that
+/// learns of the block first refuses it, and no sync can settle the difference.
+#[test]
+#[ignore = "open bug: needs a spec decision (C6, D15)"]
+fn lost_coordinator_role_must_not_leave_a_close_some_nodes_refuse() {
+    let c = DstCluster::new(0);
+    let mia = &c.outsiders[0];
+    let vouch = |by: usize, coord: bool| OpsEvent::ReceiveRosterVouch {
+        vouch: RosterVouchV1::sign(&c.keypairs[by], &DST_CHANNEL_ID, mia.id, coord, coord, None)
+            .unwrap(),
+    };
+    let open = sign_one(
+        &c.keypairs[1],
+        1,
+        &OpsAtom::OpenPost {
+            slot: 0,
+            slot_inc: 1,
+            slot_seq: 1,
+            post_kind: PostKind::Need,
+            q_code: QCode::H2o,
+            body: "water".into(),
+        },
+    );
+    let close = sign_one(
+        &mia.kp,
+        1,
+        &OpsAtom::ClosePost {
+            target_author: c.peers[1],
+            slot: 0,
+            slot_inc: 1,
+            slot_seq: 1,
+        },
+    );
+    let durable = |st: &OpsState, ev| step(&step(st, ev).0, OpsEvent::DiskCommitOk).0;
+    let block = |st: &OpsState| step(st, OpsEvent::BlockPeer { peer: c.peers[3] }).0;
+    let vouched = |st: &OpsState| durable(&durable(st, vouch(3, true)), vouch(1, false));
+    let posted = |st: &OpsState| receive(&c, &receive(&c, st, open.clone()), close.clone());
+    let lifecycle = |st: &OpsState| {
+        let key = lantern_ops::BoardKey {
+            author: c.peers[1],
+            slot: 0,
+        };
+        project_view(st).board_view[&key].lifecycle.clone()
+    };
+
+    let closed_first = block(&posted(&vouched(&c.nodes[0])));
+    let blocked_first = posted(&vouched(&block(&c.nodes[0])));
+    assert_eq!(lifecycle(&closed_first), lifecycle(&blocked_first));
 }

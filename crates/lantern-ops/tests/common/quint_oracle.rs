@@ -37,26 +37,66 @@ use serde_json::{Value, json};
 pub struct CanonicalCheckIn {
     pub inc: u32,
     pub seq: u64,
-    pub has_body: bool,
     pub status: WelfareStatus,
     pub epoch_day: u32,
     pub signer: PeerId,
     pub dismissed_by: BTreeSet<PeerId>,
-    pub ver_cleared_by: BTreeSet<PeerId>,
-    pub ver_dismissed_by: BTreeSet<PeerId>,
+    /// `C18` mark registers: the newest row version each coordinator marked.
+    pub ver_cleared_by: BTreeMap<PeerId, (u32, u64)>,
+    pub ver_dismissed_by: BTreeMap<PeerId, (u32, u64)>,
+}
+
+/// `ops_spine.qnt` `marks_at`: signers whose mark is for exactly `version`.
+pub fn marks_at<V: PartialEq>(marks: &BTreeMap<PeerId, V>, version: &V) -> BTreeSet<PeerId> {
+    marks
+        .iter()
+        .filter(|(_, v)| *v == version)
+        .map(|(p, _)| *p)
+        .collect()
+}
+
+impl CanonicalCheckIn {
+    pub fn has_body(&self) -> bool {
+        self.inc > 0
+    }
+    pub fn cleared(&self) -> BTreeSet<PeerId> {
+        marks_at(&self.ver_cleared_by, &(self.inc, self.seq))
+    }
+    pub fn dismissed(&self) -> BTreeSet<PeerId> {
+        marks_at(&self.ver_dismissed_by, &(self.inc, self.seq))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanonicalPostSlot {
     pub slot_inc: u32,
     pub slot_seq: u32,
-    pub has_open_body: bool,
     pub post_kind: PostKind,
     pub q_code: u8,
     pub epoch_day: u32,
-    pub responders: BTreeSet<PeerId>,
-    pub author_closed: bool,
-    pub coord_closers: BTreeSet<PeerId>,
+    /// `C18` mark registers: the newest post version each member answered or coordinator closed.
+    pub responders: BTreeMap<PeerId, (u32, u32)>,
+    /// Newest version the author closed, `(0, 0)` if none.
+    pub author_closed: (u32, u32),
+    pub coord_closers: BTreeMap<PeerId, (u32, u32)>,
+}
+
+impl CanonicalPostSlot {
+    pub fn version(&self) -> (u32, u32) {
+        (self.slot_inc, self.slot_seq)
+    }
+    pub fn has_open_body(&self) -> bool {
+        self.slot_inc > 0
+    }
+    pub fn responders_now(&self) -> BTreeSet<PeerId> {
+        marks_at(&self.responders, &self.version())
+    }
+    pub fn coord_closers_now(&self) -> BTreeSet<PeerId> {
+        marks_at(&self.coord_closers, &self.version())
+    }
+    pub fn author_closed_now(&self) -> bool {
+        self.has_open_body() && self.author_closed == self.version()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,7 +140,6 @@ impl SpecRows {
                         CanonicalCheckIn {
                             inc: r.inc,
                             seq: r.seq,
-                            has_body: r.has_body,
                             status: r.status,
                             epoch_day: r.epoch_day,
                             signer: r.signer,
@@ -120,12 +159,11 @@ impl SpecRows {
                         CanonicalPostSlot {
                             slot_inc: r.slot_inc,
                             slot_seq: r.slot_seq,
-                            has_open_body: r.has_open_body,
                             post_kind: r.post_kind,
                             q_code: r.q_code.to_byte(),
                             epoch_day: r.epoch_day,
                             responders: r.responders.clone(),
-                            author_closed: r.author_closed,
+                            author_closed: r.author_closed.unwrap_or((0, 0)),
                             coord_closers: r.coord_closers.clone(),
                         },
                     )
@@ -355,7 +393,7 @@ fn any_live(set: &BTreeSet<PeerId>, revoked: &BTreeSet<PeerId>) -> bool {
 /// `F-05` + `C15`: hidden by a live mark on this exact version, or by a live slot-wide mark while
 /// the Hub is revoked.
 fn guest_dismissed(rec: &CanonicalCheckIn, revoked: &BTreeSet<PeerId>) -> bool {
-    any_live(&rec.ver_dismissed_by, revoked)
+    any_live(&rec.dismissed(), revoked)
         || (revoked.contains(&rec.signer) && any_live(&rec.dismissed_by, revoked))
 }
 
@@ -371,12 +409,12 @@ pub fn spec_project_view(st: &SpecRows, blk: &BTreeSet<PeerId>) -> CanonicalProj
     let roll_call_view = st
         .roll_call
         .iter()
-        .filter(|(_, rec)| rec.has_body && !guest_dismissed(rec, blk))
+        .filter(|(_, rec)| rec.has_body() && !guest_dismissed(rec, blk))
         .map(|(&subj, rec)| {
             let trust = match subj {
                 SubjectKey::Member(p) => badge(&p),
                 SubjectKey::Guest { hub, .. } => {
-                    if blk.contains(&hub) && !any_live(&rec.ver_cleared_by, blk) {
+                    if blk.contains(&hub) && !any_live(&rec.cleared(), blk) {
                         TrustBadge::Quarantined
                     } else {
                         TrustBadge::GuestViaHub
@@ -399,10 +437,11 @@ pub fn spec_project_view(st: &SpecRows, blk: &BTreeSet<PeerId>) -> CanonicalProj
     let board_view = st
         .board
         .iter()
-        .filter(|(_, rec)| rec.has_open_body)
+        .filter(|(_, rec)| rec.has_open_body())
         .map(|(&bkey, rec)| {
-            let live_resps: BTreeSet<PeerId> = rec.responders.difference(blk).copied().collect();
-            let lifecycle = if rec.author_closed || any_live(&rec.coord_closers, blk) {
+            let live_resps: BTreeSet<PeerId> =
+                rec.responders_now().difference(blk).copied().collect();
+            let lifecycle = if rec.author_closed_now() || any_live(&rec.coord_closers_now(), blk) {
                 PostLifecycleView::Closed
             } else if !live_resps.is_empty() {
                 PostLifecycleView::Answered(live_resps)
@@ -483,6 +522,42 @@ fn resolve<'a>(ids: impl IntoIterator<Item = &'a PeerId>, prefix: &[u8; 8]) -> O
     let mut hits = ids.into_iter().filter(|p| p.prefix8() == *prefix);
     let first = *hits.next()?;
     hits.next().is_none().then_some(first)
+}
+
+/// `ops_spine.qnt` `op_dormant` (`C19`): signed by, or marking an entry of, a peer that has lost
+/// every live lineage without being blocked.
+pub fn spec_dormant(tx: &SignedOpsTxV1, r: &SpecRoster, blocked: &BTreeSet<PeerId>) -> bool {
+    let unrooted: BTreeSet<PeerId> = r.revoked.difference(blocked).copied().collect();
+    let targets = |prefix: &[u8; 8]| unrooted.iter().any(|p| p.prefix8() == *prefix);
+    unrooted.contains(&tx.signer)
+        || tx.atoms.iter().any(|atom| match atom {
+            OpsAtomWire::MarkAnswered {
+                target_author_prefix,
+                ..
+            }
+            | OpsAtomWire::ClosePost {
+                target_author_prefix,
+                ..
+            }
+            | OpsAtomWire::AssignPost {
+                target_author_prefix,
+                ..
+            } => targets(target_author_prefix),
+            OpsAtomWire::DismissQuarantined { hub_prefix, .. }
+            | OpsAtomWire::SetGuestDisposition { hub_prefix, .. } => targets(hub_prefix),
+            _ => false,
+        })
+}
+
+/// True if an unrevoked signer's mark is for exactly `version`.
+fn live_at<V: PartialEq>(
+    marks: &BTreeMap<PeerId, V>,
+    version: &V,
+    revoked: &BTreeSet<PeerId>,
+) -> bool {
+    marks
+        .iter()
+        .any(|(p, v)| v == version && !revoked.contains(p))
 }
 
 fn unmodeled(atom: &OpsAtomWire) -> ! {
@@ -567,7 +642,7 @@ fn atom_took_effect(
                 at_v: &dyn Fn(&lantern_ops::PostSlotRecord) -> bool| {
         st.board.get(&BoardKey { author, slot }).is_some_and(|rec| {
             let cur = (rec.slot_inc, rec.slot_seq);
-            cur > v || (cur == v && at_v(rec))
+            cur > v || at_v(rec)
         })
     };
     let row = |k: SubjectKey| {
@@ -586,15 +661,20 @@ fn atom_took_effect(
             slot_inc,
             slot_seq,
             ..
-        } => post(s, *slot, (*slot_inc, *slot_seq), &|r| r.has_open_body),
+        } => post(s, *slot, (*slot_inc, *slot_seq), &|r| {
+            (r.slot_inc, r.slot_seq) == (*slot_inc, *slot_seq)
+        }),
         OpsAtomWire::MarkAnswered {
             target_author_prefix,
             slot,
             slot_inc,
             slot_seq,
         } => resolve(known, target_author_prefix).is_some_and(|a| {
+            // C18: the mark is in the signer's register, or a newer one of theirs replaced it.
             post(a, *slot, (*slot_inc, *slot_seq), &|r| {
-                r.responders.contains(&s)
+                r.responders
+                    .get(&s)
+                    .is_some_and(|v| *v >= (*slot_inc, *slot_seq))
             })
         }),
         OpsAtomWire::ClosePost {
@@ -604,11 +684,12 @@ fn atom_took_effect(
             slot_seq,
         } => resolve(known, target_author_prefix).is_some_and(|a| {
             post(a, *slot, (*slot_inc, *slot_seq), &|r| {
-                if a == s {
-                    r.author_closed
+                let v = if a == s {
+                    r.author_closed.as_ref()
                 } else {
-                    r.coord_closers.contains(&s)
-                }
+                    r.coord_closers.get(&s)
+                };
+                v.is_some_and(|v| *v >= (*slot_inc, *slot_seq))
             })
         }),
         OpsAtomWire::PinBlob { blob_hash, .. } => {
@@ -633,7 +714,9 @@ fn atom_took_effect(
                     ClearQuarantineAction::Dismiss => &r.ver_dismissed_by,
                 };
                 (r.inc, r.seq) > (*target_inc, *target_seq)
-                    || ((r.inc, r.seq) == (*target_inc, *target_seq) && marks.contains(&s))
+                    || marks
+                        .get(&s)
+                        .is_some_and(|v| *v >= (*target_inc, *target_seq))
             }),
         OpsAtomWire::SetBulletin { .. } => st
             .bulletins
@@ -1199,9 +1282,11 @@ impl SpineSpecOracle {
     // State conjuncts
     // ------------------------------------------------------------------------
 
-    /// P6 + P7 + D15: nothing signed by a revoked principal is ever transmitted.
+    /// P6 + P7 + D15 + C19: nothing signed by a revoked principal, and nothing dormant, is ever
+    /// transmitted.
     fn check_effects(&self, idx: usize, effs: &[OpsEffect]) -> Check {
-        let revoked = &self.ghosts[idx].roster.revoked;
+        let g = &self.ghosts[idx];
+        let revoked = &g.roster.revoked;
         for e in effs {
             let sent = match e {
                 OpsEffect::BroadcastOpsFrame(tx) => std::slice::from_ref(tx),
@@ -1211,6 +1296,14 @@ impl SpineSpecOracle {
             ensure!(
                 sent.iter().all(|tx| !revoked.contains(&tx.signer)),
                 "inv_p6_revoked_containment: transmitted an op signed by a revoked principal"
+            );
+            let repair = matches!(e, OpsEffect::SendRepairBatch { .. });
+            ensure!(
+                !repair
+                    || sent
+                        .iter()
+                        .all(|tx| !spec_dormant(tx, &g.roster, &g.ever_blocked)),
+                "inv_d15_roster_lineage: offered an op that waits on a peer with no lineage"
             );
         }
         Ok(())
@@ -1320,7 +1413,10 @@ impl SpineSpecOracle {
             let rec = &st.board[k];
             let ok = match &post.lifecycle {
                 PostLifecycleView::Answered(rs) => !rs.is_empty() && rs.is_disjoint(blk),
-                PostLifecycleView::Closed => rec.author_closed || any_live(&rec.coord_closers, blk),
+                PostLifecycleView::Closed => {
+                    let v = (rec.slot_inc, rec.slot_seq);
+                    rec.author_closed == Some(v) || live_at(&rec.coord_closers, &v, blk)
+                }
                 PostLifecycleView::Open => true,
             };
             ensure!(
@@ -1339,29 +1435,35 @@ impl SpineSpecOracle {
             let row = g.full.roll_call_view.get(subj);
             match subj {
                 SubjectKey::Member(p) => ensure!(
-                    !(blk.contains(p) && rec.has_body)
+                    !(blk.contains(p) && rec.inc > 0)
                         || row.is_some_and(|v| v.trust == TrustBadge::Quarantined),
                     "inv_p6_revoked_containment: revoked member is not Quarantined"
                 ),
                 SubjectKey::Guest { hub: h, slot } => {
-                    let dismissed = any_live(&rec.ver_dismissed_by, blk)
+                    let version = (rec.inc, rec.seq);
+                    let dismissed = live_at(&rec.ver_dismissed_by, &version, blk)
                         || (blk.contains(h) && any_live(&rec.dismissed_by, blk));
                     ensure!(
-                        row.is_some() == (rec.has_body && !dismissed),
+                        row.is_some() == (rec.inc > 0 && !dismissed),
                         "inv_f05_guest_disposition: wrong visibility for {subj:?}"
                     );
                     ensure!(
                         !blk.contains(h)
-                            || any_live(&rec.ver_cleared_by, blk)
+                            || live_at(&rec.ver_cleared_by, &version, blk)
                             || row.is_none_or(|v| v.trust == TrustBadge::Quarantined),
                         "inv_p6_revoked_containment: guest of a revoked Hub is trusted"
                     );
-                    // F-05: every live exact mark has its signed op for this exact version.
+                    // F-05 + C18: every live mark, counting or still waiting, is for this version
+                    // or a newer one and has its signed op for exactly the version it names.
                     for (marks, want) in [
                         (&rec.ver_dismissed_by, ClearQuarantineAction::Dismiss),
                         (&rec.ver_cleared_by, ClearQuarantineAction::Keep),
                     ] {
-                        for c in marks.difference(blk) {
+                        for (c, marked) in marks.iter().filter(|(c, _)| !blk.contains(c)) {
+                            ensure!(
+                                *marked >= version,
+                                "inv_f05_guest_disposition: stale {want:?} kept on {subj:?}"
+                            );
                             let backed = st.op_log.values().any(|tx| {
                                 tx.signer == *c
                                     && tx.atoms.iter().any(|at| {
@@ -1370,7 +1472,7 @@ impl SpineSpecOracle {
                                         } if *action == want
                                             && *hub_prefix == h.prefix8()
                                             && s == slot
-                                            && (*target_inc, *target_seq) == (rec.inc, rec.seq))
+                                            && (*target_inc, *target_seq) == *marked)
                                     })
                             });
                             ensure!(
@@ -1491,6 +1593,75 @@ impl SpineSpecOracle {
             n.blocked_latch.is_subset(blk) && n.revoked_set().is_subset(blk),
             "inv_d15_roster_lineage: revoked set disagrees with the spec"
         );
+
+        // P1 + C18: only its owner's own op sets an entry's version, so nobody else's mark can
+        // hide or replace it. Every body is at a version its owner published, and never older
+        // than one this node has applied.
+        for (k, rec) in &st.board {
+            let published = |tx: &SignedOpsTxV1| {
+                tx.signer == k.author
+                    && tx.atoms.iter().any(|at| {
+                        matches!(at,
+                            OpsAtomWire::OpenPost { slot, slot_inc, slot_seq, .. }
+                            | OpsAtomWire::OpenPostV2 { slot, slot_inc, slot_seq, .. }
+                            if *slot == k.slot && (*slot_inc, *slot_seq) == (rec.slot_inc, rec.slot_seq))
+                    })
+            };
+            ensure!(
+                rec.slot_inc == 0 || g.applied.values().any(published),
+                "inv_p1_convergence: post {k:?} is at a version its author never published"
+            );
+        }
+        for (subj, rec) in &st.roll_call {
+            ensure!(
+                rec.inc == 0
+                    || g.applied
+                        .values()
+                        .any(|tx| tx.signer == rec.signer && (tx.inc, tx.seq) == (rec.inc, rec.seq)),
+                "inv_p1_convergence: row {subj:?} is at a version its owner never published"
+            );
+        }
+        for tx in g.applied.values() {
+            for atom in &tx.atoms {
+                let held = match atom {
+                    OpsAtomWire::OpenPost {
+                        slot,
+                        slot_inc,
+                        slot_seq,
+                        ..
+                    }
+                    | OpsAtomWire::OpenPostV2 {
+                        slot,
+                        slot_inc,
+                        slot_seq,
+                        ..
+                    } => st
+                        .board
+                        .get(&BoardKey {
+                            author: tx.signer,
+                            slot: *slot,
+                        })
+                        .is_some_and(|r| (r.slot_inc, r.slot_seq) >= (*slot_inc, *slot_seq)),
+                    OpsAtomWire::MemberCheckIn { .. } => st
+                        .roll_call
+                        .get(&SubjectKey::Member(tx.signer))
+                        .is_some_and(|r| (r.inc, r.seq) >= (tx.inc, tx.seq)),
+                    OpsAtomWire::GuestCheckIn { slot, .. } => st
+                        .roll_call
+                        .get(&SubjectKey::Guest {
+                            hub: tx.signer,
+                            slot: *slot,
+                        })
+                        .is_some_and(|r| (r.inc, r.seq) >= (tx.inc, tx.seq)),
+                    _ => true,
+                };
+                ensure!(
+                    held,
+                    "inv_p1_convergence: an applied entry by {:?} is gone or older than applied",
+                    tx.signer
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1557,7 +1728,7 @@ impl SpineSpecOracle {
         cfg.coordinators.clone_from(&r.coordinators);
         cfg.hub_relays.clone_from(&r.hub_relays);
         let mut compacted = n.committed.clone();
-        compact_op_log(&mut compacted, &r.revoked, &cfg);
+        compact_op_log(&mut compacted, &n.blocked_latch, &r.revoked, &cfg);
 
         let mut fresh = OpsState::new(n.config.clone(), n.committed.epoch_floor);
         fresh.blocked_latch.clone_from(&n.blocked_latch);
@@ -1568,7 +1739,7 @@ impl SpineSpecOracle {
         let ops: Vec<SignedOpsTxV1> = compacted
             .op_log
             .into_values()
-            .filter(|tx| !r.revoked.contains(&tx.signer))
+            .filter(|tx| !r.revoked.contains(&tx.signer) && !spec_dormant(tx, r, &n.blocked_latch))
             .collect();
         let carrier = r
             .members
@@ -1665,13 +1836,18 @@ fn check_monotone(cur: &CommittedOpsStore, next: &CommittedOpsStore) -> Check {
             return Err(format!("inv_p5_bounded_anti_zombie: post {k:?} vanished"));
         };
         let (vo, vn) = ((old.slot_inc, old.slot_seq), (new.slot_inc, new.slot_seq));
+        // C18: at one version a register only moves to a newer version; a newer body may drop
+        // marks for the older one, never marks for itself or later.
+        let kept = |o: &BTreeMap<PeerId, (u32, u32)>, n: &BTreeMap<PeerId, (u32, u32)>| {
+            o.iter()
+                .all(|(p, v)| *v < vn || n.get(p).is_some_and(|w| w >= v))
+        };
         ensure!(
-            vn > vo
-                || (vn == vo
-                    && new.author_closed >= old.author_closed
-                    && new.has_open_body >= old.has_open_body
-                    && old.coord_closers.is_subset(&new.coord_closers)
-                    && old.responders.is_subset(&new.responders)),
+            vn >= vo
+                && (old.author_closed.is_none_or(|v| v < vn)
+                    || new.author_closed >= old.author_closed)
+                && kept(&old.coord_closers, &new.coord_closers)
+                && kept(&old.responders, &new.responders),
             "inv_p5_bounded_anti_zombie: post {k:?} went backwards"
         );
     }
@@ -1680,12 +1856,14 @@ fn check_monotone(cur: &CommittedOpsStore, next: &CommittedOpsStore) -> Check {
             return Err(format!("inv_p3_clockless_help_first: row {k:?} vanished"));
         };
         let (vo, vn) = ((old.inc, old.seq), (new.inc, new.seq));
+        let kept = |o: &BTreeMap<PeerId, (u32, u64)>, n: &BTreeMap<PeerId, (u32, u64)>| {
+            o.iter()
+                .all(|(p, v)| *v < vn || n.get(p).is_some_and(|w| w >= v))
+        };
         ensure!(
-            vn > vo
-                || (vn == vo
-                    && new.has_body >= old.has_body
-                    && old.ver_cleared_by.is_subset(&new.ver_cleared_by)
-                    && old.ver_dismissed_by.is_subset(&new.ver_dismissed_by)),
+            vn >= vo
+                && kept(&old.ver_cleared_by, &new.ver_cleared_by)
+                && kept(&old.ver_dismissed_by, &new.ver_dismissed_by),
             "inv_p3_clockless_help_first: row {k:?} went backwards"
         );
     }
@@ -1720,7 +1898,7 @@ fn check_slot_choice(g: &NodeGhost, pre: &OpsState, tx: &SignedOpsTxV1) -> Check
                         slot,
                     })
                     .is_some_and(|r| {
-                        r.has_body && r.status == WelfareStatus::Help && !guest_dismissed(r, blk)
+                        r.has_body() && r.status == WelfareStatus::Help && !guest_dismissed(r, blk)
                     })
                 };
                 ensure!(
@@ -1736,11 +1914,12 @@ fn check_slot_choice(g: &NodeGhost, pre: &OpsState, tx: &SignedOpsTxV1) -> Check
                             slot,
                         })
                         .is_some_and(|r| {
-                            r.has_open_body
+                            let v = (r.slot_inc, r.slot_seq);
+                            r.slot_inc > 0
                                 && r.post_kind == PostKind::Need
-                                && !r.author_closed
-                                && !any_live(&r.coord_closers, blk)
-                                && !any_live(&r.responders, blk)
+                                && r.author_closed != Some(v)
+                                && !live_at(&r.coord_closers, &v, blk)
+                                && !live_at(&r.responders, &v, blk)
                         })
                 };
                 ensure!(
@@ -1790,6 +1969,10 @@ fn itf_map(items: impl IntoIterator<Item = (Value, Value)>) -> Value {
     json!({ "#map": items.into_iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>() })
 }
 
+fn itf_ver<A: Into<u64>, B: Into<u64>>(v: (A, B)) -> Value {
+    json!({ "#tup": [itf_int(v.0), itf_int(v.1)] })
+}
+
 fn itf_tag(tag: &str) -> Value {
     json!({ "tag": tag, "value": { "#tup": [] } })
 }
@@ -1814,6 +1997,14 @@ impl ItfNames {
 
     fn peers<'a>(&self, ps: impl IntoIterator<Item = &'a PeerId>) -> Value {
         itf_set(ps.into_iter().map(|p| self.peer(p)))
+    }
+
+    fn marks<A, B>(&self, marks: &BTreeMap<PeerId, (A, B)>) -> Value
+    where
+        A: Into<u64> + Copy,
+        B: Into<u64> + Copy,
+    {
+        itf_map(marks.iter().map(|(p, v)| (self.peer(p), itf_ver(*v))))
     }
 
     fn blob(&self, h: &BlobHash) -> Value {
@@ -1962,20 +2153,21 @@ impl ItfNames {
             "local_inc": itf_int(st.local_inc),
             "local_seq": itf_int(st.local_seq),
             "roll_call": itf_map(rows.roll_call.iter().map(|(k, r)| (self.subject(k), json!({
-                "inc": itf_int(r.inc), "seq": itf_int(r.seq), "has_body": r.has_body,
+                "inc": itf_int(r.inc), "seq": itf_int(r.seq),
                 "status": itf_status(r.status), "epoch_day": itf_int(r.epoch_day),
                 "signer": self.peer(&r.signer), "dismissed_by": self.peers(&r.dismissed_by),
-                "ver_cleared_by": self.peers(&r.ver_cleared_by),
-                "ver_dismissed_by": self.peers(&r.ver_dismissed_by),
+                "ver_cleared_by": self.marks(&r.ver_cleared_by),
+                "ver_dismissed_by": self.marks(&r.ver_dismissed_by),
             })))),
             "board": itf_map(rows.board.iter().map(|(k, r)| (
                 json!({ "author": self.peer(&k.author), "slot": itf_int(k.slot) }),
                 json!({
                     "slot_inc": itf_int(r.slot_inc), "slot_seq": itf_int(r.slot_seq),
-                    "has_open_body": r.has_open_body, "post_kind": itf_kind(r.post_kind),
+                    "post_kind": itf_kind(r.post_kind),
                     "q_code": itf_int(r.q_code), "epoch_day": itf_int(r.epoch_day),
-                    "responders": self.peers(&r.responders), "author_closed": r.author_closed,
-                    "coord_closers": self.peers(&r.coord_closers),
+                    "responders": self.marks(&r.responders),
+                    "author_closed": itf_ver(r.author_closed),
+                    "coord_closers": self.marks(&r.coord_closers),
                 }),
             ))),
             "blob_pins": itf_map(rows.blob_pins.iter().map(|(h, p)| (self.blob(h), self.peers(p)))),

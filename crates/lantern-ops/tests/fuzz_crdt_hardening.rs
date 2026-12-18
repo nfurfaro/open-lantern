@@ -607,7 +607,12 @@ fn ingest_and_compact(node: &mut OpsState, carrier: PeerId, ops: Vec<SignedOpsTx
     };
     // Explicitly invoke `compact_op_log` after EVERY step (even no-op duplicate steps) to
     // stress idempotence and verify zero winning equivocation facts are ever pruned.
-    compact_op_log(&mut node.committed, &node.blocked_latch, &node.config);
+    compact_op_log(
+        &mut node.committed,
+        &node.blocked_latch,
+        &node.blocked_latch,
+        &node.config,
+    );
 }
 
 fn apply_block_and_compact(node: &mut OpsState, peer: PeerId) {
@@ -618,7 +623,12 @@ fn apply_block_and_compact(node: &mut OpsState, peer: PeerId) {
         (s1, Vec::new())
     };
     *node = s2;
-    compact_op_log(&mut node.committed, &node.blocked_latch, &node.config);
+    compact_op_log(
+        &mut node.committed,
+        &node.blocked_latch,
+        &node.blocked_latch,
+        &node.config,
+    );
 }
 
 fn sync_via_digests_to_quiescence(src: &mut OpsState, dst: &mut OpsState, rng: &mut ChaCha8Rng) {
@@ -1768,14 +1778,13 @@ fn fuzz_f10_u32_max_slot_seq_not_born_closed_and_inc_u32_max_rejected() {
             PostSlotRecord {
                 slot_inc: 1,
                 slot_seq: u32::MAX,
-                has_open_body: true,
                 post_kind: PostKind::Need,
                 q_code: QCode::Pwr,
                 body: "retired-at-u32-max".into(),
                 epoch_day: BASE_EPOCH_DAY,
-                responders: BTreeSet::new(),
-                author_closed: true,
-                coord_closers: BTreeSet::new(),
+                responders: BTreeMap::new(),
+                author_closed: Some((1, u32::MAX)),
+                coord_closers: BTreeMap::new(),
                 urgency: Urgency::Standard,
                 confirmed: false,
                 place: String::new(),

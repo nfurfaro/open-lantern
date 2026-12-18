@@ -2176,11 +2176,10 @@ impl HubServerState {
             Option<Fingerprint>,
         )> = Vec::new();
         for (bkey, rec) in &self.runtime.state.committed.board {
-            if bkey.author != self_id || !rec.has_open_body {
+            if bkey.author != self_id || !rec.has_open_body() {
                 continue;
             }
-            let is_closed =
-                rec.author_closed || rec.coord_closers.iter().any(|c| !old_blk.contains(c));
+            let is_closed = rec.is_author_closed() || !rec.coord_closers_live(&old_blk).is_empty();
             if is_closed {
                 continue;
             }
@@ -5512,9 +5511,9 @@ fn ingest_stock_radio_ops_text_with_origin(
                 .retain(|_, seen| now.saturating_duration_since(*seen) < RADIO_AID_ECHO_TTL);
             let still_open_on_hub = hub.runtime.state.committed.board.iter().any(|(bk, rec)| {
                 bk.author == self_id
-                    && rec.has_open_body
-                    && !rec.author_closed
-                    && rec.coord_closers.is_empty()
+                    && rec.has_open_body()
+                    && !rec.is_author_closed()
+                    && rec.coord_closers_live(&BTreeSet::new()).is_empty()
                     && rec.post_kind == kind
                     && rec.q_code == q_code
                     && rec.body == body
@@ -8052,11 +8051,10 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
             if rec.slot_inc != slot_inc || rec.slot_seq != slot_seq {
                 return HttpResponse::html_error("404 Not Found", "That post has been replaced.");
             }
-            let already_closed = rec.author_closed
-                || rec
-                    .coord_closers
-                    .iter()
-                    .any(|c| !state.runtime.state.blocked_latch.contains(c));
+            let already_closed = rec.is_author_closed()
+                || !rec
+                    .coord_closers_live(&state.runtime.state.blocked_latch)
+                    .is_empty();
             let self_id = state.runtime.state.config.self_id;
             let Ok(next_lamport) =
                 rec.next_assign_lamport_for(self_id, &state.runtime.state.revoked_set())

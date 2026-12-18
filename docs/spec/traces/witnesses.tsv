@@ -18,6 +18,9 @@ wit_f01_equiv_compacted_sync	0x42	2000	45
 wit_f05_dismiss_revoke_and_reuse	0x42	2000	45
 wit_f06_lamport_self_healed	0x42	2000	45
 wit_d15_burn_revokes_lineage	0x42	2000	45
-wit_d15_transitive_coordinator_lineage	0x400000000	5000	45
+wit_d15_transitive_coordinator_lineage	0x42	5000	45
 wit_d15_cap_eviction_revokes	0x42	10000	45
-wit_c16_genuine_burn_despite_lie	0x1800000000	5000	45
+wit_c16_genuine_burn_despite_lie	0x200000042	5000	45
+wit_c18_unseen_answer_waits	0x42	5000	45
+wit_c18_unseen_dismiss_waits	0x42	10000	45
+wit_c19_dormant_op_regained	0x42	5000	45

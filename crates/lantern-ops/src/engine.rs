@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use lantern_crypto::{MaskKeypair, verify_pq_burn_preimage};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::codebook::QCode;
 use crate::roster::{
     EffectiveRoster, MAX_ROSTER_VOUCHES_PER_VOUCHER, RosterVouchEdges, SelfBurnCommits,
     compute_effective_roster, join_roster_vouch, join_self_burn_commit, self_burn_commits_of,
@@ -20,10 +21,11 @@ use crate::types::{
     BlobHash, BlobPinEntry, BlobPinRecord, BlobPinView, BoardKey, BulletinRecord, BulletinView,
     ChannelAuthMode, CheckInRecord, CheckInView, ClearQuarantineAction, ClockBadge,
     DEFAULT_MAX_BLOBS_PER_MEMBER, DEFAULT_MAX_EPOCH_STEP_DAYS, DEFAULT_MAX_GUESTS_PER_HUB,
-    DEFAULT_MAX_POST_SLOTS, DEFAULT_MAX_TEAMS_PER_HUB, FlockTag, MAX_TX_ATOMS, MAX_WIRE_GUEST_SLOT,
-    OpHash, OpsAlarmReason, OpsAtom, OpsEffect, OpsEvent, PeerId, PostAssignmentRecord, PostKind,
-    PostLifecycleView, PostSlotRecord, PostView, ProjectedView, SubjectKey, TaskState,
-    TeamCheckInRecord, TeamKey, TeamView, TrustBadge, Urgency, WelfareStatus,
+    DEFAULT_MAX_POST_SLOTS, DEFAULT_MAX_TEAMS_PER_HUB, FlockTag, GeoPoint, MAX_TX_ATOMS,
+    MAX_WIRE_GUEST_SLOT, OpHash, OpsAlarmReason, OpsAtom, OpsEffect, OpsEvent, PeerId,
+    PostAssignmentRecord, PostKind, PostLifecycleView, PostSlotRecord, PostView, ProjectedView,
+    SubjectKey, TaskState, TeamCheckInRecord, TeamKey, TeamView, TrustBadge, Urgency,
+    WelfareStatus,
 };
 use crate::wire::{
     OpsAtomWire, PqBurnRevocationV1, SIGNED_TX_MAX_ATOMS_BYTES, SignedOpsTxV1, WireError,
@@ -234,13 +236,13 @@ fn store_principals(store: &CommittedOpsStore) -> BTreeSet<PeerId> {
         };
         out.insert(rec.signer);
         out.extend(rec.dismissed_by.iter().copied());
-        out.extend(rec.ver_cleared_by.iter().copied());
-        out.extend(rec.ver_dismissed_by.iter().copied());
+        out.extend(rec.ver_cleared_by.keys().copied());
+        out.extend(rec.ver_dismissed_by.keys().copied());
     }
     for (key, rec) in &store.board {
         out.insert(key.author);
-        out.extend(rec.responders.iter().copied());
-        out.extend(rec.coord_closers.iter().copied());
+        out.extend(rec.responders.keys().copied());
+        out.extend(rec.coord_closers.keys().copied());
         out.extend(rec.assignments.keys().copied());
     }
     for rec in store.blob_pins.values() {
@@ -584,11 +586,11 @@ pub fn select_hub_guest_slot_live(
 /// `Unused(0) < Closed(1) < Answered(2) < Open Offer(3) < Unconfirmed Standard Need(4)
 ///  < Unconfirmed Urgent Need(5) < Unconfirmed Emergency Need(6) < Confirmed Need(7)`.
 pub fn slot_reuse_priority(rec: &PostSlotRecord, blocked: &BTreeSet<PeerId>) -> u8 {
-    if !rec.has_open_body {
+    if !rec.has_open_body() {
         return 0;
     }
-    let is_closed = rec.author_closed || rec.coord_closers.iter().any(|c| !blocked.contains(c));
-    let is_answered = rec.responders.iter().any(|r| !blocked.contains(r));
+    let is_closed = rec.is_author_closed() || !rec.coord_closers_live(blocked).is_empty();
+    let is_answered = !rec.responders_live(blocked).is_empty();
     if is_closed {
         1
     } else if is_answered {
@@ -937,6 +939,56 @@ fn validate_and_resolve_tx(
     Some((op_hash, resolved))
 }
 
+/// Body fields of a post in whole-atom tie-break order (`F-01`).
+fn post_body_rank(
+    rec: &PostSlotRecord,
+) -> (u8, u8, bool, QCode, &str, &str, &str, Option<GeoPoint>, u32) {
+    (
+        rec.post_kind.rank(),
+        rec.urgency.to_bits(),
+        rec.confirmed,
+        rec.q_code,
+        rec.body.as_str(),
+        rec.place.as_str(),
+        rec.contact.as_str(),
+        rec.geo,
+        rec.epoch_day,
+    )
+}
+
+/// Join an author's `OpenPost` body into its slot (`C5`, `F-01`, `C18`). Only this sets the
+/// slot's version; marks that were waiting for `incoming`'s version start to count, and marks
+/// for older versions are dropped.
+fn merge_open_post(store: &mut CommittedOpsStore, bkey: BoardKey, incoming: PostSlotRecord) {
+    let rec = store
+        .board
+        .entry(bkey)
+        .or_insert_with(PostSlotRecord::empty);
+    let replace_body = match incoming.version().cmp(&rec.version()) {
+        Ordering::Greater => true,
+        Ordering::Equal => post_body_rank(&incoming) > post_body_rank(rec),
+        Ordering::Less => false,
+    };
+    if replace_body {
+        *rec = PostSlotRecord {
+            responders: std::mem::take(&mut rec.responders),
+            author_closed: rec.author_closed,
+            coord_closers: std::mem::take(&mut rec.coord_closers),
+            assignments: std::mem::take(&mut rec.assignments),
+            ..incoming
+        };
+        rec.prune_stale_marks();
+    }
+}
+
+/// Raise `who`'s mark register to `version` if that is newer (`C18`).
+fn raise_mark<V: Ord + Copy>(marks: &mut BTreeMap<PeerId, V>, who: PeerId, version: V) {
+    let cur = marks.entry(who).or_insert(version);
+    if version > *cur {
+        *cur = version;
+    }
+}
+
 fn apply_atom(
     config: &OpsConfig,
     store: &mut CommittedOpsStore,
@@ -949,49 +1001,34 @@ fn apply_atom(
             q_code,
             note,
         } => {
-            let subj = SubjectKey::Member(tx.signer);
-            let incoming = CheckInRecord {
-                inc: tx.inc,
-                seq: tx.seq,
-                has_body: true,
-                status: *status,
-                q_code: *q_code,
-                handle: String::new(),
-                note: note.clone(),
-                epoch_day: tx.epoch_day,
-                signer: tx.signer,
-                dismissed_by: BTreeSet::new(),
-                ver_cleared_by: BTreeSet::new(),
-                ver_dismissed_by: BTreeSet::new(),
+            let rec = store
+                .roll_call
+                .entry(SubjectKey::Member(tx.signer))
+                .or_insert_with(|| CheckInRecord::empty_placeholder(tx.signer));
+            let replace_body = match (tx.inc, tx.seq).cmp(&rec.version()) {
+                Ordering::Greater => true,
+                // F-01: Whole-atom deterministic tuple tie-break (zero Franken-record field tearing).
+                Ordering::Equal => {
+                    (status.rank(), *q_code, note.as_str(), tx.epoch_day)
+                        > (
+                            rec.status.rank(),
+                            rec.q_code,
+                            rec.note.as_str(),
+                            rec.epoch_day,
+                        )
+                }
+                Ordering::Less => false,
             };
-            match store.roll_call.get(&subj) {
-                None => {
-                    store.roll_call.insert(subj, incoming);
-                }
-                Some(cur) => {
-                    if pair_gt_u64(incoming.inc, incoming.seq, cur.inc, cur.seq) {
-                        store.roll_call.insert(subj, incoming);
-                    } else if incoming.inc == cur.inc && incoming.seq == cur.seq {
-                        // F-01: Whole-atom deterministic tuple tie-break (zero Franken-record field tearing).
-                        let replace_body = !cur.has_body
-                            || (status.rank(), *q_code, note.as_str(), tx.epoch_day)
-                                > (
-                                    cur.status.rank(),
-                                    cur.q_code,
-                                    cur.note.as_str(),
-                                    cur.epoch_day,
-                                );
-                        if replace_body {
-                            let merged = CheckInRecord {
-                                dismissed_by: cur.dismissed_by.clone(),
-                                ver_cleared_by: cur.ver_cleared_by.clone(),
-                                ver_dismissed_by: cur.ver_dismissed_by.clone(),
-                                ..incoming
-                            };
-                            store.roll_call.insert(subj, merged);
-                        }
-                    }
-                }
+            if replace_body {
+                rec.inc = tx.inc;
+                rec.seq = tx.seq;
+                rec.status = *status;
+                rec.q_code = *q_code;
+                rec.handle = String::new();
+                rec.note = note.clone();
+                rec.epoch_day = tx.epoch_day;
+                rec.signer = tx.signer;
+                rec.prune_stale_marks();
             }
         }
         OpsAtom::GuestCheckIn {
@@ -1000,54 +1037,41 @@ fn apply_atom(
             handle,
             note,
         } => {
-            let subj = SubjectKey::Guest {
-                hub: tx.signer,
-                slot: *slot,
-            };
-            let mut incoming = CheckInRecord {
-                inc: tx.inc,
-                seq: tx.seq,
-                has_body: true,
-                status: *status,
-                q_code: crate::codebook::QCode::NONE,
-                handle: handle.clone(),
-                note: note.clone(),
-                epoch_day: tx.epoch_day,
-                signer: tx.signer,
-                dismissed_by: BTreeSet::new(),
-                ver_cleared_by: BTreeSet::new(),
-                ver_dismissed_by: BTreeSet::new(),
-            };
-            match store.roll_call.get(&subj) {
-                None => {
-                    store.roll_call.insert(subj, incoming);
+            // P1 + C2 + C15: slot-wide `0x07` dismissals outlive slot reuse, and coordinator
+            // marks that arrived first wait in the placeholder for their version (`C18`).
+            let rec = store
+                .roll_call
+                .entry(SubjectKey::Guest {
+                    hub: tx.signer,
+                    slot: *slot,
+                })
+                .or_insert_with(|| CheckInRecord::empty_placeholder(tx.signer));
+            let replace_body = match (tx.inc, tx.seq).cmp(&rec.version()) {
+                // F-05: marks for the older occupant are pruned, so a new guest in
+                // `(hub, slot)` is never poisoned.
+                Ordering::Greater => true,
+                // F-01: Whole-atom tuple tie-break on body fields.
+                Ordering::Equal => {
+                    (status.rank(), handle.as_str(), note.as_str(), tx.epoch_day)
+                        > (
+                            rec.status.rank(),
+                            rec.handle.as_str(),
+                            rec.note.as_str(),
+                            rec.epoch_day,
+                        )
                 }
-                Some(cur) => {
-                    // P1 + C2 + C15: slot-wide `0x07` dismissals outlive slot reuse.
-                    incoming.dismissed_by = cur.dismissed_by.clone();
-                    if pair_gt_u64(incoming.inc, incoming.seq, cur.inc, cur.seq) {
-                        // F-05: Strictly newer `(inc', seq') > (cur.inc, cur.seq)` resets
-                        // version-bound `ver_cleared_by` and `ver_dismissed_by` to empty so
-                        // future occupants of `(hub, slot)` are NEVER poisoned!
-                        store.roll_call.insert(subj, incoming);
-                    } else if incoming.inc == cur.inc && incoming.seq == cur.seq {
-                        // F-01 + F-05: Whole-atom tuple tie-break on body fields while joining
-                        // cleanly with any pre-staged `0x0C SetGuestDisposition` (`!cur.has_body`).
-                        incoming.ver_cleared_by = cur.ver_cleared_by.clone();
-                        incoming.ver_dismissed_by = cur.ver_dismissed_by.clone();
-                        let replace_body = !cur.has_body
-                            || (status.rank(), handle.as_str(), note.as_str(), tx.epoch_day)
-                                > (
-                                    cur.status.rank(),
-                                    cur.handle.as_str(),
-                                    cur.note.as_str(),
-                                    cur.epoch_day,
-                                );
-                        if replace_body {
-                            store.roll_call.insert(subj, incoming);
-                        }
-                    }
-                }
+                Ordering::Less => false,
+            };
+            if replace_body {
+                rec.inc = tx.inc;
+                rec.seq = tx.seq;
+                rec.status = *status;
+                rec.q_code = crate::codebook::QCode::NONE;
+                rec.handle = handle.clone();
+                rec.note = note.clone();
+                rec.epoch_day = tx.epoch_day;
+                rec.signer = tx.signer;
+                rec.prune_stale_marks();
             }
         }
         OpsAtom::OpenPost {
@@ -1062,85 +1086,16 @@ fn apply_atom(
                 author: tx.signer,
                 slot: *slot,
             };
-            let cur = store
-                .board
-                .get(&bkey)
-                .cloned()
-                .unwrap_or_else(PostSlotRecord::empty);
-            if pair_lt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
-                return;
-            }
-            if pair_gt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
-                store.board.insert(
-                    bkey,
-                    PostSlotRecord {
-                        slot_inc: *slot_inc,
-                        slot_seq: *slot_seq,
-                        has_open_body: true,
-                        post_kind: *post_kind,
-                        q_code: *q_code,
-                        body: body.clone(),
-                        epoch_day: tx.epoch_day,
-                        responders: BTreeSet::new(),
-                        author_closed: false,
-                        coord_closers: BTreeSet::new(),
-                        urgency: Urgency::Standard,
-                        confirmed: false,
-                        place: String::new(),
-                        contact: String::new(),
-                        geo: None,
-                        assignments: BTreeMap::new(),
-                    },
-                );
-            } else {
-                // F-01: Equal `(slot_inc, slot_seq)` whole-atom body comparison while keeping
-                // monotonic `responders`, `author_closed`, `coord_closers`, and `assignments`.
-                let incoming_tuple = (
-                    post_kind.rank(),
-                    Urgency::Standard.to_bits(),
-                    false,
-                    *q_code,
-                    body.as_str(),
-                    "",
-                    "",
-                    None::<crate::types::GeoPoint>,
-                    tx.epoch_day,
-                );
-                let cur_tuple = (
-                    cur.post_kind.rank(),
-                    cur.urgency.to_bits(),
-                    cur.confirmed,
-                    cur.q_code,
-                    cur.body.as_str(),
-                    cur.place.as_str(),
-                    cur.contact.as_str(),
-                    cur.geo,
-                    cur.epoch_day,
-                );
-                if !cur.has_open_body || incoming_tuple > cur_tuple {
-                    store.board.insert(
-                        bkey,
-                        PostSlotRecord {
-                            slot_inc: cur.slot_inc,
-                            slot_seq: cur.slot_seq,
-                            has_open_body: true,
-                            post_kind: *post_kind,
-                            q_code: *q_code,
-                            body: body.clone(),
-                            epoch_day: tx.epoch_day,
-                            responders: cur.responders,
-                            author_closed: cur.author_closed,
-                            coord_closers: cur.coord_closers,
-                            urgency: Urgency::Standard,
-                            confirmed: false,
-                            place: String::new(),
-                            contact: String::new(),
-                            geo: None,
-                            assignments: cur.assignments,
-                        },
-                    );
-                }
-            }
+            let incoming = PostSlotRecord {
+                slot_inc: *slot_inc,
+                slot_seq: *slot_seq,
+                post_kind: *post_kind,
+                q_code: *q_code,
+                body: body.clone(),
+                epoch_day: tx.epoch_day,
+                ..PostSlotRecord::empty()
+            };
+            merge_open_post(store, bkey, incoming);
         }
         OpsAtom::MarkAnswered {
             target_author,
@@ -1148,35 +1103,18 @@ fn apply_atom(
             slot_inc,
             slot_seq,
         } => {
-            let bkey = BoardKey {
-                author: *target_author,
-                slot: *slot,
-            };
-            let cur = store
+            let rec = store
                 .board
-                .get(&bkey)
-                .cloned()
-                .unwrap_or_else(PostSlotRecord::empty);
-            if pair_lt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
+                .entry(BoardKey {
+                    author: *target_author,
+                    slot: *slot,
+                })
+                .or_insert_with(PostSlotRecord::empty);
+            let version = (*slot_inc, *slot_seq);
+            if version < rec.version() {
                 return;
             }
-            if pair_gt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
-                let mut responders = BTreeSet::new();
-                responders.insert(tx.signer);
-                store.board.insert(
-                    bkey,
-                    PostSlotRecord {
-                        slot_inc: *slot_inc,
-                        slot_seq: *slot_seq,
-                        responders,
-                        ..PostSlotRecord::empty()
-                    },
-                );
-            } else {
-                let mut next = cur;
-                next.responders.insert(tx.signer);
-                store.board.insert(bkey, next);
-            }
+            raise_mark(&mut rec.responders, tx.signer, version);
         }
         OpsAtom::ClosePost {
             target_author,
@@ -1184,41 +1122,21 @@ fn apply_atom(
             slot_inc,
             slot_seq,
         } => {
-            let bkey = BoardKey {
-                author: *target_author,
-                slot: *slot,
-            };
-            let cur = store
+            let rec = store
                 .board
-                .get(&bkey)
-                .cloned()
-                .unwrap_or_else(PostSlotRecord::empty);
-            let is_auth = tx.signer == *target_author;
-            if pair_lt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
+                .entry(BoardKey {
+                    author: *target_author,
+                    slot: *slot,
+                })
+                .or_insert_with(PostSlotRecord::empty);
+            let version = (*slot_inc, *slot_seq);
+            if version < rec.version() {
                 return;
             }
-            if pair_gt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
-                let mut coord_closers = BTreeSet::new();
-                if !is_auth {
-                    coord_closers.insert(tx.signer);
-                }
-                store.board.insert(
-                    bkey,
-                    PostSlotRecord {
-                        slot_inc: *slot_inc,
-                        slot_seq: *slot_seq,
-                        author_closed: is_auth,
-                        coord_closers,
-                        ..PostSlotRecord::empty()
-                    },
-                );
+            if tx.signer == *target_author {
+                rec.author_closed = rec.author_closed.max(Some(version));
             } else {
-                let mut next = cur;
-                next.author_closed = next.author_closed || is_auth;
-                if !is_auth {
-                    next.coord_closers.insert(tx.signer);
-                }
-                store.board.insert(bkey, next);
+                raise_mark(&mut rec.coord_closers, tx.signer, version);
             }
         }
         OpsAtom::PinBlob {
@@ -1337,86 +1255,21 @@ fn apply_atom(
                 author: tx.signer,
                 slot: *slot,
             };
-            let incoming_confirmed_eff = *confirmed && config.coordinators.contains(&tx.signer);
-            let cur = store
-                .board
-                .get(&bkey)
-                .cloned()
-                .unwrap_or_else(PostSlotRecord::empty);
-            if pair_lt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
-                return;
-            }
-            if pair_gt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
-                store.board.insert(
-                    bkey,
-                    PostSlotRecord {
-                        slot_inc: *slot_inc,
-                        slot_seq: *slot_seq,
-                        has_open_body: true,
-                        post_kind: *post_kind,
-                        q_code: *q_code,
-                        body: body.clone(),
-                        epoch_day: tx.epoch_day,
-                        responders: BTreeSet::new(),
-                        author_closed: false,
-                        coord_closers: BTreeSet::new(),
-                        urgency: *urgency,
-                        confirmed: incoming_confirmed_eff,
-                        place: place.clone(),
-                        contact: contact.clone(),
-                        geo: *geo,
-                        assignments: BTreeMap::new(),
-                    },
-                );
-            } else {
-                // F-01: Whole-atom tuple tie-break on body fields while preserving monotonic
-                // `responders`, `author_closed`, `coord_closers`, and `assignments`.
-                let incoming_tuple = (
-                    post_kind.rank(),
-                    urgency.to_bits(),
-                    incoming_confirmed_eff,
-                    *q_code,
-                    body.as_str(),
-                    place.as_str(),
-                    contact.as_str(),
-                    *geo,
-                    tx.epoch_day,
-                );
-                let cur_tuple = (
-                    cur.post_kind.rank(),
-                    cur.urgency.to_bits(),
-                    cur.confirmed,
-                    cur.q_code,
-                    cur.body.as_str(),
-                    cur.place.as_str(),
-                    cur.contact.as_str(),
-                    cur.geo,
-                    cur.epoch_day,
-                );
-                if !cur.has_open_body || incoming_tuple > cur_tuple {
-                    store.board.insert(
-                        bkey,
-                        PostSlotRecord {
-                            slot_inc: cur.slot_inc,
-                            slot_seq: cur.slot_seq,
-                            has_open_body: true,
-                            post_kind: *post_kind,
-                            q_code: *q_code,
-                            body: body.clone(),
-                            epoch_day: tx.epoch_day,
-                            responders: cur.responders,
-                            author_closed: cur.author_closed,
-                            coord_closers: cur.coord_closers,
-                            urgency: *urgency,
-                            confirmed: incoming_confirmed_eff,
-                            place: place.clone(),
-                            contact: contact.clone(),
-                            geo: *geo,
-                            assignments: cur.assignments,
-                        },
-                    );
-                }
-            }
+            let incoming = PostSlotRecord {
+                slot_inc: *slot_inc,
+                slot_seq: *slot_seq,
+                post_kind: *post_kind,
+                q_code: *q_code,
+                body: body.clone(),
+                epoch_day: tx.epoch_day,
+                urgency: *urgency,
+                confirmed: *confirmed && config.coordinators.contains(&tx.signer),
+                place: place.clone(),
+                contact: contact.clone(),
+                geo: *geo,
+                ..PostSlotRecord::empty()
+            };
+            merge_open_post(store, bkey, incoming);
         }
         OpsAtom::AssignPost {
             target_author,
@@ -1428,19 +1281,19 @@ fn apply_atom(
             confirmed,
             unit,
         } => {
-            let bkey = BoardKey {
-                author: *target_author,
-                slot: *slot,
-            };
-            let cur = store
+            let rec = store
                 .board
-                .get(&bkey)
-                .cloned()
-                .unwrap_or_else(PostSlotRecord::empty);
-            if pair_lt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
+                .entry(BoardKey {
+                    author: *target_author,
+                    slot: *slot,
+                })
+                .or_insert_with(PostSlotRecord::empty);
+            if (*slot_inc, *slot_seq) < rec.version() {
                 return;
             }
             let incoming = PostAssignmentRecord {
+                slot_inc: *slot_inc,
+                slot_seq: *slot_seq,
                 inc: tx.inc,
                 seq: tx.seq,
                 lamport: *lamport,
@@ -1449,39 +1302,26 @@ fn apply_atom(
                 unit: unit.clone(),
                 epoch_day: tx.epoch_day,
             };
-            let mut next = if pair_gt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
-                PostSlotRecord {
-                    slot_inc: *slot_inc,
-                    slot_seq: *slot_seq,
-                    ..PostSlotRecord::empty()
-                }
-            } else {
-                cur
+            // C18: newest targeted post version first, then the coordinator's own `(inc, seq)`,
+            // then a whole-atom tie-break, so arrival order never matters (`P1`).
+            let rank = |a: &PostAssignmentRecord| {
+                (
+                    (a.slot_inc, a.slot_seq),
+                    (a.inc, a.seq),
+                    a.lamport,
+                    a.state.rank(),
+                    a.confirmed,
+                    a.unit.clone(),
+                    a.epoch_day,
+                )
             };
-            let replace = match next.assignments.get(&tx.signer) {
-                None => true,
-                Some(prev) if pair_gt_u64(incoming.inc, incoming.seq, prev.inc, prev.seq) => true,
-                Some(prev) if incoming.inc == prev.inc && incoming.seq == prev.seq => {
-                    (
-                        incoming.lamport,
-                        incoming.state.rank(),
-                        incoming.confirmed,
-                        &incoming.unit,
-                        incoming.epoch_day,
-                    ) > (
-                        prev.lamport,
-                        prev.state.rank(),
-                        prev.confirmed,
-                        &prev.unit,
-                        prev.epoch_day,
-                    )
-                }
-                Some(_) => false,
-            };
-            if replace {
-                next.assignments.insert(tx.signer, incoming);
+            if rec
+                .assignments
+                .get(&tx.signer)
+                .is_none_or(|prev| rank(&incoming) > rank(prev))
+            {
+                rec.assignments.insert(tx.signer, incoming);
             }
-            store.board.insert(bkey, next);
         }
         OpsAtom::TeamCheckIn {
             slot,
@@ -1553,44 +1393,25 @@ fn apply_atom(
             target_inc,
             target_seq,
         } => {
-            let subj = SubjectKey::Guest {
-                hub: *hub,
-                slot: *slot,
-            };
-            let cur = store
+            // C18: the mark never touches the row body. One for a version this node has not
+            // seen waits in the coordinator's register until that `GuestCheckIn` arrives (`P1`).
+            let rec = store
                 .roll_call
-                .entry(subj)
+                .entry(SubjectKey::Guest {
+                    hub: *hub,
+                    slot: *slot,
+                })
                 .or_insert_with(|| CheckInRecord::empty_placeholder(*hub));
-            if cur.inc > 0 && pair_lt_u64(*target_inc, *target_seq, cur.inc, cur.seq) {
+            let version = (*target_inc, *target_seq);
+            if version < rec.version() {
                 // Stale disposition targeting an already-superseded occupant of `(hub, slot)`.
                 return;
             }
-            if pair_gt_u64(*target_inc, *target_seq, cur.inc, cur.seq) {
-                // Pre-stage a non-rendering placeholder at `(target_inc, target_seq)` so
-                // out-of-order `[SetGuestDisposition, GuestCheckIn]` converges identically (`P1`).
-                *cur = CheckInRecord {
-                    inc: *target_inc,
-                    seq: *target_seq,
-                    has_body: false,
-                    status: WelfareStatus::Safe,
-                    q_code: crate::codebook::QCode::NONE,
-                    handle: String::new(),
-                    note: String::new(),
-                    epoch_day: 0,
-                    signer: *hub,
-                    dismissed_by: cur.dismissed_by.clone(),
-                    ver_cleared_by: BTreeSet::new(),
-                    ver_dismissed_by: BTreeSet::new(),
-                };
-            }
-            match action {
-                ClearQuarantineAction::Keep => {
-                    cur.ver_cleared_by.insert(tx.signer);
-                }
-                ClearQuarantineAction::Dismiss => {
-                    cur.ver_dismissed_by.insert(tx.signer);
-                }
-            }
+            let marks = match action {
+                ClearQuarantineAction::Keep => &mut rec.ver_cleared_by,
+                ClearQuarantineAction::Dismiss => &mut rec.ver_dismissed_by,
+            };
+            raise_mark(marks, tx.signer, version);
         }
     }
 }
@@ -1675,23 +1496,13 @@ pub fn project_view(state: &OpsState) -> ProjectedView {
 
     let mut board_view = BTreeMap::new();
     for (&bkey, rec) in &st.board {
-        if !rec.has_open_body {
+        if !rec.has_open_body() {
             continue;
         }
-        // C6: Strip blocked peers from active Answered and third-party Coordinator Close sets!
-        let live_coords: BTreeSet<PeerId> = rec
-            .coord_closers
-            .iter()
-            .copied()
-            .filter(|c| !blk.contains(c))
-            .collect();
-        let live_resps: BTreeSet<PeerId> = rec
-            .responders
-            .iter()
-            .copied()
-            .filter(|r| !blk.contains(r))
-            .collect();
-        let is_closed = rec.author_closed || !live_coords.is_empty();
+        // C6 + C18: only marks for this exact post version by unblocked peers count.
+        let live_coords = rec.coord_closers_live(blk);
+        let live_resps = rec.responders_live(blk);
+        let is_closed = rec.is_author_closed() || !live_coords.is_empty();
         let lifecycle = if is_closed {
             PostLifecycleView::Closed
         } else if !live_resps.is_empty() {
@@ -1944,15 +1755,11 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
                 next.staged = None;
             }
             if next.config.compact_op_log {
-                // `D15`: also drop ops of peers whose only lineage ran through `peer`.
-                let revoked = next.revoked_set().into_owned();
-                next.committed
-                    .op_log
-                    .retain(|_, tx| !revoked.contains(&tx.signer));
+                // `C19`: only `peer`'s own ops go. Peers whose lineage ran through `peer` keep
+                // theirs, unsent, in case someone else vouches for them.
+                next.committed.op_log.retain(|_, tx| tx.signer != peer);
                 if let Some(sd) = &mut next.staged {
-                    sd.next_store
-                        .op_log
-                        .retain(|_, tx| !revoked.contains(&tx.signer));
+                    sd.next_store.op_log.retain(|_, tx| tx.signer != peer);
                 }
             }
             (next, vec![OpsEffect::PersistOpsDelta])
@@ -1980,14 +1787,11 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
                 next.staged = None;
             }
             let burn_frame = PqBurnRevocationV1::new(&state.config.channel_id, target, preimage);
-            // `D15`: the burn also revokes peers whose only lineage ran through `target`.
-            let revoked = next.revoked_set().into_owned();
+            // `C19`: only `target`'s own ops go; peers it vouched for keep theirs, unsent.
             if let Some(sd) = &mut next.staged {
                 sd.next_store.pq_burn_proofs.insert(target, preimage);
                 if next.config.compact_op_log {
-                    sd.next_store
-                        .op_log
-                        .retain(|_, tx| !revoked.contains(&tx.signer));
+                    sd.next_store.op_log.retain(|_, tx| tx.signer != target);
                 }
                 sd.commit_effects
                     .push(OpsEffect::BroadcastPqBurn(burn_frame));
@@ -1997,9 +1801,7 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
                 let mut next_store = next.committed.clone();
                 next_store.pq_burn_proofs.insert(target, preimage);
                 if next.config.compact_op_log {
-                    next_store
-                        .op_log
-                        .retain(|_, tx| !revoked.contains(&tx.signer));
+                    next_store.op_log.retain(|_, tx| tx.signer != target);
                 }
                 next.staged = Some(StagedOpsDelta {
                     next_store,
@@ -2099,7 +1901,7 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
             next_store.local_seq = expected_seq;
             apply_validated_tx(&eff_cfg, &mut next_store, op_hash, &tx, &resolved_atoms);
             if state.config.compact_op_log {
-                compact_op_log(&mut next_store, &revoked, &eff_cfg);
+                compact_op_log(&mut next_store, &state.blocked_latch, &revoked, &eff_cfg);
             }
 
             let mut signers_used = BTreeSet::new();
@@ -2150,7 +1952,7 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
                 }
             }
             if state.config.compact_op_log {
-                compact_op_log(&mut next_store, &revoked, &eff_cfg);
+                compact_op_log(&mut next_store, &state.blocked_latch, &revoked, &eff_cfg);
             }
             // H-5: Do not stage a WAL commit / fsync when replaying stale or already-applied ops
             // produces an identical committed store.
@@ -2298,7 +2100,6 @@ mod tests {
         let mut r0 = CheckInRecord::empty_placeholder(hub);
         r0.inc = 1;
         r0.seq = 2;
-        r0.has_body = true;
         r0.status = WelfareStatus::Safe;
         store
             .roll_call
@@ -2309,7 +2110,6 @@ mod tests {
         let mut r1 = CheckInRecord::empty_placeholder(hub);
         r1.inc = 1;
         r1.seq = 1;
-        r1.has_body = true;
         r1.status = WelfareStatus::Safe;
         store
             .roll_call
@@ -2335,24 +2135,30 @@ mod tests {
             .get_mut(&SubjectKey::Guest { hub, slot: 0 })
             .unwrap()
             .ver_dismissed_by
-            .insert(coord);
+            .insert(coord, (1, 2));
         assert_eq!(select_hub_guest_slot_live(&store, &blocked, hub, 2), 0);
 
         // Board slot reuse priority & version tie-breaking.
         let mut p0 = PostSlotRecord::empty();
-        p0.has_open_body = true;
         p0.slot_inc = 1;
         p0.slot_seq = 5;
         p0.post_kind = PostKind::Offer;
-        p0.coord_closers.insert(coord);
+        p0.coord_closers.insert(coord, (1, 6));
+        assert_eq!(
+            slot_reuse_priority(&p0, &blocked),
+            3,
+            "a close for an unseen version does not count"
+        );
+        p0.coord_closers.insert(coord, (1, 5));
         assert_eq!(slot_reuse_priority(&p0, &blocked), 1);
         blocked.insert(coord);
         assert_eq!(slot_reuse_priority(&p0, &blocked), 3);
-        p0.author_closed = true;
+        p0.author_closed = Some((1, 5));
         assert_eq!(slot_reuse_priority(&p0, &blocked), 1);
 
         let mut p1 = p0.clone();
         p1.slot_seq = 2;
+        p1.author_closed = Some((1, 2));
         store.board.insert(BoardKey { author, slot: 0 }, p0);
         store.board.insert(BoardKey { author, slot: 1 }, p1);
         // Equal priority (1) picks lower (slot_inc, slot_seq) -> slot 1, incrementing seq to 3.

@@ -228,6 +228,14 @@ fn sockpuppet_setup(c: &Cast) -> Vec<OpsEvent> {
     ]
 }
 
+/// `C19`: `peer`'s ops are held but left out of what this node offers to others.
+fn held_but_unsent(st: &OpsState, peer: PeerId) -> bool {
+    let mut without = st.clone();
+    without.committed.op_log.retain(|_, tx| tx.signer != peer);
+    without.committed.op_log.len() < st.committed.op_log.len()
+        && compute_sync_digest(st, 7) == compute_sync_digest(&without, 7)
+}
+
 #[test]
 fn d15_burning_voucher_strips_sole_vouched_sockpuppet_but_keeps_co_vouched_peer() {
     let c = Cast::new();
@@ -262,13 +270,9 @@ fn d15_burning_voucher_strips_sole_vouched_sockpuppet_but_keeps_co_vouched_peer(
     ));
     assert_eq!(row(c.south), Some((TrustBadge::Verified, false)));
 
-    // Mallory's ops are compacted away and excluded from anti-entropy; new ones are rejected.
-    assert!(
-        st.committed
-            .op_log
-            .values()
-            .all(|tx| tx.signer != c.mallory)
-    );
+    // C19: Mallory's ops are held, in case someone else vouches for her, but are excluded
+    // from anti-entropy; new ones are rejected.
+    assert!(held_but_unsent(&st, c.mallory));
     let (after, eff) = step(
         &st,
         batch(c.west, checkin(&c.mallory_kp, 2, WelfareStatus::Help)),
@@ -295,13 +299,43 @@ fn d15_block_peer_strips_lineage_like_pq_burn() {
     assert!(roster.revoked.contains(&c.mallory));
     assert!(roster.is_live_principal(&c.south));
     assert!(
-        st.committed
-            .op_log
-            .values()
-            .all(|tx| tx.signer != c.mallory),
-        "D15: BlockPeer must compact ops of peers whose only lineage ran through the blocked key"
+        held_but_unsent(&st, c.mallory),
+        "C19: ops of a peer whose only lineage ran through the blocked key are held, unsent"
     );
     assert!(st.committed.op_log.values().any(|tx| tx.signer == c.south));
+
+    // Another coordinator vouches for her: the held op is offered again, and survives compaction.
+    let revouched = commit(
+        &st,
+        OpsEvent::ReceiveRosterVouch {
+            vouch: c.vouch(&c.west_kp, c.mallory, false),
+        },
+    )
+    .0;
+    assert!(revouched.effective_roster().is_live_principal(&c.mallory));
+    assert!(!held_but_unsent(&revouched, c.mallory));
+    let later = commit(
+        &revouched,
+        batch(c.west, checkin(&c.south_kp, 2, WelfareStatus::Away)),
+    )
+    .0;
+    assert!(
+        later
+            .committed
+            .op_log
+            .values()
+            .any(|tx| tx.signer == c.mallory)
+    );
+
+    // Blocking her own key removes her ops for good.
+    let blocked = commit(&st, OpsEvent::BlockPeer { peer: c.mallory }).0;
+    assert!(
+        blocked
+            .committed
+            .op_log
+            .values()
+            .all(|tx| tx.signer != c.mallory)
+    );
 }
 
 /// Every permutation of `[vouch(E->M), Mallory's op, burn(E)]` (plus a re-delivery of Mallory's
@@ -334,12 +368,14 @@ fn d15_all_six_arrival_orders_converge() {
             !st.effective_roster().is_live_principal(&c.mallory),
             "Mallory must end not-live for order {p:?}"
         );
+        // C19: an order that applied her op before the burn still holds it, unsent.
         assert!(
             st.committed
                 .op_log
                 .values()
-                .all(|tx| tx.signer != c.mallory),
-            "Mallory's op must not survive for order {p:?}"
+                .all(|tx| tx.signer != c.mallory)
+                || held_but_unsent(&st, c.mallory),
+            "Mallory's op must not be offered for order {p:?}"
         );
         outcomes.push((observable(&st), compute_sync_digest(&st, 7), p));
     }

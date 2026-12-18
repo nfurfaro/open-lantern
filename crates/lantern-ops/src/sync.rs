@@ -1,6 +1,7 @@
 //! 8-bucket salted BLAKE3 anti-entropy sync digests (`P7`) and minimal supporting
 //! `op_log` compaction (`P5`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use lantern_crypto::derive_key;
@@ -45,9 +46,9 @@ pub fn bucket_contribution(salt_nonce: u32, op_hash: &OpHash) -> u16 {
 /// committed transactions in `state.committed.op_log`.
 pub fn compute_sync_digest(state: &OpsState, salt_nonce: u32) -> SyncDigestV1 {
     let mut bucket_digests = [0u16; 8];
-    let revoked = state.revoked_set();
+    let unsent = UnsentOps::of(state);
     for (op_hash, tx) in &state.committed.op_log {
-        if revoked.contains(&tx.signer) {
+        if unsent.covers(tx) {
             continue;
         }
         let idx = bucket_index(op_hash);
@@ -87,9 +88,9 @@ pub fn compute_repair_ops(state: &OpsState, peer_digest: &SyncDigestV1) -> Vec<S
     }
 
     let mut out = Vec::new();
-    let revoked = state.revoked_set();
+    let unsent = UnsentOps::of(state);
     for (op_hash, tx) in &state.committed.op_log {
-        if revoked.contains(&tx.signer) {
+        if unsent.covers(tx) {
             continue;
         }
         if diff_bucket[bucket_index(op_hash)] {
@@ -148,9 +149,9 @@ pub fn compute_sync_sub_digest(
     let mut sub_digests = [0u16; 64];
     let target_bucket = usize::from(bucket_idx);
     if target_bucket < 8 {
-        let revoked = state.revoked_set();
+        let unsent = UnsentOps::of(state);
         for (op_hash, tx) in &state.committed.op_log {
-            if revoked.contains(&tx.signer) {
+            if unsent.covers(tx) {
                 continue;
             }
             if bucket_index(op_hash) == target_bucket {
@@ -199,9 +200,9 @@ pub fn compute_sub_bucket_repair_ops(
 
     let target_bucket = usize::from(sub_digest.bucket_idx);
     let mut out = Vec::new();
-    let revoked = state.revoked_set();
+    let unsent = UnsentOps::of(state);
     for (op_hash, tx) in &state.committed.op_log {
-        if revoked.contains(&tx.signer) {
+        if unsent.covers(tx) {
             continue;
         }
         if bucket_index(op_hash) == target_bucket && diff_sub[sub_bucket_index(op_hash)] {
@@ -263,6 +264,91 @@ pub(crate) fn resolve_prefix8(set: &BTreeSet<PeerId>, prefix: &[u8; 8]) -> Optio
         }
     }
     found
+}
+
+/// Ops that wait on a peer who has lost every live lineage but is not blocked (`C19`).
+///
+/// Such a peer may be vouched for again, so ops it signed, and marks others put on its entries,
+/// stay in `op_log` untouched. They are left out of sync until then, because no other node can
+/// accept them while the peer has no lineage (`P7`).
+pub(crate) struct DormantOps {
+    unrooted: BTreeSet<PeerId>,
+    members: BTreeSet<PeerId>,
+    hub_relays: BTreeSet<PeerId>,
+}
+
+impl DormantOps {
+    /// `config` is the effective roster config and `revoked` its revoked set (`D15`). Returns
+    /// `None` when every revoked peer is blocked, which is always the case without lineage edges.
+    pub(crate) fn new(
+        config: &OpsConfig,
+        revoked: &BTreeSet<PeerId>,
+        blocked: &BTreeSet<PeerId>,
+    ) -> Option<Self> {
+        let unrooted: BTreeSet<PeerId> = revoked.difference(blocked).copied().collect();
+        if unrooted.is_empty() {
+            return None;
+        }
+        Some(Self {
+            members: config.members.union(&unrooted).copied().collect(),
+            hub_relays: config.hub_relays.union(&unrooted).copied().collect(),
+            unrooted,
+        })
+    }
+
+    /// True if `tx` was signed by an unrooted peer or marks an unrooted peer's entry.
+    pub(crate) fn covers(&self, tx: &SignedOpsTxV1) -> bool {
+        if self.unrooted.contains(&tx.signer) {
+            return true;
+        }
+        tx.atoms.iter().any(|atom| {
+            let target = match atom {
+                OpsAtomWire::MarkAnswered {
+                    target_author_prefix,
+                    ..
+                }
+                | OpsAtomWire::ClosePost {
+                    target_author_prefix,
+                    ..
+                }
+                | OpsAtomWire::AssignPost {
+                    target_author_prefix,
+                    ..
+                } => resolve_prefix8(&self.members, target_author_prefix),
+                OpsAtomWire::DismissQuarantined { hub_prefix, .. }
+                | OpsAtomWire::SetGuestDisposition { hub_prefix, .. } => {
+                    resolve_prefix8(&self.hub_relays, hub_prefix)
+                }
+                OpsAtomWire::MemberCheckIn { .. }
+                | OpsAtomWire::GuestCheckIn { .. }
+                | OpsAtomWire::OpenPost { .. }
+                | OpsAtomWire::PinBlob { .. }
+                | OpsAtomWire::SetBulletin { .. }
+                | OpsAtomWire::OpenPostV2 { .. }
+                | OpsAtomWire::TeamCheckIn { .. } => None,
+            };
+            target.is_some_and(|peer| self.unrooted.contains(&peer))
+        })
+    }
+}
+
+/// Committed ops this node does not offer to peers: those signed by a revoked peer, and dormant
+/// ones (`P7`, `C19`).
+struct UnsentOps<'a> {
+    revoked: Cow<'a, BTreeSet<PeerId>>,
+    dormant: Option<DormantOps>,
+}
+
+impl<'a> UnsentOps<'a> {
+    fn of(state: &'a OpsState) -> Self {
+        let (config, revoked) = state.lineage();
+        let dormant = DormantOps::new(&config, &revoked, &state.blocked_latch);
+        Self { revoked, dormant }
+    }
+
+    fn covers(&self, tx: &SignedOpsTxV1) -> bool {
+        self.revoked.contains(&tx.signer) || self.dormant.as_ref().is_some_and(|d| d.covers(tx))
+    }
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -350,8 +436,7 @@ fn collect_supporting_facts(
                         slot: *slot,
                     })
                     .is_some_and(|rec| {
-                        rec.has_open_body
-                            && rec.slot_inc == *slot_inc
+                        rec.slot_inc == *slot_inc
                             && rec.slot_seq == *slot_seq
                             && rec.post_kind == *post_kind
                             && rec.urgency == Urgency::Standard
@@ -381,9 +466,7 @@ fn collect_supporting_facts(
                             slot: *slot,
                         })
                         .is_some_and(|rec| {
-                            rec.slot_inc == *slot_inc
-                                && rec.slot_seq == *slot_seq
-                                && rec.responders.contains(&tx.signer)
+                            rec.responders.get(&tx.signer) == Some(&(*slot_inc, *slot_seq))
                         })
                 {
                     out.push(SupportFactKey::BoardAnswered(author, *slot, tx.signer));
@@ -403,10 +486,12 @@ fn collect_supporting_facts(
                             slot: *slot,
                         })
                         .is_some_and(|rec| {
-                            rec.slot_inc == *slot_inc
-                                && rec.slot_seq == *slot_seq
-                                && ((tx.signer == author && rec.author_closed)
-                                    || rec.coord_closers.contains(&tx.signer))
+                            let version = (*slot_inc, *slot_seq);
+                            if tx.signer == author {
+                                rec.author_closed == Some(version)
+                            } else {
+                                rec.coord_closers.get(&tx.signer) == Some(&version)
+                            }
                         })
                 {
                     out.push(SupportFactKey::BoardClosed(author, *slot, tx.signer));
@@ -472,8 +557,7 @@ fn collect_supporting_facts(
                         slot: *slot,
                     })
                     .is_some_and(|rec| {
-                        rec.has_open_body
-                            && rec.slot_inc == *slot_inc
+                        rec.slot_inc == *slot_inc
                             && rec.slot_seq == *slot_seq
                             && rec.post_kind == *post_kind
                             && rec.urgency == *urgency
@@ -507,17 +591,17 @@ fn collect_supporting_facts(
                             slot: *slot,
                         })
                         .is_some_and(|rec| {
-                            rec.slot_inc == *slot_inc
-                                && rec.slot_seq == *slot_seq
-                                && rec.assignments.get(&tx.signer).is_some_and(|a| {
-                                    a.inc == tx.inc
-                                        && a.seq == tx.seq
-                                        && a.lamport == *lamport
-                                        && a.state == *state
-                                        && a.confirmed == *confirmed
-                                        && a.unit == *unit
-                                        && a.epoch_day == tx.epoch_day
-                                })
+                            rec.assignments.get(&tx.signer).is_some_and(|a| {
+                                a.slot_inc == *slot_inc
+                                    && a.slot_seq == *slot_seq
+                                    && a.inc == tx.inc
+                                    && a.seq == tx.seq
+                                    && a.lamport == *lamport
+                                    && a.state == *state
+                                    && a.confirmed == *confirmed
+                                    && a.unit == *unit
+                                    && a.epoch_day == tx.epoch_day
+                            })
                         })
                 {
                     out.push(SupportFactKey::BoardAssign(author, *slot, tx.signer));
@@ -564,19 +648,20 @@ fn collect_supporting_facts(
             } => {
                 if let Some(hub) = resolve_prefix8(&config.hub_relays, hub_prefix)
                     && let Some(rec) = store.roll_call.get(&SubjectKey::Guest { hub, slot: *slot })
-                    && rec.inc == *target_inc
-                    && rec.seq == *target_seq
                 {
+                    // C18: a mark waiting for a version this node has not seen is still the
+                    // coordinator's winning register, so its op stays in the log and syncs.
+                    let version = Some(&(*target_inc, *target_seq));
                     match action {
                         ClearQuarantineAction::Keep => {
-                            if rec.ver_cleared_by.contains(&tx.signer) {
+                            if rec.ver_cleared_by.get(&tx.signer) == version {
                                 out.push(SupportFactKey::GuestDispositionClear(
                                     hub, *slot, tx.signer,
                                 ));
                             }
                         }
                         ClearQuarantineAction::Dismiss => {
-                            if rec.ver_dismissed_by.contains(&tx.signer) {
+                            if rec.ver_dismissed_by.get(&tx.signer) == version {
                                 out.push(SupportFactKey::GuestDispositionDismiss(
                                     hub, *slot, tx.signer,
                                 ));
@@ -592,15 +677,29 @@ fn collect_supporting_facts(
 /// Deterministically compact `store.op_log` to the canonical minimal supporting transaction set
 /// for the currently winning registers: keeps at most ONE highest-`(inc, seq, op_hash)` unblocked
 /// transaction per live register/vouch/pin/clear/bulletin (`P5` + `P7`).
+///
+/// `config` and `revoked` are the effective roster (`D15`). Ops of `blocked` signers are purged.
+/// Dormant ops are kept as they are (`C19`): they would otherwise be gone if the peer they wait
+/// on is vouched for again, leaving rows no node could pass on.
 pub fn compact_op_log(
     store: &mut CommittedOpsStore,
-    blocked_latch: &BTreeSet<PeerId>,
+    blocked: &BTreeSet<PeerId>,
+    revoked: &BTreeSet<PeerId>,
     config: &OpsConfig,
 ) {
+    let dormant = DormantOps::new(config, revoked, blocked);
+    let mut keep_set: BTreeSet<OpHash> = BTreeSet::new();
     let mut best_by_fact: BTreeMap<SupportFactKey, (u32, u64, OpHash)> = BTreeMap::new();
     let mut facts = Vec::new();
     for (&op_hash, tx) in &store.op_log {
-        if blocked_latch.contains(&tx.signer) {
+        if blocked.contains(&tx.signer) {
+            continue;
+        }
+        if dormant.as_ref().is_some_and(|d| d.covers(tx)) {
+            keep_set.insert(op_hash);
+            continue;
+        }
+        if revoked.contains(&tx.signer) {
             continue;
         }
         facts.clear();
@@ -619,7 +718,7 @@ pub fn compact_op_log(
             }
         }
     }
-    let keep_set: BTreeSet<OpHash> = best_by_fact.into_values().map(|(_, _, h)| h).collect();
+    keep_set.extend(best_by_fact.into_values().map(|(_, _, h)| h));
     store.op_log.retain(|h, _| keep_set.contains(h));
 }
 

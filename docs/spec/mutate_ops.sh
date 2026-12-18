@@ -213,20 +213,20 @@ run_mutant "OM08_backup_restore_skips_incarnation_bump" \
 
 run_mutant "OM09_wallclock_epoch_overrides_seq" \
   "P3 / C4: Order Member Roll Call by coarse epoch_day instead of clockless (inc, seq)" \
-  '("// C4 + P3: Strictly lexicographic (inc, seq), NEVER wall-clock epoch_day!\n              if (pair_gt(incoming.inc, incoming.seq, cur.inc, cur.seq)) {", "if (incoming.epoch_day > cur.epoch_day) {")'
+  '("val newer = pair_gt(op.inc, op.seq, cur.inc, cur.seq)", "val newer = op.epoch_day > cur.epoch_day")'
 
 run_mutant "OM10_slot_reuse_overwrites_open_need_over_offer" \
   "C5 / P5: Local slot allocator reuses Open Need slot ahead of Open Offer slot" \
   '("else if (rec.post_kind == PostOffer) 3\n      else 4", "else if (rec.post_kind == PostOffer) 5\n      else 4")'
 
 run_mutant "OM11_stale_usb_open_resurrects_closed_post" \
-  "C5 / P1: Incoming AtomOpenPost clears author_closed / coord_closers at equal (slot_inc, slot_seq)" \
-  '("val merged: PostSlotRecord = {\n              ...cur,\n              has_open_body: true,\n              post_kind: if (take_incoming) op_post.post_kind else cur.post_kind,\n              q_code: if (take_incoming) op_post.q_code else cur.q_code,\n              epoch_day: if (take_incoming) op.epoch_day else cur.epoch_day,\n            }", "val merged: PostSlotRecord = {\n              ...cur,\n              has_open_body: true,\n              post_kind: if (take_incoming) op_post.post_kind else cur.post_kind,\n              q_code: op_post.q_code,\n              epoch_day: op.epoch_day,\n              author_closed: false,\n              coord_closers: Set(),\n            }")' \
+  "C5 / P1: Incoming AtomOpenPost clears author_closed / coord_closers for its own (slot_inc, slot_seq)" \
+  '("              author_closed: if (ver_lt(cur.author_closed, ver)) (0, 0) else cur.author_closed,\n              coord_closers: prune_marks(cur.coord_closers, ver),", "              author_closed: (0, 0),\n              coord_closers: Map(),")' \
   inv 1500:45
 
 run_mutant "OM12_member_block_keeps_answered_vouch" \
   "C6 / P6: Fail to strip blocked members from active Answered responder sets" \
-  '("val live_resps = rec.responders.exclude(blk)", "val live_resps = rec.responders")' \
+  '("val live_resps = post_responders(rec).exclude(blk)", "val live_resps = post_responders(rec)")' \
   inv 1200:45
 
 run_mutant "OM13_dead_clock_sos_dropped_by_epoch_floor" \
@@ -264,7 +264,7 @@ run_mutant "OM19_clear_falls_back_to_older_bulletin" \
 # C15 slot-wide guest dismissal: arrival order (`P1`) & blocked-coordinator strip (`C6`).
 run_mutant "OM20_ooo_slot_dismiss_dropped" \
   "C15 / P1: Drop DismissQuarantined when arriving before GuestCheckIn instead of pre-staging" \
-  '("{ ...store, roll_call: store.roll_call.put(subj, pre_dismiss) }", "store")' \
+  '("{ ...store, roll_call: store.roll_call.put(subj, { ...cur, dismissed_by: cur.dismissed_by.union(Set(op.signer)) }) }", "if (not(store.roll_call.keys().contains(subj))) store else { ...store, roll_call: store.roll_call.put(subj, { ...cur, dismissed_by: cur.dismissed_by.union(Set(op.signer)) }) }")' \
   inv 8000:45
 
 run_mutant "OM21_blocked_coord_slot_dismiss_keeps_counting" \
@@ -301,12 +301,12 @@ run_mutant "OM26_compact_drops_winning_equivocation_tx" \
 
 run_mutant "OM27_dismiss_poisons_reused_guest_slot" \
   "F-05 / C2+P1: Newer (inc, seq) AtomGuestCheckIn inherits prior occupant ver_dismissed_by on slot reuse" \
-  '("dismissed_by: cur.dismissed_by,\n                  ver_cleared_by: Set(),\n                  ver_dismissed_by: Set(),", "dismissed_by: cur.dismissed_by,\n                  ver_cleared_by: Set(),\n                  ver_dismissed_by: cur.ver_dismissed_by,")' \
+  '("ver_dismissed_by: prune_marks(cur.ver_dismissed_by, (op.inc, op.seq)),", "ver_dismissed_by: cur.ver_dismissed_by.keys().mapBy(c => (op.inc, op.seq)),")' \
   inv 1000:45
 
 run_mutant "OM28_blocked_coord_dismiss_stays_hidden" \
   "F-05 / C6+P6: project_view forgets .exclude(blk) on ver_dismissed_by after Coordinator BlockPeer" \
-  '("r.has_body and (r.ver_dismissed_by.exclude(blk).size() == 0)", "r.has_body and (r.ver_dismissed_by.size() == 0)")' \
+  '("row_has_body(r) and (row_dismissed(r).exclude(blk).size() == 0)", "row_has_body(r) and (row_dismissed(r).size() == 0)")' \
   inv 1500:45
 
 run_mutant "OM29_bulletin_equal_seq_order_dependent" \
@@ -342,18 +342,18 @@ run_mutant "OM34_block_peer_keeps_staged_ops_from_blocked" \
 
 # Group B — Out-of-Order Post Sentinels & Coordinator Closure (`C1`, `C6`, `P1`).
 run_mutant "OM35_ooo_answer_post_dropped" \
-  "C1 / P1: Drop AtomMarkAnswered when arriving before AtomOpenPost instead of creating pre-staged sentinel" \
-  '("{ ...store, board: store.board.put(bkey, pre_ans) }", "store")' \
+  "C1 / P1: Drop AtomMarkAnswered when arriving before AtomOpenPost instead of letting it wait" \
+  '("if (ver_lt(ver, post_ver(cur))) {\n            store\n          } else {\n            // C18: never touches the post body or its version.\n            val merged = { ...cur, responders", "if (not(ver == post_ver(cur))) {\n            store\n          } else {\n            val merged = { ...cur, responders")' \
   inv 1500:45
 
 run_mutant "OM36_ooo_close_post_dropped" \
-  "C1 / P1: Drop AtomClosePost when arriving before AtomOpenPost instead of creating pre-staged sentinel" \
-  '("{ ...store, board: store.board.put(bkey, pre_cl) }", "store")' \
+  "C1 / P1: Drop AtomClosePost when arriving before AtomOpenPost instead of letting it wait" \
+  '("if (ver_lt(ver, post_ver(cur))) {\n            store\n          } else {\n            val merged = {\n              ...cur,\n              author_closed:", "if (not(ver == post_ver(cur))) {\n            store\n          } else {\n            val merged = {\n              ...cur,\n              author_closed:")' \
   inv 1500:45
 
 run_mutant "OM37_blocked_coord_close_stays_closed" \
   "C6 / P6: project_view forgets .exclude(blk) on coord_closers so a blocked Coordinator's close keeps post Closed" \
-  '("val live_coords = rec.coord_closers.exclude(blk)", "val live_coords = rec.coord_closers")' \
+  '("val live_coords = post_coord_closers(rec).exclude(blk)", "val live_coords = post_coord_closers(rec)")' \
   inv 8000:45
 
 # Group C — Blob Pins (`C6`, `P2`, `P6`).
@@ -420,9 +420,9 @@ run_mutant "OM50_repair_leaks_lineage_revoked_signer" \
   "D15 / P7: anti-entropy repair filters blocked_latch instead of the lineage-revoked set" \
   '("    val revoked = node_roster(sender).revoked", "    val revoked = sender.blocked_latch")'
 
-run_mutant "OM51_compaction_keeps_lineage_revoked_ops" \
-  "D15 / F-01: compaction purges blocked_latch signers only, keeping lineage-revoked signers' ops" \
-  '("{ ...node, committed: compact_op_log(node.committed, node_roster(node).revoked) }", "{ ...node, committed: compact_op_log(node.committed, node.blocked_latch) }")'
+run_mutant "OM51_compaction_purges_peers_without_lineage" \
+  "C19 / D15: compaction purges ops of peers that only lost their lineage, so a re-vouch leaves rows no node can pass on" \
+  '("{ ...store, op_log: kept_ops.union(dormant_ops) }", "{ ...store, op_log: kept_ops }")'
 
 run_mutant "OM52_vouch_verified_against_anchors_only" \
   "D15: vouches verify only against anchored coordinators, so a vouched coordinator cannot extend lineage" \
@@ -463,7 +463,7 @@ run_mutant "OM58_burn_commit_dropped_when_edge_is_unchanged" \
 # ---------------------------------------------------------------------------
 run_mutant "OM59_keep_inherited_by_next_guest_in_slot" \
   "C15 / C2: a Keep for one guest entry also trusts the next guest in the same slot" \
-  '("dismissed_by: cur.dismissed_by,\n                  ver_cleared_by: Set(),\n                  ver_dismissed_by: Set(),", "dismissed_by: cur.dismissed_by,\n                  ver_cleared_by: cur.ver_cleared_by,\n                  ver_dismissed_by: Set(),")' \
+  '("ver_cleared_by: prune_marks(cur.ver_cleared_by, (op.inc, op.seq)),", "ver_cleared_by: cur.ver_cleared_by.keys().mapBy(c => (op.inc, op.seq)),")' \
   inv 8000:45
 
 run_mutant "OM60_slot_dismiss_lifts_quarantine" \
@@ -474,6 +474,38 @@ run_mutant "OM60_slot_dismiss_lifts_quarantine" \
 run_mutant "OM61_slot_dismiss_hides_active_hub_rows" \
   "C15 / C2: a slot-wide dismissal hides guests of a Hub that is not revoked" \
   '("val slot_dismissed = blk.contains(r.signer) and", "val slot_dismissed = true and")' \
+  inv 8000:45
+
+# ---------------------------------------------------------------------------
+# C18 marks for unseen versions, C19 dormant ops (OM62+)
+# ---------------------------------------------------------------------------
+run_mutant "OM62_answer_for_unseen_version_replaces_post" \
+  "C18 / P1+P6: a MarkAnswered for a version nobody published moves the slot to that version and wipes the post" \
+  '("val merged = { ...cur, responders: raise_mark(cur.responders, op.signer, ver) }", "val merged = if (ver_gt(ver, post_ver(cur))) { ...EMPTY_SLOT_REC, slot_inc: ver._1, slot_seq: ver._2, responders: Map(op.signer -> ver) } else { ...cur, responders: raise_mark(cur.responders, op.signer, ver) }")' \
+  inv 8000:45
+
+run_mutant "OM63_disposition_for_unseen_version_replaces_guest" \
+  "C18 / P1+P6: a SetGuestDisposition for a version nobody published moves the row to that version and wipes the guest" \
+  '("val updated: CheckInRecord = {\n              ...cur,", "val base: CheckInRecord = if (ver_gt(ver, row_ver(cur))) { ...empty_row(gd.hub), inc: ver._1, seq: ver._2, dismissed_by: cur.dismissed_by } else cur\n            val updated: CheckInRecord = {\n              ...base,")' \
+  inv 8000:45
+
+run_mutant "OM64_waiting_mark_counts_at_once" \
+  "C18: a mark counts whatever version it names, so one for an unseen version hides or answers the current entry" \
+  '("m.keys().filter(p => m.get(p) == v)", "m.keys()")' \
+  inv 8000:45
+
+run_mutant "OM65_stale_marks_kept_on_newer_entry" \
+  "C18 / P5+F-05: marks for an older version are not dropped when a newer body arrives" \
+  '("m.keys().filter(p => not(ver_lt(m.get(p), v))).mapBy(p => m.get(p))", "m")' \
+  inv 8000:45
+
+run_mutant "OM66_compaction_keeps_blocked_signers" \
+  "C19 / P6: compaction keeps ops of blocked signers as if they only waited on a lineage" \
+  '("val dormant_ops = store.op_log.filter(op => not(blocked.contains(op.signer)) and op_dormant(op, blocked, revoked))", "val dormant_ops = store.op_log.filter(op => op_dormant(op, Set(), revoked))")'
+
+run_mutant "OM67_close_for_unseen_version_replaces_post" \
+  "C18 / P1+P6: a coordinator ClosePost for a version nobody published moves the slot to that version" \
+  '("val merged = {\n              ...cur,\n              author_closed: if (is_auth and ver_gt(ver, cur.author_closed)) ver else cur.author_closed,", "val base = if (ver_gt(ver, post_ver(cur))) { ...EMPTY_SLOT_REC, slot_inc: ver._1, slot_seq: ver._2 } else cur\n            val merged = {\n              ...base,\n              author_closed: if (is_auth and ver_gt(ver, cur.author_closed)) ver else cur.author_closed,")' \
   inv 8000:45
 
 if [[ "$MUTATE_JOBS" -gt 1 ]]; then

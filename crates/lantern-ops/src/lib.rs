@@ -56,8 +56,8 @@ pub use types::{
     MAX_POST_BODY_LEN, MAX_POST_CONTACT_LEN, MAX_POST_PLACE_LEN, MAX_TEAM_CALLSIGN_LEN,
     MAX_TEAM_SECTOR_LEN, MAX_TX_ATOMS, MAX_WIRE_GUEST_SLOT, OpHash, OpsAlarmReason, OpsAtom,
     OpsEffect, OpsEvent, PeerId, PostAssignmentRecord, PostKind, PostLifecycleView, PostSlotRecord,
-    PostView, ProjectedView, SubjectKey, TaskState, TeamCheckInRecord, TeamKey, TeamView,
-    TrustBadge, Urgency, ValidationError, WelfareStatus, team_overdue_minutes,
+    PostVersion, PostView, ProjectedView, RowVersion, SubjectKey, TaskState, TeamCheckInRecord,
+    TeamKey, TeamView, TrustBadge, Urgency, ValidationError, WelfareStatus, team_overdue_minutes,
 };
 pub use wire::{
     ATOM_TAG_ASSIGN_POST, ATOM_TAG_CLOSE_POST, ATOM_TAG_DISMISS_QUARANTINED,

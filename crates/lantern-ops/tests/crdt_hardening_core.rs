@@ -489,7 +489,7 @@ fn f01_whole_atom_equivocation_no_franken_record_and_compact_op_log_convergence(
     assert_eq!(post_rec.geo, None);
     assert_eq!(post_rec.epoch_day, 100);
     assert!(
-        post_rec.responders.contains(&r.ana),
+        post_rec.responders.contains_key(&r.ana),
         "responders set must stay unioned"
     );
 

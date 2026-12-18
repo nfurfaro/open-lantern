@@ -816,6 +816,30 @@ fn decode_op(v: &Value, bank: &QuintOpsKeyBank) -> CanonicalOp {
     }
 }
 
+/// An ITF `(inc, seq)` tuple.
+fn decode_version<S>(v: &Value, seq: fn(&Value) -> S) -> (u32, S) {
+    let parts = v["#tup"].as_array().expect("version tuple");
+    assert_eq!(parts.len(), 2, "version tuple has two parts");
+    (itf_bigint_u32(&parts[0]), seq(&parts[1]))
+}
+
+/// A `C18` mark register: signer to the newest version they marked.
+fn decode_marks<S>(
+    v: &Value,
+    bank: &QuintOpsKeyBank,
+    seq: fn(&Value) -> S,
+) -> BTreeMap<PeerId, (u32, S)> {
+    itf_map_entries(v)
+        .into_iter()
+        .map(|(p, ver)| {
+            (
+                bank.peer(p.as_str().expect("mark signer")),
+                decode_version(ver, seq),
+            )
+        })
+        .collect()
+}
+
 fn decode_store(v: &Value, bank: &QuintOpsKeyBank) -> CanonicalStore {
     let mut roll_call = BTreeMap::new();
     for (k, r) in itf_map_entries(&v["roll_call"]) {
@@ -824,13 +848,12 @@ fn decode_store(v: &Value, bank: &QuintOpsKeyBank) -> CanonicalStore {
             CanonicalCheckIn {
                 inc: itf_bigint_u32(&r["inc"]),
                 seq: itf_bigint_u64(&r["seq"]),
-                has_body: r["has_body"].as_bool().expect("has_body"),
                 status: decode_welfare_status(&r["status"]),
                 epoch_day: itf_bigint_u32(&r["epoch_day"]),
                 signer: bank.peer(r["signer"].as_str().expect("signer")),
                 dismissed_by: decode_peer_set(&r["dismissed_by"], bank),
-                ver_cleared_by: decode_peer_set(&r["ver_cleared_by"], bank),
-                ver_dismissed_by: decode_peer_set(&r["ver_dismissed_by"], bank),
+                ver_cleared_by: decode_marks(&r["ver_cleared_by"], bank, itf_bigint_u64),
+                ver_dismissed_by: decode_marks(&r["ver_dismissed_by"], bank, itf_bigint_u64),
             },
         );
     }
@@ -842,19 +865,12 @@ fn decode_store(v: &Value, bank: &QuintOpsKeyBank) -> CanonicalStore {
             CanonicalPostSlot {
                 slot_inc: itf_bigint_u32(&r["slot_inc"]),
                 slot_seq: itf_bigint_u32(&r["slot_seq"]),
-                has_open_body: r["has_open_body"].as_bool().expect("has_open_body"),
                 post_kind: decode_post_kind(&r["post_kind"]),
                 q_code: itf_bigint_u8(&r["q_code"]),
                 epoch_day: itf_bigint_u32(&r["epoch_day"]),
-                responders: itf_set_elems(&r["responders"])
-                    .iter()
-                    .map(|p| bank.peer(p.as_str().expect("responder")))
-                    .collect(),
-                author_closed: r["author_closed"].as_bool().expect("author_closed"),
-                coord_closers: itf_set_elems(&r["coord_closers"])
-                    .iter()
-                    .map(|p| bank.peer(p.as_str().expect("coord_closer")))
-                    .collect(),
+                responders: decode_marks(&r["responders"], bank, itf_bigint_u32),
+                author_closed: decode_version(&r["author_closed"], itf_bigint_u32),
+                coord_closers: decode_marks(&r["coord_closers"], bank, itf_bigint_u32),
             },
         );
     }
@@ -1444,10 +1460,11 @@ fn replay_single_node_step(
         );
         stats.hit("compact_op_log");
         let mut post = cur_rust.clone();
-        // `D15`: compaction purges every lineage-revoked signer (Rust `compact_op_log` callers).
+        // `D15` + `C19`: compaction purges blocked signers and keeps dormant ops.
         let eff = post.effective_roster();
         let eff_cfg = eff.apply_to(&post.config);
-        compact_op_log(&mut post.committed, &eff.revoked, &eff_cfg);
+        let blocked = post.blocked_latch.clone();
+        compact_op_log(&mut post.committed, &blocked, &eff.revoked, &eff_cfg);
         target.assert_conforms("compact_op_log", &post, &BTreeSet::new(), bank);
         return post;
     }
@@ -1686,7 +1703,12 @@ fn normalize_rust_effects(effs: &[OpsEffect], bank: &QuintOpsKeyBank) -> BTreeSe
                 // `ops_spine.qnt` models the state bump without an extra alarm variant.
                 continue;
             }
-            OpsEffect::EmitOpsAlarm(reason) => CanonicalEffect::EmitOpsAlarm(*reason),
+            OpsEffect::EmitOpsAlarm(reason) => {
+                // Alarms carry no subject, so two burns saved by one write raise the same alarm
+                // twice. The model's effects are a set: both count as one.
+                out.insert(CanonicalEffect::EmitOpsAlarm(*reason));
+                continue;
+            }
         };
         assert!(out.insert(canon), "duplicate Rust effect {e:?} in one step");
     }
@@ -2222,6 +2244,22 @@ const WITNESS_TRACES: &[(&str, &[&str])] = &[
     (
         "wit_c16_genuine_burn_despite_lie",
         &["vouch_with_burn_commit", "receive_pq_burn"],
+    ),
+    (
+        "wit_c18_unseen_answer_waits",
+        &["atom:OpenPost", "atom:MarkAnswered"],
+    ),
+    (
+        "wit_c18_unseen_dismiss_waits",
+        &["atom:GuestCheckIn", "atom:SetGuestDisposition"],
+    ),
+    (
+        "wit_c19_dormant_op_regained",
+        &[
+            "receive_roster_vouch",
+            "atom:MemberCheckIn",
+            "receive_pq_burn",
+        ],
     ),
 ];
 
