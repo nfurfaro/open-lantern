@@ -266,39 +266,41 @@ pub(crate) fn resolve_prefix8(set: &BTreeSet<PeerId>, prefix: &[u8; 8]) -> Optio
     found
 }
 
-/// Ops that wait on a peer who has lost every live lineage but is not blocked (`C19`).
+/// Ops that wait on someone's standing (`C19`, `C20`): on a peer who has lost every live lineage
+/// but is not blocked, or on a signer who acted as coordinator and is not one now.
 ///
-/// Such a peer may be vouched for again, so ops it signed, and marks others put on its entries,
-/// stay in `op_log` untouched. They are left out of sync until then, because no other node can
-/// accept them while the peer has no lineage (`P7`).
+/// Either may be restored by a new vouch, so these ops stay in `op_log` untouched. They are left
+/// out of sync until then, because no other node can accept them meanwhile (`P7`).
 pub(crate) struct DormantOps {
     unrooted: BTreeSet<PeerId>,
     members: BTreeSet<PeerId>,
     hub_relays: BTreeSet<PeerId>,
+    sidelined: BTreeSet<PeerId>,
 }
 
 impl DormantOps {
-    /// `config` is the effective roster config and `revoked` its revoked set (`D15`). Returns
-    /// `None` when every revoked peer is blocked, which is always the case without lineage edges.
+    /// `config` is the effective roster config and `revoked` its revoked set (`D15`).
     pub(crate) fn new(
         config: &OpsConfig,
         revoked: &BTreeSet<PeerId>,
         blocked: &BTreeSet<PeerId>,
-    ) -> Option<Self> {
+    ) -> Self {
         let unrooted: BTreeSet<PeerId> = revoked.difference(blocked).copied().collect();
-        if unrooted.is_empty() {
-            return None;
-        }
-        Some(Self {
+        Self {
             members: config.members.union(&unrooted).copied().collect(),
             hub_relays: config.hub_relays.union(&unrooted).copied().collect(),
+            sidelined: crate::engine::sidelined_peers(config, revoked),
             unrooted,
-        })
+        }
     }
 
-    /// True if `tx` was signed by an unrooted peer or marks an unrooted peer's entry.
+    /// True if `tx` was signed by an unrooted peer, marks an unrooted peer's entry, or acts as
+    /// coordinator for a signer who is not one now.
     pub(crate) fn covers(&self, tx: &SignedOpsTxV1) -> bool {
         if self.unrooted.contains(&tx.signer) {
+            return true;
+        }
+        if tx.acts_as_coordinator() && self.sidelined.contains(&tx.signer) {
             return true;
         }
         tx.atoms.iter().any(|atom| {
@@ -336,7 +338,7 @@ impl DormantOps {
 /// ones (`P7`, `C19`).
 struct UnsentOps<'a> {
     revoked: Cow<'a, BTreeSet<PeerId>>,
-    dormant: Option<DormantOps>,
+    dormant: DormantOps,
 }
 
 impl<'a> UnsentOps<'a> {
@@ -347,7 +349,7 @@ impl<'a> UnsentOps<'a> {
     }
 
     fn covers(&self, tx: &SignedOpsTxV1) -> bool {
-        self.revoked.contains(&tx.signer) || self.dormant.as_ref().is_some_and(|d| d.covers(tx))
+        self.revoked.contains(&tx.signer) || self.dormant.covers(tx)
     }
 }
 
@@ -549,7 +551,6 @@ fn collect_supporting_facts(
                 body,
                 contact,
             } => {
-                let effective_confirmed = *confirmed && config.coordinators.contains(&tx.signer);
                 if store
                     .board
                     .get(&BoardKey {
@@ -561,7 +562,8 @@ fn collect_supporting_facts(
                             && rec.slot_seq == *slot_seq
                             && rec.post_kind == *post_kind
                             && rec.urgency == *urgency
-                            && rec.confirmed == effective_confirmed
+                            // The flag is stored as signed (`C20`).
+                            && rec.confirmed == *confirmed
                             && rec.q_code == *q_code
                             && rec.body == *body
                             && rec.place == *place
@@ -695,7 +697,7 @@ pub fn compact_op_log(
         if blocked.contains(&tx.signer) {
             continue;
         }
-        if dormant.as_ref().is_some_and(|d| d.covers(tx)) {
+        if dormant.covers(tx) {
             keep_set.insert(op_hash);
             continue;
         }

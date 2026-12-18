@@ -23,7 +23,7 @@ pub use codebook::QCode;
 pub use engine::{
     CommittedOpsStore, OpsConfig, OpsState, StagedOpsDelta, pair_gt_u32, pair_gt_u64, pair_lt_u32,
     pair_lt_u64, project_clock, project_view, select_author_post_slot, select_hub_guest_slot,
-    select_hub_guest_slot_live, slot_reuse_priority, step,
+    select_hub_guest_slot_live, sidelined_peers, slot_reuse_priority, step,
 };
 pub use fountain::{
     DEFAULT_FOUNTAIN_CHUNK_SIZE, DOMAIN_V2_OPS_FOUNTAIN_DEGREE, DOMAIN_V2_OPS_FOUNTAIN_INDEX,

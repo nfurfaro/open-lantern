@@ -2138,6 +2138,7 @@ impl HubServerState {
         let old_fid = self.runtime.flock_id_hex.clone();
         let old_cfg = self.runtime.state.config.clone();
         let old_blk = self.runtime.state.blocked_latch.clone();
+        let old_sidelined = self.runtime.state.sidelined_set();
         let old_pq_proofs = self.runtime.state.committed.pq_burn_proofs.clone();
         let old_self_burn_commits = self.runtime.state.committed.self_burn_commits.clone();
         let self_id = old_cfg.self_id;
@@ -2148,7 +2149,7 @@ impl HubServerState {
             if let SubjectKey::Guest { hub, slot } = *subj
                 && hub == self_id
                 && rec.has_checkin()
-                && !rec.is_dismissed_live(&old_blk)
+                && !rec.is_dismissed_live(&old_blk, &old_sidelined)
             {
                 let origin = self.guest_rows.origin_of(slot, rec.inc, rec.seq);
                 local_guests.push((
@@ -2179,7 +2180,8 @@ impl HubServerState {
             if bkey.author != self_id || !rec.has_open_body() {
                 continue;
             }
-            let is_closed = rec.is_author_closed() || !rec.coord_closers_live(&old_blk).is_empty();
+            let is_closed =
+                rec.is_author_closed() || !rec.coord_closers_live(&old_sidelined).is_empty();
             if is_closed {
                 continue;
             }
@@ -2191,7 +2193,7 @@ impl HubServerState {
                 rec.post_kind,
                 rec.q_code,
                 rec.urgency,
-                rec.is_confirmed_live(&old_blk),
+                rec.is_confirmed_live(&bkey.author, &old_sidelined),
                 rec.geo,
                 rec.place.clone(),
                 rec.body.clone(),
@@ -8053,11 +8055,11 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
             }
             let already_closed = rec.is_author_closed()
                 || !rec
-                    .coord_closers_live(&state.runtime.state.blocked_latch)
+                    .coord_closers_live(&state.runtime.state.sidelined_set())
                     .is_empty();
             let self_id = state.runtime.state.config.self_id;
             let Ok(next_lamport) =
-                rec.next_assign_lamport_for(self_id, &state.runtime.state.revoked_set())
+                rec.next_assign_lamport_for(self_id, &state.runtime.state.sidelined_set())
             else {
                 return HttpResponse::html_error(
                     "400 Bad Request",
@@ -8188,12 +8190,12 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
 
             let self_id = state.runtime.state.config.self_id;
             let Ok(need_lamport) =
-                need_rec.next_assign_lamport_for(self_id, &state.runtime.state.revoked_set())
+                need_rec.next_assign_lamport_for(self_id, &state.runtime.state.sidelined_set())
             else {
                 return HttpResponse::html_error("400 Bad Request", "Need counter overflow.");
             };
             let Ok(offer_lamport) =
-                offer_rec.next_assign_lamport_for(self_id, &state.runtime.state.revoked_set())
+                offer_rec.next_assign_lamport_for(self_id, &state.runtime.state.sidelined_set())
             else {
                 return HttpResponse::html_error("400 Bad Request", "Offer counter overflow.");
             };

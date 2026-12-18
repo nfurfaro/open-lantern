@@ -777,23 +777,30 @@ fn f06_self_excluding_lamport_recovers_from_blocked_rogue_u32_max_minus_1() {
     let mut st_dana = OpsState::new(r.config(r.dana), 101);
 
     // Frank posts normal bulletin at lamport = 2, and opens a post that Frank assigns at lamport = 2.
-    let frank_bul = sign_tx(
+    // The post travels on its own: coordinator atoms never share a transaction with others.
+    let frank_post = sign_tx(
         &r.frank_kp,
         1,
         1,
+        100,
+        &[OpsAtom::OpenPost {
+            slot: 0,
+            slot_inc: 1,
+            slot_seq: 1,
+            post_kind: PostKind::Need,
+            q_code: QCode::Med,
+            body: "cots needed".into(),
+        }],
+    );
+    let frank_bul = sign_tx(
+        &r.frank_kp,
+        1,
+        2,
         100,
         &[
             OpsAtom::SetBulletin {
                 lamport: 2,
                 body: "Pine Ridge clinic open".into(),
-            },
-            OpsAtom::OpenPost {
-                slot: 0,
-                slot_inc: 1,
-                slot_seq: 1,
-                post_kind: PostKind::Need,
-                q_code: QCode::Med,
-                body: "cots needed".into(),
             },
             OpsAtom::AssignPost {
                 target_author: r.frank,
@@ -836,7 +843,7 @@ fn f06_self_excluding_lamport_recovers_from_blocked_rogue_u32_max_minus_1() {
         OpsEvent::ReceiveOpsBatch {
             carrier: r.frank,
             carrier_sig_valid: true,
-            ops: vec![frank_bul.clone(), rogue_eve.clone()],
+            ops: vec![frank_post.clone(), frank_bul.clone(), rogue_eve.clone()],
         },
     );
 
@@ -930,7 +937,7 @@ fn f06_self_excluding_lamport_recovers_from_blocked_rogue_u32_max_minus_1() {
     // Order-independence check on another replica receiving `[dana_heal, dana_counter, frank_bul]` + BlockPeer(eve):
     let mut st_other = OpsState::new(r.config(r.ana), 101);
     (st_other, _) = commit(&st_other, OpsEvent::BlockPeer { peer: r.eve });
-    for tx in [&dana_heal, &dana_counter, &frank_bul] {
+    for tx in [&dana_heal, &dana_counter, &frank_post, &frank_bul] {
         (st_other, _) = commit(
             &st_other,
             OpsEvent::ReceiveOpsBatch {
@@ -985,8 +992,13 @@ fn f10_u32_max_slot_seq_not_born_closed_and_inc_u32_max_rejected_and_half_reasse
         )
         .unwrap();
     (st, _) = commit(&st, OpsEvent::LocalPublishTx { tx: open_max });
-    let (slot, next_inc, next_seq) =
-        select_author_post_slot(&st.committed, &st.blocked_latch, r.ana, 1);
+    let (slot, next_inc, next_seq) = select_author_post_slot(
+        &st.committed,
+        &st.blocked_latch,
+        &st.sidelined_set(),
+        r.ana,
+        1,
+    );
     assert_eq!((slot, next_inc, next_seq), (0, 2, 1));
     let reopen = st
         .build_local_tx(

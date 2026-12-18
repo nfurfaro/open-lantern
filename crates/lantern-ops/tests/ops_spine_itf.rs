@@ -669,7 +669,7 @@ impl CanonicalNode {
     }
 
     /// `ops_spine.qnt` `effective_roster(...).revoked`, from the shared spec mirror (`D15`).
-    fn quint_revoked(&self, bank: &QuintOpsKeyBank) -> BTreeSet<PeerId> {
+    fn quint_roster(&self, bank: &QuintOpsKeyBank) -> quint_oracle::SpecRoster {
         let ids = |names: &[&str]| names.iter().map(|n| bank.peer(n)).collect();
         let anchors = SpecAnchors {
             members: ids(QUINT_MEMBERS),
@@ -682,7 +682,6 @@ impl CanonicalNode {
             &self.committed.roster_vouches,
             &self.blocked_latch,
         )
-        .revoked
     }
 
     /// Reference Quint `project_view` computed directly on a decoded Quint `CanonicalNode`.
@@ -695,7 +694,8 @@ impl CanonicalNode {
             blob_pins: st.blob_pins.clone(),
             bulletins: st.bulletins.clone(),
         };
-        spec_project_view(&rows, &self.quint_revoked(bank))
+        let roster = self.quint_roster(bank);
+        spec_project_view(&rows, &roster.revoked, &roster.sidelined())
     }
 }
 
@@ -2055,7 +2055,7 @@ fn verify_spine5_dual_rejection_suite() {
     assert_strict_pq_mac_rejects_quantum_forger(&s0, &bank);
 
     // D15 `ReceiveRosterVouch` rejections: forged signature, non-coordinator voucher, foreign
-    // channel, a voucher burned before the vouch arrives, and a vouch for a blocked peer.
+    // channel, and a voucher burned before the vouch arrives.
     let edge = |voucher: &str, peer: &str, is_coord: bool| CanonicalVouch {
         voucher: bank.peer(voucher),
         peer: bank.peer(peer),
@@ -2096,16 +2096,23 @@ fn verify_spine5_dual_rejection_suite() {
         (&s0, vouch_ev(bank.sign_vouch(&edge("ana", "nik", false)))),
         (&s0, vouch_ev(foreign_vouch)),
         (&s_eve_burned, vouch_ev(eve_mia.clone())),
-        (
-            &s_nik_blocked,
-            vouch_ev(bank.sign_vouch(&edge("dana", "nik", false))),
-        ),
         // `mia` is no coordinator until an `is_coord` edge lands (no transitive authority yet).
         (&s0, vouch_ev(bank.sign_vouch(&edge("mia", "nik", false)))),
     ] {
         assert_rejected_unchanged(st, &ev);
         assert!(step_ops(st, ev).1.is_empty());
     }
+    // C14: a vouch for a blocked peer is stored like any other, yet never makes the peer live.
+    let (s_nik_vouched, _) = step_all(
+        &s_nik_blocked,
+        vec![
+            vouch_ev(bank.sign_vouch(&edge("dana", "nik", false))),
+            OpsEvent::DiskCommitOk,
+        ],
+        &bank,
+    );
+    assert_eq!(s_nik_vouched.committed.roster_vouches.len(), 1);
+    assert!(s_nik_vouched.revoked_set().contains(&bank.peer("nik")));
     // A valid vouch only stages (`P4`): edges reach `committed` on `DiskCommitOk`, then an op by
     // the vouched peer is accepted; the identical vouch replayed afterwards is a silent no-op.
     let (s_vouch, vouch_effs) = step_ops(&s0, vouch_ev(eve_mia.clone()));
@@ -2254,11 +2261,19 @@ const WITNESS_TRACES: &[(&str, &[&str])] = &[
         &["atom:GuestCheckIn", "atom:SetGuestDisposition"],
     ),
     (
+        "wit_c20_demoted_close_waits",
+        &[
+            "receive_roster_vouch",
+            "atom:ClosePost",
+            "block_peer|receive_pq_burn",
+        ],
+    ),
+    (
         "wit_c19_dormant_op_regained",
         &[
             "receive_roster_vouch",
             "atom:MemberCheckIn",
-            "receive_pq_burn",
+            "block_peer|receive_pq_burn",
         ],
     ),
 ];

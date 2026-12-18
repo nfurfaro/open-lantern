@@ -24,3 +24,4 @@ wit_c16_genuine_burn_despite_lie	0x200000042	5000	45
 wit_c18_unseen_answer_waits	0x42	5000	45
 wit_c18_unseen_dismiss_waits	0x42	10000	45
 wit_c19_dormant_op_regained	0x42	5000	45
+wit_c20_demoted_close_waits	0x100000042	10000	45

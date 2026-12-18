@@ -137,8 +137,6 @@ pub enum VouchRejection {
     WrongChannel,
     /// Signature does not verify against any live effective coordinator.
     UnverifiedVoucher,
-    /// Vouched peer is in `blocked_latch`.
-    BlockedPeer,
 }
 
 /// Verify `vouch` against the current effective roster and return its authenticated voucher.
@@ -151,9 +149,8 @@ pub(crate) fn verify_roster_vouch(
     if vouch.flock_tag != FlockTag::derive(&config.channel_id) {
         return Err(VouchRejection::WrongChannel);
     }
-    if blocked.contains(&vouch.peer_pk) {
-        return Err(VouchRejection::BlockedPeer);
-    }
+    // `C14`: a vouch for a blocked peer is stored like any other, so the edge set does not depend
+    // on whether the block or the vouch arrived first. The peer stays revoked either way.
     let eff = compute_effective_roster(config, edges, blocked);
     let live_coords: BTreeSet<PeerId> = eff
         .coordinators

@@ -343,6 +343,11 @@ module ops_spine {
   pure def live_coordinator(r: Roster, p: str): bool =
     r.coords.contains(p) and not(r.revoked.contains(p))
 
+  // C20: everyone whose coordinator marks do not count right now: the revoked, and known peers
+  // without the coordinator role (Rust `sidelined_peers`).
+  pure def sidelined(r: Roster): Set[str] =
+    r.revoked.union(r.members.union(r.hubs).exclude(r.coords))
+
   // D15 + P1 + P5: order-independent join of an already-verified vouch. A duplicate
   // `(voucher, peer)` keeps the greater canonical encoding; then each voucher keeps its
   // `MAX_ROSTER_VOUCHES_PER_VOUCHER` lowest-`peer_rank` edges (deterministic top-K).
@@ -467,6 +472,7 @@ module ops_spine {
     else if (id == "ana_close_0_1") 8
     else if (id == "ana_reuse_0_2") 9
     else if (id == "carol_bad_tx") 10
+    else if (id == "carol_bad_close") 120
     else if (id == "forged_ana_safe") 11
     else if (id == "hub1_spoof_ana") 12
     else if (id == "hub1_g0_help") 13
@@ -537,12 +543,14 @@ module ops_spine {
     val st = node.committed
     // D15: the lineage-derived revoked set replaces `blocked_latch` as the projection filter.
     val blk = node_roster(node).revoked
+    // C20: coordinator marks count only while their signer is a live coordinator.
+    val out = sidelined(node_roster(node))
 
     val rc_keys = st.roll_call.keys().filter(subj => {
       val r = st.roll_call.get(subj)
       // C15: a slot-wide dismissal hides the row only while its Hub is revoked.
-      val slot_dismissed = blk.contains(r.signer) and (r.dismissed_by.exclude(blk).size() > 0)
-      row_has_body(r) and (row_dismissed(r).exclude(blk).size() == 0) and not(slot_dismissed)
+      val slot_dismissed = blk.contains(r.signer) and (r.dismissed_by.exclude(out).size() > 0)
+      row_has_body(r) and (row_dismissed(r).exclude(out).size() == 0) and not(slot_dismissed)
     })
     val rc_view = rc_keys.mapBy(subj => {
       val rec = st.roll_call.get(subj)
@@ -550,7 +558,7 @@ module ops_spine {
         | SubjMember(p) =>
             if (blk.contains(p)) TrustQuarantined else TrustVerified
         | SubjGuest(g) =>
-            if (row_cleared(rec).exclude(blk).size() > 0) TrustGuestViaHub
+            if (row_cleared(rec).exclude(out).size() > 0) TrustGuestViaHub
             else if (blk.contains(g.hub)) TrustQuarantined
             else TrustGuestViaHub
       }
@@ -566,8 +574,9 @@ module ops_spine {
     val bd_keys = st.board.keys().filter(k => post_has_body(st.board.get(k)))
     val bd_view = bd_keys.mapBy(k => {
       val rec = st.board.get(k)
-      // C6 + C18: only marks for this exact post version by unblocked peers count.
-      val live_coords = post_coord_closers(rec).exclude(blk)
+      // C6 + C18 + C20: only marks for this exact post version count, from unblocked members
+      // and live coordinators.
+      val live_coords = post_coord_closers(rec).exclude(out)
       val live_resps = post_responders(rec).exclude(blk)
       val is_closed = post_author_closed(rec) or (live_coords.size() > 0)
       val life =
@@ -596,7 +605,7 @@ module ops_spine {
 
     // C8 + C6: The newest `(lamport, coord_rank)` register among UNBLOCKED coordinators wins;
     // a winning cleared register shows nothing (no fallback to an older bulletin).
-    val live_bulletin_authors = st.bulletins.keys().exclude(blk)
+    val live_bulletin_authors = st.bulletins.keys().exclude(out)
     val bulletin_winners = live_bulletin_authors.filter(a =>
       live_bulletin_authors.forall(b =>
         (b == a) or bulletin_beats(st.bulletins.get(a).lamport, a, st.bulletins.get(b).lamport, b)
@@ -652,6 +661,29 @@ module ops_spine {
           r.coords.contains(signer) and (b.lamport >= 1) and (b.lamport <= MAX_LAMPORT)
     }
 
+  // C20: an atom only a coordinator may sign: every coordinator-only kind, and a close of
+  // someone else's post. Decided from the op alone, so every node agrees.
+  pure def atom_needs_coordinator(signer: str, atom: OpsAtom): bool =
+    match atom {
+      | AtomDismissQuarantined(_) => true
+      | AtomSetGuestDisposition(_) => true
+      | AtomSetBulletin(_) => true
+      | AtomClosePost(c) => c.target_author != signer
+      | _ => false
+    }
+
+  pure def op_acts_as_coordinator(op: SignedCanonicalOp): bool =
+    op.atoms.foldl(false, (acc, at) => acc or atom_needs_coordinator(op.signer, at))
+
+  // C20: one signature covers all atoms, so an op that acts as coordinator carries nothing that
+  // would count without the role (closes aside, which then are coordinator closes).
+  pure def op_roles_separate(op: SignedCanonicalOp): bool =
+    not(op_acts_as_coordinator(op)) or
+    op.atoms.foldl(true, (acc, at) => acc and (atom_needs_coordinator(op.signer, at) or match at {
+      | AtomClosePost(_) => true
+      | _ => false
+    }))
+
   pure def op_valid_for_node(r: Roster, op: SignedCanonicalOp): bool =
     // C3 + P2 + P6 + D15: Require valid inner author/hub signature, a LIVE principal of the
     // effective roster (anchored or live lineage, not revoked), positive (inc, seq), and EVERY
@@ -661,6 +693,7 @@ module ops_spine {
     (op.inc >= 1) and
     (op.seq >= 1) and
     (op.atoms.length() >= 1) and
+    op_roles_separate(op) and
     op.atoms.foldl(true, (acc, at) => acc and atom_authorized(r, op.signer, at))
 
   pure val EMPTY_SLOT_REC: PostSlotRecord = {
@@ -768,7 +801,9 @@ module ops_spine {
           val bkey: BoardKey = { author: cl.target_author, slot: cl.slot }
           val cur = if (store.board.keys().contains(bkey)) store.board.get(bkey) else EMPTY_SLOT_REC
           val ver = (cl.slot_inc, cl.slot_seq)
-          val is_auth = (op.signer == cl.target_author)
+          // C20: inside an op that acts as coordinator, even a close of one's own post is a
+          // coordinator close, so the whole op stands or falls with the role.
+          val is_auth = (op.signer == cl.target_author) and not(op_acts_as_coordinator(op))
           if (ver_lt(ver, post_ver(cur))) {
             store
           } else {
@@ -869,7 +904,7 @@ module ops_spine {
     if (not(r.coords.contains(coord))) {
       1
     } else {
-      val others = store.bulletins.keys().exclude(r.revoked).filter(a => a != coord)
+      val others = store.bulletins.keys().exclude(sidelined(r)).filter(a => a != coord)
       others.fold(0, (mx, a) => max_int(mx, store.bulletins.get(a).lamport)) + 1
     }
 
@@ -1026,16 +1061,19 @@ module ops_spine {
   // C19: an op is dormant while its signer, or a peer whose entry it marks, has lost every live
   // lineage without being blocked (`revoked` minus `blocked`). That peer may be vouched for
   // again, so the op is kept untouched and left out of sync until then.
-  pure def op_dormant(op: SignedCanonicalOp, blocked: Set[str], revoked: Set[str]): bool = {
-    val unrooted = revoked.exclude(blocked)
-    unrooted.contains(op.signer) or (op_targets(op).intersect(unrooted).size() > 0)
+  // C20: likewise while it acts as coordinator for a signer who is not a live coordinator.
+  pure def op_dormant(op: SignedCanonicalOp, blocked: Set[str], r: Roster): bool = {
+    val unrooted = r.revoked.exclude(blocked)
+    unrooted.contains(op.signer) or (op_targets(op).intersect(unrooted).size() > 0) or
+    (op_acts_as_coordinator(op) and sidelined(r).contains(op.signer))
   }
 
   // F-01 + C11 + P6: Prune `store.op_log` down to canonical winning transactions per live fact.
   // Ops signed by a `blocked` principal never support a fact, so compaction purges them
   // (mirrors Rust `lantern_ops::compact_op_log`). Dormant ops are kept as they are (`C19`).
-  pure def compact_op_log(store: CommittedOpsStore, blocked: Set[str], revoked: Set[str]): CommittedOpsStore = {
-    val dormant_ops = store.op_log.filter(op => not(blocked.contains(op.signer)) and op_dormant(op, blocked, revoked))
+  pure def compact_op_log(store: CommittedOpsStore, blocked: Set[str], r: Roster): CommittedOpsStore = {
+    val revoked = r.revoked
+    val dormant_ops = store.op_log.filter(op => not(blocked.contains(op.signer)) and op_dormant(op, blocked, r))
     val live_ops = store.op_log.filter(op => not(revoked.contains(op.signer))).exclude(dormant_ops)
     val all_facts = live_ops.fold(Set(), (acc, op) => acc.union(op_supporting_facts(store, op)))
     val kept_ops = all_facts.fold(Set(), (kept, fk) => {
@@ -1072,11 +1110,12 @@ module ops_spine {
 
   // C5: Pick a post slot in `0..1` for `author`, choosing unused/Closed first,
   // then Answered, then Open Offer before EVER overwriting an Open Need!
-  pure def slot_reuse_priority(rec: PostSlotRecord, blocked: Set[str]): int = {
+  // `blocked` filters members' answers, `out` (the sidelined) filters coordinator closes (`C20`).
+  pure def slot_reuse_priority(rec: PostSlotRecord, blocked: Set[str], out: Set[str]): int = {
     if (not(post_has_body(rec))) {
       0 // Unused: best to reuse
     } else {
-      val is_closed = post_author_closed(rec) or (post_coord_closers(rec).exclude(blocked).size() > 0)
+      val is_closed = post_author_closed(rec) or (post_coord_closers(rec).exclude(out).size() > 0)
       val is_answered = post_responders(rec).exclude(blocked).size() > 0
       if (is_closed) 1
       else if (is_answered) 2
@@ -1085,13 +1124,13 @@ module ops_spine {
     }
   }
 
-  pure def select_author_post_slot(store: CommittedOpsStore, blocked: Set[str], author: str): (int, int, int) = {
+  pure def select_author_post_slot(store: CommittedOpsStore, blocked: Set[str], out: Set[str], author: str): (int, int, int) = {
     val k0: BoardKey = { author: author, slot: 0 }
     val k1: BoardKey = { author: author, slot: 1 }
     val r0 = if (store.board.keys().contains(k0)) store.board.get(k0) else EMPTY_SLOT_REC
     val r1 = if (store.board.keys().contains(k1)) store.board.get(k1) else EMPTY_SLOT_REC
-    val p0 = slot_reuse_priority(r0, blocked)
-    val p1 = slot_reuse_priority(r1, blocked)
+    val p0 = slot_reuse_priority(r0, blocked, out)
+    val p1 = slot_reuse_priority(r1, blocked, out)
     val chosen =
       if (p0 < p1) 0
       else if (p1 < p0) 1
@@ -1316,10 +1355,10 @@ module ops_spine {
 
   // [ext] Anti-entropy digest comparison (`P7`): returns missing unblocked ops to re-seal.
   pure def compute_repair_ops(sender: NodeState, peer_known_ops: Set[SignedCanonicalOp]): Set[SignedCanonicalOp] = {
-    val revoked = node_roster(sender).revoked
+    val r = node_roster(sender)
     sender.committed.op_log
       .exclude(peer_known_ops)
-      .filter(op => not(revoked.contains(op.signer)) and not(op_dormant(op, sender.blocked_latch, revoked)))
+      .filter(op => not(r.revoked.contains(op.signer)) and not(op_dormant(op, sender.blocked_latch, r)))
   }
 
   // [ext] D14 Anti-entropy PQ burn repair (`P1`, `P7`): returns targets whose verified
@@ -1332,7 +1371,7 @@ module ops_spine {
     if (node.staged != StagedOpsNone) {
       node
     } else {
-      { ...node, committed: compact_op_log(node.committed, node.blocked_latch, node_roster(node).revoked) }
+      { ...node, committed: compact_op_log(node.committed, node.blocked_latch, node_roster(node)) }
     }
 
   // Helper to replay a compacted `op_log` onto a fresh late-joining island (`F-01`, `P1`, `P7`).
@@ -1351,13 +1390,13 @@ module ops_spine {
   }
 
   // [ext] D15 + D16 + P4 ReceiveRosterVouch (`0x28`): verify against the LIVE effective
-  // coordinators (forged signatures, non-coordinator / revoked vouchers, and vouches for
-  // `blocked_latch` peers are rejected), join order-independently, and stage the grown edge set
-  // behind `PersistOpsDelta -> DiskCommitOk`. Anchors are never touched.
+  // coordinators (forged signatures and non-coordinator / revoked vouchers are rejected), join
+  // order-independently, and stage the grown edge set behind `PersistOpsDelta -> DiskCommitOk`.
+  // A vouch for a blocked peer is stored like any other (`C14`): the edge set must not depend on
+  // whether the block or the vouch came first. Anchors are never touched.
   pure def roster_vouch_verified(node: NodeState, v: RosterVouch): bool =
     v.sig_valid and
-    live_coordinator(node_roster(node), v.voucher) and
-    not(node.blocked_latch.contains(v.peer))
+    live_coordinator(node_roster(node), v.voucher)
 
   pure def node_receive_roster_vouch(node: NodeState, v: RosterVouch): (NodeState, Set[OpsEffect]) =
     if (node.staged != StagedOpsNone or not(roster_vouch_verified(node, v))) {
@@ -1559,7 +1598,8 @@ module ops_spine {
   }
 
   // Adversarial / boundary packets
-  pure val OP_CAROL_BAD_MIXED_CLOSE_TX: SignedCanonicalOp = {
+  // P4: one valid atom and one `carol` may not sign (she is no Hub). All of it is dropped.
+  pure val OP_CAROL_BAD_MIXED_TX: SignedCanonicalOp = {
     op_id: "carol_bad_tx",
     signer: "carol",
     inc: 1,
@@ -1567,8 +1607,20 @@ module ops_spine {
     epoch_day: 100,
     atoms: [
       AtomMemberCheckIn({ status: StatusHelp }),
-      AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 }),
+      AtomGuestCheckIn({ slot: 0, status: StatusHelp }),
     ],
+    author_sig_valid: true,
+  }
+
+  // C1: `carol` is no coordinator, so she may not close `ana`'s post. (On its own: an op that
+  // mixed it with a check-in would already fall to `C20`.)
+  pure val OP_CAROL_BAD_CLOSE: SignedCanonicalOp = {
+    op_id: "carol_bad_close",
+    signer: "carol",
+    inc: 1,
+    seq: 10,
+    epoch_day: 100,
+    atoms: [AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 })],
     author_sig_valid: true,
   }
 
@@ -1872,7 +1924,8 @@ module ops_spine {
     OP_EVE_COORD_CLOSE_ANA,
     OP_ANA_SELF_CLOSE_AND_SAFE,
     OP_ANA_REUSE_SLOT0_SEQ2,
-    OP_CAROL_BAD_MIXED_CLOSE_TX,
+    OP_CAROL_BAD_MIXED_TX,
+    OP_CAROL_BAD_CLOSE,
     OP_FORGED_ANA_SAFE_BY_CARRIER,
     OP_HUB1_SPOOF_MEMBER_ANA,
     OP_HUB1_BAD_PIN_BLOB,
@@ -1900,6 +1953,48 @@ module ops_spine {
     author_sig_valid: true,
   }
 
+  // C20: `mia` closes `ana`'s post, which she may do only as a coordinator.
+  pure val OP_MIA_CLOSE_ANA: SignedCanonicalOp = {
+    op_id: "mia_close_ana_0_1",
+    signer: "mia",
+    inc: 1,
+    seq: 2,
+    epoch_day: 100,
+    atoms: [AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 })],
+    author_sig_valid: true,
+  }
+
+  // C20, used by the deterministic order checks only: a post of `mia`'s own, an op that mixes a
+  // coordinator close with a check-in (never valid), and one that closes her own post alongside
+  // `ana`'s (valid for a coordinator; both closes then follow her role).
+  pure val OP_MIA_NEED: SignedCanonicalOp = {
+    op_id: "mia_need_0_1",
+    signer: "mia",
+    inc: 1,
+    seq: 3,
+    epoch_day: 100,
+    atoms: [AtomOpenPost({ slot: 0, slot_inc: 1, slot_seq: 1, post_kind: PostNeed, q_code: 1 })],
+    author_sig_valid: true,
+  }
+  pure val OP_MIA_CLOSE_ANA_AND_SAFE: SignedCanonicalOp = {
+    op_id: "mia_close_ana_and_safe",
+    signer: "mia",
+    inc: 1,
+    seq: 4,
+    epoch_day: 100,
+    atoms: [AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 }), AtomMemberCheckIn({ status: StatusSafe })],
+    author_sig_valid: true,
+  }
+  pure val OP_MIA_CLOSE_ANA_AND_OWN: SignedCanonicalOp = {
+    op_id: "mia_close_ana_and_own",
+    signer: "mia",
+    inc: 1,
+    seq: 5,
+    epoch_day: 100,
+    atoms: [AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 }), AtomClosePost({ target_author: "mia", slot: 0, slot_inc: 1, slot_seq: 1 })],
+    author_sig_valid: true,
+  }
+
   pure val OP_NIK_HELP: SignedCanonicalOp = {
     op_id: "nik_help_1",
     signer: "nik",
@@ -1917,6 +2012,7 @@ module ops_spine {
   pure val V_EVE_NIK: RosterVouch = { voucher: "eve", peer: "nik", is_coord: false, is_hub: false, commit: "", sig_valid: true }
   pure val V_DANA_NIK: RosterVouch = { voucher: "dana", peer: "nik", is_coord: false, is_hub: false, commit: "", sig_valid: true }
   pure val V_DANA_MIA: RosterVouch = { voucher: "dana", peer: "mia", is_coord: false, is_hub: false, commit: "", sig_valid: true }
+  pure val V_DANA_MIA_COORD: RosterVouch = { voucher: "dana", peer: "mia", is_coord: true, is_hub: false, commit: "", sig_valid: true }
   pure val V_MIA_NIK: RosterVouch = { voucher: "mia", peer: "nik", is_coord: false, is_hub: false, commit: "", sig_valid: true }
   // Rejected: `ana` is no coordinator; the forged frame fails Ed25519 verification.
   pure val V_ANA_NIK: RosterVouch = { voucher: "ana", peer: "nik", is_coord: false, is_hub: false, commit: "", sig_valid: true }
@@ -1927,7 +2023,7 @@ module ops_spine {
   pure val V_MIA_SELF: RosterVouch = { voucher: "mia", peer: "mia", is_coord: true, is_hub: false, commit: "commit_mia", sig_valid: true }
   pure val V_MIA_SELF_STOLEN: RosterVouch = { voucher: "mia", peer: "mia", is_coord: true, is_hub: false, commit: "commit_mia_stolen", sig_valid: true }
   pure val VOUCH_POOL: Set[RosterVouch] =
-    Set(V_EVE_MIA, V_EVE_MIA_COORD, V_EVE_NIK, V_DANA_NIK, V_DANA_MIA, V_MIA_NIK, V_ANA_NIK, V_EVE_MIA_FORGED,
+    Set(V_EVE_MIA, V_EVE_MIA_COORD, V_EVE_NIK, V_DANA_NIK, V_DANA_MIA, V_DANA_MIA_COORD, V_MIA_NIK, V_ANA_NIK, V_EVE_MIA_FORGED,
         V_EVE_MIA_LIE, V_MIA_SELF, V_MIA_SELF_STOLEN)
 
   // D15: one inbound event, staged but not committed (shared by Arm 9 and `D15_ORDER_CHECKS`).
@@ -1942,6 +2038,13 @@ module ops_spine {
     else if (ev == "block") node_block_peer(n, "eve")
     else if (ev == "block_mia") node_block_peer(n, "mia")
     else if (ev == "vouch_dana") node_receive_roster_vouch(n, V_DANA_MIA)
+    else if (ev == "vouch_dana_coord") node_receive_roster_vouch(n, V_DANA_MIA_COORD)
+    else if (ev == "block_nik") node_block_peer(n, "nik")
+    else if (ev == "ana_post") node_receive_batch(n, "dana", true, [OP_ANA_NEED_INSULIN])
+    else if (ev == "mia_close") node_receive_batch(n, "dana", true, [OP_MIA_CLOSE_ANA])
+    else if (ev == "mia_post") node_receive_batch(n, "dana", true, [OP_MIA_NEED])
+    else if (ev == "mia_mixed") node_receive_batch(n, "dana", true, [OP_MIA_CLOSE_ANA_AND_SAFE])
+    else if (ev == "mia_close_both") node_receive_batch(n, "dana", true, [OP_MIA_CLOSE_ANA_AND_OWN])
     else if (ev == "vouch_lie") node_receive_roster_vouch(n, V_EVE_MIA_LIE)
     else if (ev == "self") node_receive_roster_vouch(n, V_MIA_SELF)
     else if (ev == "self_stolen") node_receive_roster_vouch(n, V_MIA_SELF_STOLEN)
@@ -1955,7 +2058,20 @@ module ops_spine {
   pure def d15_next_event(n: NodeState, scenario: str): str = {
     val edges = n.committed.roster_vouches
     val has_mia_op = n.committed.op_log.contains(OP_MIA_SAFE)
-    if (scenario == "chain") {
+    // Two sponsors granting `mia` different roles only arise on the way to `demote`, so that
+    // path is finished whatever scenario was drawn (it is five events long).
+    val on_demote_path =
+      edges.exists(e => (e.voucher == "eve") and (e.peer == "mia") and e.is_coord) and
+      edges.exists(e => (e.voucher == "dana") and (e.peer == "mia") and not(e.is_coord))
+    if ((scenario == "demote") or on_demote_path) {
+      // C20: `mia` is a coordinator through `eve` and a plain member through `dana`; she closes
+      // `ana`'s post, then `eve` is burned.
+      if (not(edges.exists(e => (e.voucher == "eve") and (e.peer == "mia") and e.is_coord))) "vouch_coord"
+      else if (not(edges.exists(e => (e.voucher == "dana") and (e.peer == "mia")))) "vouch_dana"
+      else if (not(n.committed.op_log.contains(OP_ANA_NEED_INSULIN))) "ana_post"
+      else if (not(n.committed.op_log.contains(OP_MIA_CLOSE_ANA))) "mia_close"
+      else "burn"
+    } else if (scenario == "chain") {
       if (not(edges.exists(e => (e.voucher == "eve") and (e.peer == "mia") and e.is_coord))) "vouch_coord"
       else if (not(edges.contains(V_MIA_NIK))) "vouch_chain"
       else "nik_op"
@@ -2149,7 +2265,7 @@ module ops_spine {
           val was_closed_before =
             target.committed.board.keys().contains(k_ana0) and
             ((target.committed.board.get(k_ana0).author_closed == (1, 1)) or
-             marks_at(target.committed.board.get(k_ana0).coord_closers, (1, 1)).exclude(node_roster(target).revoked).size() > 0) and
+             marks_at(target.committed.board.get(k_ana0).coord_closers, (1, 1)).exclude(sidelined(node_roster(target))).size() > 0) and
             not(ver_gt(post_ver(target.committed.board.get(k_ana0)), (1, 1)))
           val res = node_receive_batch(target, carrier, sig_ok, [op])
           val next_node = res._1
@@ -2162,12 +2278,12 @@ module ops_spine {
                 was_closed_before and
                 op.op_id == "ana_need_0_1" and
                 not(post_author_closed(sd.next_store.board.get(k_ana0))) and
-                post_coord_closers(sd.next_store.board.get(k_ana0)).exclude(node_roster(target).revoked).size() == 0
+                post_coord_closers(sd.next_store.board.get(k_ana0)).exclude(sidelined(node_roster(target))).size() == 0
           }
           val unauth_close_bug = match next_node.staged {
             | StagedOpsNone => false
             | StagedOpsDelta(sd) =>
-                op.op_id == "carol_bad_tx" and
+                op.op_id == "carol_bad_close" and
                 sd.next_store.board.keys().contains(k_ana0) and
                 sd.next_store.board.get(k_ana0).coord_closers.keys().contains("carol")
           }
@@ -2391,7 +2507,7 @@ module ops_spine {
             // Sub-arm 3b: West ("bo") or Dana/Carol tests `select_author_post_slot` (`C5` & `P4` WAL)
             {
               nondet kind = oneOf(Set(PostNeed, PostOffer))
-              val alloc = select_author_post_slot(west.committed, node_roster(west).revoked, "bo")
+              val alloc = select_author_post_slot(west.committed, node_roster(west).revoked, sidelined(node_roster(west)), "bo")
               val cslot = alloc._1
               val cinc = alloc._2
               val cseq = alloc._3
@@ -2402,14 +2518,14 @@ module ops_spine {
                 post_has_body(west.committed.board.get(k0)) and
                 west.committed.board.get(k0).post_kind == PostNeed and
                 not(post_author_closed(west.committed.board.get(k0))) and
-                post_coord_closers(west.committed.board.get(k0)).exclude(node_roster(west).revoked).size() == 0 and
+                post_coord_closers(west.committed.board.get(k0)).exclude(sidelined(node_roster(west))).size() == 0 and
                 post_responders(west.committed.board.get(k0)).exclude(node_roster(west).revoked).size() == 0
               val s1_open_offer =
                 west.committed.board.keys().contains(k1) and
                 post_has_body(west.committed.board.get(k1)) and
                 west.committed.board.get(k1).post_kind == PostOffer and
                 not(post_author_closed(west.committed.board.get(k1))) and
-                post_coord_closers(west.committed.board.get(k1)).exclude(node_roster(west).revoked).size() == 0
+                post_coord_closers(west.committed.board.get(k1)).exclude(sidelined(node_roster(west))).size() == 0
               val need_evicted_bug = s0_open_need and s1_open_offer and (cslot == 0)
               val res = node_local_publish(
                 west,
@@ -2611,7 +2727,7 @@ module ops_spine {
             v_before.roll_call_view.keys().contains(g0) and
             v_before.roll_call_view.keys().contains(g1) and
             v_before.roll_call_view.get(g0).status == StatusHelp and
-            (east.committed.roll_call.get(g0).dismissed_by.exclude(node_roster(east).revoked).size() == 0)
+            (east.committed.roll_call.get(g0).dismissed_by.exclude(sidelined(node_roster(east))).size() == 0)
 
           val r_e = node_block_peer(east, bad_peer)
           val r_w = node_block_peer(west, bad_peer)
@@ -2808,11 +2924,12 @@ module ops_spine {
         // Arm 9: D15/D16 lineage-bound roster — relayed vouches, ops by vouched principals, and
         // burning the vouching coordinator, on either island in any order (`P1`, `P4`, `P6`).
         {
-          nondet d15_kind = oneOf(Set(0, 1, 2, 3, 4))
+          // Kinds 3, 5 and 6 all advance a lineage scenario (pure scheduling bias).
+          nondet d15_kind = oneOf(Set(0, 1, 2, 3, 4, 5, 6))
           nondet d15_east = oneOf(Set(true, false))
           nondet vouch = oneOf(VOUCH_POOL)
-          nondet cand_op = oneOf(Set(OP_MIA_SAFE, OP_NIK_HELP))
-          nondet scenario = oneOf(Set("chain", "evict", "burn", "commit", "regain"))
+          nondet cand_op = oneOf(Set(OP_MIA_SAFE, OP_NIK_HELP, OP_MIA_CLOSE_ANA))
+          nondet scenario = oneOf(Set("chain", "evict", "burn", "commit", "regain", "demote"))
           nondet mia_preimage = oneOf(Set("preimage_mia", "preimage_mia_stolen", "preimage_mia_forged"))
           val n0 = if (d15_east) east else west
           val res =
@@ -3243,8 +3360,8 @@ module ops_spine {
       if (east.staged == StagedOpsNone) {
         val r = node_roster(east)
         val blk = r.revoked
-        val comp_ops = compact_op_log(east.committed, east.blocked_latch, blk).op_log
-          .filter(op => not(blk.contains(op.signer)) and not(op_dormant(op, east.blocked_latch, blk)))
+        val comp_ops = compact_op_log(east.committed, east.blocked_latch, r).op_log
+          .filter(op => not(blk.contains(op.signer)) and not(op_dormant(op, east.blocked_latch, r)))
         val fresh = replay_ops_onto_fresh("bo", east.blocked_latch, east.committed.roster_vouches, east.committed.epoch_floor, comp_ops)
         val ve = project_view(east)
         val vf = project_view(fresh)
@@ -3335,9 +3452,11 @@ module ops_spine {
         (row_has_body(rec) and not(rv.contains(rec.signer))) implies
           n.committed.applied_log.exists(op => (op.signer == rec.signer) and (op.inc == rec.inc) and (op.seq == rec.seq))
       }) and
-      // ... and a mark changes what is shown only when it names the version on screen.
+      // ... and a mark changes what is shown only when it names the version on screen, and a
+      // coordinator's mark only while that signer is a live coordinator (`C20`).
       {
         val v = project_view(n)
+        val out = sidelined(node_roster(n))
         v.board_view.keys().forall(bk => {
           val rec = n.committed.board.get(bk)
           val ver = (rec.slot_inc, rec.slot_seq)
@@ -3345,7 +3464,7 @@ module ops_spine {
             | LifeAnswered(rs) => rs.forall(p => rec.responders.keys().contains(p) and (rec.responders.get(p) == ver))
             | LifeClosed =>
                 (rec.author_closed == ver) or
-                rec.coord_closers.keys().exists(c => not(rv.contains(c)) and (rec.coord_closers.get(c) == ver))
+                rec.coord_closers.keys().exists(c => not(out.contains(c)) and (rec.coord_closers.get(c) == ver))
             | LifeOpen => true
           }
         }) and
@@ -3354,9 +3473,9 @@ module ops_spine {
           | SubjGuest(g) => {
               val rec = n.committed.roll_call.get(subj)
               val ver = (rec.inc, rec.seq)
-              val exact_dismiss = rec.ver_dismissed_by.keys().exists(c => not(rv.contains(c)) and (rec.ver_dismissed_by.get(c) == ver))
-              val exact_keep = rec.ver_cleared_by.keys().exists(c => not(rv.contains(c)) and (rec.ver_cleared_by.get(c) == ver))
-              val slot_dismiss = rv.contains(g.hub) and (rec.dismissed_by.exclude(rv).size() > 0)
+              val exact_dismiss = rec.ver_dismissed_by.keys().exists(c => not(out.contains(c)) and (rec.ver_dismissed_by.get(c) == ver))
+              val exact_keep = rec.ver_cleared_by.keys().exists(c => not(out.contains(c)) and (rec.ver_cleared_by.get(c) == ver))
+              val slot_dismiss = rv.contains(g.hub) and (rec.dismissed_by.exclude(out).size() > 0)
               if (not(row_has_body(rec))) true
               else if (not(v.roll_call_view.keys().contains(subj))) exact_dismiss or slot_dismiss
               else (rv.contains(g.hub) and (v.roll_call_view.get(subj).trust == TrustGuestViaHub)) implies exact_keep
@@ -3406,6 +3525,7 @@ module ops_spine {
   val inv_p6_revoked_containment: bool = {
     val ve = project_view(east)
     val rv_e = node_roster(east).revoked
+    val out_e = sidelined(node_roster(east))
     val rv_w = node_roster(west).revoked
     not(unauthorized_close_bug_seen) and
     // Permanent revocation latch across DiskCommitFail (`P6`, `F2`)
@@ -3436,7 +3556,7 @@ module ops_spine {
       | LifeAnswered(rs) => rs.intersect(rv_e).size() == 0
       | LifeClosed =>
           post_author_closed(east.committed.board.get(k)) or
-          (post_coord_closers(east.committed.board.get(k)).exclude(rv_e).size() > 0)
+          (post_coord_closers(east.committed.board.get(k)).exclude(out_e).size() > 0)
       | _ => true
     }) and
     ve.blob_view.keys().forall(bid =>
@@ -3448,10 +3568,10 @@ module ops_spine {
       | SubjGuest(g) => {
           val rec = east.committed.roll_call.get(subj)
           val live_dismissed =
-            (row_dismissed(rec).exclude(rv_e).size() > 0) or
-            (rv_e.contains(g.hub) and (rec.dismissed_by.exclude(rv_e).size() > 0))
+            (row_dismissed(rec).exclude(out_e).size() > 0) or
+            (rv_e.contains(g.hub) and (rec.dismissed_by.exclude(out_e).size() > 0))
           // C15: only a Keep bound to this exact version (`node_guest_disp_sound`) counts.
-          val live_cleared = row_cleared(rec).exclude(rv_e).size() > 0
+          val live_cleared = row_cleared(rec).exclude(out_e).size() > 0
           if (not(row_has_body(rec)) or live_dismissed) {
             not(ve.roll_call_view.keys().contains(subj))
           } else {
@@ -3478,7 +3598,7 @@ module ops_spine {
   // exactly the newest `(lamport, coord_rank)` non-cleared register of an UNBLOCKED coordinator.
   val inv_c8_bulletin_authority: bool = {
     val st = east.committed
-    val live = st.bulletins.keys().exclude(node_roster(east).revoked)
+    val live = st.bulletins.keys().exclude(sidelined(node_roster(east)))
     st.bulletins.keys().forall(a => COORDINATORS.contains(a)) and
     // C4 register monotonicity: no committed bulletin op from `a` is newer than `a`'s register.
     st.bulletins.keys().forall(a => st.op_log.forall(op =>
@@ -3535,14 +3655,15 @@ module ops_spine {
   pure def node_guest_disp_sound(node: NodeState): bool = {
     val st = node.committed
     val blk = node_roster(node).revoked
+    val out = sidelined(node_roster(node))
     val v = project_view(node)
     st.roll_call.keys().forall(subj => match subj {
       | SubjMember(_) => true
       | SubjGuest(g) => {
           val rec = st.roll_call.get(subj)
           val dis_live =
-            (row_dismissed(rec).exclude(blk).size() > 0) or
-            (blk.contains(g.hub) and (rec.dismissed_by.exclude(blk).size() > 0))
+            (row_dismissed(rec).exclude(out).size() > 0) or
+            (blk.contains(g.hub) and (rec.dismissed_by.exclude(out).size() > 0))
           val vis_ok =
             if (row_has_body(rec) and not(dis_live)) v.roll_call_view.keys().contains(subj)
             else not(v.roll_call_view.keys().contains(subj))
@@ -3582,7 +3703,7 @@ module ops_spine {
     {
       val r = node_roster(east)
       r.coords.exclude(r.revoked).forall(c => {
-        val other_live = east.committed.bulletins.keys().exclude(r.revoked).filter(a => a != c)
+        val other_live = east.committed.bulletins.keys().exclude(sidelined(r)).filter(a => a != c)
         val others_below_max = other_live.forall(a => east.committed.bulletins.get(a).lamport < MAX_LAMPORT)
         others_below_max implies (next_bulletin_lamport_for(east.committed, r, c) <= MAX_LAMPORT)
       })
@@ -3642,9 +3763,9 @@ module ops_spine {
     (
       live_principal_view(project_view(n), r.revoked),
       KNOWN_IDS.filter(p => live_principal(r, p)),
-      n.committed.op_log.filter(op => not(r.revoked.contains(op.signer))),
-      // Dormant ops are residue that may differ between islands (`C19`, like `F3`).
-      node_compact_op_log(n).committed.op_log.filter(op => not(op_dormant(op, n.blocked_latch, r.revoked))),
+      n.committed.op_log.filter(op => not(r.revoked.contains(op.signer)) and not(op_dormant(op, n.blocked_latch, r))),
+      // Dormant ops are residue that may differ between islands (`C19`, `C20`, like `F3`).
+      node_compact_op_log(n).committed.op_log.filter(op => not(op_dormant(op, n.blocked_latch, r))),
     )
   }
 
@@ -3715,7 +3836,51 @@ module ops_spine {
       (edge_join(ea, a) == ea) and
       D15_VALID_VOUCHES.forall(c => edge_join(edge_join(ea, b), c) == edge_join(edge_join(ea, c), b))
     }))
-    six and six_block and burn_revokes and regain_ok and repair_ok and chain_ok and evict and evict_revokes and join_ok
+    // (6) C14: a vouch for a blocked peer is stored like any other, so the edge set and who is
+    //     trusted do not depend on whether the block or the vouch came first;
+    val blocked_orders = [["vouch_nik", "block_nik", "vouch"], ["block_nik", "vouch_nik", "vouch"], ["vouch", "block_nik", "vouch_nik"]]
+    val blocked_vouch_ok =
+      d15_all_agree(blocked_orders) and
+      blocked_orders.foldl(true, (ok, evs) => ok and (d15_run(evs).committed.roster_vouches == Set(V_EVE_NIK)))
+    // (7) C20: a close signed as coordinator stops counting once the signer is only a member, in
+    //     every order, is kept unsent meanwhile, and counts again when the role returns.
+    val k_ana0: BoardKey = { author: "ana", slot: 0 }
+    val demoted = d15_run(["vouch_coord", "vouch_dana", "ana_post", "mia_close", "burn"])
+    val demote_ok =
+      d15_all_agree([
+        ["vouch_coord", "vouch_dana", "ana_post", "mia_close", "burn"],
+        ["vouch_coord", "vouch_dana", "ana_post", "burn", "mia_close"],
+        ["burn", "vouch_coord", "vouch_dana", "ana_post", "mia_close"],
+        ["vouch_dana", "ana_post", "mia_close", "vouch_coord", "burn"],
+      ]) and
+      project_view(d15_run(["vouch_coord", "vouch_dana", "ana_post", "mia_close"])).board_view.get(k_ana0).lifecycle == LifeClosed and
+      project_view(demoted).board_view.get(k_ana0).lifecycle == LifeOpen and
+      live_principal(node_roster(demoted), "mia") and
+      node_compact_op_log(demoted).committed.op_log.contains(OP_MIA_CLOSE_ANA) and
+      not(compute_repair_ops(demoted, Set()).contains(OP_MIA_CLOSE_ANA)) and
+      {
+        val again = d15_event(demoted, "vouch_dana_coord")
+        project_view(again).board_view.get(k_ana0).lifecycle == LifeClosed and
+        compute_repair_ops(again, Set()).contains(OP_MIA_CLOSE_ANA)
+      }
+    // ... One signature covers a whole op, so an op that acts as coordinator stands or falls as
+    //     a whole: it carries no check-in, and a close of the signer's own post in it follows
+    //     the role too.
+    val k_mia0: BoardKey = { author: "mia", slot: 0 }
+    val both_closed = d15_run(["vouch_coord", "vouch_dana", "ana_post", "mia_post", "mia_close_both"])
+    val roles_ok =
+      d15_all_agree([
+        ["vouch_coord", "vouch_dana", "ana_post", "mia_mixed", "burn"],
+        ["burn", "vouch_coord", "vouch_dana", "ana_post", "mia_mixed"],
+      ]) and
+      d15_all_agree([
+        ["vouch_coord", "vouch_dana", "ana_post", "mia_post", "mia_close_both", "burn"],
+        ["burn", "vouch_coord", "vouch_dana", "ana_post", "mia_post", "mia_close_both"],
+      ]) and
+      project_view(both_closed).board_view.get(k_mia0).lifecycle == LifeClosed and
+      project_view(d15_event(both_closed, "burn")).board_view.get(k_mia0).lifecycle == LifeOpen
+    six and six_block and burn_revokes and regain_ok and repair_ok and chain_ok and evict and evict_revokes and join_ok and
+    blocked_vouch_ok and demote_ok and roles_ok
   }
 
   val inv_d15_roster_lineage: bool =
@@ -3851,6 +4016,20 @@ module ops_spine {
     n.committed.op_log.contains(OP_MIA_SAFE) and
     compute_repair_ops(n, Set()).contains(OP_MIA_SAFE)
   val wit_c19_dormant_op_regained: bool = c19_regained(east) or c19_regained(west)
+
+  // C20: `mia` closed `ana`'s post as a coordinator and is now only a member: the close is
+  // held but does not count, and is not offered to other nodes.
+  pure def c20_demoted_close_waits(n: NodeState): bool = {
+    val k: BoardKey = { author: "ana", slot: 0 }
+    val r = node_roster(n)
+    live_principal(r, "mia") and not(live_coordinator(r, "mia")) and
+    n.committed.op_log.contains(OP_MIA_CLOSE_ANA) and
+    n.committed.board.keys().contains(k) and
+    post_coord_closers(n.committed.board.get(k)).contains("mia") and
+    project_view(n).board_view.get(k).lifecycle != LifeClosed and
+    not(compute_repair_ops(n, Set()).contains(OP_MIA_CLOSE_ANA))
+  }
+  val wit_c20_demoted_close_waits: bool = c20_demoted_close_waits(east) or c20_demoted_close_waits(west)
 
   // C15 + F4 witness: a Hub is burned after a live coordinator kept one exact guest entry. That
   // entry stays trusted.

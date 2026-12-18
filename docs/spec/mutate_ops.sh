@@ -227,7 +227,7 @@ run_mutant "OM11_stale_usb_open_resurrects_closed_post" \
 run_mutant "OM12_member_block_keeps_answered_vouch" \
   "C6 / P6: Fail to strip blocked members from active Answered responder sets" \
   '("val live_resps = post_responders(rec).exclude(blk)", "val live_resps = post_responders(rec)")' \
-  inv 1200:45
+  inv 4000:45
 
 run_mutant "OM13_dead_clock_sos_dropped_by_epoch_floor" \
   "C7 / P3: Reject welfare check-ins/posts with dead-RTC epoch_day = 0" \
@@ -245,7 +245,7 @@ run_mutant "OM15_non_coordinator_pins_bulletin" \
 
 run_mutant "OM16_blocked_coordinator_bulletin_still_pinned" \
   "C8 / P6: Keep showing a blocked Coordinator's bulletin" \
-  '("val live_bulletin_authors = st.bulletins.keys().exclude(blk)", "val live_bulletin_authors = st.bulletins.keys()")'
+  '("val live_bulletin_authors = st.bulletins.keys().exclude(out)", "val live_bulletin_authors = st.bulletins.keys()")'
 
 run_mutant "OM17_stale_bulletin_overwrites_register" \
   "C8 / C4: Older (inc, seq) bulletin from the same Coordinator overwrites a newer one" \
@@ -258,18 +258,18 @@ run_mutant "OM18_oldest_bulletin_wins" \
 
 run_mutant "OM19_clear_falls_back_to_older_bulletin" \
   "C8: A winning clear falls back to an older non-empty bulletin instead of hiding it" \
-  '("val live_bulletin_authors = st.bulletins.keys().exclude(blk)", "val live_bulletin_authors = st.bulletins.keys().exclude(blk).filter(a => st.bulletins.get(a).msg != \"\")")' \
+  '("val live_bulletin_authors = st.bulletins.keys().exclude(out)", "val live_bulletin_authors = st.bulletins.keys().exclude(out).filter(a => st.bulletins.get(a).msg != \"\")")' \
   inv 8000:45
 
 # C15 slot-wide guest dismissal: arrival order (`P1`) & blocked-coordinator strip (`C6`).
 run_mutant "OM20_ooo_slot_dismiss_dropped" \
   "C15 / P1: Drop DismissQuarantined when arriving before GuestCheckIn instead of pre-staging" \
   '("{ ...store, roll_call: store.roll_call.put(subj, { ...cur, dismissed_by: cur.dismissed_by.union(Set(op.signer)) }) }", "if (not(store.roll_call.keys().contains(subj))) store else { ...store, roll_call: store.roll_call.put(subj, { ...cur, dismissed_by: cur.dismissed_by.union(Set(op.signer)) }) }")' \
-  inv 8000:45
+  inv 16000:45
 
 run_mutant "OM21_blocked_coord_slot_dismiss_keeps_counting" \
   "C15 / C6: Keep counting a blocked Coordinator's slot-wide dismissal" \
-  '("val slot_dismissed = blk.contains(r.signer) and (r.dismissed_by.exclude(blk).size() > 0)", "val slot_dismissed = blk.contains(r.signer) and (r.dismissed_by.size() > 0)")' \
+  '("val slot_dismissed = blk.contains(r.signer) and (r.dismissed_by.exclude(out).size() > 0)", "val slot_dismissed = blk.contains(r.signer) and (r.dismissed_by.size() > 0)")' \
   inv 1500:45
 
 # D14 Post-Quantum Burn (`0x25`) & Strict PQ-PSK Channel MAC (`0x26`) safety mutants.
@@ -306,7 +306,7 @@ run_mutant "OM27_dismiss_poisons_reused_guest_slot" \
 
 run_mutant "OM28_blocked_coord_dismiss_stays_hidden" \
   "F-05 / C6+P6: project_view forgets .exclude(blk) on ver_dismissed_by after Coordinator BlockPeer" \
-  '("row_has_body(r) and (row_dismissed(r).exclude(blk).size() == 0)", "row_has_body(r) and (row_dismissed(r).size() == 0)")' \
+  '("row_has_body(r) and (row_dismissed(r).exclude(out).size() == 0)", "row_has_body(r) and (row_dismissed(r).size() == 0)")' \
   inv 1500:45
 
 run_mutant "OM29_bulletin_equal_seq_order_dependent" \
@@ -316,7 +316,7 @@ run_mutant "OM29_bulletin_equal_seq_order_dependent" \
 
 run_mutant "OM30_lamport_self_pin_blocks_honest_recovery" \
   "F-06 / C8+C9: next_bulletin_lamport_for includes self register and wedges recovery at MAX_LAMPORT after BlockPeer" \
-  '("val others = store.bulletins.keys().exclude(r.revoked).filter(a => a != coord)", "val others = store.bulletins.keys().exclude(r.revoked)")' \
+  '("val others = store.bulletins.keys().exclude(sidelined(r)).filter(a => a != coord)", "val others = store.bulletins.keys().exclude(sidelined(r))")' \
   inv 1500:45
 
 # Group A — WAL & Disk-Fault Rollback (`P4`, `P6`).
@@ -353,7 +353,7 @@ run_mutant "OM36_ooo_close_post_dropped" \
 
 run_mutant "OM37_blocked_coord_close_stays_closed" \
   "C6 / P6: project_view forgets .exclude(blk) on coord_closers so a blocked Coordinator's close keeps post Closed" \
-  '("val live_coords = post_coord_closers(rec).exclude(blk)", "val live_coords = post_coord_closers(rec)")' \
+  '("val live_coords = post_coord_closers(rec).exclude(out)", "val live_coords = post_coord_closers(rec)")' \
   inv 8000:45
 
 # Group C — Blob Pins (`C6`, `P2`, `P6`).
@@ -418,7 +418,7 @@ run_mutant "OM49_vouch_cap_keeps_first_arrivals" \
 
 run_mutant "OM50_repair_leaks_lineage_revoked_signer" \
   "D15 / P7: anti-entropy repair filters blocked_latch instead of the lineage-revoked set" \
-  '("    val revoked = node_roster(sender).revoked", "    val revoked = sender.blocked_latch")'
+  '("      .filter(op => not(r.revoked.contains(op.signer)) and not(op_dormant(op, sender.blocked_latch, r)))", "      .filter(op => not(sender.blocked_latch.contains(op.signer)))")'
 
 run_mutant "OM51_compaction_purges_peers_without_lineage" \
   "C19 / D15: compaction purges ops of peers that only lost their lineage, so a re-vouch leaves rows no node can pass on" \
@@ -426,11 +426,11 @@ run_mutant "OM51_compaction_purges_peers_without_lineage" \
 
 run_mutant "OM52_vouch_verified_against_anchors_only" \
   "D15: vouches verify only against anchored coordinators, so a vouched coordinator cannot extend lineage" \
-  '("    live_coordinator(node_roster(node), v.voucher) and", "    COORDINATORS.exclude(node.blocked_latch).contains(v.voucher) and")'
+  '("    v.sig_valid and\n    live_coordinator(node_roster(node), v.voucher)\n", "    v.sig_valid and\n    COORDINATORS.exclude(node.blocked_latch).contains(v.voucher)\n")'
 
 run_mutant "OM53_forged_vouch_accepted" \
   "D15 / C3: ReceiveRosterVouch skips Ed25519 verification and stores a forged edge" \
-  '("    v.sig_valid and\n    live_coordinator(node_roster(node), v.voucher) and", "    live_coordinator(node_roster(node), v.voucher) and")' \
+  '("    v.sig_valid and\n    live_coordinator(node_roster(node), v.voucher)\n", "    live_coordinator(node_roster(node), v.voucher)\n")' \
   inv 1500:45
 
 run_mutant "OM54_vouch_commits_without_wal" \
@@ -501,11 +501,36 @@ run_mutant "OM65_stale_marks_kept_on_newer_entry" \
 
 run_mutant "OM66_compaction_keeps_blocked_signers" \
   "C19 / P6: compaction keeps ops of blocked signers as if they only waited on a lineage" \
-  '("val dormant_ops = store.op_log.filter(op => not(blocked.contains(op.signer)) and op_dormant(op, blocked, revoked))", "val dormant_ops = store.op_log.filter(op => op_dormant(op, Set(), revoked))")'
+  '("val dormant_ops = store.op_log.filter(op => not(blocked.contains(op.signer)) and op_dormant(op, blocked, r))", "val dormant_ops = store.op_log.filter(op => op_dormant(op, Set(), r))")'
 
 run_mutant "OM67_close_for_unseen_version_replaces_post" \
   "C18 / P1+P6: a coordinator ClosePost for a version nobody published moves the slot to that version" \
   '("val merged = {\n              ...cur,\n              author_closed: if (is_auth and ver_gt(ver, cur.author_closed)) ver else cur.author_closed,", "val base = if (ver_gt(ver, post_ver(cur))) { ...EMPTY_SLOT_REC, slot_inc: ver._1, slot_seq: ver._2 } else cur\n            val merged = {\n              ...base,\n              author_closed: if (is_auth and ver_gt(ver, cur.author_closed)) ver else cur.author_closed,")' \
+  inv 8000:45
+
+# ---------------------------------------------------------------------------
+# C14 vouches for blocked peers, C20 coordinator marks follow the role (OM68+)
+# ---------------------------------------------------------------------------
+run_mutant "OM68_vouch_for_blocked_peer_refused" \
+  "C14 / P1: a vouch for a blocked peer is refused, so the stored edges depend on whether the block or the vouch came first" \
+  '("    v.sig_valid and\n    live_coordinator(node_roster(node), v.voucher)\n", "    v.sig_valid and\n    live_coordinator(node_roster(node), v.voucher) and\n    not(node.blocked_latch.contains(v.peer))\n")'
+
+run_mutant "OM69_demoted_coordinator_close_still_counts" \
+  "C20 / P1: a close signed as coordinator keeps counting after the signer is only a member" \
+  '("    val out = sidelined(node_roster(node))\n\n    val rc_keys", "    val out = blk\n\n    val rc_keys")'
+
+run_mutant "OM70_demoted_coordinator_op_still_offered" \
+  "C20 / P7: an op that acts as coordinator is still offered to other nodes after its signer lost the role" \
+  '("    (op_acts_as_coordinator(op) and sidelined(r).contains(op.signer))", "    false")'
+
+run_mutant "OM71_coordinator_op_mixes_member_atoms" \
+  "C20 / P1: an op may mix coordinator atoms with a check-in, so half of it outlives the role" \
+  '("    op_roles_separate(op) and\n", "")' \
+  inv 8000:45
+
+run_mutant "OM72_own_close_in_coordinator_op_is_author_close" \
+  "C20: a close of one own post inside a coordinator op counts as an author close, outliving the role" \
+  '("val is_auth = (op.signer == cl.target_author) and not(op_acts_as_coordinator(op))", "val is_auth = (op.signer == cl.target_author)")' \
   inv 8000:45
 
 if [[ "$MUTATE_JOBS" -gt 1 ]]; then

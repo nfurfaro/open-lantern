@@ -589,30 +589,38 @@ impl CheckInRecord {
         self.ver_dismissed_by.retain(|_, v| *v >= version);
     }
 
-    /// True if an unblocked coordinator kept this exact row version (`C15`, `F4`). Nothing
-    /// slot-wide can lift quarantine: the slot may have been reused since.
-    pub fn is_cleared_live(&self, blocked: &BTreeSet<PeerId>) -> bool {
+    /// True if a live coordinator kept this exact row version (`C15`, `F4`). Nothing slot-wide
+    /// can lift quarantine: the slot may have been reused since. `sidelined` is everyone who is
+    /// not a live coordinator right now ([`crate::OpsState::sidelined_set`]).
+    pub fn is_cleared_live(&self, sidelined: &BTreeSet<PeerId>) -> bool {
         let version = self.version();
         self.ver_cleared_by
             .iter()
-            .any(|(c, v)| *v == version && !blocked.contains(c))
+            .any(|(c, v)| *v == version && !sidelined.contains(c))
     }
 
-    /// True if an unblocked coordinator dismissed this row:
+    /// True if a live coordinator dismissed this row:
     /// - Slot-wide `0x07 DismissQuarantined` (`dismissed_by`) applies only when
-    ///   `self.signer` is quarantined (`blocked.contains(&self.signer)`), so unversioned slot-wide
+    ///   `self.signer` is quarantined (`revoked.contains(&self.signer)`), so unversioned slot-wide
     ///   marks never poison reusable slots on an active Hub.
     /// - Version-bound `0x0C SetGuestDisposition(Dismiss)` (`ver_dismissed_by`) applies on BOTH
-    ///   active and quarantined Hubs for the exact `(inc, seq)` occupant, reversing immediately if
-    ///   the dismissing coordinator is blocked (`C6`) and resetting when `(inc', seq') > (inc, seq)`.
-    pub fn is_dismissed_live(&self, blocked: &BTreeSet<PeerId>) -> bool {
-        let slot_dismissed = blocked.contains(&self.signer)
-            && self.dismissed_by.iter().any(|c| !blocked.contains(c));
+    ///   active and quarantined Hubs for the exact `(inc, seq)` occupant, and resets when
+    ///   `(inc', seq') > (inc, seq)`.
+    ///
+    /// Either kind stops counting while its coordinator is in `sidelined`: blocked, without
+    /// lineage, or no longer a coordinator (`C6`).
+    pub fn is_dismissed_live(
+        &self,
+        revoked: &BTreeSet<PeerId>,
+        sidelined: &BTreeSet<PeerId>,
+    ) -> bool {
+        let slot_dismissed = revoked.contains(&self.signer)
+            && self.dismissed_by.iter().any(|c| !sidelined.contains(c));
         let version = self.version();
         let version_dismissed = self
             .ver_dismissed_by
             .iter()
-            .any(|(c, v)| *v == version && !blocked.contains(c));
+            .any(|(c, v)| *v == version && !sidelined.contains(c));
         slot_dismissed || version_dismissed
     }
 }
@@ -908,24 +916,25 @@ impl PostSlotRecord {
         self.author_closed == Some(self.version())
     }
 
-    /// Unblocked coordinators whose close is for this exact post version (`C6`, `C18`).
-    pub fn coord_closers_live(&self, blocked: &BTreeSet<PeerId>) -> BTreeSet<PeerId> {
+    /// Live coordinators whose close is for this exact post version (`C6`, `C18`). `sidelined`
+    /// is everyone who is not a live coordinator right now.
+    pub fn coord_closers_live(&self, sidelined: &BTreeSet<PeerId>) -> BTreeSet<PeerId> {
         let version = self.version();
         self.coord_closers
             .iter()
-            .filter(|(c, v)| **v == version && !blocked.contains(c))
+            .filter(|(c, v)| **v == version && !sidelined.contains(c))
             .map(|(c, _)| *c)
             .collect()
     }
 
-    /// Unblocked coordinator assignments that target this exact post version (`C6`, `C18`).
+    /// Live coordinators' assignments that target this exact post version (`C6`, `C18`).
     fn assignments_live<'a, 'b>(
         &'a self,
-        blocked: &'b BTreeSet<PeerId>,
+        sidelined: &'b BTreeSet<PeerId>,
     ) -> impl Iterator<Item = (&'a PeerId, &'a PostAssignmentRecord)> + use<'a, 'b> {
         let version = self.version();
         self.assignments.iter().filter(move |(coord, a)| {
-            (a.slot_inc, a.slot_seq) == version && !blocked.contains(coord)
+            (a.slot_inc, a.slot_seq) == version && !sidelined.contains(coord)
         })
     }
 
@@ -939,12 +948,12 @@ impl PostSlotRecord {
             .retain(|_, a| (a.slot_inc, a.slot_seq) >= version);
     }
 
-    /// Winning unblocked coordinator assignment (`0x0A AssignPost`), ordered by `(lamport, state.rank(), coord)`.
+    /// Winning live coordinator assignment (`0x0A AssignPost`), ordered by `(lamport, state.rank(), coord)`.
     pub fn winning_assignment_live(
         &self,
-        blocked: &BTreeSet<PeerId>,
+        sidelined: &BTreeSet<PeerId>,
     ) -> Option<&PostAssignmentRecord> {
-        self.assignments_live(blocked)
+        self.assignments_live(sidelined)
             .max_by(|(c1, a1), (c2, a2)| {
                 a1.lamport
                     .cmp(&a2.lamport)
@@ -954,11 +963,13 @@ impl PostSlotRecord {
             .map(|(_, a)| a)
     }
 
-    /// True if confirmed at open or by the winning unblocked coordinator assignment (`C6`).
-    pub fn is_confirmed_live(&self, blocked: &BTreeSet<PeerId>) -> bool {
-        self.confirmed
+    /// True if `author` confirmed the post at open and is a live coordinator, or the winning
+    /// live coordinator assignment confirms it (`C6`). `confirmed` holds what the author signed;
+    /// it counts only while the author is a coordinator.
+    pub fn is_confirmed_live(&self, author: &PeerId, sidelined: &BTreeSet<PeerId>) -> bool {
+        (self.confirmed && !sidelined.contains(author))
             || self
-                .winning_assignment_live(blocked)
+                .winning_assignment_live(sidelined)
                 .is_some_and(|a| a.confirmed)
     }
 
@@ -971,9 +982,9 @@ impl PostSlotRecord {
     pub fn next_assign_lamport_for(
         &self,
         author: PeerId,
-        blocked: &BTreeSet<PeerId>,
+        sidelined: &BTreeSet<PeerId>,
     ) -> Result<u32, WireError> {
-        self.assignments_live(blocked)
+        self.assignments_live(sidelined)
             .filter(|(coord, _)| **coord != author)
             .map(|(_, a)| a.lamport)
             .max()
@@ -1334,24 +1345,24 @@ mod tests {
 
         // Slot-wide dismissal only applies when hub signer itself is blocked.
         rec.dismissed_by.insert(coord_live2);
-        assert!(!rec.is_dismissed_live(&blocked));
+        assert!(!rec.is_dismissed_live(&blocked, &blocked));
         blocked.insert(hub);
-        assert!(rec.is_dismissed_live(&blocked));
+        assert!(rec.is_dismissed_live(&blocked, &blocked));
 
         rec.dismissed_by = BTreeSet::from([coord_blocked]);
-        assert!(!rec.is_dismissed_live(&blocked));
+        assert!(!rec.is_dismissed_live(&blocked, &blocked));
         rec.dismissed_by.insert(coord_live2);
-        assert!(rec.is_dismissed_live(&blocked));
+        assert!(rec.is_dismissed_live(&blocked, &blocked));
 
         // Version-bound dismissal applies even when hub is unblocked, unless coordinator is blocked.
         blocked.remove(&hub);
-        assert!(!rec.is_dismissed_live(&blocked));
+        assert!(!rec.is_dismissed_live(&blocked, &blocked));
         rec.ver_dismissed_by.insert(coord_blocked, (1, 1));
-        assert!(!rec.is_dismissed_live(&blocked));
+        assert!(!rec.is_dismissed_live(&blocked, &blocked));
         rec.ver_dismissed_by.insert(coord_live2, (2, 1));
-        assert!(!rec.is_dismissed_live(&blocked));
+        assert!(!rec.is_dismissed_live(&blocked, &blocked));
         rec.ver_dismissed_by.insert(coord_live2, (1, 1));
-        assert!(rec.is_dismissed_live(&blocked));
+        assert!(rec.is_dismissed_live(&blocked, &blocked));
 
         // A newer occupant drops marks for the older one and keeps those still waiting.
         rec.ver_cleared_by.insert(coord_live2, (1, 2));

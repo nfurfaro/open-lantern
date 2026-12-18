@@ -1664,7 +1664,48 @@ pub struct SignedOpsTxV1 {
     pub author_sig: [u8; 64],
 }
 
+impl OpsAtomWire {
+    /// True if only a coordinator may sign this atom: every coordinator-only kind, and a close of
+    /// someone else's post. Decided from the bytes alone, so every node agrees.
+    pub(crate) fn needs_coordinator(&self, signer: &PeerId) -> bool {
+        match self {
+            OpsAtomWire::DismissQuarantined { .. }
+            | OpsAtomWire::SetBulletin { .. }
+            | OpsAtomWire::AssignPost { .. }
+            | OpsAtomWire::SetGuestDisposition { .. } => true,
+            OpsAtomWire::ClosePost {
+                target_author_prefix,
+                ..
+            } => *target_author_prefix != signer.prefix8(),
+            OpsAtomWire::MemberCheckIn { .. }
+            | OpsAtomWire::GuestCheckIn { .. }
+            | OpsAtomWire::OpenPost { .. }
+            | OpsAtomWire::MarkAnswered { .. }
+            | OpsAtomWire::PinBlob { .. }
+            | OpsAtomWire::OpenPostV2 { .. }
+            | OpsAtomWire::TeamCheckIn { .. } => false,
+        }
+    }
+}
+
 impl SignedOpsTxV1 {
+    /// True if this transaction acts as a coordinator (`C20`): it carries an atom only a
+    /// coordinator may sign. Such a transaction counts only while its signer is a live
+    /// coordinator, so it may carry nothing else but closes, and those are coordinator closes
+    /// even on the signer's own post.
+    pub fn acts_as_coordinator(&self) -> bool {
+        self.atoms.iter().any(|a| a.needs_coordinator(&self.signer))
+    }
+
+    /// False if this transaction mixes coordinator atoms with atoms that would count without
+    /// the role. One signature covers all atoms, so they must stand or fall together (`C20`).
+    pub(crate) fn roles_are_separate(&self) -> bool {
+        !self.acts_as_coordinator()
+            || self.atoms.iter().all(|a| {
+                a.needs_coordinator(&self.signer) || matches!(a, OpsAtomWire::ClosePost { .. })
+            })
+    }
+
     /// Encode the unsigned `50 + M` header+atoms prefix (`bytes[0..50+M]`).
     fn encode_unsigned_body(
         signer: PeerId,

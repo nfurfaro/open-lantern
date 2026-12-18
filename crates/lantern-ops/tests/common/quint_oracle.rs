@@ -324,6 +324,17 @@ impl SpecRoster {
         self.coordinators.contains(p) && !self.revoked.contains(p)
     }
 
+    /// `ops_spine.qnt` `sidelined` (`C20`): everyone whose coordinator marks do not count.
+    pub fn sidelined(&self) -> BTreeSet<PeerId> {
+        let mut out = self.revoked.clone();
+        out.extend(
+            self.members
+                .union(&self.hub_relays)
+                .filter(|p| !self.coordinators.contains(p)),
+        );
+        out
+    }
+
     pub fn live_subject(&self, s: &SubjectKey) -> bool {
         match s {
             SubjectKey::Member(p) => !self.revoked.contains(p),
@@ -392,13 +403,22 @@ fn any_live(set: &BTreeSet<PeerId>, revoked: &BTreeSet<PeerId>) -> bool {
 
 /// `F-05` + `C15`: hidden by a live mark on this exact version, or by a live slot-wide mark while
 /// the Hub is revoked.
-fn guest_dismissed(rec: &CanonicalCheckIn, revoked: &BTreeSet<PeerId>) -> bool {
-    any_live(&rec.dismissed(), revoked)
-        || (revoked.contains(&rec.signer) && any_live(&rec.dismissed_by, revoked))
+fn guest_dismissed(
+    rec: &CanonicalCheckIn,
+    revoked: &BTreeSet<PeerId>,
+    out: &BTreeSet<PeerId>,
+) -> bool {
+    any_live(&rec.dismissed(), out)
+        || (revoked.contains(&rec.signer) && any_live(&rec.dismissed_by, out))
 }
 
-/// `ops_spine.qnt` `project_view`.
-pub fn spec_project_view(st: &SpecRows, blk: &BTreeSet<PeerId>) -> CanonicalProjectedView {
+/// `ops_spine.qnt` `project_view`. `blk` is the roster's revoked set and `out` its sidelined set:
+/// coordinator marks count only from signers outside `out` (`C20`).
+pub fn spec_project_view(
+    st: &SpecRows,
+    blk: &BTreeSet<PeerId>,
+    out: &BTreeSet<PeerId>,
+) -> CanonicalProjectedView {
     let badge = |p: &PeerId| {
         if blk.contains(p) {
             TrustBadge::Quarantined
@@ -409,12 +429,12 @@ pub fn spec_project_view(st: &SpecRows, blk: &BTreeSet<PeerId>) -> CanonicalProj
     let roll_call_view = st
         .roll_call
         .iter()
-        .filter(|(_, rec)| rec.has_body() && !guest_dismissed(rec, blk))
+        .filter(|(_, rec)| rec.has_body() && !guest_dismissed(rec, blk, out))
         .map(|(&subj, rec)| {
             let trust = match subj {
                 SubjectKey::Member(p) => badge(&p),
                 SubjectKey::Guest { hub, .. } => {
-                    if blk.contains(&hub) && !any_live(&rec.cleared(), blk) {
+                    if blk.contains(&hub) && !any_live(&rec.cleared(), out) {
                         TrustBadge::Quarantined
                     } else {
                         TrustBadge::GuestViaHub
@@ -441,7 +461,7 @@ pub fn spec_project_view(st: &SpecRows, blk: &BTreeSet<PeerId>) -> CanonicalProj
         .map(|(&bkey, rec)| {
             let live_resps: BTreeSet<PeerId> =
                 rec.responders_now().difference(blk).copied().collect();
-            let lifecycle = if rec.author_closed_now() || any_live(&rec.coord_closers_now(), blk) {
+            let lifecycle = if rec.author_closed_now() || any_live(&rec.coord_closers_now(), out) {
                 PostLifecycleView::Closed
             } else if !live_resps.is_empty() {
                 PostLifecycleView::Answered(live_resps)
@@ -490,7 +510,7 @@ pub fn spec_project_view(st: &SpecRows, blk: &BTreeSet<PeerId>) -> CanonicalProj
     let bulletin = st
         .bulletins
         .iter()
-        .filter(|(a, _)| !blk.contains(a))
+        .filter(|(a, _)| !out.contains(a))
         .max_by_key(|(a, r)| (r.lamport, **a))
         .filter(|(_, r)| !r.msg.is_empty())
         .map(|(&a, r)| (a, r.lamport, r.msg.clone()));
@@ -524,12 +544,43 @@ fn resolve<'a>(ids: impl IntoIterator<Item = &'a PeerId>, prefix: &[u8; 8]) -> O
     hits.next().is_none().then_some(first)
 }
 
-/// `ops_spine.qnt` `op_dormant` (`C19`): signed by, or marking an entry of, a peer that has lost
-/// every live lineage without being blocked.
+/// `ops_spine.qnt` `atom_needs_coordinator` (`C20`), decided from the bytes alone.
+fn needs_coordinator(signer: &PeerId, atom: &OpsAtomWire) -> bool {
+    match atom {
+        OpsAtomWire::DismissQuarantined { .. }
+        | OpsAtomWire::SetGuestDisposition { .. }
+        | OpsAtomWire::SetBulletin { .. }
+        | OpsAtomWire::AssignPost { .. } => true,
+        OpsAtomWire::ClosePost {
+            target_author_prefix,
+            ..
+        } => *target_author_prefix != signer.prefix8(),
+        _ => false,
+    }
+}
+
+/// `ops_spine.qnt` `op_acts_as_coordinator` (`C20`).
+pub fn spec_acts_as_coordinator(tx: &SignedOpsTxV1) -> bool {
+    tx.atoms.iter().any(|a| needs_coordinator(&tx.signer, a))
+}
+
+/// `ops_spine.qnt` `op_roles_separate` (`C20`).
+fn spec_roles_separate(tx: &SignedOpsTxV1) -> bool {
+    !spec_acts_as_coordinator(tx)
+        || tx
+            .atoms
+            .iter()
+            .all(|a| needs_coordinator(&tx.signer, a) || matches!(a, OpsAtomWire::ClosePost { .. }))
+}
+
+/// `ops_spine.qnt` `op_dormant` (`C19`, `C20`): signed by, or marking an entry of, a peer that
+/// has lost every live lineage without being blocked; or acting as coordinator for a signer who
+/// is not a live coordinator.
 pub fn spec_dormant(tx: &SignedOpsTxV1, r: &SpecRoster, blocked: &BTreeSet<PeerId>) -> bool {
     let unrooted: BTreeSet<PeerId> = r.revoked.difference(blocked).copied().collect();
     let targets = |prefix: &[u8; 8]| unrooted.iter().any(|p| p.prefix8() == *prefix);
     unrooted.contains(&tx.signer)
+        || (spec_acts_as_coordinator(tx) && r.sidelined().contains(&tx.signer))
         || tx.atoms.iter().any(|atom| match atom {
             OpsAtomWire::MarkAnswered {
                 target_author_prefix,
@@ -574,6 +625,7 @@ pub fn spec_authorizes(r: &SpecRoster, cfg: &OpsConfig, tx: &SignedOpsTxV1) -> b
         && tx.seq > 0
         && (1..=4).contains(&tx.atoms.len())
         && tx.verify(&cfg.channel_id).is_ok()
+        && spec_roles_separate(tx)
         && tx.atoms.iter().all(|atom| match atom {
             OpsAtomWire::MemberCheckIn { .. } | OpsAtomWire::PinBlob { .. } => {
                 r.members.contains(&s)
@@ -684,7 +736,8 @@ fn atom_took_effect(
             slot_seq,
         } => resolve(known, target_author_prefix).is_some_and(|a| {
             post(a, *slot, (*slot_inc, *slot_seq), &|r| {
-                let v = if a == s {
+                // C20: a close inside a coordinator transaction is a coordinator close.
+                let v = if a == s && !spec_acts_as_coordinator(tx) {
                     r.author_closed.as_ref()
                 } else {
                     r.coord_closers.get(&s)
@@ -833,7 +886,11 @@ impl SpineSpecOracle {
     ) -> NodeGhost {
         let edges = canonical_vouches(&n.committed);
         let roster = spec_roster(&self.anchors, &edges, &n.blocked_latch);
-        let view = spec_project_view(&SpecRows::from_rust(&n.committed), &roster.revoked);
+        let view = spec_project_view(
+            &SpecRows::from_rust(&n.committed),
+            &roster.revoked,
+            &roster.sidelined(),
+        );
         let full = project_view(n);
         let live = live_principal_view(full.clone(), &roster);
         NodeGhost {
@@ -1092,9 +1149,8 @@ impl SpineSpecOracle {
                 let voucher = vouch
                     .verify_against_coordinators(&pre.config.channel_id, &live, &BTreeSet::new())
                     .ok()
-                    .filter(|_| {
-                        pre.staged.is_none() && !pre.blocked_latch.contains(&vouch.peer_pk)
-                    });
+                    // C14: a vouch for a blocked peer is stored like any other.
+                    .filter(|_| pre.staged.is_none());
                 let Some(voucher) = voucher else {
                     unchanged("inv_d15_roster_lineage: an unverified vouch changed state")?;
                     return Ok(accepted);
@@ -1317,6 +1373,8 @@ impl SpineSpecOracle {
         let st = &n.committed;
         let r = &g.roster;
         let blk = &r.revoked;
+        let sidelined = r.sidelined();
+        let out = &sidelined;
         let max_slot = u32::from(n.config.max_guests_per_hub);
         let member = |p: &PeerId| a.members.contains(p) || a.vouch_candidates.contains(p);
         let coord = |p: &PeerId| a.coordinators.contains(p) || a.vouch_candidates.contains(p);
@@ -1415,7 +1473,7 @@ impl SpineSpecOracle {
                 PostLifecycleView::Answered(rs) => !rs.is_empty() && rs.is_disjoint(blk),
                 PostLifecycleView::Closed => {
                     let v = (rec.slot_inc, rec.slot_seq);
-                    rec.author_closed == Some(v) || live_at(&rec.coord_closers, &v, blk)
+                    rec.author_closed == Some(v) || live_at(&rec.coord_closers, &v, out)
                 }
                 PostLifecycleView::Open => true,
             };
@@ -1441,15 +1499,15 @@ impl SpineSpecOracle {
                 ),
                 SubjectKey::Guest { hub: h, slot } => {
                     let version = (rec.inc, rec.seq);
-                    let dismissed = live_at(&rec.ver_dismissed_by, &version, blk)
-                        || (blk.contains(h) && any_live(&rec.dismissed_by, blk));
+                    let dismissed = live_at(&rec.ver_dismissed_by, &version, out)
+                        || (blk.contains(h) && any_live(&rec.dismissed_by, out));
                     ensure!(
                         row.is_some() == (rec.inc > 0 && !dismissed),
                         "inv_f05_guest_disposition: wrong visibility for {subj:?}"
                     );
                     ensure!(
                         !blk.contains(h)
-                            || live_at(&rec.ver_cleared_by, &version, blk)
+                            || live_at(&rec.ver_cleared_by, &version, out)
                             || row.is_none_or(|v| v.trust == TrustBadge::Quarantined),
                         "inv_p6_revoked_containment: guest of a revoked Hub is trusted"
                     );
@@ -1516,7 +1574,7 @@ impl SpineSpecOracle {
         let newest = st
             .bulletins
             .iter()
-            .filter(|(p, _)| !blk.contains(p))
+            .filter(|(p, _)| !out.contains(p))
             .max_by_key(|(p, rec)| (rec.lamport, **p));
         let pinned_ok = match (&g.full.bulletin, newest) {
             (None, newest) => newest.is_none_or(|(_, rec)| rec.body.is_empty()),
@@ -1536,7 +1594,7 @@ impl SpineSpecOracle {
             let max_other = st
                 .bulletins
                 .iter()
-                .filter(|(p, _)| *p != c && !blk.contains(p))
+                .filter(|(p, _)| *p != c && !out.contains(p))
                 .map(|(_, rec)| rec.lamport)
                 .max()
                 .unwrap_or(0);
@@ -1888,6 +1946,8 @@ fn check_monotone(cur: &CommittedOpsStore, next: &CommittedOpsStore) -> Check {
 fn check_slot_choice(g: &NodeGhost, pre: &OpsState, tx: &SignedOpsTxV1) -> Check {
     let st = &pre.committed;
     let blk = &g.roster.revoked;
+    let sidelined = g.roster.sidelined();
+    let out = &sidelined;
     for atom in &tx.atoms {
         match atom {
             OpsAtomWire::GuestCheckIn { slot, .. } => {
@@ -1898,7 +1958,9 @@ fn check_slot_choice(g: &NodeGhost, pre: &OpsState, tx: &SignedOpsTxV1) -> Check
                         slot,
                     })
                     .is_some_and(|r| {
-                        r.has_body() && r.status == WelfareStatus::Help && !guest_dismissed(r, blk)
+                        r.has_body()
+                            && r.status == WelfareStatus::Help
+                            && !guest_dismissed(r, blk, out)
                     })
                 };
                 ensure!(
@@ -1918,7 +1980,7 @@ fn check_slot_choice(g: &NodeGhost, pre: &OpsState, tx: &SignedOpsTxV1) -> Check
                             r.slot_inc > 0
                                 && r.post_kind == PostKind::Need
                                 && r.author_closed != Some(v)
-                                && !live_at(&r.coord_closers, &v, blk)
+                                && !live_at(&r.coord_closers, &v, out)
                                 && !live_at(&r.responders, &v, blk)
                         })
                 };

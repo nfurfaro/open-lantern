@@ -337,11 +337,19 @@ impl OpsState {
         self.lineage().1
     }
 
+    /// Everyone whose coordinator marks do not count right now (`C6`, `C20`): the revoked set
+    /// plus every known peer who is not a coordinator.
+    pub fn sidelined_set(&self) -> BTreeSet<PeerId> {
+        let (config, revoked) = self.lineage();
+        sidelined_peers(&config, &revoked)
+    }
+
     /// Select the next bounded guest slot for `hub`, protecting active non-dismissed `Help` rows (`C2`).
     pub fn select_guest_slot(&self, hub: PeerId) -> u16 {
         select_hub_guest_slot_live(
             &self.committed,
             &self.revoked_set(),
+            &self.sidelined_set(),
             hub,
             self.config.max_guests_per_hub,
         )
@@ -352,6 +360,7 @@ impl OpsState {
         select_author_post_slot(
             &self.committed,
             &self.revoked_set(),
+            &self.sidelined_set(),
             author,
             self.config.max_post_slots,
         )
@@ -398,17 +407,17 @@ impl OpsState {
     }
 
     /// Self-excluding next bulletin Lamport counter for `author`: one above the highest counter
-    /// held by any OTHER unblocked coordinator (`F-06`, `C8`, `C9`, `P1`).
+    /// held by any OTHER live coordinator (`F-06`, `C8`, `C9`, `P1`).
     ///
     /// Excluding `author` as well as `blocked_latch` is 100% order-independent because `author`'s
     /// new `(inc, seq + 1)` transaction overwrites `author`'s own register on every replica,
     /// eliminating contagious `u32::MAX` self-pinning after `BlockPeer(rogue)`.
     pub fn next_bulletin_lamport_for(&self, author: PeerId) -> Result<u32, WireError> {
-        let revoked = self.revoked_set();
+        let sidelined = self.sidelined_set();
         self.committed
             .bulletins
             .iter()
-            .filter(|(coord, _)| **coord != author && !revoked.contains(coord))
+            .filter(|(coord, _)| **coord != author && !sidelined.contains(coord))
             .map(|(_, rec)| rec.lamport)
             .max()
             .unwrap_or(0)
@@ -537,13 +546,20 @@ pub fn select_hub_guest_slot(
     max_guests_per_hub: u16,
 ) -> u16 {
     let empty_blocked = BTreeSet::new();
-    select_hub_guest_slot_live(store, &empty_blocked, hub, max_guests_per_hub)
+    select_hub_guest_slot_live(
+        store,
+        &empty_blocked,
+        &empty_blocked,
+        hub,
+        max_guests_per_hub,
+    )
 }
 
 /// Block-aware variant of [`select_hub_guest_slot`] accounting for coordinator `dismissed_by` sets (`C2`, `C6`).
 pub fn select_hub_guest_slot_live(
     store: &CommittedOpsStore,
-    blocked: &BTreeSet<PeerId>,
+    revoked: &BTreeSet<PeerId>,
+    sidelined: &BTreeSet<PeerId>,
     hub: PeerId,
     max_guests_per_hub: u16,
 ) -> u16 {
@@ -564,7 +580,8 @@ pub fn select_hub_guest_slot_live(
 
     for slot in 0..cap {
         let rec = &store.roll_call[&SubjectKey::Guest { hub, slot }];
-        let is_help = rec.status == WelfareStatus::Help && !rec.is_dismissed_live(blocked);
+        let is_help =
+            rec.status == WelfareStatus::Help && !rec.is_dismissed_live(revoked, sidelined);
         let ver = (rec.inc, rec.seq);
         let better = if !is_help && best_is_help {
             true
@@ -582,22 +599,43 @@ pub fn select_hub_guest_slot_live(
     best_slot
 }
 
+/// Everyone whose coordinator marks do not count under `config` (the effective roster) and its
+/// `revoked` set: the revoked, and known peers without the coordinator role (`C6`, `C20`).
+pub fn sidelined_peers(config: &OpsConfig, revoked: &BTreeSet<PeerId>) -> BTreeSet<PeerId> {
+    let mut out = revoked.clone();
+    out.extend(
+        config
+            .members
+            .iter()
+            .chain(&config.hub_relays)
+            .filter(|p| !config.coordinators.contains(p)),
+    );
+    out
+}
+
 /// Reuse priority for board slots (`C5`, `D8`):
 /// `Unused(0) < Closed(1) < Answered(2) < Open Offer(3) < Unconfirmed Standard Need(4)
 ///  < Unconfirmed Urgent Need(5) < Unconfirmed Emergency Need(6) < Confirmed Need(7)`.
-pub fn slot_reuse_priority(rec: &PostSlotRecord, blocked: &BTreeSet<PeerId>) -> u8 {
+///
+/// `revoked` filters members' answers, `sidelined` filters coordinator marks (`C20`).
+pub fn slot_reuse_priority(
+    rec: &PostSlotRecord,
+    author: &PeerId,
+    revoked: &BTreeSet<PeerId>,
+    sidelined: &BTreeSet<PeerId>,
+) -> u8 {
     if !rec.has_open_body() {
         return 0;
     }
-    let is_closed = rec.is_author_closed() || !rec.coord_closers_live(blocked).is_empty();
-    let is_answered = !rec.responders_live(blocked).is_empty();
+    let is_closed = rec.is_author_closed() || !rec.coord_closers_live(sidelined).is_empty();
+    let is_answered = !rec.responders_live(revoked).is_empty();
     if is_closed {
         1
     } else if is_answered {
         2
     } else if rec.post_kind == PostKind::Offer {
         3
-    } else if rec.is_confirmed_live(blocked) {
+    } else if rec.is_confirmed_live(author, sidelined) {
         7
     } else {
         match rec.urgency {
@@ -611,7 +649,8 @@ pub fn slot_reuse_priority(rec: &PostSlotRecord, blocked: &BTreeSet<PeerId>) -> 
 /// C5: Pick a post slot in `0..max_post_slots` for `author`, returning `(slot, next_slot_inc, next_slot_seq)`.
 pub fn select_author_post_slot(
     store: &CommittedOpsStore,
-    blocked: &BTreeSet<PeerId>,
+    revoked: &BTreeSet<PeerId>,
+    sidelined: &BTreeSet<PeerId>,
     author: PeerId,
     max_post_slots: u8,
 ) -> (u8, u32, u32) {
@@ -624,7 +663,7 @@ pub fn select_author_post_slot(
     for slot in 0..cap {
         let key = BoardKey { author, slot };
         let rec = store.board.get(&key).unwrap_or(&empty);
-        let prio = slot_reuse_priority(rec, blocked);
+        let prio = slot_reuse_priority(rec, &author, revoked, sidelined);
         let ver = (rec.slot_inc, rec.slot_seq);
         if prio < best_prio || (prio == best_prio && ver < best_ver) {
             chosen = slot;
@@ -822,8 +861,8 @@ fn resolve_and_authorize_atom(
                 post_kind: *post_kind,
                 q_code: *q_code,
                 urgency: *urgency,
-                // Only designated coordinators may set `confirmed = true` on publish.
-                confirmed: *confirmed && config.coordinators.contains(&signer),
+                // Kept as signed; it counts only while the author is a live coordinator (`C20`).
+                confirmed: *confirmed,
                 geo: *geo,
                 place: place.clone(),
                 body: body.clone(),
@@ -927,6 +966,9 @@ fn validate_and_resolve_tx(
         || tx.atoms.is_empty()
         || tx.atoms.len() > MAX_TX_ATOMS
     {
+        return None;
+    }
+    if !tx.roles_are_separate() {
         return None;
     }
     tx.verify(&config.channel_id).ok()?;
@@ -1133,7 +1175,9 @@ fn apply_atom(
             if version < rec.version() {
                 return;
             }
-            if tx.signer == *target_author {
+            // `C20`: inside a coordinator transaction even a close of one's own post is a
+            // coordinator close, so the whole transaction stands or falls with the role.
+            if tx.signer == *target_author && !tx.acts_as_coordinator() {
                 rec.author_closed = rec.author_closed.max(Some(version));
             } else {
                 raise_mark(&mut rec.coord_closers, tx.signer, version);
@@ -1263,7 +1307,7 @@ fn apply_atom(
                 body: body.clone(),
                 epoch_day: tx.epoch_day,
                 urgency: *urgency,
-                confirmed: *confirmed && config.coordinators.contains(&tx.signer),
+                confirmed: *confirmed,
                 place: place.clone(),
                 contact: contact.clone(),
                 geo: *geo,
@@ -1444,12 +1488,15 @@ fn apply_validated_tx(
 /// and Blob Pins accounting for `blocked_latch` (`P3`, `C1`, `C2`, `C6`, `C7`).
 pub fn project_view(state: &OpsState) -> ProjectedView {
     let st = &state.committed;
-    let revoked = state.revoked_set();
+    let (eff_cfg, revoked) = state.lineage();
     let blk: &BTreeSet<PeerId> = &revoked;
+    // `C20`: coordinator marks count only while their signer is a live coordinator.
+    let sidelined = sidelined_peers(&eff_cfg, blk);
+    let out: &BTreeSet<PeerId> = &sidelined;
 
     let mut roll_call_view = BTreeMap::new();
     for (&subj, rec) in &st.roll_call {
-        if !rec.has_checkin() || rec.is_dismissed_live(blk) {
+        if !rec.has_checkin() || rec.is_dismissed_live(blk, out) {
             continue;
         }
         let trust = match subj {
@@ -1461,7 +1508,7 @@ pub fn project_view(state: &OpsState) -> ProjectedView {
                 }
             }
             SubjectKey::Guest { hub, .. } => {
-                if blk.contains(&hub) && !rec.is_cleared_live(blk) {
+                if blk.contains(&hub) && !rec.is_cleared_live(out) {
                     TrustBadge::Quarantined
                 } else {
                     TrustBadge::GuestViaHub
@@ -1499,8 +1546,9 @@ pub fn project_view(state: &OpsState) -> ProjectedView {
         if !rec.has_open_body() {
             continue;
         }
-        // C6 + C18: only marks for this exact post version by unblocked peers count.
-        let live_coords = rec.coord_closers_live(blk);
+        // C6 + C18 + C20: only marks for this exact post version count, from unblocked members
+        // and live coordinators.
+        let live_coords = rec.coord_closers_live(out);
         let live_resps = rec.responders_live(blk);
         let is_closed = rec.is_author_closed() || !live_coords.is_empty();
         let lifecycle = if is_closed {
@@ -1518,13 +1566,13 @@ pub fn project_view(state: &OpsState) -> ProjectedView {
         let unanswered_need_top = rec.post_kind == PostKind::Need
             && lifecycle == PostLifecycleView::Open
             && trust == TrustBadge::Verified;
-        // Winning unblocked coordinator assignment (`0x0A AssignPost`), ordered by `(lamport, state.rank(), coord)`.
-        let winning_assignment = rec.winning_assignment_live(blk);
+        // Winning live coordinator assignment (`0x0A AssignPost`), ordered by `(lamport, state.rank(), coord)`.
+        let winning_assignment = rec.winning_assignment_live(out);
         let (task_state, assigned_unit, assignment_confirmed) = match winning_assignment {
             Some(a) => (a.state, a.unit.clone(), a.confirmed),
             None => (TaskState::Unassigned, String::new(), false),
         };
-        let confirmed = rec.confirmed || assignment_confirmed;
+        let confirmed = (rec.confirmed && !out.contains(&bkey.author)) || assignment_confirmed;
         board_view.insert(
             bkey,
             PostView {
@@ -1596,12 +1644,12 @@ pub fn project_view(state: &OpsState) -> ProjectedView {
             .then_with(|| a.blob_hash.cmp(&b.blob_hash))
     });
 
-    // C8 + C6: newest `(lamport, author)` register among unblocked coordinators wins; a winning
+    // C8 + C6 + C20: newest `(lamport, author)` register among live coordinators wins; a winning
     // empty body is a clear and shows nothing (it never falls back to an older bulletin).
     let bulletin = st
         .bulletins
         .iter()
-        .filter(|(author, _)| !blk.contains(author))
+        .filter(|(author, _)| !out.contains(author))
         .max_by(|(a1, r1), (a2, r2)| r1.lamport.cmp(&r2.lamport).then_with(|| a1.cmp(a2)))
         .filter(|(_, rec)| !rec.body.is_empty())
         .map(|(author, rec)| BulletinView {
@@ -2136,7 +2184,10 @@ mod tests {
             .unwrap()
             .ver_dismissed_by
             .insert(coord, (1, 2));
-        assert_eq!(select_hub_guest_slot_live(&store, &blocked, hub, 2), 0);
+        assert_eq!(
+            select_hub_guest_slot_live(&store, &blocked, &blocked, hub, 2),
+            0
+        );
 
         // Board slot reuse priority & version tie-breaking.
         let mut p0 = PostSlotRecord::empty();
@@ -2145,16 +2196,16 @@ mod tests {
         p0.post_kind = PostKind::Offer;
         p0.coord_closers.insert(coord, (1, 6));
         assert_eq!(
-            slot_reuse_priority(&p0, &blocked),
+            slot_reuse_priority(&p0, &author, &blocked, &blocked),
             3,
             "a close for an unseen version does not count"
         );
         p0.coord_closers.insert(coord, (1, 5));
-        assert_eq!(slot_reuse_priority(&p0, &blocked), 1);
+        assert_eq!(slot_reuse_priority(&p0, &author, &blocked, &blocked), 1);
         blocked.insert(coord);
-        assert_eq!(slot_reuse_priority(&p0, &blocked), 3);
+        assert_eq!(slot_reuse_priority(&p0, &author, &blocked, &blocked), 3);
         p0.author_closed = Some((1, 5));
-        assert_eq!(slot_reuse_priority(&p0, &blocked), 1);
+        assert_eq!(slot_reuse_priority(&p0, &author, &blocked, &blocked), 1);
 
         let mut p1 = p0.clone();
         p1.slot_seq = 2;
@@ -2163,13 +2214,13 @@ mod tests {
         store.board.insert(BoardKey { author, slot: 1 }, p1);
         // Equal priority (1) picks lower (slot_inc, slot_seq) -> slot 1, incrementing seq to 3.
         assert_eq!(
-            select_author_post_slot(&store, &blocked, author, 2),
+            select_author_post_slot(&store, &blocked, &blocked, author, 2),
             (1, 1, 3)
         );
         // When store.local_inc > crec.slot_inc, next_seq resets to 1.
         store.local_inc = 3;
         assert_eq!(
-            select_author_post_slot(&store, &blocked, author, 2),
+            select_author_post_slot(&store, &blocked, &blocked, author, 2),
             (1, 3, 1)
         );
     }

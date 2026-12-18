@@ -74,7 +74,7 @@ impl PartitionMode {
 
 /// Every `val wit_*` in `docs/spec/ops_spine.qnt` (kept in step by
 /// `witness_list_matches_the_spec`).
-const SPEC_WITNESSES: [&str; 24] = [
+const SPEC_WITNESSES: [&str; 25] = [
     "wit_c1_ooo_answer_and_close",
     "wit_c2_hub_cap_and_quarantine",
     "wit_c3_forged_relay_rejected",
@@ -92,6 +92,7 @@ const SPEC_WITNESSES: [&str; 24] = [
     "wit_c18_unseen_answer_waits",
     "wit_c18_unseen_dismiss_waits",
     "wit_c19_dormant_op_regained",
+    "wit_c20_demoted_close_waits",
     "wit_d14_pq_burn_and_mac_verified",
     "wit_d15_burn_revokes_lineage",
     "wit_d15_cap_eviction_revokes",
@@ -407,6 +408,24 @@ impl WitnessCoverage {
                         .board_view
                         .get(k)
                         .is_some_and(|p| p.lifecycle == PostLifecycleView::Open),
+            );
+        }
+
+        // C20: a close by a vouched peer who is now only a member is held but does not count.
+        for (k, rec) in &post.board {
+            let version = (rec.slot_inc, rec.slot_seq);
+            hit(
+                "wit_c20_demoted_close_waits",
+                rec.slot_inc > 0
+                    && view
+                        .board_view
+                        .get(k)
+                        .is_some_and(|p| p.lifecycle != PostLifecycleView::Closed)
+                    && rec.coord_closers.iter().any(|(c, v)| {
+                        *v == version
+                            && t.ghost.roster.is_live_principal(c)
+                            && !t.ghost.roster.is_live_coordinator(c)
+                    }),
             );
         }
 
@@ -1024,19 +1043,14 @@ impl DstCluster {
         let (mia, nik) = (self.outsiders[0].id, self.outsiders[1].id);
         let code = self.preimages[&mia];
         let genuine = derive_pq_burn_commit(mia.as_bytes(), &code);
-        // `mia` has two sponsors, so she can lose her lineage through one and regain it through
-        // the other (`C19`). The second one vouches for nobody else: one coordinator vouching
-        // for two peers at the model's cap of one hits the open bug pinned by
-        // `blocked_peer_must_not_crowd_out_a_live_vouch`.
-        let sponsor = if self.seed % 8 < 6 { 3 } else { 1 };
-        let mia_sponsor = if rng.gen_bool(0.3) {
-            4 - sponsor
-        } else {
-            sponsor
-        };
+        // Either coordinator may sponsor, so a peer can lose its lineage through one and regain
+        // it through the other (`C19`). Only the one a seed may revoke makes `mia` a coordinator;
+        // the other makes her a plain member, so she can also lose just that role (`C20`).
+        let sponsor = if rng.gen_bool(0.6) { 3 } else { 1 };
+        let mia_is_coord = sponsor == 3;
         let nik_via_mia = (self.seed / 8).is_multiple_of(2);
         let (kp, peer, is_coord, commit) = match rng.gen_range(0..12) {
-            0..=2 => (&self.keypairs[mia_sponsor], mia, true, None),
+            0..=2 => (&self.keypairs[sponsor], mia, mia_is_coord, None),
             3 | 4 => (&self.keypairs[sponsor], mia, true, Some([0xEE; 32])),
             5..=7 if nik_via_mia => (&self.outsiders[0].kp, nik, false, None),
             5..=7 => (&self.keypairs[sponsor], nik, false, None),
@@ -1063,7 +1077,7 @@ impl DstCluster {
         let guests: Vec<(u16, u32, u64)> = self.exact_guests(0, hub);
         let o = &mut self.outsiders[usize::from(rng.gen_bool(0.4))];
         o.seq += 1;
-        let atom = match rng.gen_range(0..6) {
+        let atom = match rng.gen_range(0..8) {
             0 | 1 => OpsAtom::MemberCheckIn {
                 status: WelfareStatus::Help,
                 q_code: QCode::NONE,
@@ -1089,6 +1103,19 @@ impl DstCluster {
                     slot,
                     target_inc,
                     target_seq,
+                }
+            }
+            // A close of someone else's post, which only a coordinator may sign (`C20`).
+            4 | 5 => {
+                let others: Vec<_> = self.known_posts.iter().filter(|p| p.0 != o.id).collect();
+                match others.choose(rng) {
+                    Some(&&(target_author, slot, slot_inc, slot_seq)) => OpsAtom::ClosePost {
+                        target_author,
+                        slot,
+                        slot_inc,
+                        slot_seq,
+                    },
+                    None => return,
                 }
             }
             _ => match self.known_posts.choose(rng) {
@@ -1200,7 +1227,7 @@ impl DstCluster {
                 slot: chosen_slot,
             }) && cur.has_checkin()
                 && cur.status == WelfareStatus::Help
-                && !cur.is_dismissed_live(&st.blocked_latch)
+                && !cur.is_dismissed_live(&st.blocked_latch, &st.sidelined_set())
             {
                 for s in 0..cap {
                     let other = st
@@ -1214,7 +1241,7 @@ impl DstCluster {
                     assert!(
                         other.has_checkin()
                             && other.status == WelfareStatus::Help
-                            && !other.is_dismissed_live(&st.blocked_latch),
+                            && !other.is_dismissed_live(&st.blocked_latch, &st.sidelined_set()),
                         "C2 violation: evicted Help guest slot {chosen_slot} while non-Help slot {s} existed!"
                     );
                 }
@@ -2668,9 +2695,7 @@ fn exported_dst_run_has_the_shape_of_a_quint_trace() {
 }
 
 // ============================================================================
-// Bugs this suite found. The first two are fixed (`C18`, `C19`) and stay as regression tests.
-// The `#[ignore]`d ones are still open: each states the wanted behavior and fails today. Run them
-// with `cargo test -p lantern-ops --test dst_ops_islands -- --ignored`.
+// Bugs this suite found, all fixed (`C18`, `C19`, `C14`, `C20`). They stay as regression tests.
 // ============================================================================
 
 fn sign_one(kp: &MaskKeypair, seq: u64, atom: &OpsAtom) -> SignedOpsTxV1 {
@@ -2784,11 +2809,11 @@ fn regained_lineage_must_not_leave_unsyncable_entries() {
     );
 }
 
-/// P1 + C14: a vouch for a blocked peer is refused, but one stored before the block stays. At the
-/// per-voucher cap that dead edge can crowd out a live one, so whether a peer is trusted depends
-/// on the order in which the block and the vouches arrived.
+/// P1 + C14: a vouch for a blocked peer used to be refused, while one stored before the block
+/// stayed and held its place under the per-voucher cap. Whether a second peer was trusted then
+/// depended on the order in which the block and the vouches arrived. Now the vouch is stored
+/// either way, so every order ends with the same edges.
 #[test]
-#[ignore = "open bug: needs a spec decision (C13, C14)"]
 fn blocked_peer_must_not_crowd_out_a_live_vouch() {
     let c = DstCluster::new(0);
     let mut ids = [c.outsiders[0].id, c.outsiders[1].id];
@@ -2805,22 +2830,23 @@ fn blocked_peer_must_not_crowd_out_a_live_vouch() {
         for ev in events {
             st = step(&step(&st, ev).0, OpsEvent::DiskCommitOk).0;
         }
-        st.effective_roster().is_live_principal(&high)
+        (
+            st.effective_roster().is_live_principal(&high),
+            st.committed.roster_vouches,
+        )
     };
     let vouched_first = run([vouch(low), block(), vouch(high)]);
-    let blocked_first = run([block(), vouch(low), vouch(high)]);
-    assert!(
-        vouched_first && blocked_first,
-        "trusted only in some orders: vouched first {vouched_first}, blocked first {blocked_first}"
-    );
+    assert_eq!(vouched_first, run([block(), vouch(low), vouch(high)]));
+    assert_eq!(vouched_first, run([vouch(high), block(), vouch(low)]));
+    // The blocked peer's vouch holds the one place, so `high` is not trusted in any order.
+    assert!(!vouched_first.0);
 }
 
-/// P1 + C6 + D15: a peer who is a coordinator through one sponsor and a plain member through
+/// P1 + C6 + C20: a peer who is a coordinator through one sponsor and a plain member through
 /// another loses the coordinator role when the first sponsor is blocked. A close they signed
-/// while a coordinator keeps counting on a node that applied it earlier, while a node that
-/// learns of the block first refuses it, and no sync can settle the difference.
+/// while a coordinator used to keep counting on a node that applied it earlier, while a node
+/// that learned of the block first refused it, and no sync could settle the difference.
 #[test]
-#[ignore = "open bug: needs a spec decision (C6, D15)"]
 fn lost_coordinator_role_must_not_leave_a_close_some_nodes_refuse() {
     let c = DstCluster::new(0);
     let mia = &c.outsiders[0];
@@ -2864,5 +2890,19 @@ fn lost_coordinator_role_must_not_leave_a_close_some_nodes_refuse() {
 
     let closed_first = block(&posted(&vouched(&c.nodes[0])));
     let blocked_first = posted(&vouched(&block(&c.nodes[0])));
+    assert_eq!(lifecycle(&closed_first), PostLifecycleView::Open);
     assert_eq!(lifecycle(&closed_first), lifecycle(&blocked_first));
+    assert_eq!(
+        compute_sync_digest(&closed_first, 7),
+        compute_sync_digest(&blocked_first, 7),
+        "the held close must not be offered to other nodes"
+    );
+
+    // The close counts again, and is offered again, once she is a coordinator once more.
+    let again = durable(&closed_first, vouch(1, true));
+    assert_eq!(lifecycle(&again), PostLifecycleView::Closed);
+    assert_ne!(
+        compute_sync_digest(&again, 7),
+        compute_sync_digest(&blocked_first, 7)
+    );
 }

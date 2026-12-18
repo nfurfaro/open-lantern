@@ -1798,6 +1798,7 @@ fn fuzz_f10_u32_max_slot_seq_not_born_closed_and_inc_u32_max_rejected() {
     let (chosen_slot, next_inc, next_seq) = select_author_post_slot(
         &state.committed,
         &state.blocked_latch,
+        &state.sidelined_set(),
         author,
         state.config.max_post_slots,
     );
