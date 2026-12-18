@@ -82,6 +82,11 @@ jobs:
       - name: Spec mutation suite (every mutant killed)
         run: bash docs/spec/mutate_ops.sh
 
+      - name: Bridge & boundary negative controls (NC1-NC5)
+        run: |
+          cargo fetch --locked
+          bash scripts/negative-controls.sh
+
   commit-email-scan:
     name: Commit email scan
     runs-on: ubuntu-latest
