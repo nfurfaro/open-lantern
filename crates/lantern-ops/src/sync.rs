@@ -252,6 +252,30 @@ pub fn compute_sub_bucket_repair_pq_burns(
     out
 }
 
+/// Every Hub principal this node can identify for guest dispositions (`C2`, `C15`, `F4`, `D15`):
+/// effective `hub_relays` (Desk anchors + live vouched Hubs), every peer endorsed with `is_hub`
+/// in a stored lineage edge, and every Hub that already holds a `Guest` row in `roll_call`.
+///
+/// Retaining vouched Hubs after they lose lineage or are blocked lets a live coordinator `Keep`
+/// or `Dismiss` their quarantined guest residue (`F4`) and prevents `compact_op_log` from
+/// dropping live disposition ops (`inv_f05_guest_disposition`).
+pub(crate) fn known_hub_relays(cfg: &OpsConfig, store: &CommittedOpsStore) -> BTreeSet<PeerId> {
+    let mut hubs = cfg.hub_relays.clone();
+    for edges in store.roster_vouches.values() {
+        for (&peer, vouch) in edges {
+            if vouch.is_hub {
+                hubs.insert(peer);
+            }
+        }
+    }
+    for subj in store.roll_call.keys() {
+        if let SubjectKey::Guest { hub, .. } = subj {
+            hubs.insert(*hub);
+        }
+    }
+    hubs
+}
+
 /// Resolve an 8-byte principal prefix uniquely against `set`.
 pub(crate) fn resolve_prefix8(set: &BTreeSet<PeerId>, prefix: &[u8; 8]) -> Option<PeerId> {
     let mut found: Option<PeerId> = None;
@@ -266,15 +290,32 @@ pub(crate) fn resolve_prefix8(set: &BTreeSet<PeerId>, prefix: &[u8; 8]) -> Optio
     found
 }
 
-/// Ops that wait on someone's standing (`C19`, `C20`): on a peer who has lost every live lineage
-/// but is not blocked, or on a signer who acted as coordinator and is not one now.
+/// Resolve an 8-byte Hub prefix for guest dispositions (`SetGuestDisposition` /
+/// `DismissQuarantined`), preferring `eff_hubs` before falling back to `known_hubs` so a
+/// revoked voucher's retained edge can never shadow a live or anchored Hub.
+pub(crate) fn resolve_known_hub(
+    eff_hubs: &BTreeSet<PeerId>,
+    known_hubs: &BTreeSet<PeerId>,
+    prefix: &[u8; 8],
+) -> Option<PeerId> {
+    let live = resolve_prefix8(eff_hubs, prefix);
+    live.or_else(|| resolve_prefix8(known_hubs, prefix))
+}
+
+/// Ops that wait on someone's standing (`C19`, `C20`, `F4`): on a peer who has lost every live
+/// lineage without being blocked, on a non-effective vouched Hub whose quarantined guests a
+/// coordinator marked (`Keep`/`Dismiss`), or on a signer who acted as coordinator or Hub and is
+/// not one now.
 ///
-/// Either may be restored by a new vouch, so these ops stay in `op_log` untouched. They are left
-/// out of sync until then, because no other node can accept them meanwhile (`P7`).
+/// These ops stay in `op_log` untouched and are left out of sync while their target or role is
+/// not effective, because late-joining peers without that vouch cannot resolve or accept them
+/// meanwhile (`P7`).
 pub(crate) struct DormantOps {
     unrooted: BTreeSet<PeerId>,
     members: BTreeSet<PeerId>,
-    hub_relays: BTreeSet<PeerId>,
+    eff_hub_relays: BTreeSet<PeerId>,
+    known_hubs: BTreeSet<PeerId>,
+    dormant_hubs: BTreeSet<PeerId>,
     sidelined: BTreeSet<PeerId>,
 }
 
@@ -282,20 +323,36 @@ impl DormantOps {
     /// `config` is the effective roster config and `revoked` its revoked set (`D15`).
     pub(crate) fn new(
         config: &OpsConfig,
+        store: &CommittedOpsStore,
+        revoked: &BTreeSet<PeerId>,
+        blocked: &BTreeSet<PeerId>,
+    ) -> Self {
+        let known_hubs = known_hub_relays(config, store);
+        Self::with_known_hubs(config, &known_hubs, revoked, blocked)
+    }
+
+    pub(crate) fn with_known_hubs(
+        config: &OpsConfig,
+        known_hubs: &BTreeSet<PeerId>,
         revoked: &BTreeSet<PeerId>,
         blocked: &BTreeSet<PeerId>,
     ) -> Self {
         let unrooted: BTreeSet<PeerId> = revoked.difference(blocked).copied().collect();
+        let dormant_hubs: BTreeSet<PeerId> =
+            known_hubs.difference(&config.hub_relays).copied().collect();
         Self {
             members: config.members.union(&unrooted).copied().collect(),
-            hub_relays: config.hub_relays.union(&unrooted).copied().collect(),
+            eff_hub_relays: config.hub_relays.clone(),
+            known_hubs: known_hubs.clone(),
+            dormant_hubs,
             sidelined: crate::engine::sidelined_peers(config, revoked),
             unrooted,
         }
     }
 
-    /// True if `tx` was signed by an unrooted peer, marks an unrooted peer's entry, or acts as
-    /// coordinator for a signer who is not one now.
+    /// True if `tx` was signed by an unrooted peer, marks an unrooted member's post or a
+    /// non-effective Hub's guest row, or acts as coordinator or Hub for a signer who is not one
+    /// now.
     pub(crate) fn covers(&self, tx: &SignedOpsTxV1) -> bool {
         if self.unrooted.contains(&tx.signer) {
             return true;
@@ -303,33 +360,37 @@ impl DormantOps {
         if tx.acts_as_coordinator() && self.sidelined.contains(&tx.signer) {
             return true;
         }
-        tx.atoms.iter().any(|atom| {
-            let target = match atom {
-                OpsAtomWire::MarkAnswered {
-                    target_author_prefix,
-                    ..
-                }
-                | OpsAtomWire::ClosePost {
-                    target_author_prefix,
-                    ..
-                }
-                | OpsAtomWire::AssignPost {
-                    target_author_prefix,
-                    ..
-                } => resolve_prefix8(&self.members, target_author_prefix),
-                OpsAtomWire::DismissQuarantined { hub_prefix, .. }
-                | OpsAtomWire::SetGuestDisposition { hub_prefix, .. } => {
-                    resolve_prefix8(&self.hub_relays, hub_prefix)
-                }
-                OpsAtomWire::MemberCheckIn { .. }
-                | OpsAtomWire::GuestCheckIn { .. }
-                | OpsAtomWire::OpenPost { .. }
-                | OpsAtomWire::PinBlob { .. }
-                | OpsAtomWire::SetBulletin { .. }
-                | OpsAtomWire::OpenPostV2 { .. }
-                | OpsAtomWire::TeamCheckIn { .. } => None,
-            };
-            target.is_some_and(|peer| self.unrooted.contains(&peer))
+        if tx.acts_as_hub() && !self.eff_hub_relays.contains(&tx.signer) {
+            return true;
+        }
+        tx.atoms.iter().any(|atom| match atom {
+            OpsAtomWire::MarkAnswered {
+                target_author_prefix,
+                ..
+            }
+            | OpsAtomWire::ClosePost {
+                target_author_prefix,
+                ..
+            }
+            | OpsAtomWire::AssignPost {
+                target_author_prefix,
+                ..
+            } => {
+                let target = resolve_prefix8(&self.members, target_author_prefix);
+                target.is_some_and(|peer| self.unrooted.contains(&peer))
+            }
+            OpsAtomWire::DismissQuarantined { hub_prefix, .. }
+            | OpsAtomWire::SetGuestDisposition { hub_prefix, .. } => {
+                let hub = resolve_known_hub(&self.eff_hub_relays, &self.known_hubs, hub_prefix);
+                hub.is_some_and(|peer| self.dormant_hubs.contains(&peer))
+            }
+            OpsAtomWire::MemberCheckIn { .. }
+            | OpsAtomWire::GuestCheckIn { .. }
+            | OpsAtomWire::OpenPost { .. }
+            | OpsAtomWire::PinBlob { .. }
+            | OpsAtomWire::SetBulletin { .. }
+            | OpsAtomWire::OpenPostV2 { .. }
+            | OpsAtomWire::TeamCheckIn { .. } => false,
         })
     }
 }
@@ -344,7 +405,7 @@ struct UnsentOps<'a> {
 impl<'a> UnsentOps<'a> {
     fn of(state: &'a OpsState) -> Self {
         let (config, revoked) = state.lineage();
-        let dormant = DormantOps::new(&config, &revoked, &state.blocked_latch);
+        let dormant = DormantOps::new(&config, &state.committed, &revoked, &state.blocked_latch);
         Self { revoked, dormant }
     }
 
@@ -373,6 +434,7 @@ fn collect_supporting_facts(
     store: &CommittedOpsStore,
     tx: &SignedOpsTxV1,
     config: &OpsConfig,
+    known_hubs: &BTreeSet<PeerId>,
     out: &mut Vec<SupportFactKey>,
 ) {
     for atom in &tx.atoms {
@@ -520,7 +582,7 @@ fn collect_supporting_facts(
                 }
             }
             OpsAtomWire::DismissQuarantined { hub_prefix, slot } => {
-                if let Some(hub) = resolve_prefix8(&config.hub_relays, hub_prefix)
+                if let Some(hub) = resolve_known_hub(&config.hub_relays, known_hubs, hub_prefix)
                     && let Some(rec) = store.roll_call.get(&SubjectKey::Guest { hub, slot: *slot })
                     && rec.dismissed_by.contains(&tx.signer)
                 {
@@ -648,7 +710,7 @@ fn collect_supporting_facts(
                 target_inc,
                 target_seq,
             } => {
-                if let Some(hub) = resolve_prefix8(&config.hub_relays, hub_prefix)
+                if let Some(hub) = resolve_known_hub(&config.hub_relays, known_hubs, hub_prefix)
                     && let Some(rec) = store.roll_call.get(&SubjectKey::Guest { hub, slot: *slot })
                 {
                     // C18: a mark waiting for a version this node has not seen is still the
@@ -689,7 +751,8 @@ pub fn compact_op_log(
     revoked: &BTreeSet<PeerId>,
     config: &OpsConfig,
 ) {
-    let dormant = DormantOps::new(config, revoked, blocked);
+    let known_hubs = known_hub_relays(config, store);
+    let dormant = DormantOps::with_known_hubs(config, &known_hubs, revoked, blocked);
     let mut keep_set: BTreeSet<OpHash> = BTreeSet::new();
     let mut best_by_fact: BTreeMap<SupportFactKey, (u32, u64, OpHash)> = BTreeMap::new();
     let mut facts = Vec::new();
@@ -705,7 +768,7 @@ pub fn compact_op_log(
             continue;
         }
         facts.clear();
-        collect_supporting_facts(store, tx, config, &mut facts);
+        collect_supporting_facts(store, tx, config, &known_hubs, &mut facts);
         let cand = (tx.inc, tx.seq, op_hash);
         for fk in facts.drain(..) {
             match best_by_fact.get_mut(&fk) {

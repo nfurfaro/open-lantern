@@ -16,7 +16,10 @@ use crate::roster::{
     compute_effective_roster, join_roster_vouch, join_self_burn_commit, self_burn_commits_of,
     verify_roster_vouch,
 };
-use crate::sync::{compact_op_log, compute_repair_ops, compute_repair_pq_burns, resolve_prefix8};
+use crate::sync::{
+    compact_op_log, compute_repair_ops, compute_repair_pq_burns, known_hub_relays,
+    resolve_known_hub, resolve_prefix8,
+};
 use crate::types::{
     BlobHash, BlobPinEntry, BlobPinRecord, BlobPinView, BoardKey, BulletinRecord, BulletinView,
     ChannelAuthMode, CheckInRecord, CheckInView, ClearQuarantineAction, ClockBadge,
@@ -346,10 +349,11 @@ impl OpsState {
 
     /// Select the next bounded guest slot for `hub`, protecting active non-dismissed `Help` rows (`C2`).
     pub fn select_guest_slot(&self, hub: PeerId) -> u16 {
+        let (config, revoked) = self.lineage();
         select_hub_guest_slot_live(
             &self.committed,
-            &self.revoked_set(),
-            &self.sidelined_set(),
+            &unhubbed_peers(&config, &self.committed, &revoked),
+            &sidelined_peers(&config, &revoked),
             hub,
             self.config.max_guests_per_hub,
         )
@@ -618,6 +622,29 @@ pub fn sidelined_peers(config: &OpsConfig, revoked: &BTreeSet<PeerId>) -> BTreeS
     out
 }
 
+/// Everyone whose guest rows are residue under `config` (the effective roster) and its `revoked`
+/// set (`C2`, `C15`, `D15`): the revoked and, once lineage edges exist, every Hub holding a guest
+/// row that is not an effective Hub now. This is the Hub-role analog of [`sidelined_peers`]: a
+/// vouched Hub can lose the Hub role and stay a live member, and its guests then count only
+/// through a live coordinator's exact `Keep`, while slot-wide dismissals apply to them.
+fn unhubbed_peers(
+    config: &OpsConfig,
+    store: &CommittedOpsStore,
+    revoked: &BTreeSet<PeerId>,
+) -> BTreeSet<PeerId> {
+    let mut out = revoked.clone();
+    if !store.roster_vouches.is_empty() {
+        for subj in store.roll_call.keys() {
+            if let SubjectKey::Guest { hub, .. } = subj
+                && !config.hub_relays.contains(hub)
+            {
+                out.insert(*hub);
+            }
+        }
+    }
+    out
+}
+
 /// Split `atoms` into the groups that may each travel in one transaction signed by `signer`
 /// (`C21`): atoms that share a standing, in first-appearance order.
 pub fn split_by_standing(signer: &PeerId, atoms: &[OpsAtom]) -> Vec<Vec<OpsAtom>> {
@@ -713,6 +740,7 @@ pub fn select_author_post_slot(
 /// Resolve and authorize a single wire atom for `signer` (`P2`, `P4`, `C1`, `C2`).
 fn resolve_and_authorize_atom(
     config: &OpsConfig,
+    known_hubs: &BTreeSet<PeerId>,
     signer: PeerId,
     atom: &OpsAtomWire,
 ) -> Option<OpsAtom> {
@@ -840,7 +868,7 @@ fn resolve_and_authorize_atom(
             if !config.coordinators.contains(&signer) || *slot > MAX_WIRE_GUEST_SLOT {
                 return None;
             }
-            let hub = resolve_prefix8(&config.hub_relays, hub_prefix)?;
+            let hub = resolve_known_hub(&config.hub_relays, known_hubs, hub_prefix)?;
             Some(OpsAtom::DismissQuarantined { hub, slot: *slot })
         }
         OpsAtomWire::SetBulletin { lamport, body } => {
@@ -956,7 +984,7 @@ fn resolve_and_authorize_atom(
             {
                 return None;
             }
-            let hub = resolve_prefix8(&config.hub_relays, hub_prefix)?;
+            let hub = resolve_known_hub(&config.hub_relays, known_hubs, hub_prefix)?;
             Some(OpsAtom::SetGuestDisposition {
                 action: *action,
                 hub,
@@ -973,6 +1001,7 @@ fn resolve_and_authorize_atom(
 /// `1..=4` atoms, and authorization of EVERY atom before mutating a single field.
 fn validate_and_resolve_tx(
     config: &OpsConfig,
+    known_hubs: &BTreeSet<PeerId>,
     blocked: &BTreeSet<PeerId>,
     tx: &SignedOpsTxV1,
 ) -> Option<(OpHash, Vec<OpsAtom>)> {
@@ -994,7 +1023,8 @@ fn validate_and_resolve_tx(
 
     let mut resolved = Vec::with_capacity(tx.atoms.len());
     for atom in &tx.atoms {
-        resolved.push(resolve_and_authorize_atom(config, tx.signer, atom)?);
+        let auth = resolve_and_authorize_atom(config, known_hubs, tx.signer, atom)?;
+        resolved.push(auth);
     }
     Some((op_hash, resolved))
 }
@@ -1509,10 +1539,16 @@ pub fn project_view(state: &OpsState) -> ProjectedView {
     // `C20`: coordinator marks count only while their signer is a live coordinator.
     let sidelined = sidelined_peers(&eff_cfg, blk);
     let out: &BTreeSet<PeerId> = &sidelined;
+    // Guest rows of a Hub without live Hub standing are residue (`C2`, `C15`, `D15`).
+    let unhubbed = unhubbed_peers(&eff_cfg, st, blk);
 
     let mut roll_call_view = BTreeMap::new();
     for (&subj, rec) in &st.roll_call {
-        if !rec.has_checkin() || rec.is_dismissed_live(blk, out) {
+        let residue_of = match subj {
+            SubjectKey::Member(_) => blk,
+            SubjectKey::Guest { .. } => &unhubbed,
+        };
+        if !rec.has_checkin() || rec.is_dismissed_live(residue_of, out) {
             continue;
         }
         let trust = match subj {
@@ -1524,7 +1560,7 @@ pub fn project_view(state: &OpsState) -> ProjectedView {
                 }
             }
             SubjectKey::Guest { hub, .. } => {
-                if blk.contains(&hub) && !rec.is_cleared_live(out) {
+                if unhubbed.contains(&hub) && !rec.is_cleared_live(out) {
                     TrustBadge::Quarantined
                 } else {
                     TrustBadge::GuestViaHub
@@ -1956,7 +1992,9 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
                 return (state.clone(), Vec::new());
             }
             let (eff_cfg, revoked) = state.lineage();
-            let Some((op_hash, resolved_atoms)) = validate_and_resolve_tx(&eff_cfg, &revoked, &tx)
+            let known_hubs = known_hub_relays(&eff_cfg, &state.committed);
+            let Some((op_hash, resolved_atoms)) =
+                validate_and_resolve_tx(&eff_cfg, &known_hubs, &revoked, &tx)
             else {
                 return (state.clone(), Vec::new());
             };
@@ -1994,9 +2032,12 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
                 return (state.clone(), Vec::new());
             }
 
+            let known_hubs = known_hub_relays(&eff_cfg, &state.committed);
             let mut valid_batch = Vec::new();
             for tx in ops {
-                if let Some((op_hash, atoms)) = validate_and_resolve_tx(&eff_cfg, &revoked, &tx) {
+                if let Some((op_hash, atoms)) =
+                    validate_and_resolve_tx(&eff_cfg, &known_hubs, &revoked, &tx)
+                {
                     valid_batch.push((op_hash, tx, atoms));
                 }
             }

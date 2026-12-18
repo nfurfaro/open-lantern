@@ -1673,6 +1673,9 @@ pub struct AtomStanding {
     /// Only a coordinator may sign it: every coordinator-only kind, and a close of someone
     /// else's post.
     pub needs_coordinator: bool,
+    /// Only a Hub may sign it: a `GuestCheckIn`. A vouched Hub can lose the Hub role and stay a
+    /// member, so this waits on its own standing.
+    pub needs_hub: bool,
     /// Prefix of the other peer whose entry it marks, if any.
     pub marks_entry_of: Option<[u8; 8]>,
 }
@@ -1687,6 +1690,7 @@ impl OpsAtomWire {
                 ..
             } => AtomStanding {
                 needs_coordinator: false,
+                needs_hub: false,
                 marks_entry_of: other(target_author_prefix),
             },
             OpsAtomWire::ClosePost {
@@ -1694,6 +1698,7 @@ impl OpsAtomWire {
                 ..
             } => AtomStanding {
                 needs_coordinator: other(target_author_prefix).is_some(),
+                needs_hub: false,
                 marks_entry_of: other(target_author_prefix),
             },
             OpsAtomWire::AssignPost {
@@ -1701,24 +1706,32 @@ impl OpsAtomWire {
                 ..
             } => AtomStanding {
                 needs_coordinator: true,
+                needs_hub: false,
                 marks_entry_of: other(target_author_prefix),
             },
             OpsAtomWire::DismissQuarantined { hub_prefix, .. }
             | OpsAtomWire::SetGuestDisposition { hub_prefix, .. } => AtomStanding {
                 needs_coordinator: true,
+                needs_hub: false,
                 marks_entry_of: other(hub_prefix),
             },
             OpsAtomWire::SetBulletin { .. } => AtomStanding {
                 needs_coordinator: true,
+                needs_hub: false,
+                marks_entry_of: None,
+            },
+            OpsAtomWire::GuestCheckIn { .. } => AtomStanding {
+                needs_coordinator: false,
+                needs_hub: true,
                 marks_entry_of: None,
             },
             OpsAtomWire::MemberCheckIn { .. }
-            | OpsAtomWire::GuestCheckIn { .. }
             | OpsAtomWire::OpenPost { .. }
             | OpsAtomWire::PinBlob { .. }
             | OpsAtomWire::OpenPostV2 { .. }
             | OpsAtomWire::TeamCheckIn { .. } => AtomStanding {
                 needs_coordinator: false,
+                needs_hub: false,
                 marks_entry_of: None,
             },
         }
@@ -1734,11 +1747,19 @@ impl SignedOpsTxV1 {
             .any(|a| a.standing(&self.signer).needs_coordinator)
     }
 
+    /// True if this transaction acts as a Hub: it carries a `GuestCheckIn`, and so counts only
+    /// while its signer is an effective Hub (`C2`, `D15`).
+    pub fn acts_as_hub(&self) -> bool {
+        self.atoms
+            .iter()
+            .any(|a| a.standing(&self.signer).needs_hub)
+    }
+
     /// The standing every atom of this transaction shares, or `None` if they differ.
     ///
     /// One signature covers all atoms, and a node holds a transaction back whole while its
-    /// signer lacks the coordinator role (`C20`) or the peer whose entry it marks has no lineage
-    /// (`C19`). So all atoms must wait on the same things; otherwise part of a transaction
+    /// signer lacks the coordinator or Hub role (`C20`) or the peer whose entry it marks has no
+    /// lineage (`C19`). So all atoms must wait on the same things; otherwise part of a transaction
     /// would be visible on one node and never reach another (`C21`).
     pub fn standing(&self) -> Option<AtomStanding> {
         let mut atoms = self.atoms.iter().map(|a| a.standing(&self.signer));

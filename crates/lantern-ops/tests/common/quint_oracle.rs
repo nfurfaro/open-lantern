@@ -312,6 +312,7 @@ pub struct SpecRoster {
     pub members: BTreeSet<PeerId>,
     pub coordinators: BTreeSet<PeerId>,
     pub hub_relays: BTreeSet<PeerId>,
+    pub known_hubs: BTreeSet<PeerId>,
     pub revoked: BTreeSet<PeerId>,
 }
 
@@ -338,8 +339,19 @@ impl SpecRoster {
     pub fn live_subject(&self, s: &SubjectKey) -> bool {
         match s {
             SubjectKey::Member(p) => !self.revoked.contains(p),
-            SubjectKey::Guest { hub, .. } => !self.revoked.contains(hub),
+            // A guest row counts only while its Hub holds live Hub standing (`C2`, `D15`).
+            SubjectKey::Guest { hub, .. } => {
+                !self.revoked.contains(hub) && self.hub_relays.contains(hub)
+            }
         }
+    }
+
+    /// Everyone whose guest rows are residue: the revoked, and every known Hub that is not an
+    /// effective Hub now (the Hub-role analog of `sidelined`).
+    pub fn unhubbed(&self) -> BTreeSet<PeerId> {
+        let mut out = self.revoked.clone();
+        out.extend(self.known_hubs.difference(&self.hub_relays));
+        out
     }
 }
 
@@ -353,6 +365,7 @@ pub fn spec_roster(
         members: anchors.members.clone(),
         coordinators: anchors.coordinators.clone(),
         hub_relays: anchors.hub_relays.clone(),
+        known_hubs: anchors.hub_relays.clone(),
         revoked: blocked.clone(),
     };
     if edges.is_empty() {
@@ -379,6 +392,9 @@ pub fn spec_roster(
             break;
         }
     }
+    r.known_hubs.extend(r.hub_relays.iter().copied());
+    r.known_hubs
+        .extend(edges.iter().filter(|e| e.is_hub).map(|e| e.peer));
     let endpoints = edges.iter().flat_map(|e| [e.voucher, e.peer]);
     for p in anchors.vouch_candidates.iter().copied().chain(endpoints) {
         if !(r.members.contains(&p) || r.hub_relays.contains(&p) || r.coordinators.contains(&p)) {
@@ -414,9 +430,24 @@ fn guest_dismissed(
 
 /// `ops_spine.qnt` `project_view`. `blk` is the roster's revoked set and `out` its sidelined set:
 /// coordinator marks count only from signers outside `out` (`C20`).
+///
+/// In the Quint universe every guest row belongs to a Desk-anchored Hub, so the unhubbed set
+/// equals `blk`; see [`spec_project_view_hubs`] for vouched Hubs.
 pub fn spec_project_view(
     st: &SpecRows,
     blk: &BTreeSet<PeerId>,
+    out: &BTreeSet<PeerId>,
+) -> CanonicalProjectedView {
+    spec_project_view_hubs(st, blk, blk, out)
+}
+
+/// [`spec_project_view`] where guest rows of a Hub in `unhubbed` (revoked, or without live Hub
+/// standing) are residue: quarantined unless a live coordinator kept that exact version, and
+/// hidden by a live slot-wide dismissal (`C2`, `C15`, `D15`).
+pub fn spec_project_view_hubs(
+    st: &SpecRows,
+    blk: &BTreeSet<PeerId>,
+    unhubbed: &BTreeSet<PeerId>,
     out: &BTreeSet<PeerId>,
 ) -> CanonicalProjectedView {
     let badge = |p: &PeerId| {
@@ -426,15 +457,19 @@ pub fn spec_project_view(
             TrustBadge::Verified
         }
     };
+    let residue_of = |subj: &SubjectKey| match subj {
+        SubjectKey::Member(_) => blk,
+        SubjectKey::Guest { .. } => unhubbed,
+    };
     let roll_call_view = st
         .roll_call
         .iter()
-        .filter(|(_, rec)| rec.has_body() && !guest_dismissed(rec, blk, out))
+        .filter(|(subj, rec)| rec.has_body() && !guest_dismissed(rec, residue_of(subj), out))
         .map(|(&subj, rec)| {
             let trust = match subj {
                 SubjectKey::Member(p) => badge(&p),
                 SubjectKey::Guest { hub, .. } => {
-                    if blk.contains(&hub) && !any_live(&rec.cleared(), out) {
+                    if unhubbed.contains(&hub) && !any_live(&rec.cleared(), out) {
                         TrustBadge::Quarantined
                     } else {
                         TrustBadge::GuestViaHub
@@ -559,6 +594,17 @@ fn needs_coordinator(signer: &PeerId, atom: &OpsAtomWire) -> bool {
     }
 }
 
+/// Only a Hub may sign it (`C2`). Quint's `MEMBERS` and `HUB_RELAYS` are disjoint and no vouch
+/// grants the Hub role, so there this never separates two atoms authorization would accept.
+fn needs_hub(atom: &OpsAtomWire) -> bool {
+    matches!(atom, OpsAtomWire::GuestCheckIn { .. })
+}
+
+/// Acts as a Hub: counts only while its signer is an effective Hub (`C2`, `D15`).
+pub fn spec_acts_as_hub(tx: &SignedOpsTxV1) -> bool {
+    tx.atoms.iter().any(needs_hub)
+}
+
 /// `ops_spine.qnt` `op_acts_as_coordinator` (`C20`).
 pub fn spec_acts_as_coordinator(tx: &SignedOpsTxV1) -> bool {
     tx.atoms.iter().any(|a| needs_coordinator(&tx.signer, a))
@@ -591,6 +637,7 @@ fn spec_one_standing(tx: &SignedOpsTxV1) -> bool {
     let of = |a: &OpsAtomWire| {
         (
             needs_coordinator(&tx.signer, a),
+            needs_hub(a),
             marks_entry_of(&tx.signer, a),
         )
     };
@@ -600,14 +647,21 @@ fn spec_one_standing(tx: &SignedOpsTxV1) -> bool {
     })
 }
 
-/// `ops_spine.qnt` `op_dormant` (`C19`, `C20`): signed by, or marking an entry of, a peer that
-/// has lost every live lineage without being blocked; or acting as coordinator for a signer who
-/// is not a live coordinator.
+fn resolve_hub(r: &SpecRoster, prefix: &[u8; 8]) -> Option<PeerId> {
+    let live = resolve(&r.hub_relays, prefix);
+    live.or_else(|| resolve(&r.known_hubs, prefix))
+}
+
+/// `ops_spine.qnt` `op_dormant` (`C19`, `C20`, `F4`): signed by, or marking an entry of, a peer
+/// that has lost every live lineage without being blocked; marking a guest row of a non-effective
+/// vouched Hub; or acting as coordinator or Hub for a signer who does not hold that role now.
 pub fn spec_dormant(tx: &SignedOpsTxV1, r: &SpecRoster, blocked: &BTreeSet<PeerId>) -> bool {
     let unrooted: BTreeSet<PeerId> = r.revoked.difference(blocked).copied().collect();
-    let targets = |prefix: &[u8; 8]| unrooted.iter().any(|p| p.prefix8() == *prefix);
+    let members: BTreeSet<PeerId> = r.members.union(&unrooted).copied().collect();
+    let dormant_hubs: BTreeSet<PeerId> = r.known_hubs.difference(&r.hub_relays).copied().collect();
     unrooted.contains(&tx.signer)
         || (spec_acts_as_coordinator(tx) && r.sidelined().contains(&tx.signer))
+        || (spec_acts_as_hub(tx) && !r.hub_relays.contains(&tx.signer))
         || tx.atoms.iter().any(|atom| match atom {
             OpsAtomWire::MarkAnswered {
                 target_author_prefix,
@@ -620,9 +674,15 @@ pub fn spec_dormant(tx: &SignedOpsTxV1, r: &SpecRoster, blocked: &BTreeSet<PeerI
             | OpsAtomWire::AssignPost {
                 target_author_prefix,
                 ..
-            } => targets(target_author_prefix),
+            } => {
+                let author = resolve(&members, target_author_prefix);
+                author.is_some_and(|p| unrooted.contains(&p))
+            }
             OpsAtomWire::DismissQuarantined { hub_prefix, .. }
-            | OpsAtomWire::SetGuestDisposition { hub_prefix, .. } => targets(hub_prefix),
+            | OpsAtomWire::SetGuestDisposition { hub_prefix, .. } => {
+                let hub = resolve_hub(r, hub_prefix);
+                hub.is_some_and(|h| dormant_hubs.contains(&h))
+            }
             _ => false,
         })
 }
@@ -686,7 +746,7 @@ pub fn spec_authorizes(r: &SpecRoster, cfg: &OpsConfig, tx: &SignedOpsTxV1) -> b
                         .is_some_and(|author| author == s || r.coordinators.contains(&s))
             }
             OpsAtomWire::DismissQuarantined { hub_prefix, .. } => {
-                r.coordinators.contains(&s) && resolve(&r.hub_relays, hub_prefix).is_some()
+                r.coordinators.contains(&s) && resolve_hub(r, hub_prefix).is_some()
             }
             OpsAtomWire::SetGuestDisposition {
                 hub_prefix,
@@ -697,7 +757,7 @@ pub fn spec_authorizes(r: &SpecRoster, cfg: &OpsConfig, tx: &SignedOpsTxV1) -> b
                 r.coordinators.contains(&s)
                     && *target_inc > 0
                     && *target_seq > 0
-                    && resolve(&r.hub_relays, hub_prefix).is_some()
+                    && resolve_hub(r, hub_prefix).is_some()
             }
             OpsAtomWire::SetBulletin { lamport, .. } => r.coordinators.contains(&s) && *lamport > 0,
             OpsAtomWire::OpenPostV2 { .. }
@@ -911,10 +971,16 @@ impl SpineSpecOracle {
         staged_ops: BTreeMap<OpHash, SignedOpsTxV1>,
     ) -> NodeGhost {
         let edges = canonical_vouches(&n.committed);
-        let roster = spec_roster(&self.anchors, &edges, &n.blocked_latch);
-        let view = spec_project_view(
+        let mut roster = spec_roster(&self.anchors, &edges, &n.blocked_latch);
+        for subj in n.committed.roll_call.keys() {
+            if let SubjectKey::Guest { hub, .. } = subj {
+                roster.known_hubs.insert(*hub);
+            }
+        }
+        let view = spec_project_view_hubs(
             &SpecRows::from_rust(&n.committed),
             &roster.revoked,
+            &roster.unhubbed(),
             &roster.sidelined(),
         );
         let full = project_view(n);
@@ -1399,6 +1465,7 @@ impl SpineSpecOracle {
         let st = &n.committed;
         let r = &g.roster;
         let blk = &r.revoked;
+        let unhubbed = r.unhubbed();
         let sidelined = r.sidelined();
         let out = &sidelined;
         let max_slot = u32::from(n.config.max_guests_per_hub);
@@ -1526,16 +1593,16 @@ impl SpineSpecOracle {
                 SubjectKey::Guest { hub: h, slot } => {
                     let version = (rec.inc, rec.seq);
                     let dismissed = live_at(&rec.ver_dismissed_by, &version, out)
-                        || (blk.contains(h) && any_live(&rec.dismissed_by, out));
+                        || (unhubbed.contains(h) && any_live(&rec.dismissed_by, out));
                     ensure!(
                         row.is_some() == (rec.inc > 0 && !dismissed),
                         "inv_f05_guest_disposition: wrong visibility for {subj:?}"
                     );
                     ensure!(
-                        !blk.contains(h)
+                        !unhubbed.contains(h)
                             || live_at(&rec.ver_cleared_by, &version, out)
                             || row.is_none_or(|v| v.trust == TrustBadge::Quarantined),
-                        "inv_p6_revoked_containment: guest of a revoked Hub is trusted"
+                        "inv_p6_revoked_containment: guest of a revoked or demoted Hub is trusted"
                     );
                     // F-05 + C18: every live mark, counting or still waiting, is for this version
                     // or a newer one and has its signed op for exactly the version it names.
@@ -1667,11 +1734,12 @@ impl SpineSpecOracle {
             sender_seq_lo24: 0,
             bucket_digests: [0; 8],
         };
+        let live_and_awake = |tx: &SignedOpsTxV1| {
+            r.is_live_principal(&tx.signer) && !spec_dormant(tx, r, &n.blocked_latch)
+        };
         ensure!(
-            compute_repair_ops(n, &blank)
-                .iter()
-                .all(|tx| r.is_live_principal(&tx.signer)),
-            "inv_d15_roster_lineage: sync would offer an op of a revoked principal"
+            compute_repair_ops(n, &blank).iter().all(live_and_awake),
+            "inv_d15_roster_lineage: sync would offer a revoked or dormant op"
         );
         ensure!(
             n.blocked_latch.is_subset(blk) && n.revoked_set().is_subset(blk),
@@ -1972,6 +2040,7 @@ fn check_monotone(cur: &CommittedOpsStore, next: &CommittedOpsStore) -> Check {
 fn check_slot_choice(g: &NodeGhost, pre: &OpsState, tx: &SignedOpsTxV1) -> Check {
     let st = &pre.committed;
     let blk = &g.roster.revoked;
+    let unhubbed = g.roster.unhubbed();
     let sidelined = g.roster.sidelined();
     let out = &sidelined;
     for atom in &tx.atoms {
@@ -1986,7 +2055,7 @@ fn check_slot_choice(g: &NodeGhost, pre: &OpsState, tx: &SignedOpsTxV1) -> Check
                     .is_some_and(|r| {
                         r.has_body()
                             && r.status == WelfareStatus::Help
-                            && !guest_dismissed(r, blk, out)
+                            && !guest_dismissed(r, &unhubbed, out)
                     })
                 };
                 ensure!(
