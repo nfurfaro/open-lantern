@@ -817,10 +817,14 @@
     const customPinRaw = ($('customPin').value || '').trim();
     const pinCheck = pinMode === 'custom' ? validateCustomPin(customPinRaw) : { ok: true };
     const radioType = $('radioType').value;
-    // One radio on a Pi gets a fixed name from the installer; two would compete for it.
+    // One radio on a Pi gets a fixed name from the installer; two would compete for it, so the
+    // installer names each from its /dev/serial/by-id ID instead.
     const piFindsRadio = mode === 'pi' && radioType !== 'both';
-    const mcDefault = piFindsRadio ? '/dev/ttyLANTERN_RADIO' : '/dev/ttyACM0';
-    const mtDefault = piFindsRadio ? '/dev/ttyLANTERN_RADIO' : '/dev/ttyUSB0';
+    const piTwoRadios = mode === 'pi' && radioType === 'both';
+    const mcDefault = piFindsRadio ? '/dev/ttyLANTERN_RADIO'
+      : piTwoRadios ? '/dev/serial/by-id/PASTE-MESHCORE-ID' : '/dev/ttyACM0';
+    const mtDefault = piFindsRadio ? '/dev/ttyLANTERN_RADIO'
+      : piTwoRadios ? '/dev/serial/by-id/PASTE-MESHTASTIC-ID' : '/dev/ttyUSB0';
     $('mcPort').placeholder = mcDefault;
     $('mtPort').placeholder = mtDefault;
     const portHome = $(piFindsRadio ? 'portsAdvanced' : 'portsBasic');
@@ -1031,6 +1035,8 @@
       summary.push(`<strong>Radio bridge:</strong> Talks directly to stock ${radioType === 'both' ? 'MeshCore + Meshtastic' : radioType} USB firmware (no reflashing required).`);
       if (piFindsRadio) {
         warnings.push(`<strong>Plug the radio in before installing.</strong> The Pi finds it as <code>/dev/ttyLANTERN_RADIO</code>, even if you move it to another USB port.`);
+      } else if (piTwoRadios) {
+        warnings.push(`<strong>Two radios need their own IDs</strong>, even of the same model. Plug in one radio, run <code>ls /dev/serial/by-id/</code>, then plug in the other and run it again: the new line is the second radio. Put each <code>/dev/serial/by-id/...</code> path in its port box. Needs Lantern v0.1.3 or later.`);
       } else {
         warnings.push(`Use the radio&rsquo;s direct port, such as <code>/dev/ttyACM0</code> or <code>/dev/ttyUSB0</code>. Lantern refuses shortcuts (symlinks) to it.`);
       }
