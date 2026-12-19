@@ -149,6 +149,31 @@ if [[ "${MESHTASTIC_PORT}" == "${BY_ID_DIR}/"* ]]; then
   MESHTASTIC_PORT=/dev/ttyLANTERN_MESHTASTIC
 fi
 
+# Lantern opens radios with O_NOFOLLOW, resolving only its own /dev/ttyLANTERN_* names. Any other
+# link, or a file that isn't a device, would leave the hub waiting for a radio it can never open.
+# A port that doesn't exist yet is fine: Lantern picks the radio up when it's plugged in.
+check_radio_port() {
+  local flag="$1" path="$2"
+  if [[ "${path}" =~ ^/dev/ttyLANTERN_[A-Za-z0-9_]+$ ]]; then
+    return
+  fi
+  if [[ -L "${path}" ]]; then
+    echo "Error: ${flag} ${path} is a link, and Lantern only follows its own /dev/ttyLANTERN_* names." >&2
+    echo "Pass the radio's ${BY_ID_DIR}/... ID (the installer names it for you) or its direct port, such as /dev/ttyACM0." >&2
+    list_radio_ids
+    echo "Nothing was changed." >&2
+    exit 1
+  fi
+  if [[ -e "${path}" && ! -c "${path}" ]]; then
+    echo "Error: ${flag} ${path} is not a serial device." >&2
+    list_radio_ids
+    echo "Nothing was changed." >&2
+    exit 1
+  fi
+}
+if [[ -n "${MESHCORE_PORT}" ]]; then check_radio_port --meshcore-port "${MESHCORE_PORT}"; fi
+if [[ -n "${MESHTASTIC_PORT}" ]]; then check_radio_port --meshtastic-port "${MESHTASTIC_PORT}"; fi
+
 if [[ -z "${CHANNEL}" ]]; then
   CHANNEL="$(printf '%s' "${HALL_NAME}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_-]+/-/g; s/^-+//; s/-+$//')"
   CHANNEL="${CHANNEL:-emergency}"
@@ -456,3 +481,11 @@ echo "    Board URL : http://10.0.0.1  (Wi-Fi SSID: ${SSID})"
 echo "    Kit Card  : /var/lib/lantern/KIT-CARD.txt (chmod 0600 — print for the volunteer desk)"
 if [[ -n "${MESHCORE_PORT}" ]]; then echo "    MeshCore  : ${MESHCORE_PORT}"; fi
 if [[ -n "${MESHTASTIC_PORT}" ]]; then echo "    Meshtastic: ${MESHTASTIC_PORT}"; fi
+
+# A missing radio isn't an error: the hub keeps looking and connects once it's plugged in.
+for port in "${MESHCORE_PORT}" "${MESHTASTIC_PORT}"; do
+  if [[ -n "${port}" && ! -e "${port}" ]]; then
+    echo ""
+    echo "Warning: no radio at ${port} yet. Plug it in: Lantern picks it up without reinstalling."
+  fi
+done
