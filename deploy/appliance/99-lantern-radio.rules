@@ -14,6 +14,8 @@
 
 # Seeed Studio Wio Tracker L1 / XIAO nRF52840
 SUBSYSTEM=="tty", ATTRS{idVendor}=="2886", ATTRS{idProduct}=="1667", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"
+# Wio Tracker L1 running Meshtastic reports its own product ID
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2886", ATTRS{idProduct}=="1668", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"
 SUBSYSTEM=="tty", ATTRS{idVendor}=="2886", ATTRS{idProduct}=="0045", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"
 SUBSYSTEM=="tty", ATTRS{idVendor}=="2886", ATTRS{idProduct}=="0057", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"
 SUBSYSTEM=="tty", ATTRS{idVendor}=="2886", ATTRS{idProduct}=="802f", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"
