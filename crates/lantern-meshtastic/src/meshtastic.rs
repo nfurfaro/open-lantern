@@ -37,6 +37,8 @@ pub const LANTERN_MESHTASTIC_PSK: [u8; 16] = [
 pub enum MeshtasticError {
     #[error("payload length {len} exceeds maximum {max} bytes")]
     PayloadTooLarge { len: usize, max: usize },
+    #[error("radio name must be 1..={max} bytes, got {len}")]
+    BadOwnerName { len: usize, max: usize },
     #[error("malformed Meshtastic frame: {0}")]
     MalformedFrame(&'static str),
 }
@@ -153,7 +155,49 @@ impl MeshPacket {
         packet_id: u32,
         channel: &MeshtasticChannel,
     ) -> Self {
-        let admin_pb = AdminMessage::SetChannel(channel.clone()).to_protobuf_bytes();
+        Self::admin_to_self(
+            my_node_num,
+            packet_id,
+            &AdminMessage::SetChannel(channel.clone()),
+        )
+    }
+
+    /// Construct a local USB-serial `AdminMessage.set_owner` packet renaming the attached radio
+    /// (the name other Meshtastic users see in their node list).
+    ///
+    /// Only `long_name` and `short_name` are sent. Both must be non-empty and within the
+    /// firmware's limits ([`MAX_OWNER_LONG_NAME_BYTES`], [`MAX_OWNER_SHORT_NAME_BYTES`]).
+    pub fn admin_set_owner(
+        my_node_num: u32,
+        packet_id: u32,
+        long_name: &str,
+        short_name: &str,
+    ) -> Result<Self, MeshtasticError> {
+        for (name, max) in [
+            (long_name, MAX_OWNER_LONG_NAME_BYTES),
+            (short_name, MAX_OWNER_SHORT_NAME_BYTES),
+        ] {
+            if name.is_empty() || name.len() > max {
+                return Err(MeshtasticError::BadOwnerName {
+                    len: name.len(),
+                    max,
+                });
+            }
+        }
+        let owner = MeshtasticUser {
+            id: String::new(),
+            long_name: long_name.to_string(),
+            short_name: short_name.to_string(),
+        };
+        Ok(Self::admin_to_self(
+            my_node_num,
+            packet_id,
+            &AdminMessage::SetOwner(owner),
+        ))
+    }
+
+    fn admin_to_self(my_node_num: u32, packet_id: u32, admin: &AdminMessage) -> Self {
+        let admin_pb = admin.to_protobuf_bytes();
         Self {
             from: my_node_num,
             to: my_node_num,
@@ -302,9 +346,16 @@ pub struct NodeInfo {
     pub user: Option<MeshtasticUser>,
 }
 
-/// Subset of `admin.proto: message AdminMessage` required for secondary channel provisioning.
+/// Firmware limit for `User.long_name` (`max_size: 40` including the terminating NUL).
+pub const MAX_OWNER_LONG_NAME_BYTES: usize = 39;
+/// Firmware limit for `User.short_name` (`max_size: 5` including the terminating NUL).
+pub const MAX_OWNER_SHORT_NAME_BYTES: usize = 4;
+
+/// Subset of `admin.proto: message AdminMessage` used to set up the attached radio.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdminMessage {
+    /// Field 32: `User set_owner = 32;` (rename the radio).
+    SetOwner(MeshtasticUser),
     /// Field 33: `Channel set_channel = 33;`.
     SetChannel(MeshtasticChannel),
 }
@@ -313,6 +364,9 @@ impl AdminMessage {
     pub fn to_protobuf_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
+            Self::SetOwner(user) => {
+                pb_write_bytes(&mut out, 32, &encode_user(user));
+            }
             Self::SetChannel(ch) => {
                 let inner = encode_channel(ch);
                 pb_write_bytes(&mut out, 33, &inner);
@@ -327,6 +381,10 @@ impl AdminMessage {
             let tag = pb_read_varint(bytes, &mut pos)?;
             let field_num = (tag >> 3) as u32;
             let wire_type = (tag & 0x07) as u8;
+            if field_num == 32 && wire_type == 2 {
+                let sub = pb_read_bytes(bytes, &mut pos)?;
+                return Ok(Self::SetOwner(decode_user(sub)?));
+            }
             if field_num == 33 && wire_type == 2 {
                 let sub = pb_read_bytes(bytes, &mut pos)?;
                 return Ok(Self::SetChannel(decode_channel(sub)?));
@@ -1042,6 +1100,51 @@ mod tests {
         assert_eq!(data.portnum, PORTNUM_ADMIN_APP);
         let admin = AdminMessage::from_protobuf_bytes(&data.payload).unwrap();
         assert_eq!(admin, AdminMessage::SetChannel(ch));
+    }
+
+    #[test]
+    fn admin_set_owner_roundtrips_and_sends_only_names() {
+        let pkt =
+            MeshPacket::admin_set_owner(0x1234_5678, 7, "Lantern Pine Ridge", "LNTN").unwrap();
+        assert_eq!((pkt.from, pkt.to), (0x1234_5678, 0x1234_5678));
+        let data = pkt.decoded.as_ref().unwrap();
+        assert_eq!(data.portnum, PORTNUM_ADMIN_APP);
+        // Field 32 (set_owner), length-delimited: tag byte 0x82 0x02.
+        assert_eq!(&data.payload[..2], &[0x82, 0x02]);
+        let AdminMessage::SetOwner(user) =
+            AdminMessage::from_protobuf_bytes(&data.payload).unwrap()
+        else {
+            panic!("expected SetOwner");
+        };
+        assert_eq!(
+            user,
+            MeshtasticUser {
+                id: String::new(),
+                long_name: "Lantern Pine Ridge".into(),
+                short_name: "LNTN".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn admin_set_owner_rejects_empty_or_oversized_names() {
+        let long = "x".repeat(MAX_OWNER_LONG_NAME_BYTES + 1);
+        for (l, sh) in [
+            ("", "LNTN"),
+            ("Lantern", ""),
+            (long.as_str(), "LNTN"),
+            ("Lantern", "LNTNX"),
+        ] {
+            assert!(
+                matches!(
+                    MeshPacket::admin_set_owner(1, 1, l, sh),
+                    Err(MeshtasticError::BadOwnerName { .. })
+                ),
+                "{l:?} / {sh:?} must be refused"
+            );
+        }
+        let max = "x".repeat(MAX_OWNER_LONG_NAME_BYTES);
+        assert!(MeshPacket::admin_set_owner(1, 1, &max, "LNTN").is_ok());
     }
 
     #[test]
