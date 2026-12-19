@@ -548,6 +548,7 @@
           <option value="" selected>No, just Wi-Fi</option>
           <option value="meshcore">Yes, MeshCore</option>
           <option value="meshtastic">Yes, Meshtastic</option>
+          <option value="both">Yes, one of each</option>
         </select>
       </div>
     </div>
@@ -570,10 +571,10 @@
     <p>Install <a href="https://www.raspberrypi.com/software/" target="_blank" rel="noopener">Raspberry Pi Imager</a> on your computer, then choose:</p>
     <ul>
       <li><strong>Device:</strong> your Pi model.</li>
-      <li><strong>OS:</strong> Raspberry Pi OS (other), then <strong>Raspberry Pi OS Lite (64-bit)</strong>.</li>
+      <li><strong>OS:</strong> Raspberry Pi OS (other), then <strong>Raspberry Pi OS Lite (64-bit)</strong>. Not the plain &ldquo;Raspberry Pi OS (64-bit)&rdquo; at the top of the list: that one adds a desktop, which uses memory the phones need.</li>
       <li><strong>Storage:</strong> your card or drive. Check the size, so you don&rsquo;t erase the wrong one.</li>
     </ul>
-    <p>When it offers to customise the settings, fill in:</p>
+    <p>Then fill in the customisation settings. Don&rsquo;t skip them: without them the Pi has no user and SSH stays off. Depending on your Imager version they are steps of its setup, or behind <strong>Edit settings</strong> when it asks whether to apply OS customisation (answer <strong>Yes</strong> afterwards).</p>
     <ul>
       <li><strong>Hostname:</strong> <code>lantern-pi</code></li>
       <li><strong>Country and time zone:</strong> your real ones. The country sets which Wi-Fi channels are legal.</li>
@@ -615,6 +616,29 @@ sha256sum -c --ignore-missing SHA256SUMS &amp;&amp; tar -xzf $FILE --strip-compo
   <section class="step">
     <h2><span class="n">5.</span>Install it</h2>
     <p id="radioNote" class="hidden">Plug your radio into the Pi first.</p>
+    <div id="twoRadios" class="hidden">
+      <p>Each radio needs its own ID, even when both are the same model. It matters which radio is which, so find them one at a time:</p>
+      <ol>
+        <li>Unplug both radios from the Pi.</li>
+        <li>Plug in <strong>only the MeshCore radio</strong>. Wait 5 seconds, run the command below, and paste the line it shows into the first box.</li>
+        <li>Plug in the <strong>Meshtastic radio</strong> too. Wait 5 seconds and run the same command again. It now shows two lines: paste <strong>both</strong> into the second box. The page keeps the one that isn&rsquo;t MeshCore.</li>
+      </ol>
+      <div class="out-head"><span class="out-label">On the Pi</span><button type="button" class="copy-btn" data-copy-target="cIds">Copy</button></div>
+      <pre class="cmd" id="cIds">ls /dev/serial/by-id/</pre>
+      <p style="font-size:0.88rem">If it says <code>No such file or directory</code>, the Pi doesn&rsquo;t see any radio. Try another USB cable, because some only carry power, or press the radio&rsquo;s reset button once.</p>
+      <div class="row-2">
+        <div class="field">
+          <label for="mcId">1. MeshCore radio</label>
+          <textarea id="mcId" rows="2" placeholder="usb-..." autocomplete="off" spellcheck="false"></textarea>
+        </div>
+        <div class="field">
+          <label for="mtId">2. Both lines, after adding Meshtastic</label>
+          <textarea id="mtId" rows="2" placeholder="usb-...&#10;usb-..." autocomplete="off" spellcheck="false"></textarea>
+        </div>
+      </div>
+      <p id="idNote" class="hidden" style="font-size:0.88rem"></p>
+    </div>
+    <p id="hallNote" class="hidden"><strong>Type your hall name in the first question at the top of this page.</strong> The command below won&rsquo;t run until you do.</p>
       <div class="out-head"><span class="out-label">On the Pi</span><button type="button" class="copy-btn" data-copy-target="cInst">Copy</button></div>
       <pre class="cmd" id="cInst"></pre>
     <div class="good">It should end with <code>Open Lantern appliance installed!</code> If it shows an error instead, see <a href="#help">If something goes wrong</a>.</div>
@@ -653,13 +677,19 @@ sha256sum -c --ignore-missing SHA256SUMS &amp;&amp; tar -xzf $FILE --strip-compo
   <section class="more" id="help">
     <h2>If something goes wrong</h2>
     <details><summary>My computer can&rsquo;t find lantern-pi.local</summary>
-      <p>Check the Ethernet cable and give the Pi a few more minutes. If it still fails, find the Pi&rsquo;s address in your router&rsquo;s list of devices and use that instead, for example <code>ssh piadmin@192.168.1.50</code>.</p></details>
+      <p>Check the Ethernet cable and give the Pi a few more minutes. If it still fails, find the Pi&rsquo;s address in your router&rsquo;s list of devices and use that instead, for example <code>ssh piadmin@192.168.1.50</code>. If <code>raspberrypi.local</code> answers instead, the customisation settings in step 2 were skipped: write the card again with them.</p></details>
     <details><summary>The installer says the hotspot or hub is not running</summary>
       <p>Restart the Pi with <code>sudo reboot</code> and check again. If there&rsquo;s still no Lantern Wi-Fi, run the command below and <a href="mailto:openlanterninfo@proton.me">send us</a> what it prints.</p>
       <div><div class="out-head"><span class="out-label">On the Pi</span><button type="button" class="copy-btn" data-copy-target="cLog">Copy</button></div>
       <pre class="cmd" id="cLog">sudo journalctl -b -u hostapd -u dnsmasq -u lantern --no-pager | tail -60</pre></div></details>
     <details><summary>The installer says this device already has a hall</summary>
       <p>Lantern was installed here before under another hall name. Nothing was changed. Run the installer again with the original name.</p></details>
+    <details><summary>I installed with the wrong hall name</summary>
+      <p>A hall can&rsquo;t be renamed. If it&rsquo;s new and has nothing on it yet, delete it and install again from step 5 with the right name. This erases its posts and Desk PIN.</p>
+      <div><div class="out-head"><span class="out-label">On the Pi</span><button type="button" class="copy-btn" data-copy-target="cReset">Copy</button></div>
+      <pre class="cmd" id="cReset">sudo systemctl stop lantern &amp;&amp; sudo rm -rf /var/lib/lantern</pre></div></details>
+    <details><summary>The installer says a radio ID isn&rsquo;t plugged in</summary>
+      <p>It lists the IDs it can see. Check that the radio is plugged in with a cable that carries data, then copy its line again. Nothing was changed.</p></details>
     <details><summary>The board says the radio isn&rsquo;t connected or isn&rsquo;t answering</summary>
       <p>Press the radio&rsquo;s reset button once and wait a minute. If that doesn&rsquo;t help, try another USB cable, because some only carry power. A MeshCore radio needs the <strong>Companion USB</strong> firmware.</p></details>
     <details><summary>Some phones can&rsquo;t join</summary>
@@ -671,7 +701,7 @@ sha256sum -c --ignore-missing SHA256SUMS &amp;&amp; tar -xzf $FILE --strip-compo
     <details><summary>Update Lantern</summary>
       <p>Connect the Ethernet cable and repeat steps 4 and 5 with the same hall name and radio. Your posts and Desk PIN are kept.</p></details>
     <details><summary>Add a radio</summary>
-      <p>Choose your radio at the top of this page, plug it into the Pi, and repeat step 5 with the same hall name.</p></details>
+      <p>Choose every radio you want to keep at the top of this page. If you already have one, choose <strong>one of each</strong>. Plug them in and repeat step 5 with the same hall name. Each install replaces the radio settings, so a radio left out stops being used.</p></details>
     <details><summary>Change the Wi-Fi name, choose your own PIN or link several halls</summary>
       <p>Use the <a href="deploy.html#pi">Deploy Builder</a>. It has the advanced options.</p></details>
   </section>
@@ -687,14 +717,41 @@ sha256sum -c --ignore-missing SHA256SUMS &amp;&amp; tar -xzf $FILE --strip-compo
   const shellQuote = s => `'${String(s).replace(/'/g, `'\\''`)}'`;
 
   function render() {
-    const hall = $('hall').value.trim() || 'Pine Ridge';
+    const hall = $('hall').value.trim();
     const radio = $('radio').value;
-    const lines = ['sudo ~/lantern/appliance/install-appliance.sh', `  --hall-name ${shellQuote(hall)}`];
-    if (radio) lines.push(`  --${radio}-port /dev/ttyLANTERN_RADIO`);
+    // An empty name must not quietly install the example hall: the placeholder stops the shell.
+    const lines = ['sudo ~/lantern/appliance/install-appliance.sh',
+      `  --hall-name ${hall ? shellQuote(hall) : '<type your hall name at the top>'}`];
+    if (radio === 'both') {
+      const [mc, mt] = radioIds();
+      lines.push(`  --meshcore-port ${mc}`);
+      lines.push(`  --meshtastic-port ${mt}`);
+    } else if (radio) {
+      lines.push(`  --${radio}-port /dev/ttyLANTERN_RADIO`);
+    }
     $('cInst').textContent = lines.join(' \\\n');
     $('radioNote').classList.toggle('hidden', !radio);
+    $('twoRadios').classList.toggle('hidden', radio !== 'both');
+    $('hallNote').classList.toggle('hidden', !!hall);
   }
-  $('hall').addEventListener('input', render);
+  // The IDs `ls /dev/serial/by-id/` printed in a box, bare or as full paths.
+  function idsIn(input) {
+    return $(input).value.split(/\s+/).map(s => s.replace(/^\/dev\/serial\/by-id\//, '')).filter(Boolean);
+  }
+  // MeshCore is the only radio in box 1; Meshtastic is whichever line of box 2 isn't it.
+  function radioIds() {
+    const mc = idsIn('mcId');
+    const mt = idsIn('mtId').filter(id => !mc.includes(id));
+    let note = '';
+    if (mc.length > 1) note = 'Box 1 has more than one line. Unplug the Meshtastic radio and run the command again with only MeshCore plugged in.';
+    else if (mc.length === 1 && idsIn('mtId').length > 0 && mt.length === 0) note = 'Box 2 only has the MeshCore radio. Check that the Meshtastic radio is plugged in, then run the command again.';
+    else if (mt.length > 1) note = 'Box 2 has more than one new line. Unplug any other USB devices and start again.';
+    $('idNote').textContent = note;
+    $('idNote').classList.toggle('hidden', !note);
+    const path = (ids, kind) => shellQuote(`/dev/serial/by-id/${ids.length === 1 ? ids[0] : `PASTE-${kind}-ID`}`);
+    return [path(mc, 'MESHCORE'), path(mt, 'MESHTASTIC')];
+  }
+  ['hall', 'mcId', 'mtId'].forEach(id => $(id).addEventListener('input', render));
   $('radio').addEventListener('change', render);
 
   function fallbackCopy(text) {
