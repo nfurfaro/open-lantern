@@ -14,7 +14,7 @@
 class Lantern < Formula
   desc "Offline zero-JS community check-in board, mutual-aid hub, and LoRa radio sync bridge"
   homepage "https://openlantern.ca"
-  version "0.1.2"
+  version "0.1.3"
   license any_of: ["MIT", "Apache-2.0"]
 
   head do

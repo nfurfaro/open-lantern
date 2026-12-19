@@ -6,13 +6,19 @@
 #   - Unprivileged `lantern` system user (`dialout` group, CAP_NET_BIND_SERVICE on :80)
 #   - `hostapd` open 2.4 GHz shelter AP (`ap_isolate=1`, SSID default `Lantern`)
 #   - `dnsmasq` offline DHCP (`10.0.0.10-250`) + wildcard captive DNS (`address=/#/10.0.0.1`)
-#   - Stable USB radio `udev` rules (`/dev/ttyLANTERN_RADIO`)
+#   - Stable USB radio `udev` rules (`/dev/ttyLANTERN_RADIO`; with two radios,
+#     `/dev/ttyLANTERN_MESHCORE` and `/dev/ttyLANTERN_MESHTASTIC` from their /dev/serial/by-id IDs)
 #   - Encrypted `LNVT1` vault + printable `/var/lib/lantern/KIT-CARD.txt` with Desk PIN
 #
 # Usage:
 #   sudo ./install-appliance.sh --hall-name "Pine Ridge" [--meshcore-port /dev/ttyLANTERN_RADIO]
 #                               [--meshtastic-port /dev/ttyUSB0] [--iface wlan0] [--ssid Lantern]
 #                               [--pi-minimal-wifi] [--no-apt]
+#
+# Two radios (each needs its own ID, even when both are the same model):
+#   sudo ./install-appliance.sh --hall-name "Pine Ridge" \
+#     --meshcore-port /dev/serial/by-id/usb-<first radio> \
+#     --meshtastic-port /dev/serial/by-id/usb-<second radio>
 
 set -euo pipefail
 
@@ -39,6 +45,9 @@ Options:
   --iface <IFACE>           Wi-Fi AP interface (default: "wlan0")
   --meshcore-port <PATH>    Attach stock MeshCore USB radio (e.g. /dev/ttyLANTERN_RADIO)
   --meshtastic-port <PATH>  Attach stock Meshtastic USB radio (e.g. /dev/ttyUSB0)
+                            With two radios, give each its /dev/serial/by-id/... path: the
+                            installer names them /dev/ttyLANTERN_MESHCORE and
+                            /dev/ttyLANTERN_MESHTASTIC so they can't swap.
   --binary <PATH>           Path to prebuilt `lantern` binary (auto-detected if omitted)
   --pi-minimal-wifi         Switch Raspberry Pi brcmfmac to minimal Wi-Fi firmware (~20 clients)
   --no-apt                  Skip apt-get install (for offline installs with packages preinstalled)
@@ -71,6 +80,73 @@ fi
 if [[ -z "${SSID}" || "$(printf '%s' "${SSID}" | wc -c)" -gt 32 || "${SSID}" == *[[:cntrl:]]* ]]; then
   echo "Error: --ssid must be 1 to 32 bytes on one line (accents and emoji use more than one byte)." >&2
   exit 1
+fi
+
+# Radios given by their /dev/serial/by-id ID get their own stable name, so two radios (even of
+# the same model) never both claim /dev/ttyLANTERN_RADIO. Checked here, before anything changes.
+BY_ID_DIR=/dev/serial/by-id
+RADIO_IDS_RULES=/etc/udev/rules.d/98-lantern-radio-ids.rules
+RADIO_ID_RULES=()
+RADIO_ID_CHECKS=()
+
+list_radio_ids() {
+  echo "Radios plugged in now (${BY_ID_DIR}):" >&2
+  if compgen -G "${BY_ID_DIR}/*" >/dev/null; then
+    for link in "${BY_ID_DIR}"/*; do echo "    ${link}" >&2; done
+  else
+    echo "    (none)" >&2
+  fi
+}
+
+# claim_radio_id <flag> <MESHCORE|MESHTASTIC> <path>: records the udev rule that names the radio
+# /dev/ttyLANTERN_<KIND>, and the device that name must point to once the rule is applied.
+claim_radio_id() {
+  local flag="$1" kind="$2" path="$3" id node
+  id="${path#"${BY_ID_DIR}/"}"
+  # udev only puts these characters in by-id names; anything else could break the rule file.
+  if [[ ! "${id}" =~ ^[A-Za-z0-9#+.:=@_-]+$ ]]; then
+    echo "Error: ${flag} ${path} is not a radio ID from ${BY_ID_DIR}." >&2
+    list_radio_ids
+    echo "Nothing was changed." >&2
+    exit 1
+  fi
+  node="$(readlink -f -- "${path}" 2>/dev/null || true)"
+  if [[ ! -L "${path}" || ! "${node}" =~ ^/dev/tty(ACM|USB)[0-9]+$ || ! -c "${node}" ]]; then
+    echo "Error: ${flag}: no USB radio with the ID ${id} is plugged in." >&2
+    list_radio_ids
+    echo "Nothing was changed." >&2
+    exit 1
+  fi
+  RADIO_ID_RULES+=("SUBSYSTEM==\"tty\", SYMLINK==\"serial/by-id/${id}\", GROUP=\"dialout\", MODE=\"0660\", SYMLINK+=\"ttyLANTERN_${kind}\"")
+  RADIO_ID_CHECKS+=("/dev/ttyLANTERN_${kind} ${node}")
+}
+
+if [[ -n "${MESHCORE_PORT}" && -n "${MESHTASTIC_PORT}" ]]; then
+  # Every supported radio also gets /dev/ttyLANTERN_RADIO, so with two it can point to either.
+  if [[ "${MESHCORE_PORT}" == /dev/ttyLANTERN_RADIO || "${MESHTASTIC_PORT}" == /dev/ttyLANTERN_RADIO ]]; then
+    echo "Error: with two radios, /dev/ttyLANTERN_RADIO can point to either one." >&2
+    echo "Pass each radio's ${BY_ID_DIR}/... path instead." >&2
+    list_radio_ids
+    echo "Nothing was changed." >&2
+    exit 1
+  fi
+  MC_NODE="$(readlink -f -- "${MESHCORE_PORT}" 2>/dev/null || printf '%s' "${MESHCORE_PORT}")"
+  MT_NODE="$(readlink -f -- "${MESHTASTIC_PORT}" 2>/dev/null || printf '%s' "${MESHTASTIC_PORT}")"
+  if [[ "${MC_NODE}" == "${MT_NODE}" ]]; then
+    echo "Error: --meshcore-port and --meshtastic-port point to the same radio (${MC_NODE})." >&2
+    echo "Two radios need their own IDs: pass each one's ${BY_ID_DIR}/... path." >&2
+    list_radio_ids
+    echo "Nothing was changed." >&2
+    exit 1
+  fi
+fi
+if [[ "${MESHCORE_PORT}" == "${BY_ID_DIR}/"* ]]; then
+  claim_radio_id --meshcore-port MESHCORE "${MESHCORE_PORT}"
+  MESHCORE_PORT=/dev/ttyLANTERN_MESHCORE
+fi
+if [[ "${MESHTASTIC_PORT}" == "${BY_ID_DIR}/"* ]]; then
+  claim_radio_id --meshtastic-port MESHTASTIC "${MESHTASTIC_PORT}"
+  MESHTASTIC_PORT=/dev/ttyLANTERN_MESHTASTIC
 fi
 
 if [[ -z "${CHANNEL}" ]]; then
@@ -131,10 +207,30 @@ install -m 0755 "${BINARY_PATH}" /usr/local/bin/lantern
 
 # 2. Install udev rules for stable USB radio naming.
 install -m 0644 "${SCRIPT_DIR}/99-lantern-radio.rules" /etc/udev/rules.d/99-lantern-radio.rules
+# Rewritten on every run, so a radio left out of this run loses its old name.
+if [[ ${#RADIO_ID_RULES[@]} -gt 0 ]]; then
+  {
+    echo "# Written by install-appliance.sh from --meshcore-port / --meshtastic-port by-id paths."
+    printf '%s\n' "${RADIO_ID_RULES[@]}"
+  } > "${RADIO_IDS_RULES}"
+  chmod 0644 "${RADIO_IDS_RULES}"
+else
+  rm -f "${RADIO_IDS_RULES}"
+fi
 if command -v udevadm >/dev/null 2>&1; then
   udevadm control --reload-rules || true
   udevadm trigger --subsystem-match=tty || true
+  udevadm settle --timeout=10 || true
 fi
+for check in "${RADIO_ID_CHECKS[@]}"; do
+  name="${check%% *}"
+  node="${check#* }"
+  if [[ "$(readlink -f -- "${name}" 2>/dev/null || true)" != "${node}" ]]; then
+    echo "Error: ${name} was not created for ${node}. Unplug the radio, plug it back in, and run this again." >&2
+    exit 1
+  fi
+  echo "    Radio ${name} -> ${node}"
+done
 
 # 3. Optional Raspberry Pi minimal Wi-Fi firmware (~20 concurrent phones).
 # Pi OS ships it as a Debian alternative (BCM43455: Pi 3B+, 4B, 5).
@@ -358,3 +454,5 @@ echo ""
 echo "==> Open Lantern appliance installed!"
 echo "    Board URL : http://10.0.0.1  (Wi-Fi SSID: ${SSID})"
 echo "    Kit Card  : /var/lib/lantern/KIT-CARD.txt (chmod 0600 — print for the volunteer desk)"
+if [[ -n "${MESHCORE_PORT}" ]]; then echo "    MeshCore  : ${MESHCORE_PORT}"; fi
+if [[ -n "${MESHTASTIC_PORT}" ]]; then echo "    Meshtastic: ${MESHTASTIC_PORT}"; fi
