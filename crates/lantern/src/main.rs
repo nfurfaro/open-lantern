@@ -115,6 +115,20 @@ struct Cli {
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=7))]
     meshtastic_hop_limit: u8,
 
+    /// Seconds between Meshtastic "DM this node to check in" beacons on the primary channel
+    /// (0 = off, otherwise 900..=86400). The first goes out 2 minutes after the radio connects.
+    #[arg(
+        long,
+        default_value_t = lantern::radio_transport::DEFAULT_MESHTASTIC_BEACON_SECS,
+        value_parser = parse_meshtastic_beacon_secs
+    )]
+    meshtastic_beacon_interval_secs: u64,
+
+    /// Rename the Meshtastic radio to "Lantern <hall>" (short name LNTN) so people can find it
+    /// to send a direct message.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    meshtastic_name_radio: bool,
+
     /// MeshCore channel index for structured radio ops (default 1 = auto-provisioned `#lantern`; use 0 for Public).
     #[arg(long, default_value_t = 1)]
     channel_idx: u8,
@@ -182,6 +196,23 @@ struct Cli {
     /// Apply a 32-byte post-quantum emergency burn revocation (`<target_pk_64hex>:<preimage_64hex>`, D14) and exit.
     #[arg(long = "pq-burn")]
     pq_burns: Vec<String>,
+}
+
+/// `--meshtastic-beacon-interval-secs`: `0` (off) or `900..=86400`. The primary channel is
+/// shared with every Meshtastic user in range, so a short interval is refused, not clamped.
+fn parse_meshtastic_beacon_secs(raw: &str) -> Result<u64, String> {
+    use lantern::radio_transport::MIN_MESHTASTIC_BEACON_SECS;
+    let secs: u64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("'{raw}' is not a whole number of seconds"))?;
+    if secs == 0 || (MIN_MESHTASTIC_BEACON_SECS..=86_400).contains(&secs) {
+        Ok(secs)
+    } else {
+        Err(format!(
+            "must be 0 (off) or {MIN_MESHTASTIC_BEACON_SECS}..=86400 seconds, got {secs}"
+        ))
+    }
 }
 
 fn append_extension(vault: &Path, suffix: &str) -> PathBuf {
@@ -698,6 +729,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         meshtastic_channel_idx: cli.meshtastic_channel_idx,
         meshtastic_provision_channel: cli.meshtastic_provision_channel,
         meshtastic_hop_limit: cli.meshtastic_hop_limit,
+        meshtastic_beacon_interval_secs: cli.meshtastic_beacon_interval_secs,
+        meshtastic_name_radio: cli.meshtastic_name_radio,
     };
 
     run_meshcore_civic_hub(
@@ -735,5 +768,30 @@ mod tests {
                 "--meshtastic-hop-limit {invalid} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn cli_meshtastic_beacon_defaults_hourly_and_refuses_short_intervals() {
+        let default_cli = Cli::try_parse_from(["lantern"]).expect("default cli");
+        assert_eq!(default_cli.meshtastic_beacon_interval_secs, 3600);
+        assert!(default_cli.meshtastic_name_radio);
+
+        for valid in ["0", "900", "3600", "86400"] {
+            let parsed =
+                Cli::try_parse_from(["lantern", "--meshtastic-beacon-interval-secs", valid])
+                    .expect("valid beacon interval");
+            assert_eq!(parsed.meshtastic_beacon_interval_secs.to_string(), valid);
+        }
+        for invalid in ["1", "60", "899", "86401", "-5", "hourly"] {
+            assert!(
+                Cli::try_parse_from(["lantern", "--meshtastic-beacon-interval-secs", invalid])
+                    .is_err(),
+                "--meshtastic-beacon-interval-secs {invalid} must be rejected"
+            );
+        }
+
+        let off = Cli::try_parse_from(["lantern", "--meshtastic-name-radio", "false"])
+            .expect("name-radio false");
+        assert!(!off.meshtastic_name_radio);
     }
 }
