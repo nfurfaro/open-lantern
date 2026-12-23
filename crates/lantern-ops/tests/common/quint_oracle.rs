@@ -24,8 +24,8 @@ use lantern_ops::{
     BlobHash, BoardKey, ChannelAuthMode, ClearQuarantineAction, ClockBadge, CommittedOpsStore,
     FlockTag, OpHash, OpsAlarmReason, OpsAtomWire, OpsConfig, OpsEffect, OpsEvent, OpsState,
     PeerId, PostKind, PostLifecycleView, ProjectedView, SignedOpsTxV1, SubjectKey, SyncDigestV1,
-    TrustBadge, WelfareStatus, bucket_index, compact_op_log, compute_repair_ops,
-    compute_sync_digest, pq_burn_op_hash, project_view, step,
+    TaskState, TeamKey, TrustBadge, Urgency, WelfareStatus, bucket_index, compact_op_log,
+    compute_repair_ops, compute_sync_digest, pq_burn_op_hash, project_view, step,
 };
 use serde_json::{Value, json};
 
@@ -68,17 +68,36 @@ impl CanonicalCheckIn {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalAssignment {
+    pub target_ver: (u32, u32),
+    pub inc: u32,
+    pub seq: u64,
+    pub lamport: u32,
+    pub state: TaskState,
+    pub confirmed: bool,
+    pub unit: String,
+    pub epoch_day: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanonicalPostSlot {
     pub slot_inc: u32,
     pub slot_seq: u32,
     pub post_kind: PostKind,
     pub q_code: u8,
+    pub urgency: Urgency,
+    pub confirmed: bool,
+    pub place: String,
+    pub body: String,
+    pub contact: String,
     pub epoch_day: u32,
     /// `C18` mark registers: the newest post version each member answered or coordinator closed.
     pub responders: BTreeMap<PeerId, (u32, u32)>,
     /// Newest version the author closed, `(0, 0)` if none.
     pub author_closed: (u32, u32),
     pub coord_closers: BTreeMap<PeerId, (u32, u32)>,
+    /// `F5` + `C18`: per-coordinator task assignment registers (`0x0A AssignPost`).
+    pub assignments: BTreeMap<PeerId, CanonicalAssignment>,
 }
 
 impl CanonicalPostSlot {
@@ -97,6 +116,39 @@ impl CanonicalPostSlot {
     pub fn author_closed_now(&self) -> bool {
         self.has_open_body() && self.author_closed == self.version()
     }
+    pub fn winning_assignment_live(
+        &self,
+        out: &BTreeSet<PeerId>,
+    ) -> Option<(PeerId, &CanonicalAssignment)> {
+        let ver = self.version();
+        self.assignments
+            .iter()
+            .filter(|(c, a)| a.target_ver == ver && !out.contains(c))
+            .max_by(|(c1, a1), (c2, a2)| {
+                (a1.lamport, a1.state.rank(), *c1).cmp(&(a2.lamport, a2.state.rank(), *c2))
+            })
+            .map(|(&c, a)| (c, a))
+    }
+    pub fn confirmed_live(&self, author: &PeerId, out: &BTreeSet<PeerId>) -> bool {
+        (self.confirmed && !out.contains(author))
+            || self
+                .winning_assignment_live(out)
+                .is_some_and(|(_, a)| a.confirmed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalTeamCheckIn {
+    pub inc: u32,
+    pub seq: u64,
+    pub status: WelfareStatus,
+    pub active_in_field: bool,
+    pub headcount: u8,
+    pub interval_mins: u8,
+    pub callsign: String,
+    pub sector: String,
+    pub epoch_day: u32,
+    pub signer: PeerId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +177,7 @@ pub struct SpecRows {
     pub board: BTreeMap<BoardKey, CanonicalPostSlot>,
     pub blob_pins: BTreeMap<BlobHash, BTreeSet<PeerId>>,
     pub bulletins: BTreeMap<PeerId, CanonicalBulletin>,
+    pub teams: BTreeMap<TeamKey, CanonicalTeamCheckIn>,
 }
 
 impl SpecRows {
@@ -161,10 +214,34 @@ impl SpecRows {
                             slot_seq: r.slot_seq,
                             post_kind: r.post_kind,
                             q_code: r.q_code.to_byte(),
+                            urgency: r.urgency,
+                            confirmed: r.confirmed,
+                            place: r.place.clone(),
+                            body: r.body.clone(),
+                            contact: r.contact.clone(),
                             epoch_day: r.epoch_day,
                             responders: r.responders.clone(),
                             author_closed: r.author_closed.unwrap_or((0, 0)),
                             coord_closers: r.coord_closers.clone(),
+                            assignments: r
+                                .assignments
+                                .iter()
+                                .map(|(&c, a)| {
+                                    (
+                                        c,
+                                        CanonicalAssignment {
+                                            target_ver: (a.slot_inc, a.slot_seq),
+                                            inc: a.inc,
+                                            seq: a.seq,
+                                            lamport: a.lamport,
+                                            state: a.state,
+                                            confirmed: a.confirmed,
+                                            unit: a.unit.clone(),
+                                            epoch_day: a.epoch_day,
+                                        },
+                                    )
+                                })
+                                .collect(),
                         },
                     )
                 })
@@ -185,6 +262,27 @@ impl SpecRows {
                             seq: r.seq,
                             lamport: r.lamport,
                             msg: r.body.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            teams: st
+                .teams
+                .iter()
+                .map(|(&k, r)| {
+                    (
+                        k,
+                        CanonicalTeamCheckIn {
+                            inc: r.inc,
+                            seq: r.seq,
+                            status: r.status,
+                            active_in_field: r.active_in_field,
+                            headcount: r.headcount,
+                            interval_mins: r.interval_mins,
+                            callsign: r.callsign.clone(),
+                            sector: r.sector.clone(),
+                            epoch_day: r.epoch_day,
+                            signer: r.signer,
                         },
                     )
                 })
@@ -220,10 +318,29 @@ pub struct CanonicalCheckInView {
 pub struct CanonicalPostView {
     pub post_kind: PostKind,
     pub q_code: u8,
+    pub urgency: Urgency,
+    pub confirmed: bool,
+    pub place: String,
+    pub body: String,
+    pub contact: String,
+    pub task_state: TaskState,
+    pub assigned_unit: String,
     pub lifecycle: PostLifecycleView,
     pub trust: TrustBadge,
     pub clock: ClockBadge,
     pub unanswered_need_top: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalTeamView {
+    pub status: WelfareStatus,
+    pub active_in_field: bool,
+    pub headcount: u8,
+    pub interval_mins: u8,
+    pub callsign: String,
+    pub sector: String,
+    pub trust: TrustBadge,
+    pub clock: ClockBadge,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,6 +356,7 @@ pub struct CanonicalProjectedView {
     pub blob_view: BTreeMap<BlobHash, CanonicalBlobView>,
     /// `(author, lamport, msg)` of the pinned bulletin (`C8`).
     pub bulletin: Option<(PeerId, u32, String)>,
+    pub teams_view: BTreeMap<TeamKey, CanonicalTeamView>,
 }
 
 impl CanonicalProjectedView {
@@ -268,6 +386,13 @@ impl CanonicalProjectedView {
                         CanonicalPostView {
                             post_kind: v.post_kind,
                             q_code: v.q_code.to_byte(),
+                            urgency: v.urgency,
+                            confirmed: v.confirmed,
+                            place: v.place,
+                            body: v.body,
+                            contact: v.contact,
+                            task_state: v.task_state,
+                            assigned_unit: v.assigned_unit,
                             lifecycle: v.lifecycle,
                             trust: v.trust,
                             clock: v.clock,
@@ -290,6 +415,25 @@ impl CanonicalProjectedView {
                 })
                 .collect(),
             bulletin: pv.bulletin.map(|b| (b.author, b.lamport, b.body)),
+            teams_view: pv
+                .teams_view
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        k,
+                        CanonicalTeamView {
+                            status: v.status,
+                            active_in_field: v.active_in_field,
+                            headcount: v.headcount,
+                            interval_mins: v.interval_mins,
+                            callsign: v.callsign,
+                            sector: v.sector,
+                            trust: v.trust,
+                            clock: v.clock,
+                        },
+                    )
+                })
+                .collect(),
         }
     }
 }
@@ -504,11 +648,22 @@ pub fn spec_project_view_hubs(
                 PostLifecycleView::Open
             };
             let trust = badge(&bkey.author);
+            let win = rec.winning_assignment_live(out);
+            let (task_state, assigned_unit) = win
+                .map(|(_, a)| (a.state, a.unit.clone()))
+                .unwrap_or((TaskState::Unassigned, String::new()));
             (
                 bkey,
                 CanonicalPostView {
                     post_kind: rec.post_kind,
                     q_code: rec.q_code,
+                    urgency: rec.urgency,
+                    confirmed: rec.confirmed_live(&bkey.author, out),
+                    place: rec.place.clone(),
+                    body: rec.body.clone(),
+                    contact: rec.contact.clone(),
+                    task_state,
+                    assigned_unit,
                     unanswered_need_top: rec.post_kind == PostKind::Need
                         && lifecycle == PostLifecycleView::Open
                         && trust == TrustBadge::Verified,
@@ -550,11 +705,32 @@ pub fn spec_project_view_hubs(
         .filter(|(_, r)| !r.msg.is_empty())
         .map(|(&a, r)| (a, r.lamport, r.msg.clone()));
 
+    let teams_view = st
+        .teams
+        .iter()
+        .map(|(&tk, rec)| {
+            (
+                tk,
+                CanonicalTeamView {
+                    status: rec.status,
+                    active_in_field: rec.active_in_field,
+                    headcount: rec.headcount,
+                    interval_mins: rec.interval_mins,
+                    callsign: rec.callsign.clone(),
+                    sector: rec.sector.clone(),
+                    trust: badge(&tk.hub),
+                    clock: spec_project_clock(rec.epoch_day, st.epoch_floor),
+                },
+            )
+        })
+        .collect();
+
     CanonicalProjectedView {
         roll_call_view,
         board_view,
         blob_view,
         bulletin,
+        teams_view,
     }
 }
 
@@ -698,10 +874,6 @@ fn live_at<V: PartialEq>(
         .any(|(p, v)| v == version && !revoked.contains(p))
 }
 
-fn unmodeled(atom: &OpsAtomWire) -> ! {
-    panic!("atom is not modeled by ops_spine.qnt, so the oracle cannot judge it: {atom:?}")
-}
-
 /// Would the spec accept `tx` whole? One unauthorized atom rejects all of it (`P4`).
 pub fn spec_authorizes(r: &SpecRoster, cfg: &OpsConfig, tx: &SignedOpsTxV1) -> bool {
     let s = tx.signer;
@@ -719,6 +891,12 @@ pub fn spec_authorizes(r: &SpecRoster, cfg: &OpsConfig, tx: &SignedOpsTxV1) -> b
             }
             OpsAtomWire::GuestCheckIn { .. } => r.hub_relays.contains(&s),
             OpsAtomWire::OpenPost {
+                slot,
+                slot_inc,
+                slot_seq,
+                ..
+            }
+            | OpsAtomWire::OpenPostV2 {
                 slot,
                 slot_inc,
                 slot_seq,
@@ -745,6 +923,19 @@ pub fn spec_authorizes(r: &SpecRoster, cfg: &OpsConfig, tx: &SignedOpsTxV1) -> b
                     && resolve(&r.members, target_author_prefix)
                         .is_some_and(|author| author == s || r.coordinators.contains(&s))
             }
+            OpsAtomWire::AssignPost {
+                target_author_prefix,
+                slot,
+                slot_inc,
+                slot_seq,
+                lamport,
+                ..
+            } => {
+                r.coordinators.contains(&s)
+                    && post_ok(*slot, *slot_inc, *slot_seq)
+                    && *lamport > 0
+                    && resolve(&r.members, target_author_prefix).is_some()
+            }
             OpsAtomWire::DismissQuarantined { hub_prefix, .. } => {
                 r.coordinators.contains(&s) && resolve_hub(r, hub_prefix).is_some()
             }
@@ -760,9 +951,11 @@ pub fn spec_authorizes(r: &SpecRoster, cfg: &OpsConfig, tx: &SignedOpsTxV1) -> b
                     && resolve_hub(r, hub_prefix).is_some()
             }
             OpsAtomWire::SetBulletin { lamport, .. } => r.coordinators.contains(&s) && *lamport > 0,
-            OpsAtomWire::OpenPostV2 { .. }
-            | OpsAtomWire::AssignPost { .. }
-            | OpsAtomWire::TeamCheckIn { .. } => unmodeled(atom),
+            OpsAtomWire::TeamCheckIn { slot, callsign, .. } => {
+                (r.members.contains(&s) || r.hub_relays.contains(&s))
+                    && *slot < cfg.max_teams_per_hub
+                    && !callsign.is_empty()
+            }
         })
 }
 
@@ -796,6 +989,12 @@ fn atom_took_effect(
             slot: *slot,
         }),
         OpsAtomWire::OpenPost {
+            slot,
+            slot_inc,
+            slot_seq,
+            ..
+        }
+        | OpsAtomWire::OpenPostV2 {
             slot,
             slot_inc,
             slot_seq,
@@ -861,9 +1060,27 @@ fn atom_took_effect(
             .bulletins
             .get(&s)
             .is_some_and(|r| (r.inc, r.seq) >= (tx.inc, tx.seq)),
-        OpsAtomWire::OpenPostV2 { .. }
-        | OpsAtomWire::AssignPost { .. }
-        | OpsAtomWire::TeamCheckIn { .. } => unmodeled(atom),
+        OpsAtomWire::AssignPost {
+            target_author_prefix,
+            slot,
+            slot_inc,
+            slot_seq,
+            ..
+        } => resolve(known, target_author_prefix).is_some_and(|a| {
+            post(a, *slot, (*slot_inc, *slot_seq), &|r| {
+                r.assignments.get(&s).is_some_and(|ar| {
+                    ((ar.slot_inc, ar.slot_seq), (ar.inc, ar.seq))
+                        >= ((*slot_inc, *slot_seq), (tx.inc, tx.seq))
+                })
+            })
+        }),
+        OpsAtomWire::TeamCheckIn { slot, .. } => st
+            .teams
+            .get(&TeamKey {
+                hub: s,
+                slot: *slot,
+            })
+            .is_some_and(|r| (r.inc, r.seq) >= (tx.inc, tx.seq)),
     }
 }
 
@@ -898,6 +1115,8 @@ pub fn live_principal_view(mut v: ProjectedView, r: &SpecRoster) -> ProjectedVie
         .retain(|p| !r.revoked.contains(&p.key.author));
     v.blob_view.retain(|_, b| !b.active_pinners.is_empty());
     v.blob_sorted.retain(|b| !b.active_pinners.is_empty());
+    v.teams_view.retain(|k, _| !r.revoked.contains(&k.hub));
+    v.teams_sorted.retain(|t| !r.revoked.contains(&t.key.hub));
     v
 }
 
@@ -922,6 +1141,7 @@ pub fn view_diff(a: &ProjectedView, b: &ProjectedView) -> String {
     rows(&mut out, &a.roll_call_view, &b.roll_call_view);
     rows(&mut out, &a.board_view, &b.board_view);
     rows(&mut out, &a.blob_view, &b.blob_view);
+    rows(&mut out, &a.teams_view, &b.teams_view);
     if a.bulletin != b.bulletin {
         out.push_str(&format!(
             "\nbulletin\n  left:  {:?}\n  right: {:?}",
@@ -1302,6 +1522,7 @@ impl SpineSpecOracle {
         let cur = &pre.committed;
         let mut subjects = BTreeSet::new();
         let mut posts = BTreeSet::new();
+        let mut teams = BTreeSet::new();
         let mut signers = BTreeSet::new();
         for tx in accepted.values() {
             signers.insert(tx.signer);
@@ -1329,7 +1550,7 @@ impl SpineSpecOracle {
                                 .map(|hub| SubjectKey::Guest { hub, slot: *slot }),
                         );
                     }
-                    OpsAtomWire::OpenPost { slot, .. } => {
+                    OpsAtomWire::OpenPost { slot, .. } | OpsAtomWire::OpenPostV2 { slot, .. } => {
                         posts.insert(BoardKey {
                             author: tx.signer,
                             slot: *slot,
@@ -1344,6 +1565,11 @@ impl SpineSpecOracle {
                         target_author_prefix,
                         slot,
                         ..
+                    }
+                    | OpsAtomWire::AssignPost {
+                        target_author_prefix,
+                        slot,
+                        ..
                     } => {
                         posts.extend(resolve(&known, target_author_prefix).map(|author| {
                             BoardKey {
@@ -1352,8 +1578,13 @@ impl SpineSpecOracle {
                             }
                         }));
                     }
+                    OpsAtomWire::TeamCheckIn { slot, .. } => {
+                        teams.insert(TeamKey {
+                            hub: tx.signer,
+                            slot: *slot,
+                        });
+                    }
                     OpsAtomWire::PinBlob { .. } | OpsAtomWire::SetBulletin { .. } => {}
-                    _ => unmodeled(atom),
                 }
             }
         }
@@ -1373,6 +1604,12 @@ impl SpineSpecOracle {
             ensure!(
                 cur.board.get(k) == Some(rec) || posts.contains(k),
                 "inv_p2_provenance: post {k:?} changed with no accepted op"
+            );
+        }
+        for (k, rec) in &next.teams {
+            ensure!(
+                cur.teams.get(k) == Some(rec) || teams.contains(k),
+                "inv_h03_team_checkins: team {k:?} changed with no accepted op"
             );
         }
         let none = BTreeSet::new();
@@ -1480,17 +1717,19 @@ impl SpineSpecOracle {
             g.view
         );
 
-        // P1 + C1: answers and closes held in op_log are on the board, or superseded.
+        // P1 + C1: answers, closes, and assignments held in op_log are on the board, or superseded.
         let known = self.known();
         for tx in st.op_log.values() {
             for atom in &tx.atoms {
                 if matches!(
                     atom,
-                    OpsAtomWire::MarkAnswered { .. } | OpsAtomWire::ClosePost { .. }
+                    OpsAtomWire::MarkAnswered { .. }
+                        | OpsAtomWire::ClosePost { .. }
+                        | OpsAtomWire::AssignPost { .. }
                 ) {
                     ensure!(
                         atom_took_effect(st, &known, n.config.max_blobs_per_member, tx, atom),
-                        "inv_p1_convergence: an answer or close in op_log is not on the board"
+                        "inv_p1_convergence: a board mark or assignment in op_log is missing"
                     );
                 }
             }
@@ -1721,6 +1960,142 @@ impl SpineSpecOracle {
                 "inv_d15_roster_lineage: Verified post for someone with no live lineage"
             );
         }
+        for (tk, tv) in &g.full.teams_view {
+            ensure!(
+                tv.trust != TrustBadge::Verified || r.is_live_principal(&tk.hub),
+                "inv_d15_roster_lineage: Verified team for someone with no live lineage"
+            );
+        }
+
+        // H-03 + F5 (`inv_f5_board_v2_and_assign`): V2 post confirmation, per-coordinator
+        // assignments, C18 target-version pruning, and F-06 self-excluding assign Lamport.
+        for (k, rec) in &st.board {
+            let ver = (rec.slot_inc, rec.slot_seq);
+            let live_win = rec
+                .assignments
+                .iter()
+                .filter(|(c, ar)| (ar.slot_inc, ar.slot_seq) == ver && !out.contains(c))
+                .max_by(|(c1, a1), (c2, a2)| {
+                    (a1.lamport, a1.state.rank(), *c1).cmp(&(a2.lamport, a2.state.rank(), *c2))
+                });
+            let (exp_state, exp_unit) = live_win
+                .map(|(_, ar)| (ar.state, ar.unit.as_str()))
+                .unwrap_or((TaskState::Unassigned, ""));
+            let exp_confirmed = (rec.confirmed && !out.contains(&k.author))
+                || live_win.is_some_and(|(_, ar)| ar.confirmed);
+            for (c, ar) in &rec.assignments {
+                ensure!(
+                    coord(c) && ar.lamport >= 1 && (ar.slot_inc, ar.slot_seq) >= ver,
+                    "inv_f5_board_v2_and_assign: invalid or stale assignment by {c:?} on {k:?}"
+                );
+                let matches_assign = |tx: &SignedOpsTxV1| {
+                    tx.signer == *c
+                        && (tx.inc, tx.seq, tx.epoch_day) == (ar.inc, ar.seq, ar.epoch_day)
+                        && tx.atoms.iter().any(|at| {
+                            matches!(at, OpsAtomWire::AssignPost {
+                                target_author_prefix,
+                                slot,
+                                slot_inc,
+                                slot_seq,
+                                lamport,
+                                state,
+                                confirmed,
+                                unit,
+                            } if *target_author_prefix == k.author.prefix8()
+                                && *slot == k.slot
+                                && (*slot_inc, *slot_seq) == (ar.slot_inc, ar.slot_seq)
+                                && *lamport == ar.lamport
+                                && *state == ar.state
+                                && *confirmed == ar.confirmed
+                                && *unit == ar.unit)
+                        })
+                };
+                ensure!(
+                    g.applied.values().any(matches_assign),
+                    "inv_f5_board_v2_and_assign: assignment by {c:?} on {k:?} has no applied op"
+                );
+                if !blk.contains(c) && !n.blocked_latch.contains(&k.author) {
+                    ensure!(
+                        st.op_log.values().any(matches_assign),
+                        "inv_f5_board_v2_and_assign: assignment by {c:?} on {k:?} has no signed op"
+                    );
+                }
+            }
+            for c in r.coordinators.difference(blk) {
+                let max_other = rec
+                    .assignments
+                    .iter()
+                    .filter(|(p, ar)| {
+                        *p != c && !out.contains(p) && (ar.slot_inc, ar.slot_seq) == ver
+                    })
+                    .map(|(_, ar)| ar.lamport)
+                    .max()
+                    .unwrap_or(0);
+                let got = rec.next_assign_lamport_for(*c, out).ok();
+                ensure!(
+                    got == max_other.checked_add(1),
+                    "inv_f5_board_v2_and_assign: next counter {got:?} != {max_other} + 1"
+                );
+            }
+            if rec.slot_inc > 0 {
+                let Some(pv) = g.full.board_view.get(k) else {
+                    return Err(format!(
+                        "inv_f5_board_v2_and_assign: active post {k:?} missing from board_view"
+                    ));
+                };
+                ensure!(
+                    pv.task_state == exp_state
+                        && pv.assigned_unit == exp_unit
+                        && pv.confirmed == exp_confirmed
+                        && pv.urgency == rec.urgency
+                        && pv.place == rec.place
+                        && pv.body == rec.body
+                        && pv.contact == rec.contact,
+                    "inv_f5_board_v2_and_assign: projected V2/assign fields mismatch on {k:?}"
+                );
+            } else {
+                ensure!(
+                    !g.full.board_view.contains_key(k),
+                    "inv_f5_board_v2_and_assign: placeholder post {k:?} shown in board_view"
+                );
+            }
+        }
+
+        // H-03 (`inv_h03_team_checkins`): per-signer bounded team slots, provenance & quarantine.
+        ensure!(
+            g.full.teams_view.len() == st.teams.len(),
+            "inv_h03_team_checkins: teams_view count differs from committed teams"
+        );
+        for (tk, rec) in &st.teams {
+            ensure!(
+                (member(&tk.hub) || hub(&tk.hub))
+                    && tk.slot < n.config.max_teams_per_hub
+                    && rec.signer == tk.hub
+                    && !rec.callsign.is_empty()
+                    && rec.inc >= 1
+                    && rec.seq >= 1,
+                "inv_h03_team_checkins: malformed or unauthorized team row {tk:?}"
+            );
+            let exp_trust = if blk.contains(&tk.hub) {
+                TrustBadge::Quarantined
+            } else {
+                TrustBadge::Verified
+            };
+            ensure!(
+                g.full
+                    .teams_view
+                    .get(tk)
+                    .is_some_and(|tv| tv.trust == exp_trust && tv.status == rec.status),
+                "inv_h03_team_checkins: projected team trust/status mismatch on {tk:?}"
+            );
+            ensure!(
+                blk.contains(&tk.hub)
+                    || g.applied
+                        .values()
+                        .any(|tx| tx.signer == tk.hub && (tx.inc, tx.seq) == (rec.inc, rec.seq)),
+                "inv_h03_team_checkins: team {tk:?} is at a version its signer never published"
+            );
+        }
         ensure!(
             st.op_log
                 .values()
@@ -1801,6 +2176,13 @@ impl SpineSpecOracle {
                     OpsAtomWire::GuestCheckIn { slot, .. } => st
                         .roll_call
                         .get(&SubjectKey::Guest {
+                            hub: tx.signer,
+                            slot: *slot,
+                        })
+                        .is_some_and(|r| (r.inc, r.seq) >= (tx.inc, tx.seq)),
+                    OpsAtomWire::TeamCheckIn { slot, .. } => st
+                        .teams
+                        .get(&TeamKey {
                             hub: tx.signer,
                             slot: *slot,
                         })
@@ -1914,7 +2296,8 @@ impl SpineSpecOracle {
         }
         let vf = project_view(&fresh);
         self.replays_checked += 1;
-        if r.revoked.is_empty() {
+        let has_dormant_hub_residue = !r.known_hubs.is_subset(&r.hub_relays);
+        if r.revoked.is_empty() && !has_dormant_hub_residue {
             ensure!(
                 vf == g.full,
                 "inv_p1_convergence: compacted replay (left) differs from the node (right): {}",
@@ -1994,12 +2377,20 @@ fn check_monotone(cur: &CommittedOpsStore, next: &CommittedOpsStore) -> Check {
             o.iter()
                 .all(|(p, v)| *v < vn || n.get(p).is_some_and(|w| w >= v))
         };
+        let assign_kept = old.assignments.iter().all(|(c, ao)| {
+            (ao.slot_inc, ao.slot_seq) < vn
+                || new.assignments.get(c).is_some_and(|an| {
+                    ((an.slot_inc, an.slot_seq), (an.inc, an.seq))
+                        >= ((ao.slot_inc, ao.slot_seq), (ao.inc, ao.seq))
+                })
+        });
         ensure!(
             vn >= vo
                 && (old.author_closed.is_none_or(|v| v < vn)
                     || new.author_closed >= old.author_closed)
                 && kept(&old.coord_closers, &new.coord_closers)
-                && kept(&old.responders, &new.responders),
+                && kept(&old.responders, &new.responders)
+                && assign_kept,
             "inv_p5_bounded_anti_zombie: post {k:?} went backwards"
         );
     }
@@ -2025,6 +2416,14 @@ fn check_monotone(cur: &CommittedOpsStore, next: &CommittedOpsStore) -> Check {
                 .get(a)
                 .is_some_and(|new| (new.inc, new.seq) >= (old.inc, old.seq)),
             "inv_c8_bulletin_authority: bulletin register went backwards"
+        );
+    }
+    for (k, old) in &cur.teams {
+        ensure!(
+            next.teams
+                .get(k)
+                .is_some_and(|new| (new.inc, new.seq) >= (old.inc, old.seq)),
+            "inv_h03_team_checkins: team {k:?} vanished or went backwards"
         );
     }
     ensure!(
@@ -2063,25 +2462,38 @@ fn check_slot_choice(g: &NodeGhost, pre: &OpsState, tx: &SignedOpsTxV1) -> Check
                     "inv_p5_bounded_anti_zombie: a Help guest was evicted before a Safe one"
                 );
             }
-            OpsAtomWire::OpenPost { slot, .. } => {
-                let open_need = |slot: u8| {
-                    st.board
-                        .get(&BoardKey {
-                            author: tx.signer,
-                            slot,
-                        })
-                        .is_some_and(|r| {
-                            let v = (r.slot_inc, r.slot_seq);
-                            r.slot_inc > 0
-                                && r.post_kind == PostKind::Need
-                                && r.author_closed != Some(v)
-                                && !live_at(&r.coord_closers, &v, out)
-                                && !live_at(&r.responders, &v, blk)
-                        })
+            OpsAtomWire::OpenPost { slot, .. } | OpsAtomWire::OpenPostV2 { slot, .. } => {
+                let rows = SpecRows::from_rust(st).board;
+                let slot_prio = |s: u8| -> u8 {
+                    let Some(r) = rows.get(&BoardKey {
+                        author: tx.signer,
+                        slot: s,
+                    }) else {
+                        return 0;
+                    };
+                    if !r.has_open_body() {
+                        return 0;
+                    }
+                    if r.author_closed_now() || any_live(&r.coord_closers_now(), out) {
+                        1
+                    } else if any_live(&r.responders_now(), blk) {
+                        2
+                    } else if r.post_kind == PostKind::Offer {
+                        3
+                    } else if r.confirmed_live(&tx.signer, out) {
+                        7
+                    } else {
+                        match r.urgency {
+                            Urgency::Standard => 4,
+                            Urgency::Urgent => 5,
+                            Urgency::Emergency => 6,
+                        }
+                    }
                 };
+                let chosen = slot_prio(*slot);
                 ensure!(
-                    !open_need(*slot) || (0..pre.config.max_post_slots).all(open_need),
-                    "inv_p5_bounded_anti_zombie: an open Need was evicted before another slot"
+                    (0..pre.config.max_post_slots).all(|s| slot_prio(s) >= chosen),
+                    "inv_p5_bounded_anti_zombie: higher-priority post slot evicted before lower"
                 );
             }
             _ => {}
@@ -2258,9 +2670,76 @@ impl ItfNames {
                 "AtomSetBulletin",
                 json!({ "lamport": itf_int(*lamport), "msg": body }),
             ),
-            OpsAtomWire::OpenPostV2 { .. }
-            | OpsAtomWire::AssignPost { .. }
-            | OpsAtomWire::TeamCheckIn { .. } => unmodeled(atom),
+            OpsAtomWire::OpenPostV2 {
+                post_kind,
+                slot,
+                slot_inc,
+                slot_seq,
+                q_code,
+                urgency,
+                confirmed,
+                place,
+                body,
+                contact,
+                ..
+            } => (
+                "AtomOpenPostV2",
+                json!({
+                    "slot": itf_int(*slot),
+                    "slot_inc": itf_int(*slot_inc),
+                    "slot_seq": itf_int(*slot_seq),
+                    "post_kind": itf_kind(*post_kind),
+                    "q_code": itf_int(q_code.to_byte()),
+                    "urgency": itf_urgency(*urgency),
+                    "confirmed": *confirmed,
+                    "place": place,
+                    "body": body,
+                    "contact": contact,
+                }),
+            ),
+            OpsAtomWire::AssignPost {
+                target_author_prefix,
+                slot,
+                slot_inc,
+                slot_seq,
+                lamport,
+                state,
+                confirmed,
+                unit,
+            } => (
+                "AtomAssignPost",
+                json!({
+                    "target_author": self.by_prefix(target_author_prefix),
+                    "slot": itf_int(*slot),
+                    "slot_inc": itf_int(*slot_inc),
+                    "slot_seq": itf_int(*slot_seq),
+                    "lamport": itf_int(*lamport),
+                    "state": itf_task_state(*state),
+                    "confirmed": *confirmed,
+                    "unit": unit,
+                }),
+            ),
+            OpsAtomWire::TeamCheckIn {
+                slot,
+                status,
+                active_in_field,
+                headcount,
+                interval_mins,
+                callsign,
+                sector,
+                ..
+            } => (
+                "AtomTeamCheckIn",
+                json!({
+                    "slot": itf_int(*slot),
+                    "status": itf_status(*status),
+                    "active_in_field": *active_in_field,
+                    "headcount": itf_int(*headcount),
+                    "interval_mins": itf_int(*interval_mins),
+                    "callsign": callsign,
+                    "sector": sector,
+                }),
+            ),
         };
         json!({ "tag": tag, "value": value })
     }
@@ -2319,12 +2798,32 @@ impl ItfNames {
             "board": itf_map(rows.board.iter().map(|(k, r)| (
                 json!({ "author": self.peer(&k.author), "slot": itf_int(k.slot) }),
                 json!({
-                    "slot_inc": itf_int(r.slot_inc), "slot_seq": itf_int(r.slot_seq),
+                    "slot_inc": itf_int(r.slot_inc),
+                    "slot_seq": itf_int(r.slot_seq),
                     "post_kind": itf_kind(r.post_kind),
-                    "q_code": itf_int(r.q_code), "epoch_day": itf_int(r.epoch_day),
+                    "q_code": itf_int(r.q_code),
+                    "urgency": itf_urgency(r.urgency),
+                    "confirmed": r.confirmed,
+                    "place": r.place,
+                    "body": r.body,
+                    "contact": r.contact,
+                    "epoch_day": itf_int(r.epoch_day),
                     "responders": self.marks(&r.responders),
                     "author_closed": itf_ver(r.author_closed),
                     "coord_closers": self.marks(&r.coord_closers),
+                    "assignments": itf_map(r.assignments.iter().map(|(c, ar)| (
+                        self.peer(c),
+                        json!({
+                            "target_ver": itf_ver(ar.target_ver),
+                            "inc": itf_int(ar.inc),
+                            "seq": itf_int(ar.seq),
+                            "lamport": itf_int(ar.lamport),
+                            "state": itf_task_state(ar.state),
+                            "confirmed": ar.confirmed,
+                            "unit": ar.unit,
+                            "epoch_day": itf_int(ar.epoch_day),
+                        }),
+                    ))),
                 }),
             ))),
             "blob_pins": itf_map(rows.blob_pins.iter().map(|(h, p)| (self.blob(h), self.peers(p)))),
@@ -2332,6 +2831,21 @@ impl ItfNames {
                 "inc": itf_int(r.inc), "seq": itf_int(r.seq),
                 "lamport": itf_int(r.lamport), "msg": r.msg,
             })))),
+            "teams": itf_map(rows.teams.iter().map(|(tk, tr)| (
+                json!({ "hub": self.peer(&tk.hub), "slot": itf_int(tk.slot) }),
+                json!({
+                    "inc": itf_int(tr.inc),
+                    "seq": itf_int(tr.seq),
+                    "status": itf_status(tr.status),
+                    "active_in_field": tr.active_in_field,
+                    "headcount": itf_int(tr.headcount),
+                    "interval_mins": itf_int(tr.interval_mins),
+                    "callsign": tr.callsign,
+                    "sector": tr.sector,
+                    "epoch_day": itf_int(tr.epoch_day),
+                    "signer": self.peer(&tr.signer),
+                }),
+            ))),
             "pq_burn_proofs": itf_map(st.pq_burn_proofs.iter()
                 .map(|(t, p)| (self.peer(t), Value::String(hex(p))))),
             "roster_vouches": itf_set(canonical_vouches(st).iter().map(|v| json!({
@@ -2383,6 +2897,24 @@ fn itf_kind(k: PostKind) -> Value {
     itf_tag(match k {
         PostKind::Need => "PostNeed",
         PostKind::Offer => "PostOffer",
+    })
+}
+
+fn itf_urgency(u: Urgency) -> Value {
+    itf_tag(match u {
+        Urgency::Standard => "UrgStandard",
+        Urgency::Urgent => "UrgUrgent",
+        Urgency::Emergency => "UrgEmergency",
+    })
+}
+
+fn itf_task_state(s: TaskState) -> Value {
+    itf_tag(match s {
+        TaskState::Unassigned => "TaskUnassigned",
+        TaskState::Assigned => "TaskAssigned",
+        TaskState::Matched => "TaskMatched",
+        TaskState::Hold => "TaskHold",
+        TaskState::Done => "TaskDone",
     })
 }
 

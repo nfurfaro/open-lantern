@@ -1,7 +1,7 @@
 # Spine 5 witness ITF corpus manifest for scripts/harvest-quint-traces.sh (tab-separated).
 # witness	seed	max_samples	max_steps
 wit_c1_ooo_answer_and_close	0x42	10000	45
-wit_c2_hub_cap_and_quarantine	0x42	2000	45
+wit_c2_hub_cap_and_quarantine	0x42	4000	45
 wit_c3_forged_relay_rejected	0x42	2000	45
 wit_c4_restore_inc_wins	0x42	2000	45
 wit_c5_slot_reuse_and_anti_zombie	0x42	10000	45
@@ -9,7 +9,7 @@ wit_c6_member_block_strips_vouches	0x42	15000	45
 wit_c7_dead_clock_sos_and_age	0x42	2000	45
 wit_c8_newer_bulletin_wins	0x42	2000	45
 wit_c8_lamport_tie_broken	0x42	2000	45
-wit_c8_clear_hides_bulletin	0x42	2000	45
+wit_c8_clear_hides_bulletin	0x42	4000	45
 wit_c8_block_falls_back	0x42	4000	45
 wit_c15_slot_dismiss_and_coord_revoke	0x42	10000	45
 wit_c15_exact_keep_outlives_hub_burn	0x42	10000	45
@@ -17,11 +17,15 @@ wit_d14_pq_burn_and_mac_verified	0x42	2000	45
 wit_f01_equiv_compacted_sync	0x42	2000	45
 wit_f05_dismiss_revoke_and_reuse	0x42	2000	45
 wit_f06_lamport_self_healed	0x42	2000	45
-wit_d15_burn_revokes_lineage	0x42	2000	45
-wit_d15_transitive_coordinator_lineage	0x200000042	10000	45
+wit_d15_burn_revokes_lineage	0x42	4000	45
+wit_d15_transitive_coordinator_lineage	0x300000042	10000	45
 wit_d15_cap_eviction_revokes	0x42	10000	45
-wit_c16_genuine_burn_despite_lie	0x200000042	5000	45
-wit_c18_unseen_answer_waits	0x42	5000	45
+wit_c16_genuine_burn_despite_lie	0x200000042	10000	45
+wit_c18_unseen_answer_waits	0x42	10000	45
 wit_c18_unseen_dismiss_waits	0x42	10000	45
-wit_c19_dormant_op_regained	0x42	5000	45
+wit_c19_dormant_op_regained	0x42	10000	45
 wit_c20_demoted_close_waits	0x42	15000	45
+wit_h03_open_post_v2_confirmed_gate	0x42	10000	45
+wit_f5_assign_post_fallback	0x42	10000	45
+wit_h03_team_checkin_quarantined	0x42	10000	45
+wit_d15_vouched_hub_keep_after_revoke	0x42	10000	45

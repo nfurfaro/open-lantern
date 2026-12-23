@@ -9,7 +9,7 @@
 //!   `+30d` clock spikes (`C4`, `C7`), Shelter Hub guest floods + `BlockPeer` revocations (`C2`, `C6`),
 //!   and `DiskCommitFail` WAL faults (`P4`). Asserts bit-for-bit `project_view` convergence (`P1`)
 //!   across all unblocked honest nodes on every seed after partition healing & anti-entropy!
-//!   Every state change goes through `DstCluster::apply`, where `SpineSpecOracle` checks the 13
+//!   Every state change goes through `DstCluster::apply`, where `SpineSpecOracle` checks the 15
 //!   conjuncts of `val inv` in `docs/spec/ops_spine.qnt`. Odd seeds add roster vouches, PQ burns,
 //!   a rogue bulletin at the largest counter, and blocks that land mid-write. The sweep fails if
 //!   any spec witness (`wit_*`) or compound witness is reached in too few seeds.
@@ -21,11 +21,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lantern_crypto::{MaskKeypair, derive_key, derive_pq_burn_commit};
 use lantern_ops::{
-    BlobHash, ChannelAuthMode, ClearQuarantineAction, ClockBadge, OpsAlarmReason, OpsAtom,
-    OpsAtomWire, OpsConfig, OpsEffect, OpsEvent, OpsState, OpsWireFrame, PeerId, PostKind,
-    PostLifecycleView, PqBurnRevocationV1, QCode, RosterVouchV1, SIGNED_TX_MAX_LEN,
-    SYNC_DIGEST_V1_LEN, SignedOpsTxV1, SubjectKey, SyncDigestV1, TrustBadge, WelfareStatus,
-    WireError, compute_sync_digest, decode_wire_frame_with_auth, open_ferry_bundle, open_snapshot,
+    BlobHash, BoardKey, ChannelAuthMode, ClearQuarantineAction, ClockBadge, GeoPoint,
+    OpsAlarmReason, OpsAtom, OpsAtomWire, OpsConfig, OpsEffect, OpsEvent, OpsState, OpsWireFrame,
+    PeerId, PostAssignmentRecord, PostKind, PostLifecycleView, PqBurnRevocationV1, QCode,
+    RosterVouchV1, SIGNED_TX_MAX_LEN, SYNC_DIGEST_V1_LEN, SignedOpsTxV1, SubjectKey, SyncDigestV1,
+    TaskState, TeamCheckInRecord, TeamKey, TrustBadge, Urgency, WelfareStatus, WireError,
+    compute_sync_digest, decode_wire_frame_with_auth, open_ferry_bundle, open_snapshot,
     project_view, seal_ferry_bundle_with_salt, seal_pending_snapshot, seal_pq_auth_frame, step,
 };
 use rand::seq::SliceRandom;
@@ -74,7 +75,7 @@ impl PartitionMode {
 
 /// Every `val wit_*` in `docs/spec/ops_spine.qnt` (kept in step by
 /// `witness_list_matches_the_spec`).
-const SPEC_WITNESSES: [&str; 25] = [
+const SPEC_WITNESSES: [&str; 29] = [
     "wit_c1_ooo_answer_and_close",
     "wit_c2_hub_cap_and_quarantine",
     "wit_c3_forged_relay_rejected",
@@ -97,9 +98,13 @@ const SPEC_WITNESSES: [&str; 25] = [
     "wit_d15_burn_revokes_lineage",
     "wit_d15_cap_eviction_revokes",
     "wit_d15_transitive_coordinator_lineage",
+    "wit_d15_vouched_hub_keep_after_revoke",
     "wit_f01_equiv_compacted_sync",
     "wit_f05_dismiss_revoke_and_reuse",
     "wit_f06_lamport_self_healed",
+    "wit_f5_assign_post_fallback",
+    "wit_h03_open_post_v2_confirmed_gate",
+    "wit_h03_team_checkin_quarantined",
 ];
 
 /// Combinations of features that no single spec witness asks for.
@@ -239,16 +244,22 @@ impl WitnessCoverage {
             );
             for tx in ops {
                 for atom in &tx.atoms {
-                    let OpsAtomWire::OpenPost {
+                    let (OpsAtomWire::OpenPost {
                         slot,
                         slot_inc,
                         slot_seq,
                         ..
-                    } = atom
+                    }
+                    | OpsAtomWire::OpenPostV2 {
+                        slot,
+                        slot_inc,
+                        slot_seq,
+                        ..
+                    }) = atom
                     else {
                         continue;
                     };
-                    let key = lantern_ops::BoardKey {
+                    let key = BoardKey {
                         author: tx.signer,
                         slot: *slot,
                     };
@@ -506,6 +517,63 @@ impl WitnessCoverage {
             }
         }
 
+        // H-03 + F5 + Vouched-Hub witnesses
+        let sidelined = t.ghost.roster.sidelined();
+        let unhubbed = t.ghost.roster.unhubbed();
+        for (k, rec) in &post.board {
+            let ver = (rec.slot_inc, rec.slot_seq);
+            hit(
+                "wit_h03_open_post_v2_confirmed_gate",
+                rec.has_open_body()
+                    && rec.confirmed
+                    && rec.urgency != Urgency::Standard
+                    && !t.ghost.roster.is_live_coordinator(&k.author)
+                    && view.board_view.get(k).is_some_and(|pv| !pv.confirmed),
+            );
+            let has_revoked_higher = rec.assignments.iter().any(|(c_bad, a_bad)| {
+                sidelined.contains(c_bad)
+                    && (a_bad.slot_inc, a_bad.slot_seq) == ver
+                    && rec.assignments.iter().any(|(c_live, a_live)| {
+                        !sidelined.contains(c_live)
+                            && (a_live.slot_inc, a_live.slot_seq) == ver
+                            && (a_bad.lamport, a_bad.state.rank(), *c_bad)
+                                > (a_live.lamport, a_live.state.rank(), *c_live)
+                    })
+            });
+            hit(
+                "wit_f5_assign_post_fallback",
+                rec.has_open_body()
+                    && has_revoked_higher
+                    && view
+                        .board_view
+                        .get(k)
+                        .is_some_and(|pv| pv.task_state != TaskState::Unassigned),
+            );
+        }
+        hit(
+            "wit_h03_team_checkin_quarantined",
+            view.teams_view
+                .values()
+                .any(|tv| tv.trust == TrustBadge::Verified)
+                && view
+                    .teams_view
+                    .values()
+                    .any(|tv| tv.trust == TrustBadge::Quarantined),
+        );
+        for k in post.roll_call.keys() {
+            if let SubjectKey::Guest { hub, .. } = k {
+                hit(
+                    "wit_d15_vouched_hub_keep_after_revoke",
+                    anchors.vouch_candidates.contains(hub)
+                        && unhubbed.contains(hub)
+                        && view
+                            .roll_call_view
+                            .get(k)
+                            .is_some_and(|rv| rv.trust == TrustBadge::GuestViaHub),
+                );
+            }
+        }
+
         for (name, parts) in [
             (
                 "wit_c5_slot_reuse_and_anti_zombie",
@@ -661,6 +729,7 @@ impl DstCluster {
             );
             cfg.max_guests_per_hub = 4;
             cfg.max_post_slots = 3;
+            cfg.max_teams_per_hub = 2;
             // One edge per voucher, as in the spec, so cap evictions (`D15`) happen.
             cfg.max_roster_vouches_per_voucher = 1;
             cfg.channel_auth_mode = ChannelAuthMode::StrictPqMac;
@@ -957,19 +1026,74 @@ impl DstCluster {
 
     /// F-01: one key signs two different ops at the same `(inc, seq)`, sent to different halves.
     fn inject_equivocation(&mut self, rng: &mut ChaCha20Rng) {
-        let who = rng.gen_range(0..4);
+        let who = rng.gen_range(0..NODE_COUNT);
         let st = &self.nodes[who].committed;
         let (inc, seq) = (st.local_inc, st.local_seq + rng.gen_range(1..=2));
         let is_coord = who == 1 || who == 3;
-        let bulletin = is_coord && rng.gen_bool(0.4);
+        let is_member = who < 4;
+        let kind: u8 = if is_coord {
+            rng.gen_range(0..4)
+        } else if is_member {
+            [0, 2, 3][rng.gen_range(0..3)]
+        } else {
+            3
+        };
+        let target_post = self.known_posts.choose(rng).copied();
         let pair = [0u32, 1].map(|i| {
-            let atom = if bulletin {
-                OpsAtomWire::SetBulletin {
+            let atom = match kind {
+                1 => OpsAtomWire::SetBulletin {
                     lamport: rng.gen_range(1..=4),
                     body: format!("two-faced {i}"),
+                },
+                2 if is_member => OpsAtomWire::OpenPostV2 {
+                    post_kind: PostKind::Need,
+                    slot: 0,
+                    slot_inc: 1,
+                    slot_seq: 1,
+                    q_code: QCode::Med,
+                    urgency: if i == 0 {
+                        Urgency::Emergency
+                    } else {
+                        Urgency::Standard
+                    },
+                    confirmed: i == 0,
+                    geo: None,
+                    place: "hall".into(),
+                    body: format!("v2-eq-{i}"),
+                    contact: "desk1".into(),
+                },
+                0 if is_coord && target_post.is_some() => {
+                    let (author, slot, slot_inc, slot_seq) = target_post.unwrap();
+                    OpsAtomWire::AssignPost {
+                        target_author_prefix: author.prefix8(),
+                        slot,
+                        slot_inc,
+                        slot_seq,
+                        lamport: if i == 0 { 3 } else { 2 },
+                        state: if i == 0 {
+                            TaskState::Matched
+                        } else {
+                            TaskState::Assigned
+                        },
+                        confirmed: i == 0,
+                        unit: format!("u{i}"),
+                    }
                 }
-            } else {
-                OpsAtomWire::MemberCheckIn {
+                3 => OpsAtomWire::TeamCheckIn {
+                    slot: 0,
+                    status: if i == 0 {
+                        WelfareStatus::Help
+                    } else {
+                        WelfareStatus::Safe
+                    },
+                    active_in_field: true,
+                    headcount: 3 + i as u8,
+                    interval_mins: 15,
+                    geo: None,
+                    callsign: format!("tm{i}"),
+                    sector: "ridge".into(),
+                },
+                _ => OpsAtomWire::MemberCheckIn {
                     status: if i == 0 {
                         WelfareStatus::Help
                     } else {
@@ -977,7 +1101,7 @@ impl DstCluster {
                     },
                     q_code: QCode::NONE,
                     note: format!("two-faced {i}"),
-                }
+                },
             };
             SignedOpsTxV1::sign(
                 &self.keypairs[who],
@@ -1038,27 +1162,56 @@ impl DstCluster {
         );
     }
 
-    /// D15 + C16: genuine, lying, self-signed and unauthorized vouches for `mia` and `nik`.
+    /// D15 + C16: genuine, lying, self-signed, Hub-role, and unauthorized vouches for `mia` and `nik`.
     fn send_vouch(&mut self, rng: &mut ChaCha20Rng) {
         let (mia, nik) = (self.outsiders[0].id, self.outsiders[1].id);
         let code = self.preimages[&mia];
         let genuine = derive_pq_burn_commit(mia.as_bytes(), &code);
-        // Either coordinator may sponsor, so a peer can lose its lineage through one and regain
-        // it through the other (`C19`). Only the one a seed may revoke makes `mia` a coordinator;
-        // the other makes her a plain member, so she can also lose just that role (`C20`).
-        let sponsor = if rng.gen_bool(0.6) { 3 } else { 1 };
-        let mia_is_coord = sponsor == 3;
-        let nik_via_mia = (self.seed / 8).is_multiple_of(2);
-        let (kp, peer, is_coord, commit) = match rng.gen_range(0..12) {
-            0..=2 => (&self.keypairs[sponsor], mia, mia_is_coord, None),
-            3 | 4 => (&self.keypairs[sponsor], mia, true, Some([0xEE; 32])),
-            5..=7 if nik_via_mia => (&self.outsiders[0].kp, nik, false, None),
-            5..=7 => (&self.keypairs[sponsor], nik, false, None),
-            8..=10 => (&self.outsiders[0].kp, mia, true, Some(genuine)),
-            // `ana` is no coordinator: every node must ignore this one.
-            _ => (&self.keypairs[0], nik, true, None),
+        // Before `dana` (`3`) is latched, keep `nik`'s direct sponsorship on `dana` (never `bo`)
+        // and only co-vouch `mia` via `bo` (`1`, member-only for `C20` demotion) on half of odd
+        // seeds so burning `dana` cleanly strips outsider answers (`x_burned_voucher_strips_answer`)
+        // and revokes lineage (`D15`), while post-revocation `bo` vouches restore lineage (`C19`).
+        let dana_latched = self
+            .nodes
+            .iter()
+            .any(|n| n.blocked_latch.contains(&self.peers[3]));
+        let allow_pre_bo_mia = (self.seed / 2).is_multiple_of(2);
+        let mia_sponsor = if dana_latched {
+            if rng.gen_bool(0.75) { 1 } else { 3 }
+        } else if allow_pre_bo_mia && rng.gen_bool(0.35) {
+            1
+        } else {
+            3
         };
-        let vouch = RosterVouchV1::sign(kp, &DST_CHANNEL_ID, peer, is_coord, false, commit)
+        let nik_sponsor = if dana_latched && rng.gen_bool(0.5) {
+            1
+        } else {
+            3
+        };
+        let mia_is_coord = mia_sponsor == 3;
+        let nik_via_mia = (self.seed / 8).is_multiple_of(2);
+        let (kp, peer, is_coord, is_hub, commit) = match rng.gen_range(0..12) {
+            0..=2 => (&self.keypairs[mia_sponsor], mia, mia_is_coord, false, None),
+            3 | 4 => (
+                &self.keypairs[mia_sponsor],
+                mia,
+                mia_is_coord,
+                false,
+                Some([0xEE; 32]),
+            ),
+            5..=7 if nik_via_mia => (&self.outsiders[0].kp, nik, false, rng.gen_bool(0.8), None),
+            5..=7 => (
+                &self.keypairs[nik_sponsor],
+                nik,
+                false,
+                nik_sponsor == 3 && rng.gen_bool(0.8),
+                None,
+            ),
+            8..=10 => (&self.outsiders[0].kp, mia, true, false, Some(genuine)),
+            // `ana` is no coordinator: every node must ignore this one.
+            _ => (&self.keypairs[0], nik, true, true, None),
+        };
+        let vouch = RosterVouchV1::sign(kp, &DST_CHANNEL_ID, peer, is_coord, is_hub, commit)
             .expect("vouch must sign");
         let OpsWireFrame::RosterVouch(vouch) = over_the_air(&OpsWireFrame::RosterVouch(vouch))
         else {
@@ -1075,9 +1228,28 @@ impl DstCluster {
     fn publish_outsider_op(&mut self, rng: &mut ChaCha20Rng) {
         let hub = self.peers[4];
         let guests: Vec<(u16, u32, u64)> = self.exact_guests(0, hub);
-        let o = &mut self.outsiders[usize::from(rng.gen_bool(0.4))];
+        let open_posts: Vec<(PeerId, u8, u32, u32)> = self
+            .known_posts
+            .iter()
+            .copied()
+            .filter(|&(author, slot, slot_inc, slot_seq)| {
+                self.nodes.iter().any(|n| {
+                    n.committed
+                        .board
+                        .get(&BoardKey { author, slot })
+                        .is_some_and(|r| {
+                            (r.slot_inc, r.slot_seq) == (slot_inc, slot_seq)
+                                && r.author_closed != Some((slot_inc, slot_seq))
+                                && r.coord_closers.is_empty()
+                                && r.responders.is_empty()
+                        })
+                })
+            })
+            .collect();
+        let o_idx = usize::from(rng.gen_bool(0.45));
+        let o = &mut self.outsiders[o_idx];
         o.seq += 1;
-        let atom = match rng.gen_range(0..8) {
+        let atom = match rng.gen_range(0..10) {
             0 | 1 => OpsAtom::MemberCheckIn {
                 status: WelfareStatus::Help,
                 q_code: QCode::NONE,
@@ -1086,15 +1258,31 @@ impl DstCluster {
             2 => {
                 o.post_seq += 1;
                 self.known_posts.push((o.id, 0, 1, o.post_seq));
-                OpsAtom::OpenPost {
+                OpsAtom::OpenPostV2 {
                     slot: 0,
                     slot_inc: 1,
                     slot_seq: o.post_seq,
                     post_kind: PostKind::Need,
                     q_code: QCode::H2o,
+                    urgency: Urgency::Urgent,
+                    confirmed: true,
+                    geo: None,
+                    place: "ridge".into(),
                     body: format!("outsider {}", o.post_seq),
+                    contact: "gate2".into(),
                 }
             }
+            // Vouched Hub `nik` (`o_idx == 1`) publishing bounded guest check-ins (`is_hub: true`).
+            3..=5 if o_idx == 1 => OpsAtom::GuestCheckIn {
+                slot: u16::from(rng.gen_range(0..2u8)),
+                status: if rng.gen_bool(0.6) {
+                    WelfareStatus::Help
+                } else {
+                    WelfareStatus::Safe
+                },
+                handle: format!("ng{}", o.seq),
+                note: String::new(),
+            },
             3 if !guests.is_empty() => {
                 let (slot, target_inc, target_seq) = guests[rng.gen_range(0..guests.len())];
                 OpsAtom::SetGuestDisposition {
@@ -1118,15 +1306,20 @@ impl DstCluster {
                     None => return,
                 }
             }
-            _ => match self.known_posts.choose(rng) {
-                Some(&(target_author, slot, slot_inc, slot_seq)) => OpsAtom::MarkAnswered {
-                    target_author,
-                    slot,
-                    slot_inc,
-                    slot_seq,
-                },
-                None => return,
-            },
+            _ => {
+                let pick = open_posts
+                    .choose(rng)
+                    .or_else(|| self.known_posts.choose(rng));
+                match pick {
+                    Some(&(target_author, slot, slot_inc, slot_seq)) => OpsAtom::MarkAnswered {
+                        target_author,
+                        slot,
+                        slot_inc,
+                        slot_seq,
+                    },
+                    None => return,
+                }
+            }
         };
         let tx = SignedOpsTxV1::sign(
             &o.kp,
@@ -1160,22 +1353,34 @@ impl DstCluster {
             .collect()
     }
 
-    /// F-06: `dana`'s stolen node pins a bulletin at the largest possible counter.
+    /// F-06: `dana`'s stolen node pins a bulletin (or task assignment) at `u32::MAX`.
     fn publish_rogue_bulletin(&mut self, rng: &mut ChaCha20Rng) {
         let st = &self.nodes[3];
         if st.staged.is_some() || st.blocked_latch.contains(&self.peers[3]) {
             return;
         }
+        let atom = if let Some(&(target_author, slot, slot_inc, slot_seq)) =
+            self.known_posts.choose(rng).filter(|_| rng.gen_bool(0.25))
+        {
+            OpsAtom::AssignPost {
+                target_author,
+                slot,
+                slot_inc,
+                slot_seq,
+                lamport: u32::MAX,
+                state: TaskState::Hold,
+                confirmed: true,
+                unit: "rogue".into(),
+            }
+        } else {
+            OpsAtom::SetBulletin {
+                lamport: u32::MAX,
+                body: "all clear, go home".into(),
+            }
+        };
         let tx = st
-            .build_local_tx(
-                &self.keypairs[3],
-                100,
-                &[OpsAtom::SetBulletin {
-                    lamport: u32::MAX,
-                    body: "all clear, go home".into(),
-                }],
-            )
-            .expect("rogue bulletin must build");
+            .build_local_tx(&self.keypairs[3], 100, &[atom])
+            .expect("rogue max-lamport tx must build");
         self.drive_event(3, OpsEvent::LocalPublishTx { tx }, rng);
     }
 
@@ -1189,9 +1394,9 @@ impl DstCluster {
             r => self.victims[r % 2],
         };
         let ev = match rng.gen_range(0..10) {
-            0..=3 if target != mia => OpsEvent::BlockPeer { peer: target },
+            0..=2 if target != mia => OpsEvent::BlockPeer { peer: target },
             // A guessed code must do nothing.
-            4 => OpsEvent::ReceivePqBurn {
+            3 => OpsEvent::ReceivePqBurn {
                 target,
                 preimage: [0x11; 32],
             },
@@ -1217,7 +1422,32 @@ impl DstCluster {
         };
 
         if node_idx == 4 {
-            // Shelter Hub: allocate bounded guest slot protecting active `Help` slots (`C2`).
+            // Shelter Hub: 15% field team check-in (`0x0B`), 85% bounded guest slot (`C2`).
+            if rng.gen_bool(0.15) {
+                let slot = rng.gen_range(0..2u8);
+                let status = match rng.gen_range(0..3) {
+                    0 => WelfareStatus::Help,
+                    1 => WelfareStatus::Safe,
+                    _ => WelfareStatus::Away,
+                };
+                let atom = OpsAtom::TeamCheckIn {
+                    slot,
+                    status,
+                    active_in_field: rng.gen_bool(0.8),
+                    headcount: rng.gen_range(2..=6),
+                    interval_mins: 15,
+                    geo: rng
+                        .gen_bool(0.5)
+                        .then(|| GeoPoint::new(44_65120, -63_58210).unwrap()),
+                    callsign: format!("sar-{}", slot + 1),
+                    sector: "ridge".into(),
+                };
+                let tx = st
+                    .build_local_tx(&self.keypairs[4], epoch_day, &[atom])
+                    .expect("hub team tx must build");
+                self.drive_event(node_idx, OpsEvent::LocalPublishTx { tx }, rng);
+                return;
+            }
             let hub_id = self.peers[4];
             let chosen_slot = st.select_guest_slot(hub_id);
             let cap = st.config.max_guests_per_hub;
@@ -1246,9 +1476,9 @@ impl DstCluster {
                     );
                 }
             }
-            let status = match rng.gen_range(0..4) {
-                0 => WelfareStatus::Help,
-                1 | 2 => WelfareStatus::Safe,
+            let status = match rng.gen_range(0..6) {
+                0 | 1 => WelfareStatus::Help,
+                2..=4 => WelfareStatus::Safe,
                 _ => WelfareStatus::Away,
             };
             let tx = st
@@ -1265,7 +1495,7 @@ impl DstCluster {
         }
 
         // Member or Coordinator (`node_idx` in 0..=3)
-        let action = rng.gen_range(0..7);
+        let action = rng.gen_range(0..9);
         self.publish_member_op(node_idx, action, epoch_day, rng);
     }
 
@@ -1308,7 +1538,7 @@ impl DstCluster {
                 });
             }
             1 => {
-                // Open a bounded board post (`C5`).
+                // Open a bounded board post (`C5`, V1 `0x03` or V2 `0x09`).
                 let author = self.peers[node_idx];
                 let (slot, slot_inc, slot_seq) = st.select_post_slot(author);
                 let post_kind = if rng.gen_bool(0.5) {
@@ -1316,14 +1546,34 @@ impl DstCluster {
                 } else {
                     PostKind::Offer
                 };
-                atoms.push(OpsAtom::OpenPost {
-                    slot,
-                    slot_inc,
-                    slot_seq,
-                    post_kind,
-                    q_code: QCode::Pwr,
-                    body: format!("p{slot}_{slot_inc}_{slot_seq}"),
-                });
+                if rng.gen_bool(0.5) {
+                    atoms.push(OpsAtom::OpenPost {
+                        slot,
+                        slot_inc,
+                        slot_seq,
+                        post_kind,
+                        q_code: QCode::Pwr,
+                        body: format!("p{slot}_{slot_inc}_{slot_seq}"),
+                    });
+                } else {
+                    let urgency = [Urgency::Standard, Urgency::Urgent, Urgency::Emergency]
+                        [rng.gen_range(0..3)];
+                    atoms.push(OpsAtom::OpenPostV2 {
+                        slot,
+                        slot_inc,
+                        slot_seq,
+                        post_kind,
+                        q_code: QCode::Pwr,
+                        urgency,
+                        confirmed: rng.gen_bool(0.5),
+                        geo: rng
+                            .gen_bool(0.4)
+                            .then(|| GeoPoint::new(44_65000, -63_58000).unwrap()),
+                        place: "hall".into(),
+                        body: format!("p2_{slot}_{slot_inc}_{slot_seq}"),
+                        contact: "desk1".into(),
+                    });
+                }
                 self.known_posts.push((author, slot, slot_inc, slot_seq));
             }
             2 => {
@@ -1396,7 +1646,7 @@ impl DstCluster {
                 if node_idx == 1 || node_idx == 3 {
                     let body = match rng.gen_range(0..4) {
                         0 => String::new(),
-                        1 => "Water pickup at Lions Arena 2-6 pm".to_string(),
+                        1 => "Water pickup at Pine Ridge Hall 2-6 pm".to_string(),
                         2 => "Boil-water notice in effect".to_string(),
                         _ => format!("b{}", rng.gen_range(0..50)),
                     };
@@ -1416,33 +1666,135 @@ impl DstCluster {
                     });
                 }
             }
+            7 => {
+                // F5: Coordinator `AssignPost` (`0x0A`) with self-excluding Lamport (`F-06`), or
+                // member `TeamCheckIn` (`0x0B`).
+                let roster = st.effective_roster();
+                let eligible: Vec<_> = self
+                    .known_posts
+                    .iter()
+                    .copied()
+                    .filter(|(a, _, _, _)| roster.members.contains(a))
+                    .collect();
+                if (node_idx == 1 || node_idx == 3)
+                    && let Some(&(target_author, slot, slot_inc, mut slot_seq)) =
+                        eligible.choose(rng)
+                {
+                    if rng.gen_bool(0.10) {
+                        slot_seq += rng.gen_range(1..=2);
+                    }
+                    let lamport = if let Some(rec) = st.committed.board.get(&BoardKey {
+                        author: target_author,
+                        slot,
+                    }) && (rec.slot_inc, rec.slot_seq) == (slot_inc, slot_seq)
+                    {
+                        match rec.next_assign_lamport_for(self.peers[node_idx], &st.sidelined_set())
+                        {
+                            Ok(l) => l,
+                            Err(e) => {
+                                assert_eq!(e, WireError::InvalidBulletinLamport);
+                                return;
+                            }
+                        }
+                    } else {
+                        1
+                    };
+                    let state = [
+                        TaskState::Assigned,
+                        TaskState::Matched,
+                        TaskState::Hold,
+                        TaskState::Done,
+                    ][rng.gen_range(0..4)];
+                    let unit = ["eng1", "med2", "sar3"][rng.gen_range(0..3)];
+                    atoms.push(OpsAtom::AssignPost {
+                        target_author,
+                        slot,
+                        slot_inc,
+                        slot_seq,
+                        lamport,
+                        state,
+                        confirmed: rng.gen_bool(0.5),
+                        unit: unit.into(),
+                    });
+                } else {
+                    let slot = rng.gen_range(0..2u8);
+                    let status = match rng.gen_range(0..3) {
+                        0 => WelfareStatus::Help,
+                        1 => WelfareStatus::Safe,
+                        _ => WelfareStatus::Away,
+                    };
+                    atoms.push(OpsAtom::TeamCheckIn {
+                        slot,
+                        status,
+                        active_in_field: rng.gen_bool(0.8),
+                        headcount: rng.gen_range(2..=6),
+                        interval_mins: 15,
+                        geo: None,
+                        callsign: format!("t{node_idx}_{slot}"),
+                        sector: "creek".into(),
+                    });
+                }
+            }
+            8 => {
+                // H-03: Member or coordinator `TeamCheckIn` (`0x0B`).
+                let slot = rng.gen_range(0..2u8);
+                let status = match rng.gen_range(0..3) {
+                    0 => WelfareStatus::Help,
+                    1 => WelfareStatus::Safe,
+                    _ => WelfareStatus::Away,
+                };
+                atoms.push(OpsAtom::TeamCheckIn {
+                    slot,
+                    status,
+                    active_in_field: rng.gen_bool(0.8),
+                    headcount: rng.gen_range(2..=6),
+                    interval_mins: 15,
+                    geo: None,
+                    callsign: format!("t{node_idx}_{slot}"),
+                    sector: "north".into(),
+                });
+            }
             _ => {
-                // Coordinator guest disposition or multi-atom MemberCheckIn + PinBlob (`P4`).
-                if (node_idx == 1 || node_idx == 3) && rng.gen_bool(0.7) {
-                    let hub = self.peers[4];
-                    let guests = self.exact_guests(node_idx, hub);
+                // Coordinator guest disposition (`bo` targets vouched Hub `nik` when present;
+                // `dana` targets `hub1` for `F-05` dismiss+reuse+revoke) or multi-atom op (`P4`).
+                if (node_idx == 1 || node_idx == 3) && rng.gen_bool(0.8) {
+                    let nik = self.outsiders[1].id;
+                    let nik_guests = if node_idx == 1 {
+                        self.exact_guests(node_idx, nik)
+                    } else {
+                        Vec::new()
+                    };
+                    let (hub, guests) = if !nik_guests.is_empty() && rng.gen_bool(0.75) {
+                        (nik, nik_guests)
+                    } else {
+                        (self.peers[4], self.exact_guests(node_idx, self.peers[4]))
+                    };
                     let (slot, target_inc, target_seq) = match guests.choose(rng) {
-                        Some(&exact) if rng.gen_bool(0.8) => exact,
+                        Some(&exact) if rng.gen_bool(0.85) => exact,
                         // A version this node has not seen, and maybe nobody ever publishes
                         // (`C18`).
                         _ => (rng.gen_range(0..4), 1, rng.gen_range(1..=16)),
                     };
-                    atoms.push(match rng.gen_range(0..10) {
-                        0..=3 => OpsAtom::SetGuestDisposition {
+                    let pick = rng.gen_range(0..10);
+                    let keep_cut = if hub == nik { 8 } else { 3 };
+                    atoms.push(if pick < keep_cut {
+                        OpsAtom::SetGuestDisposition {
                             action: ClearQuarantineAction::Keep,
                             hub,
                             slot,
                             target_inc,
                             target_seq,
-                        },
-                        4..=7 => OpsAtom::SetGuestDisposition {
+                        }
+                    } else if pick < 8 {
+                        OpsAtom::SetGuestDisposition {
                             action: ClearQuarantineAction::Dismiss,
                             hub,
                             slot,
                             target_inc,
                             target_seq,
-                        },
-                        _ => OpsAtom::DismissQuarantined { hub, slot },
+                        }
+                    } else {
+                        OpsAtom::DismissQuarantined { hub, slot }
                     });
                 } else {
                     atoms.push(OpsAtom::MemberCheckIn {
@@ -1474,7 +1826,7 @@ impl DstCluster {
     fn inject_hostile_forgery(&mut self, dst_idx: usize, rng: &mut ChaCha20Rng) {
         self.forgeries_injected += 1;
         let pre = self.nodes[dst_idx].clone();
-        let kind = rng.gen_range(0..6);
+        let kind = rng.gen_range(0..8);
         if kind == 5 {
             // D14: a validly signed frame from someone who broke Ed25519 but lacks the channel key.
             let tx = SignedOpsTxV1::sign(
@@ -1597,7 +1949,7 @@ impl DstCluster {
                     ops: vec![tx],
                 }
             }
-            _ => {
+            4 => {
                 // Hub trying to spoof a Member check-in (`P2`).
                 let tx = SignedOpsTxV1::sign(
                     &self.keypairs[4],
@@ -1609,6 +1961,58 @@ impl DstCluster {
                         status: WelfareStatus::Safe,
                         q_code: QCode::NONE,
                         note: "hub-spoof".into(),
+                    }],
+                )
+                .unwrap();
+                OpsEvent::ReceiveOpsBatch {
+                    carrier: self.peers[4],
+                    carrier_sig_valid: true,
+                    ops: vec![tx],
+                }
+            }
+            6 => {
+                // Non-coordinator `carol` trying to sign `AssignPost` (`F5`, `C20`).
+                let tx = SignedOpsTxV1::sign(
+                    &self.keypairs[2],
+                    &DST_CHANNEL_ID,
+                    50,
+                    51,
+                    100,
+                    vec![OpsAtomWire::AssignPost {
+                        target_author_prefix: self.peers[0].prefix8(),
+                        slot: 0,
+                        slot_inc: 1,
+                        slot_seq: 1,
+                        lamport: 1,
+                        state: TaskState::Assigned,
+                        confirmed: true,
+                        unit: "spoof".into(),
+                    }],
+                )
+                .unwrap();
+                OpsEvent::ReceiveOpsBatch {
+                    carrier: self.peers[2],
+                    carrier_sig_valid: true,
+                    ops: vec![tx],
+                }
+            }
+            _ => {
+                // Out-of-bounds `TeamCheckIn` slot (`slot: 9 >= max_teams_per_hub = 2`, `P5`).
+                let tx = SignedOpsTxV1::sign(
+                    &self.keypairs[4],
+                    &DST_CHANNEL_ID,
+                    50,
+                    52,
+                    100,
+                    vec![OpsAtomWire::TeamCheckIn {
+                        slot: 9,
+                        status: WelfareStatus::Help,
+                        active_in_field: true,
+                        headcount: 3,
+                        interval_mins: 15,
+                        geo: None,
+                        callsign: "oob".into(),
+                        sector: "ridge".into(),
                     }],
                 )
                 .unwrap();
@@ -2067,8 +2471,10 @@ fn run_seed(seed: u64, record: bool) -> DstCluster {
             36..46 if seed % 4 == 3 && step_num >= 60 => {
                 cluster.publish_coordinator_op(1, 6, &mut rng);
             }
+            46..54 if seed % 4 == 3 => cluster.publish_coordinator_op(1, 5, &mut rng),
             30..42 if seed % 4 == 1 => cluster.publish_coordinator_op(3, 5, &mut rng),
-            42..48 if seed % 4 == 1 => cluster.publish_random_local_op(4, &mut rng),
+            42..49 if seed % 4 == 1 => cluster.publish_random_local_op(4, &mut rng),
+            49..55 if seed % 4 == 1 => cluster.publish_coordinator_op(1, 5, &mut rng),
             _ => {
                 let dst = rng.gen_range(0..NODE_COUNT);
                 cluster.deliver_one(dst, &mut rng);
@@ -2560,6 +2966,53 @@ fn broken_states() -> Vec<(&'static str, Break)> {
         ("inv_f06_lamport_recovery", |c| {
             let rec = c.nodes[0].committed.bulletins.get_mut(&c.peers[3]);
             rec.expect("dana's bulletin").lamport = 0;
+        }),
+        ("inv_f5_board_v2_and_assign", |c| {
+            let key = BoardKey {
+                author: c.peers[0],
+                slot: 0,
+            };
+            let rec = c.nodes[0]
+                .committed
+                .board
+                .get_mut(&key)
+                .expect("ana's post");
+            rec.assignments.insert(
+                c.peers[3],
+                PostAssignmentRecord {
+                    slot_inc: 1,
+                    slot_seq: 1,
+                    inc: 1,
+                    seq: 1,
+                    lamport: 0,
+                    state: TaskState::Assigned,
+                    confirmed: false,
+                    unit: "eng1".into(),
+                    epoch_day: 100,
+                },
+            );
+        }),
+        ("inv_h03_team_checkins", |c| {
+            let tk = TeamKey {
+                hub: c.peers[4],
+                slot: 0,
+            };
+            c.nodes[0].committed.teams.insert(
+                tk,
+                TeamCheckInRecord {
+                    inc: 1,
+                    seq: 1,
+                    status: WelfareStatus::Safe,
+                    active_in_field: true,
+                    headcount: 3,
+                    interval_mins: 15,
+                    geo: None,
+                    callsign: String::new(),
+                    sector: "ridge".into(),
+                    epoch_day: 100,
+                    signer: c.peers[0],
+                },
+            );
         }),
     ]
 }

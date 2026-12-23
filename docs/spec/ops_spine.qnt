@@ -1,14 +1,16 @@
 // -*- mode: Bluespec; -*-
 // Open Lantern — Spine 5 Formal Specification (`lantern-ops`)
-// Covers: Commutative CRDT Roll Call & Mutual-Aid Board (`P1`), self-authenticating
-// author/hub signatures across forward-secret ferry/repair relays (`P2`, `C3`, `P7`),
-// clockless `(incarnation, tx_seq)` ordering with spare-device recovery (`P3`, `C4`),
-// all-or-nothing `OpsTx` batches + WAL durability gate (`P4`), per-Hub bounded guest
-// slots + quarantine (`P5`, `C2`), per-author bounded monotonic board slots with
-// anti-zombie pruning (`C1`, `C5`), revoked-member vouch stripping (`P6`, `C6`),
-// advisory coarse `epoch_day` age/clock-health projection (`C7`), and the `D15`/`D16`
-// lineage-bound roster: grow-only signed `RosterVouch` edges from anchored coordinators, with
-// the lineage-derived revoked set replacing `blocked_latch` as the trust filter.
+// Covers: Commutative CRDT Roll Call, V2 Mutual-Aid Board (`OpenPostV2`, `AssignPost`),
+// Field Team Accountability (`TeamCheckIn`), & Blob Pins (`P1`); self-authenticating
+// author/hub signatures across forward-secret ferry/repair relays (`P2`, `C3`, `P7`);
+// clockless `(incarnation, tx_seq)` ordering with spare-device recovery (`P3`, `C4`);
+// all-or-nothing `OpsTx` batches + WAL durability gate (`P4`); per-Hub bounded guest
+// slots + quarantine (`P5`, `C2`); per-author bounded monotonic board slots with
+// 8-tier `slot_reuse_priority` and anti-zombie pruning (`C1`, `C5`, `D8`); revoked-member
+// vouch/assignment stripping (`P6`, `C6`, `F5`); advisory coarse `epoch_day` age/clock-health
+// projection (`C7`); coordinator bulletins & self-excluding Lamport recovery (`C8`, `C9`, `F-06`);
+// and the `D15`/`D16` lineage-bound roster (including vouched Hubs `is_hub: true` and Hub/Coord
+// role standing `C18`–`C21`).
 
 module ops_spine {
 
@@ -22,7 +24,7 @@ module ops_spine {
   pure val ALL_PRINCIPALS: Set[str] = MEMBERS.union(HUB_RELAYS)
   // D15/D16: `MEMBERS`/`COORDINATORS`/`HUB_RELAYS` are every island's configured ANCHORS. The
   // candidates below are anchored nowhere: they become effective only through a live lineage of
-  // signed `RosterVouch` edges from an effective coordinator.
+  // signed `RosterVouch` edges from an effective coordinator (optionally with `is_coord`/`is_hub`).
   pure val VOUCH_CANDIDATES: Set[str] = Set("mia", "nik")
   pure val KNOWN_IDS: Set[str] = ALL_PRINCIPALS.union(VOUCH_CANDIDATES)
   // P5: per-voucher edge cap (Rust `OpsConfig::max_roster_vouches_per_voucher`, `1` in `quint_spine5`).
@@ -30,6 +32,7 @@ module ops_spine {
 
   pure val GUEST_SLOTS: Set[int] = Set(0, 1)
   pure val POST_SLOTS: Set[int] = Set(0, 1)
+  pure val TEAM_SLOTS: Set[int] = Set(0, 1)
   pure val KNOWN_BLOBS: Set[str] = Set("map_v1", "fw_v2")
 
   pure val MAX_EPOCH_STEP_DAYS: int = 30
@@ -47,6 +50,18 @@ module ops_spine {
   type PostKind =
     | PostNeed
     | PostOffer
+
+  type PostUrgency =
+    | UrgStandard
+    | UrgUrgent
+    | UrgEmergency
+
+  type TaskState =
+    | TaskUnassigned
+    | TaskAssigned
+    | TaskMatched
+    | TaskHold
+    | TaskDone
 
   type PostLifecycleView =
     | LifeOpen
@@ -95,27 +110,83 @@ module ops_spine {
     slot: int,
   }
 
+  // F5 + C18: per-coordinator task assignment register on a board post (`0x0A AssignPost`).
+  // `target_ver` is the `(slot_inc, slot_seq)` this assignment targets; it counts only on that version.
+  type AssignRecord = {
+    target_ver: (int, int),
+    inc: int,
+    seq: int,
+    lamport: int,
+    state: TaskState,
+    confirmed: bool,
+    unit: str,
+    epoch_day: int,
+  }
+
   // `(slot_inc, slot_seq)` is the version of the newest post body; only the author's
-  // `AtomOpenPost` sets it (`C18`). `slot_inc == 0` is a placeholder holding marks that arrived
-  // first. `author_closed` is the newest version the author closed, `(0, 0)` if none.
+  // `AtomOpenPost` / `AtomOpenPostV2` sets it (`C18`). `slot_inc == 0` is a placeholder holding
+  // marks or assignments that arrived first.
   type PostSlotRecord = {
     slot_inc: int,
     slot_seq: int,
     post_kind: PostKind,
     q_code: int,
+    urgency: PostUrgency,
+    confirmed: bool,
+    place: str,
+    body: str,
+    contact: str,
     epoch_day: int,
     responders: MarkRegister,
     author_closed: (int, int),
     coord_closers: MarkRegister,
+    assignments: str -> AssignRecord,
   }
 
   type PostView = {
     post_kind: PostKind,
     q_code: int,
+    urgency: PostUrgency,
+    confirmed: bool,
+    place: str,
+    body: str,
+    contact: str,
+    task_state: TaskState,
+    assigned_unit: str,
     lifecycle: PostLifecycleView,
     trust: TrustBadge,
     clock: ClockBadge,
     unanswered_need_top: bool,
+  }
+
+  // H-03 (`0x0B TeamCheckIn`): per-signer bounded field-team slots (`0..MAX_TEAM_SLOTS`).
+  type TeamKey = {
+    hub: str,
+    slot: int,
+  }
+
+  type TeamRecord = {
+    inc: int,
+    seq: int,
+    status: WelfareStatus,
+    active_in_field: bool,
+    headcount: int,
+    interval_mins: int,
+    callsign: str,
+    sector: str,
+    epoch_day: int,
+    signer: str,
+  }
+
+  type TeamView = {
+    status: WelfareStatus,
+    active_in_field: bool,
+    headcount: int,
+    interval_mins: int,
+    callsign: str,
+    sector: str,
+    trust: TrustBadge,
+    clock: ClockBadge,
   }
 
   type BlobPinView = {
@@ -135,6 +206,7 @@ module ops_spine {
     | NoBulletin
     | Pinned({ author: str, lamport: int, msg: str })
 
+  // Complete 12/12 `OpsAtomWire` sum type (`0x01`..=`0x0C`).
   type OpsAtom =
     | AtomMemberCheckIn({ status: WelfareStatus })
     | AtomGuestCheckIn({ slot: int, status: WelfareStatus })
@@ -151,6 +223,37 @@ module ops_spine {
         target_seq: int,
       })
     | AtomSetBulletin({ lamport: int, msg: str })
+    | AtomOpenPostV2({
+        slot: int,
+        slot_inc: int,
+        slot_seq: int,
+        post_kind: PostKind,
+        q_code: int,
+        urgency: PostUrgency,
+        confirmed: bool,
+        place: str,
+        body: str,
+        contact: str,
+      })
+    | AtomAssignPost({
+        target_author: str,
+        slot: int,
+        slot_inc: int,
+        slot_seq: int,
+        lamport: int,
+        state: TaskState,
+        confirmed: bool,
+        unit: str,
+      })
+    | AtomTeamCheckIn({
+        slot: int,
+        status: WelfareStatus,
+        active_in_field: bool,
+        headcount: int,
+        interval_mins: int,
+        callsign: str,
+        sector: str,
+      })
 
   type SignedCanonicalOp = {
     op_id: str,
@@ -200,6 +303,7 @@ module ops_spine {
     board: BoardKey -> PostSlotRecord,
     blob_pins: str -> Set[str],
     bulletins: str -> BulletinRecord,
+    teams: TeamKey -> TeamRecord,
     pq_burn_proofs: str -> str,
     // D15/D16: verified signed lineage edges (Rust `roster_vouches`), at most one per `(voucher, peer)`.
     roster_vouches: Set[RosterVouch],
@@ -253,8 +357,10 @@ module ops_spine {
     | FactBoardOpen(BoardKey)
     | FactBoardAnswered({ author: str, slot: int, responder: str })
     | FactBoardClosed({ author: str, slot: int, closer: str })
+    | FactBoardAssign({ author: str, slot: int, coord: str })
     | FactBlobPin({ blob_id: str, pinner: str })
     | FactBulletin(str)
+    | FactTeamCheckIn({ signer: str, slot: int })
 
   // D14: Public registered 32-byte PQ burn commitments (write-once per principal)
   // and their matching offline cold preimages (never stored in online field vaults).
@@ -284,11 +390,12 @@ module ops_spine {
   }
 
   // ---------------------------------------------------------------------------
-  // D15 / D16 lineage-bound roster
+  // D15 / D16 lineage-bound roster & Hub-role helpers
   // ---------------------------------------------------------------------------
 
   // Rust `PeerId` byte order of the conformance key bank (asserted in `ops_spine_itf.rs`):
-  // the per-voucher cap keeps the LOWEST-ranked peers.
+  // the per-voucher cap keeps the LOWEST-ranked peers, and equal-Lamport coordinator ties
+  // resolve to the HIGHEST-ranked `PeerId`.
   pure def peer_rank(p: str): int =
     if (p == "dana") 1 else if (p == "carol") 2 else if (p == "eve") 3 else if (p == "hub2") 4
     else if (p == "nik") 5 else if (p == "mia") 6 else if (p == "ana") 7 else if (p == "bo") 8
@@ -348,6 +455,25 @@ module ops_spine {
   pure def sidelined(r: Roster): Set[str] =
     r.revoked.union(r.members.union(r.hubs).exclude(r.coords))
 
+  pure def roll_call_guest_hubs(rc: SubjectKey -> CheckInRecord): Set[str] =
+    rc.keys().fold(Set(), (acc, subj) => match subj {
+      | SubjMember(_) => acc
+      | SubjGuest(g) => acc.union(Set(g.hub))
+    })
+
+  // D15 + F4: every Hub principal this node can identify for guest dispositions (`known_hub_relays`
+  // in `sync.rs`): effective `r.hubs`, every peer endorsed with `is_hub` in `roster_vouches`, and
+  // every Hub that already holds a guest row in `roll_call` (surviving cap eviction).
+  pure def known_hubs(store: CommittedOpsStore, r: Roster): Set[str] =
+    r.hubs
+      .union(store.roster_vouches.filter(e => e.is_hub).map(e => e.peer))
+      .union(roll_call_guest_hubs(store.roll_call))
+
+  // Hub-role analog of `sidelined`: the revoked, and every known Hub that lacks live Hub standing
+  // right now (`unhubbed_peers` in `engine.rs`).
+  pure def unhubbed(store: CommittedOpsStore, r: Roster): Set[str] =
+    r.revoked.union(known_hubs(store, r).exclude(r.hubs))
+
   // D15 + P1 + P5: order-independent join of an already-verified vouch. A duplicate
   // `(voucher, peer)` keeps the greater canonical encoding; then each voucher keeps its
   // `MAX_ROSTER_VOUCHES_PER_VOUCHER` lowest-`peer_rank` edges (deterministic top-K).
@@ -368,6 +494,7 @@ module ops_spine {
     board_view: BoardKey -> PostView,
     blob_view: str -> BlobPinView,
     bulletin: BulletinView,
+    teams_view: TeamKey -> TeamView,
   }
 
   // ===========================================================================
@@ -377,13 +504,16 @@ module ops_spine {
   pure def max_int(a: int, b: int): int =
     if (a >= b) a else b
 
+  pure def bool_rank(b: bool): int =
+    if (b) 1 else 0
+
   pure def pair_gt(i1: int, s1: int, i2: int, s2: int): bool =
     (i1 > i2) or ((i1 == i2) and (s1 > s2))
 
   pure def pair_lt(i1: int, s1: int, i2: int, s2: int): bool =
     (i1 < i2) or ((i1 == i2) and (s1 < s2))
 
-  // --- C18 mark registers ---------------------------------------------------
+  // --- C18 mark & assignment registers --------------------------------------
 
   pure def ver_gt(a: (int, int), b: (int, int)): bool = pair_gt(a._1, a._2, b._1, b._2)
   pure def ver_lt(a: (int, int), b: (int, int)): bool = pair_lt(a._1, a._2, b._1, b._2)
@@ -399,6 +529,10 @@ module ops_spine {
   // Drop marks for versions older than `v` (`P5`).
   pure def prune_marks(m: MarkRegister, v: (int, int)): MarkRegister =
     m.keys().filter(p => not(ver_lt(m.get(p), v))).mapBy(p => m.get(p))
+
+  // Drop assignments targeting versions older than `v` (`C18`, `P5`).
+  pure def prune_assignments(m: str -> AssignRecord, v: (int, int)): str -> AssignRecord =
+    m.keys().filter(c => not(ver_lt(m.get(c).target_ver, v))).mapBy(c => m.get(c))
 
   pure def row_ver(r: CheckInRecord): (int, int) = (r.inc, r.seq)
   pure def row_has_body(r: CheckInRecord): bool = r.inc > 0
@@ -418,33 +552,71 @@ module ops_spine {
       | StatusAway => 1
     }
 
-  pure def join_status_tie(a: WelfareStatus, b: WelfareStatus): WelfareStatus =
-    if (status_rank(a) >= status_rank(b)) a else b
-
   pure def kind_rank(k: PostKind): int =
     match k {
       | PostNeed => 2
       | PostOffer => 1
     }
 
-  pure def join_kind_tie(a: PostKind, b: PostKind): PostKind =
-    if (kind_rank(a) >= kind_rank(b)) a else b
+  pure def urgency_rank(u: PostUrgency): int =
+    match u {
+      | UrgStandard => 0
+      | UrgUrgent => 1
+      | UrgEmergency => 2
+    }
 
-  // F-01: Whole-record deterministic equivocation tie-breakers at equal `(inc, seq)` / `(slot_inc, slot_seq)`.
-  pure def checkin_equiv_beats(st1: WelfareStatus, ep1: int, st2: WelfareStatus, ep2: int): bool =
-    (status_rank(st1) > status_rank(st2)) or
-    ((status_rank(st1) == status_rank(st2)) and (ep1 > ep2))
+  pure def task_state_rank(s: TaskState): int =
+    match s {
+      | TaskUnassigned => 0
+      | TaskAssigned => 1
+      | TaskMatched => 2
+      | TaskHold => 3
+      | TaskDone => 4
+    }
 
-  pure def post_equiv_beats(
-    k1: PostKind, q1: int, e1: int,
-    k2: PostKind, q2: int, e2: int
-  ): bool =
-    (kind_rank(k1) > kind_rank(k2)) or
-    ((kind_rank(k1) == kind_rank(k2)) and (
-      (q1 > q2) or ((q1 == q2) and (e1 > e2))
-    ))
+  // ASCII-ordered canonical string ranks for deterministic whole-record equivocation joins (`F-01`).
+  pure def post_body_str_rank(s: str): int =
+    if (s == "") 0
+    else if (s == "cots") 1
+    else if (s == "fuel") 2
+    else if (s == "meds") 3
+    else if (s == "water") 4
+    else 5
 
-  // Lexicographic rank over bounded bulletin messages for equal-`(inc, seq)` whole-record join (`F-01`, `C8`).
+  pure def post_place_rank(s: str): int =
+    if (s == "") 0
+    else if (s == "gym") 1
+    else if (s == "hall") 2
+    else if (s == "ridge") 3
+    else 4
+
+  pure def post_contact_rank(s: str): int =
+    if (s == "") 0
+    else if (s == "desk1") 1
+    else if (s == "gate2") 2
+    else 3
+
+  pure def assign_unit_rank(s: str): int =
+    if (s == "") 0
+    else if (s == "eng1") 1
+    else if (s == "med2") 2
+    else if (s == "sar3") 3
+    else 4
+
+  pure def team_callsign_rank(s: str): int =
+    if (s == "") 0
+    else if (s == "eng1") 1
+    else if (s == "med2") 2
+    else if (s == "sar3") 3
+    else 4
+
+  pure def team_sector_rank(s: str): int =
+    if (s == "") 0
+    else if (s == "creek") 1
+    else if (s == "north") 2
+    else if (s == "ridge") 3
+    else 4
+
   pure def bulletin_msg_rank(m: str): int =
     if (m == "") 0
     else if (m == "all_clear") 1
@@ -457,63 +629,56 @@ module ops_spine {
     else if (m == "water") 8
     else 9
 
+  // F-01: Whole-record deterministic equivocation tie-breakers at equal `(inc, seq)` / `(slot_inc, slot_seq)`.
+  pure def checkin_equiv_beats(st1: WelfareStatus, ep1: int, st2: WelfareStatus, ep2: int): bool =
+    (status_rank(st1) > status_rank(st2)) or
+    ((status_rank(st1) == status_rank(st2)) and (ep1 > ep2))
+
+  // Mirrors Rust `post_body_rank` in `engine.rs`:
+  // `(post_kind.rank(), urgency.to_bits(), confirmed, q_code, body, place, contact, geo, epoch_day)`.
+  pure def post_equiv_beats(a: PostSlotRecord, b: PostSlotRecord): bool =
+    if (kind_rank(a.post_kind) != kind_rank(b.post_kind)) kind_rank(a.post_kind) > kind_rank(b.post_kind)
+    else if (urgency_rank(a.urgency) != urgency_rank(b.urgency)) urgency_rank(a.urgency) > urgency_rank(b.urgency)
+    else if (a.confirmed != b.confirmed) bool_rank(a.confirmed) > bool_rank(b.confirmed)
+    else if (a.q_code != b.q_code) a.q_code > b.q_code
+    else if (a.body != b.body) post_body_str_rank(a.body) > post_body_str_rank(b.body)
+    else if (a.place != b.place) post_place_rank(a.place) > post_place_rank(b.place)
+    else if (a.contact != b.contact) post_contact_rank(a.contact) > post_contact_rank(b.contact)
+    else a.epoch_day > b.epoch_day
+
+  // Mirrors Rust `OpsAtom::AssignPost` rank in `engine.rs`:
+  // `(target_ver, (inc, seq), lamport, state.rank(), confirmed, unit, epoch_day)`.
+  pure def assign_record_beats(a: AssignRecord, b: AssignRecord): bool =
+    if (a.target_ver != b.target_ver) ver_gt(a.target_ver, b.target_ver)
+    else if ((a.inc != b.inc) or (a.seq != b.seq)) pair_gt(a.inc, a.seq, b.inc, b.seq)
+    else if (a.lamport != b.lamport) a.lamport > b.lamport
+    else if (a.state != b.state) task_state_rank(a.state) > task_state_rank(b.state)
+    else if (a.confirmed != b.confirmed) bool_rank(a.confirmed) > bool_rank(b.confirmed)
+    else if (a.unit != b.unit) assign_unit_rank(a.unit) > assign_unit_rank(b.unit)
+    else a.epoch_day > b.epoch_day
+
+  // Mirrors Rust `OpsAtom::TeamCheckIn` equivocation tuple in `engine.rs`:
+  // `(status.rank(), active_in_field, headcount, interval_mins, geo, callsign, sector, epoch_day)`.
+  pure def team_equiv_beats(a: TeamRecord, b: TeamRecord): bool =
+    if (status_rank(a.status) != status_rank(b.status)) status_rank(a.status) > status_rank(b.status)
+    else if (a.active_in_field != b.active_in_field) bool_rank(a.active_in_field) > bool_rank(b.active_in_field)
+    else if (a.headcount != b.headcount) a.headcount > b.headcount
+    else if (a.interval_mins != b.interval_mins) a.interval_mins > b.interval_mins
+    else if (a.callsign != b.callsign) team_callsign_rank(a.callsign) > team_callsign_rank(b.callsign)
+    else if (a.sector != b.sector) team_sector_rank(a.sector) > team_sector_rank(b.sector)
+    else a.epoch_day > b.epoch_day
+
   pure def bulletin_equiv_beats(l1: int, m1: str, l2: int, m2: str): bool =
     (l1 > l2) or ((l1 == l2) and (bulletin_msg_rank(m1) > bulletin_msg_rank(m2)))
 
   // Deterministic content-addressed `OpHash` rank for `compact_op_log` tie-breaking (`F-01`, `C11`).
+  // Winning equivocation ops carry `"lo"` (rank 1) and losing equivocation ops carry `"hi"` (rank 2).
   pure def op_id_rank(id: str): int =
-    if (id == "ana_safe_1") 1
-    else if (id == "ana_safe_3") 2
-    else if (id == "ana_inc2_help_0") 3
-    else if (id == "bo_safe_mon") 4
-    else if (id == "ana_need_0_1") 5
-    else if (id == "bo_ans_ana") 6
-    else if (id == "bo_pin_map") 121
-    else if (id == "dana_close_ana_0_1") 7
-    else if (id == "ana_close_0_1") 8
-    else if (id == "ana_reuse_0_2") 9
-    else if (id == "carol_bad_tx") 10
-    else if (id == "carol_bad_close") 120
-    else if (id == "forged_ana_safe") 11
-    else if (id == "hub1_spoof_ana") 12
-    else if (id == "hub1_g0_help") 13
-    else if (id == "hub1_g1_safe") 14
-    else if (id == "eve_dismiss_hub1_g0") 15
-    else if (id == "dana_bulletin_water") 16
-    else if (id == "eve_bulletin_boil") 17
-    else if (id == "eve_bulletin_tie") 18
-    else if (id == "dana_bulletin_clear") 19
-    else if (id == "carol_forged_bulletin") 20
-    else if (id == "hub1_rot_safe") 21
-    else if (id == "bo_local_post") 22
-    else if (id == "ana_post_restore_sos") 23
-    else if (id == "ana_local_sos") 24
-    else if (id == "quantum_forged_ana_safe") 25
-    else if (id == "ana_eq_help_low") 101
-    else if (id == "ana_eq_safe_high") 102
-    else if (id == "dana_eq_bul_hi_low") 103
-    else if (id == "dana_eq_bul_lo_high") 104
-    else if (id == "hub2_g0_s1") 105
-    else if (id == "eve_dis_h2_g0_s1") 106
-    else if (id == "hub2_g1_s1") 107
-    else if (id == "dana_dis_h2_g1_s1") 108
-    else if (id == "hub2_g1_s3_reuse") 109
-    else if (id == "dana_keep_h2_g0_s1") 110
-    else if (id == "eve_bul_rogue_9") 111
-    else if (id == "dana_bul_counter_10") 112
-    else if (id == "dana_bul_heal") 113
-    else if (id == "eve_close_ana_0_1") 114
-    else if (id == "hub1_bad_pin_fw") 115
-    else if (id == "ana_pin_fw_v2") 116
-    else if (id == "hub2_g0_s4_help") 117
-    else if (id == "carol_ans_ana_unseen") 118
-    else if (id == "eve_dis_h1_g0_unseen") 119
-    else 0
+    if (id == "hi") 2 else 1
 
-  // C8: Deterministic coordinator tie-break for equal Lamport counters. Mirrors Rust's
-  // `PeerId` byte order for the conformance key bank (asserted in `ops_spine_itf.rs`).
-  pure def coord_rank(c: str): int =
-    if (c == "dana") 1 else if (c == "eve") 2 else 0
+  // C8 + F5: Deterministic coordinator tie-break for equal Lamport counters. Mirrors Rust's
+  // `PeerId` byte order for every anchored or vouched coordinator (`ops_spine_itf.rs`).
+  pure def coord_rank(c: str): int = peer_rank(c)
 
   // C8: `(l1, a1)` strictly beats `(l2, a2)` in `(lamport, coord_rank)` order.
   pure def bulletin_beats(l1: int, a1: str, l2: int, a2: str): bool =
@@ -531,6 +696,34 @@ module ops_spine {
       | _ => false
     })
 
+  // F5 + C18 + C20: live coordinators whose `AssignPost` register targets this exact post version.
+  pure def post_live_assign_coords(rec: PostSlotRecord, out: Set[str]): Set[str] =
+    rec.assignments.keys().exclude(out).filter(c => rec.assignments.get(c).target_ver == post_ver(rec))
+
+  // F5: `(a1, c1)` beats `(a2, c2)` in `(lamport, task_state_rank, coord_rank)` order.
+  pure def assign_beats(a1: AssignRecord, c1: str, a2: AssignRecord, c2: str): bool =
+    (a1.lamport > a2.lamport) or
+    ((a1.lamport == a2.lamport) and (
+      (task_state_rank(a1.state) > task_state_rank(a2.state)) or
+      ((a1.state == a2.state) and (coord_rank(c1) > coord_rank(c2)))
+    ))
+
+  // Singleton set `{winner}` of the winning live coordinator on `rec`, or `Set()` if none.
+  pure def post_winning_assign_coords(rec: PostSlotRecord, out: Set[str]): Set[str] = {
+    val live = post_live_assign_coords(rec, out)
+    live.filter(c1 =>
+      live.forall(c2 => (c1 == c2) or assign_beats(rec.assignments.get(c1), c1, rec.assignments.get(c2), c2))
+    )
+  }
+
+  // C20 + D8: `rec.confirmed` counts at open ONLY while `author` is a live coordinator (`not(out.contains(author))`),
+  // OR when the winning live coordinator assignment on `rec` sets `confirmed == true` (`types.rs:969`).
+  pure def post_confirmed_live(rec: PostSlotRecord, author: str, out: Set[str]): bool = {
+    val win = post_winning_assign_coords(rec, out)
+    (rec.confirmed and not(out.contains(author))) or
+    win.exists(c => rec.assignments.get(c).confirmed)
+  }
+
   // C7: Advisory coarse date projection (never drops check-ins/posts!).
   pure def project_clock(epoch_day: int, epoch_floor: int): ClockBadge =
     if ((epoch_day <= 0) or (epoch_day > epoch_floor + 1)) {
@@ -539,18 +732,21 @@ module ops_spine {
       AgeDays(max_int(0, epoch_floor - epoch_day))
     }
 
-  // C2 + C6: Pure projection of Roll Call, Board, and Blob Pins accounting for `blocked_latch`.
+  // C2 + C6 + C20 + F5: Pure projection of Roll Call, Board, Blob Pins, Bulletin, and Field Teams.
   pure def project_view(node: NodeState): ProjectedView = {
     val st = node.committed
+    val r_eff = node_roster(node)
     // D15: the lineage-derived revoked set replaces `blocked_latch` as the projection filter.
-    val blk = node_roster(node).revoked
+    val blk = r_eff.revoked
     // C20: coordinator marks count only while their signer is a live coordinator.
-    val out = sidelined(node_roster(node))
+    val out = sidelined(r_eff)
+    // D15 + C2: guest rows of a Hub without live Hub standing are residue.
+    val unhub = unhubbed(st, r_eff)
 
     val rc_keys = st.roll_call.keys().filter(subj => {
       val r = st.roll_call.get(subj)
-      // C15: a slot-wide dismissal hides the row only while its Hub is revoked.
-      val slot_dismissed = blk.contains(r.signer) and (r.dismissed_by.exclude(out).size() > 0)
+      // C15: a slot-wide dismissal hides the row only while its Hub lacks live Hub standing.
+      val slot_dismissed = unhub.contains(r.signer) and (r.dismissed_by.exclude(out).size() > 0)
       row_has_body(r) and (row_dismissed(r).exclude(out).size() == 0) and not(slot_dismissed)
     })
     val rc_view = rc_keys.mapBy(subj => {
@@ -560,7 +756,7 @@ module ops_spine {
             if (blk.contains(p)) TrustQuarantined else TrustVerified
         | SubjGuest(g) =>
             if (row_cleared(rec).exclude(out).size() > 0) TrustGuestViaHub
-            else if (blk.contains(g.hub)) TrustQuarantined
+            else if (unhub.contains(g.hub)) TrustQuarantined
             else TrustGuestViaHub
       }
       val clk = project_clock(rec.epoch_day, st.epoch_floor)
@@ -585,9 +781,19 @@ module ops_spine {
         else if (live_resps.size() > 0) LifeAnswered(live_resps)
         else LifeOpen
       val trust = if (blk.contains(k.author)) TrustQuarantined else TrustVerified
+      val win_coords = post_winning_assign_coords(rec, out)
+      val t_state = win_coords.fold(TaskUnassigned, (_acc, c) => rec.assignments.get(c).state)
+      val t_unit = win_coords.fold("", (_acc, c) => rec.assignments.get(c).unit)
       {
         post_kind: rec.post_kind,
         q_code: rec.q_code,
+        urgency: rec.urgency,
+        confirmed: post_confirmed_live(rec, k.author, out),
+        place: rec.place,
+        body: rec.body,
+        contact: rec.contact,
+        task_state: t_state,
+        assigned_unit: t_unit,
         lifecycle: life,
         trust: trust,
         clock: project_clock(rec.epoch_day, st.epoch_floor),
@@ -617,29 +823,47 @@ module ops_spine {
       if (r.msg == "") NoBulletin else Pinned({ author: a, lamport: r.lamport, msg: r.msg })
     })
 
+    val tm_view = st.teams.keys().mapBy(tk => {
+      val rec = st.teams.get(tk)
+      val trust = if (blk.contains(tk.hub)) TrustQuarantined else TrustVerified
+      {
+        status: rec.status,
+        active_in_field: rec.active_in_field,
+        headcount: rec.headcount,
+        interval_mins: rec.interval_mins,
+        callsign: rec.callsign,
+        sector: rec.sector,
+        trust: trust,
+        clock: project_clock(rec.epoch_day, st.epoch_floor),
+      }
+    })
+
     {
       roll_call_view: rc_view,
       board_view: bd_view,
       blob_view: bp_view,
       bulletin: bl_view,
+      teams_view: tm_view,
     }
   }
 
   // ===========================================================================
-  // 3. Atomic Validation & Commutative State Fold (`P1`–`P6`, `C1`–`C7`)
+  // 3. Atomic Validation & Commutative State Fold (`P1`–`P6`, `C1`–`C21`)
   // ===========================================================================
 
   // Validate a single atom for `signer`. If ANY atom in `op.atoms` fails, the
   // entire `SignedCanonicalOp` is rejected all-or-nothing (`P4`).
-  pure def atom_authorized(r: Roster, signer: str, atom: OpsAtom): bool =
+  pure def atom_authorized(r: Roster, khubs: Set[str], signer: str, atom: OpsAtom): bool =
     match atom {
       | AtomMemberCheckIn(_) =>
           // P2: Only keyed Flock members can update Member Roll Call rows; Hubs cannot!
           r.members.contains(signer)
       | AtomGuestCheckIn(g) =>
-          // C2: Only configured Shelter Hubs can publish bounded Guest slots!
+          // C2: Only effective Shelter Hubs can publish bounded Guest slots!
           r.hubs.contains(signer) and GUEST_SLOTS.contains(g.slot)
       | AtomOpenPost(p) =>
+          r.members.contains(signer) and POST_SLOTS.contains(p.slot) and (p.slot_inc >= 1) and (p.slot_seq >= 1)
+      | AtomOpenPostV2(p) =>
           r.members.contains(signer) and POST_SLOTS.contains(p.slot) and (p.slot_inc >= 1) and (p.slot_seq >= 1)
       | AtomMarkAnswered(a) =>
           // C1: Any Flock member can mark Answered; Hubs/guests cannot!
@@ -649,17 +873,27 @@ module ops_spine {
           r.members.contains(signer) and r.members.contains(c.target_author) and
           ((signer == c.target_author) or r.coords.contains(signer)) and
           POST_SLOTS.contains(c.slot) and (c.slot_inc >= 1) and (c.slot_seq >= 1)
+      | AtomAssignPost(ap) =>
+          // F5 + C20: ONLY designated Coordinators can assign/confirm tasks within bounded Lamport range!
+          r.coords.contains(signer) and r.members.contains(ap.target_author) and
+          POST_SLOTS.contains(ap.slot) and (ap.slot_inc >= 1) and (ap.slot_seq >= 1) and
+          (ap.lamport >= 1) and (ap.lamport <= MAX_LAMPORT)
       | AtomPinBlob(b) =>
           r.members.contains(signer) and KNOWN_BLOBS.contains(b.blob_id)
       | AtomDismissQuarantined(cq) =>
-          r.coords.contains(signer) and r.hubs.contains(cq.hub) and GUEST_SLOTS.contains(cq.slot)
+          r.coords.contains(signer) and khubs.contains(cq.hub) and GUEST_SLOTS.contains(cq.slot)
       | AtomSetGuestDisposition(gd) =>
-          // F-05: Version-bound guest Keep | Dismiss disposition authorized only for Coordinators.
-          r.coords.contains(signer) and r.hubs.contains(gd.hub) and GUEST_SLOTS.contains(gd.slot) and
+          // F-05 + F4: Version-bound guest Keep | Dismiss authorized for Coordinators on any known Hub.
+          r.coords.contains(signer) and khubs.contains(gd.hub) and GUEST_SLOTS.contains(gd.slot) and
           (gd.target_inc >= 1) and (gd.target_seq >= 1)
       | AtomSetBulletin(b) =>
           // C8 + F-06: ONLY designated Coordinators can pin or clear the bulletin within bounded Lamport range!
           r.coords.contains(signer) and (b.lamport >= 1) and (b.lamport <= MAX_LAMPORT)
+      | AtomTeamCheckIn(tc) =>
+          // H-03 (`0x0B`): Any known principal (member or Hub) can update its own bounded team slots!
+          (r.members.contains(signer) or r.hubs.contains(signer)) and
+          TEAM_SLOTS.contains(tc.slot) and (tc.callsign != "") and
+          (tc.headcount >= 0) and (tc.interval_mins >= 0)
     }
 
   // C20: an atom only a coordinator may sign: every coordinator-only kind, and a close of
@@ -669,6 +903,7 @@ module ops_spine {
       | AtomDismissQuarantined(_) => true
       | AtomSetGuestDisposition(_) => true
       | AtomSetBulletin(_) => true
+      | AtomAssignPost(_) => true
       | AtomClosePost(c) => c.target_author != signer
       | _ => false
     }
@@ -676,11 +911,22 @@ module ops_spine {
   pure def op_acts_as_coordinator(op: SignedCanonicalOp): bool =
     op.atoms.foldl(false, (acc, at) => acc or atom_needs_coordinator(op.signer, at))
 
+  // C20 + C21 (Hub-role analog): an atom only a Hub may sign (`GuestCheckIn`).
+  pure def atom_needs_hub(atom: OpsAtom): bool =
+    match atom {
+      | AtomGuestCheckIn(_) => true
+      | _ => false
+    }
+
+  pure def op_acts_as_hub(op: SignedCanonicalOp): bool =
+    op.atoms.foldl(false, (acc, at) => acc or atom_needs_hub(at))
+
   // C21: the other peer whose entry an atom marks ("" if none, or the signer's own).
   pure def atom_marks_entry_of(signer: str, atom: OpsAtom): str = {
     val target = match atom {
       | AtomMarkAnswered(a) => a.target_author
       | AtomClosePost(c) => c.target_author
+      | AtomAssignPost(ap) => ap.target_author
       | AtomDismissQuarantined(cq) => cq.hub
       | AtomSetGuestDisposition(gd) => gd.hub
       | _ => ""
@@ -689,17 +935,18 @@ module ops_spine {
   }
 
   // C21: one signature covers all atoms, and an op is held back whole while its signer lacks
-  // the coordinator role (`C20`) or the peer whose entry it marks has no lineage (`C19`). So
-  // all its atoms must wait on the same things (Rust `SignedOpsTxV1::standing`).
+  // the coordinator or Hub role (`C20`) or the peer whose entry it marks has no lineage (`C19`).
+  // So all its atoms must wait on the same things (Rust `SignedOpsTxV1::standing`).
   pure def op_one_standing(op: SignedCanonicalOp): bool =
     (op.atoms.length() == 0) or {
       val first = op.atoms[0]
       op.atoms.foldl(true, (acc, at) => acc and
         (atom_needs_coordinator(op.signer, at) == atom_needs_coordinator(op.signer, first)) and
+        (atom_needs_hub(at) == atom_needs_hub(first)) and
         (atom_marks_entry_of(op.signer, at) == atom_marks_entry_of(op.signer, first)))
     }
 
-  pure def op_valid_for_node(r: Roster, op: SignedCanonicalOp): bool =
+  pure def op_valid_for_node(r: Roster, khubs: Set[str], op: SignedCanonicalOp): bool =
     // C3 + P2 + P6 + D15: Require valid inner author/hub signature, a LIVE principal of the
     // effective roster (anchored or live lineage, not revoked), positive (inc, seq), and EVERY
     // atom in the transaction valid (`P4` all-or-nothing!).
@@ -709,17 +956,23 @@ module ops_spine {
     (op.seq >= 1) and
     (op.atoms.length() >= 1) and
     op_one_standing(op) and
-    op.atoms.foldl(true, (acc, at) => acc and atom_authorized(r, op.signer, at))
+    op.atoms.foldl(true, (acc, at) => acc and atom_authorized(r, khubs, op.signer, at))
 
   pure val EMPTY_SLOT_REC: PostSlotRecord = {
     slot_inc: 0,
     slot_seq: 0,
     post_kind: PostOffer,
     q_code: 0,
+    urgency: UrgStandard,
+    confirmed: false,
+    place: "",
+    body: "",
+    contact: "",
     epoch_day: 0,
     responders: Map(),
     author_closed: (0, 0),
     coord_closers: Map(),
+    assignments: Map(),
   }
 
   pure def empty_row(signer: str): CheckInRecord = {
@@ -757,6 +1010,30 @@ module ops_spine {
     }
   }
 
+  // Join an author's `AtomOpenPost` or `AtomOpenPostV2` body into its slot (`C5`, `F-01`, `C18`).
+  pure def merge_open_post(
+    store: CommittedOpsStore,
+    bkey: BoardKey,
+    incoming: PostSlotRecord
+  ): CommittedOpsStore = {
+    val cur = if (store.board.keys().contains(bkey)) store.board.get(bkey) else EMPTY_SLOT_REC
+    val ver = post_ver(incoming)
+    val newer = ver_gt(ver, post_ver(cur))
+    val equal_wins = (ver == post_ver(cur)) and post_equiv_beats(incoming, cur)
+    if (newer or equal_wins) {
+      val fresh: PostSlotRecord = {
+        ...incoming,
+        responders: prune_marks(cur.responders, ver),
+        author_closed: if (ver_lt(cur.author_closed, ver)) (0, 0) else cur.author_closed,
+        coord_closers: prune_marks(cur.coord_closers, ver),
+        assignments: prune_assignments(cur.assignments, ver),
+      }
+      { ...store, board: store.board.put(bkey, fresh) }
+    } else {
+      store
+    }
+  }
+
   pure def apply_atom(store: CommittedOpsStore, op: SignedCanonicalOp, atom: OpsAtom): CommittedOpsStore =
     match atom {
       | AtomMemberCheckIn(mc) => {
@@ -773,30 +1050,33 @@ module ops_spine {
 
       | AtomOpenPost(op_post) => {
           val bkey: BoardKey = { author: op.signer, slot: op_post.slot }
-          val cur = if (store.board.keys().contains(bkey)) store.board.get(bkey) else EMPTY_SLOT_REC
-          val ver = (op_post.slot_inc, op_post.slot_seq)
-          // C5: Anti-zombie monotonic slot lattice!
-          val newer = ver_gt(ver, post_ver(cur))
-          // Equal (slot_inc, slot_seq): whole-record tie-break (`F-01`).
-          val equal_wins =
-            (ver == post_ver(cur)) and
-            post_equiv_beats(op_post.post_kind, op_post.q_code, op.epoch_day, cur.post_kind, cur.q_code, cur.epoch_day)
-          if (newer or equal_wins) {
-            // C18: marks waiting for this version start to count; older ones are dropped.
-            val fresh: PostSlotRecord = {
-              slot_inc: op_post.slot_inc,
-              slot_seq: op_post.slot_seq,
-              post_kind: op_post.post_kind,
-              q_code: op_post.q_code,
-              epoch_day: op.epoch_day,
-              responders: prune_marks(cur.responders, ver),
-              author_closed: if (ver_lt(cur.author_closed, ver)) (0, 0) else cur.author_closed,
-              coord_closers: prune_marks(cur.coord_closers, ver),
-            }
-            { ...store, board: store.board.put(bkey, fresh) }
-          } else {
-            store
+          val incoming: PostSlotRecord = {
+            ...EMPTY_SLOT_REC,
+            slot_inc: op_post.slot_inc,
+            slot_seq: op_post.slot_seq,
+            post_kind: op_post.post_kind,
+            q_code: op_post.q_code,
+            epoch_day: op.epoch_day,
           }
+          merge_open_post(store, bkey, incoming)
+        }
+
+      | AtomOpenPostV2(p2) => {
+          val bkey: BoardKey = { author: op.signer, slot: p2.slot }
+          val incoming: PostSlotRecord = {
+            ...EMPTY_SLOT_REC,
+            slot_inc: p2.slot_inc,
+            slot_seq: p2.slot_seq,
+            post_kind: p2.post_kind,
+            q_code: p2.q_code,
+            urgency: p2.urgency,
+            confirmed: p2.confirmed,
+            place: p2.place,
+            body: p2.body,
+            contact: p2.contact,
+            epoch_day: op.epoch_day,
+          }
+          merge_open_post(store, bkey, incoming)
         }
 
       | AtomMarkAnswered(ans) => {
@@ -826,6 +1106,34 @@ module ops_spine {
               coord_closers: if (is_auth) cur.coord_closers else raise_mark(cur.coord_closers, op.signer, ver),
             }
             { ...store, board: store.board.put(bkey, merged) }
+          }
+        }
+
+      | AtomAssignPost(ap) => {
+          val bkey: BoardKey = { author: ap.target_author, slot: ap.slot }
+          val cur = if (store.board.keys().contains(bkey)) store.board.get(bkey) else EMPTY_SLOT_REC
+          val ver = (ap.slot_inc, ap.slot_seq)
+          if (ver_lt(ver, post_ver(cur))) {
+            store
+          } else {
+            val incoming: AssignRecord = {
+              target_ver: ver,
+              inc: op.inc,
+              seq: op.seq,
+              lamport: ap.lamport,
+              state: ap.state,
+              confirmed: ap.confirmed,
+              unit: ap.unit,
+              epoch_day: op.epoch_day,
+            }
+            val replace =
+              not(cur.assignments.keys().contains(op.signer)) or
+              assign_record_beats(incoming, cur.assignments.get(op.signer))
+            if (replace) {
+              { ...store, board: store.board.put(bkey, { ...cur, assignments: cur.assignments.put(op.signer, incoming) }) }
+            } else {
+              store
+            }
           }
         }
 
@@ -875,11 +1183,41 @@ module ops_spine {
             store
           }
         }
+
+      | AtomTeamCheckIn(tc) => {
+          val tkey: TeamKey = { hub: op.signer, slot: tc.slot }
+          val incoming: TeamRecord = {
+            inc: op.inc,
+            seq: op.seq,
+            status: tc.status,
+            active_in_field: tc.active_in_field,
+            headcount: tc.headcount,
+            interval_mins: tc.interval_mins,
+            callsign: tc.callsign,
+            sector: tc.sector,
+            epoch_day: op.epoch_day,
+            signer: op.signer,
+          }
+          val newer =
+            not(store.teams.keys().contains(tkey)) or
+            pair_gt(op.inc, op.seq, store.teams.get(tkey).inc, store.teams.get(tkey).seq)
+          val equal_wins =
+            store.teams.keys().contains(tkey) and
+            (op.inc == store.teams.get(tkey).inc) and
+            (op.seq == store.teams.get(tkey).seq) and
+            team_equiv_beats(incoming, store.teams.get(tkey))
+          if (newer or equal_wins) {
+            { ...store, teams: store.teams.put(tkey, incoming) }
+          } else {
+            store
+          }
+        }
     }
 
   // Apply one validated `SignedCanonicalOp` atomically (`P4`) + C4 high-water auto-bump check.
-  pure def apply_canonical_op(self_id: str, r: Roster, store: CommittedOpsStore, op: SignedCanonicalOp): CommittedOpsStore =
-    if (not(op_valid_for_node(r, op))) {
+  pure def apply_canonical_op(self_id: str, r: Roster, store: CommittedOpsStore, op: SignedCanonicalOp): CommittedOpsStore = {
+    val khubs = known_hubs(store, r)
+    if (not(op_valid_for_node(r, khubs, op))) {
       store
     } else {
       val folded = op.atoms.foldl(store, (acc, at) => apply_atom(acc, op, at))
@@ -905,6 +1243,7 @@ module ops_spine {
         applied_log: folded.applied_log.union(Set(op)),
       }
     }
+  }
 
   // ===========================================================================
   // 4. Deterministic Slot Allocators, Lamport Recovery & Compaction (`C2`, `C5`, `F-01`, `F-06`)
@@ -921,6 +1260,13 @@ module ops_spine {
       others.fold(0, (mx, a) => max_int(mx, store.bulletins.get(a).lamport)) + 1
     }
 
+  // F-06 (Board analogue): Self-excluding next `AssignPost` Lamport counter for `coord` on `rec`
+  // (`PostSlotRecord::next_assign_lamport_for` in `types.rs`).
+  pure def next_assign_lamport_for(rec: PostSlotRecord, out: Set[str], coord: str): int = {
+    val others = post_live_assign_coords(rec, out).filter(c => c != coord)
+    others.fold(0, (mx, c) => max_int(mx, rec.assignments.get(c).lamport)) + 1
+  }
+
   // F-01: Check that `atom` inside `op` matches the winning payload fields in `store` (not merely `(inc, seq)`).
   pure def atom_payload_matches_winner(store: CommittedOpsStore, op: SignedCanonicalOp, atom: OpsAtom): bool =
     match atom {
@@ -934,11 +1280,36 @@ module ops_spine {
         }
       | AtomOpenPost(p) => {
           val rec = store.board.get({ author: op.signer, slot: p.slot })
-          (rec.post_kind == p.post_kind) and (rec.q_code == p.q_code) and (rec.epoch_day == op.epoch_day)
+          (rec.post_kind == p.post_kind) and (rec.q_code == p.q_code) and
+          (rec.urgency == UrgStandard) and not(rec.confirmed) and
+          (rec.place == "") and (rec.body == "") and (rec.contact == "") and
+          (rec.epoch_day == op.epoch_day)
+        }
+      | AtomOpenPostV2(p2) => {
+          val rec = store.board.get({ author: op.signer, slot: p2.slot })
+          (rec.post_kind == p2.post_kind) and (rec.q_code == p2.q_code) and
+          (rec.urgency == p2.urgency) and (rec.confirmed == p2.confirmed) and
+          (rec.place == p2.place) and (rec.body == p2.body) and (rec.contact == p2.contact) and
+          (rec.epoch_day == op.epoch_day)
+        }
+      | AtomAssignPost(ap) => {
+          val rec = store.board.get({ author: ap.target_author, slot: ap.slot })
+          val ar = rec.assignments.get(op.signer)
+          (ar.target_ver == (ap.slot_inc, ap.slot_seq)) and
+          (ar.lamport == ap.lamport) and (ar.state == ap.state) and
+          (ar.confirmed == ap.confirmed) and (ar.unit == ap.unit) and
+          (ar.epoch_day == op.epoch_day)
         }
       | AtomSetBulletin(sb) => {
           val rec = store.bulletins.get(op.signer)
           (rec.lamport == sb.lamport) and (rec.msg == sb.msg)
+        }
+      | AtomTeamCheckIn(tc) => {
+          val rec = store.teams.get({ hub: op.signer, slot: tc.slot })
+          (rec.status == tc.status) and (rec.active_in_field == tc.active_in_field) and
+          (rec.headcount == tc.headcount) and (rec.interval_mins == tc.interval_mins) and
+          (rec.callsign == tc.callsign) and (rec.sector == tc.sector) and
+          (rec.epoch_day == op.epoch_day)
         }
       | _ => true
     }
@@ -980,6 +1351,19 @@ module ops_spine {
             (store.board.get(bkey).slot_seq == p.slot_seq) and
             payload_ok
           ) {
+            Set(FactBoardOpen({ author: op.signer, slot: p.slot }))
+          } else {
+            Set()
+          }
+        }
+      | AtomOpenPostV2(p2) => {
+          val bkey: BoardKey = { author: op.signer, slot: p2.slot }
+          if (
+            store.board.keys().contains(bkey) and
+            (store.board.get(bkey).slot_inc == p2.slot_inc) and
+            (store.board.get(bkey).slot_seq == p2.slot_seq) and
+            payload_ok
+          ) {
             Set(FactBoardOpen(bkey))
           } else {
             Set()
@@ -1004,6 +1388,20 @@ module ops_spine {
              else marks_at(store.board.get(bkey).coord_closers, (c.slot_inc, c.slot_seq)).contains(op.signer))
           ) {
             Set(FactBoardClosed({ author: c.target_author, slot: c.slot, closer: op.signer }))
+          } else {
+            Set()
+          }
+        }
+      | AtomAssignPost(ap) => {
+          val bkey: BoardKey = { author: ap.target_author, slot: ap.slot }
+          if (
+            store.board.keys().contains(bkey) and
+            store.board.get(bkey).assignments.keys().contains(op.signer) and
+            (store.board.get(bkey).assignments.get(op.signer).inc == op.inc) and
+            (store.board.get(bkey).assignments.get(op.signer).seq == op.seq) and
+            payload_ok
+          ) {
+            Set(FactBoardAssign({ author: ap.target_author, slot: ap.slot, coord: op.signer }))
           } else {
             Set()
           }
@@ -1051,6 +1449,19 @@ module ops_spine {
           } else {
             Set()
           }
+      | AtomTeamCheckIn(tc) => {
+          val tkey: TeamKey = { hub: op.signer, slot: tc.slot }
+          if (
+            store.teams.keys().contains(tkey) and
+            (store.teams.get(tkey).inc == op.inc) and
+            (store.teams.get(tkey).seq == op.seq) and
+            payload_ok
+          ) {
+            Set(FactTeamCheckIn({ signer: op.signer, slot: tc.slot }))
+          } else {
+            Set()
+          }
+        }
     }
   }
 
@@ -1061,24 +1472,35 @@ module ops_spine {
     pair_gt(a.inc, a.seq, b.inc, b.seq) or
     ((a.inc == b.inc) and (a.seq == b.seq) and (op_id_rank(a.op_id) > op_id_rank(b.op_id)))
 
-  // C19: principals whose entries `op` marks.
-  pure def op_targets(op: SignedCanonicalOp): Set[str] =
+  // C19: member authors whose board posts `op` marks.
+  pure def op_post_targets(op: SignedCanonicalOp): Set[str] =
     op.atoms.foldl(Set(), (acc, at) => match at {
       | AtomMarkAnswered(a) => acc.union(Set(a.target_author))
       | AtomClosePost(c) => acc.union(Set(c.target_author))
+      | AtomAssignPost(ap) => acc.union(Set(ap.target_author))
+      | _ => acc
+    })
+
+  // C19 + F4: Hub principals whose guest rows `op` marks.
+  pure def op_hub_targets(op: SignedCanonicalOp): Set[str] =
+    op.atoms.foldl(Set(), (acc, at) => match at {
       | AtomDismissQuarantined(cq) => acc.union(Set(cq.hub))
       | AtomSetGuestDisposition(gd) => acc.union(Set(gd.hub))
       | _ => acc
     })
 
-  // C19: an op is dormant while its signer, or a peer whose entry it marks, has lost every live
-  // lineage without being blocked (`revoked` minus `blocked`). That peer may be vouched for
-  // again, so the op is kept untouched and left out of sync until then.
-  // C20: likewise while it acts as coordinator for a signer who is not a live coordinator.
-  pure def op_dormant(op: SignedCanonicalOp, blocked: Set[str], r: Roster): bool = {
+  // C19 + C20 + F4: an op is dormant while its signer or a board author it marks has lost every
+  // live lineage without being blocked (`revoked \ blocked`), while a guest disposition targets a
+  // non-effective vouched Hub (`known_hubs \ r.hubs`), or while it acts as coordinator or Hub for
+  // a signer who does not hold that role now (`DormantOps::covers` in `sync.rs`).
+  pure def op_dormant(op: SignedCanonicalOp, store: CommittedOpsStore, blocked: Set[str], r: Roster): bool = {
     val unrooted = r.revoked.exclude(blocked)
-    unrooted.contains(op.signer) or (op_targets(op).intersect(unrooted).size() > 0) or
-    (op_acts_as_coordinator(op) and sidelined(r).contains(op.signer))
+    val dormant_hubs = known_hubs(store, r).exclude(r.hubs)
+    unrooted.contains(op.signer) or
+    (op_post_targets(op).intersect(unrooted).size() > 0) or
+    (op_hub_targets(op).intersect(dormant_hubs).size() > 0) or
+    (op_acts_as_coordinator(op) and sidelined(r).contains(op.signer)) or
+    (op_acts_as_hub(op) and not(r.hubs.contains(op.signer)))
   }
 
   // F-01 + C11 + P6: Prune `store.op_log` down to canonical winning transactions per live fact.
@@ -1086,7 +1508,7 @@ module ops_spine {
   // (mirrors Rust `lantern_ops::compact_op_log`). Dormant ops are kept as they are (`C19`).
   pure def compact_op_log(store: CommittedOpsStore, blocked: Set[str], r: Roster): CommittedOpsStore = {
     val revoked = r.revoked
-    val dormant_ops = store.op_log.filter(op => not(blocked.contains(op.signer)) and op_dormant(op, blocked, r))
+    val dormant_ops = store.op_log.filter(op => not(blocked.contains(op.signer)) and op_dormant(op, store, blocked, r))
     val live_ops = store.op_log.filter(op => not(revoked.contains(op.signer))).exclude(dormant_ops)
     val all_facts = live_ops.fold(Set(), (acc, op) => acc.union(op_supporting_facts(store, op)))
     val kept_ops = all_facts.fold(Set(), (kept, fk) => {
@@ -1121,19 +1543,25 @@ module ops_spine {
     }
   }
 
-  // C5: Pick a post slot in `0..1` for `author`, choosing unused/Closed first,
-  // then Answered, then Open Offer before EVER overwriting an Open Need!
-  // `blocked` filters members' answers, `out` (the sidelined) filters coordinator closes (`C20`).
-  pure def slot_reuse_priority(rec: PostSlotRecord, blocked: Set[str], out: Set[str]): int = {
+  // C5 + D8: 8-tier board slot reuse priority (`engine.rs:667`):
+  // `Unused(0) < Closed(1) < Answered(2) < Open Offer(3) < Standard Need(4)
+  //  < Urgent Need(5) < Emergency Need(6) < Confirmed Need(7)`.
+  // `blocked` filters members' answers, `out` (the sidelined) filters coordinator marks (`C20`).
+  pure def slot_reuse_priority(rec: PostSlotRecord, author: str, blocked: Set[str], out: Set[str]): int = {
     if (not(post_has_body(rec))) {
-      0 // Unused: best to reuse
+      0
     } else {
       val is_closed = post_author_closed(rec) or (post_coord_closers(rec).exclude(out).size() > 0)
       val is_answered = post_responders(rec).exclude(blocked).size() > 0
       if (is_closed) 1
       else if (is_answered) 2
       else if (rec.post_kind == PostOffer) 3
-      else 4 // Active unanswered Open Need: protect at all costs!
+      else if (post_confirmed_live(rec, author, out)) 7
+      else match rec.urgency {
+        | UrgStandard => 4
+        | UrgUrgent => 5
+        | UrgEmergency => 6
+      }
     }
   }
 
@@ -1142,8 +1570,8 @@ module ops_spine {
     val k1: BoardKey = { author: author, slot: 1 }
     val r0 = if (store.board.keys().contains(k0)) store.board.get(k0) else EMPTY_SLOT_REC
     val r1 = if (store.board.keys().contains(k1)) store.board.get(k1) else EMPTY_SLOT_REC
-    val p0 = slot_reuse_priority(r0, blocked, out)
-    val p1 = slot_reuse_priority(r1, blocked, out)
+    val p0 = slot_reuse_priority(r0, author, blocked, out)
+    val p1 = slot_reuse_priority(r1, author, blocked, out)
     val chosen =
       if (p0 < p1) 0
       else if (p1 < p0) 1
@@ -1170,6 +1598,7 @@ module ops_spine {
       board: Map(),
       blob_pins: Map(),
       bulletins: Map(),
+      teams: Map(),
       pq_burn_proofs: Map(),
       roster_vouches: Set(),
       self_burn_commits: Set(),
@@ -1233,8 +1662,7 @@ module ops_spine {
     }
 
   // [owner] BlockPeer: latches permanently across DiskCommitFail (`P6`), cancels
-  // in-flight staged delta if signed/carried by `peer`, and purges `peer`'s raw ops from `op_log`
-  // while preserving `SubjMember(peer)` / `SubjGuest(peer, *)` rows in `Quarantined` view (`C2`, `C6`).
+  // in-flight staged delta if signed/carried by `peer`, and preserves residue in `Quarantined` view.
   pure def node_block_peer(node: NodeState, peer: str): (NodeState, Set[OpsEffect]) = {
     val next_blk = node.blocked_latch.union(Set(peer))
     val next_staged = match node.staged {
@@ -1306,7 +1734,8 @@ module ops_spine {
         author_sig_valid: true,
       }
       val r = node_roster(node)
-      if (not(op_valid_for_node(r, op))) {
+      val khubs = known_hubs(node.committed, r)
+      if (not(op_valid_for_node(r, khubs, op))) {
         (node, Set())
       } else {
         val base_store = { ...node.committed, local_seq: next_seq }
@@ -1328,7 +1757,8 @@ module ops_spine {
       (node, Set())
     } else {
       val r = node_roster(node)
-      val valid_ops = ops.select(op => op_valid_for_node(r, op))
+      val khubs = known_hubs(node.committed, r)
+      val valid_ops = ops.select(op => op_valid_for_node(r, khubs, op))
       if (valid_ops.length() == 0) {
         (node, Set())
       } else {
@@ -1371,7 +1801,7 @@ module ops_spine {
     val r = node_roster(sender)
     sender.committed.op_log
       .exclude(peer_known_ops)
-      .filter(op => not(r.revoked.contains(op.signer)) and not(op_dormant(op, sender.blocked_latch, r)))
+      .filter(op => not(r.revoked.contains(op.signer)) and not(op_dormant(op, sender.committed, sender.blocked_latch, r)))
   }
 
   // [ext] D14 Anti-entropy PQ burn repair (`P1`, `P7`): returns targets whose verified
@@ -1416,8 +1846,7 @@ module ops_spine {
       (node, Set())
     } else {
       val next_edges = edge_join(node.committed.roster_vouches, v)
-      // C16: a commitment claimed for anyone but the voucher itself is never accepted. (Rust also
-      // caps these at `MAX_SELF_BURN_COMMITS_PER_PEER`, above the two modeled here.)
+      // C16: a commitment claimed for anyone but the voucher itself is never accepted.
       val next_commits =
         if (v.commit != "" and v.voucher == v.peer)
           node.committed.self_burn_commits.union(Set({ peer: v.peer, commit: v.commit }))
@@ -1435,8 +1864,301 @@ module ops_spine {
     }
 
   // ===========================================================================
-  // 6. Two-Island Simulation Harness & Ghost Observers (`east` <-> `west`)
+  // 6. Parametric Op Constructors & Two-Island Simulation Harness (`east` <-> `west`)
   // ===========================================================================
+
+  pure def mk_op(signer: str, inc: int, seq: int, ep: int, atoms: List[OpsAtom]): SignedCanonicalOp = {
+    op_id: "lo",
+    signer: signer,
+    inc: inc,
+    seq: seq,
+    epoch_day: ep,
+    atoms: atoms,
+    author_sig_valid: true,
+  }
+
+  pure def mk_op_id(id: str, signer: str, inc: int, seq: int, ep: int, atoms: List[OpsAtom]): SignedCanonicalOp = {
+    op_id: id,
+    signer: signer,
+    inc: inc,
+    seq: seq,
+    epoch_day: ep,
+    atoms: atoms,
+    author_sig_valid: true,
+  }
+
+  pure def mk_forged_op(signer: str, inc: int, seq: int, ep: int, atoms: List[OpsAtom]): SignedCanonicalOp = {
+    op_id: "forged",
+    signer: signer,
+    inc: inc,
+    seq: seq,
+    epoch_day: ep,
+    atoms: atoms,
+    author_sig_valid: false,
+  }
+
+  // Canonical anchor & adversarial operations used across parametric draws and order checks.
+  pure val OP_ANA_RESTORED_HELP_DEAD_CLOCK: SignedCanonicalOp =
+    mk_op("ana", 2, 1, 0, [AtomMemberCheckIn({ status: StatusHelp })])
+  pure val OP_FORGED_ANA_SAFE_BY_CARRIER: SignedCanonicalOp =
+    mk_forged_op("ana", 9, 9, 104, [AtomMemberCheckIn({ status: StatusSafe })])
+  pure val OP_ANA_NEED_0_1: SignedCanonicalOp =
+    mk_op("ana", 1, 2, 100, [AtomOpenPost({ slot: 0, slot_inc: 1, slot_seq: 1, post_kind: PostNeed, q_code: 1 })])
+  pure val OP_CAROL_BAD_CLOSE: SignedCanonicalOp =
+    mk_op("carol", 1, 10, 100, [AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 })])
+
+  // F-01 equivocation pairs where the winning payload deliberately carries `"lo"` (rank 1)
+  // while the losing payload carries `"hi"` (rank 2).
+  pure val OP_ANA_EQUIV_HELP_LOWHASH: SignedCanonicalOp =
+    mk_op_id("lo", "ana", 1, 6, 101, [AtomMemberCheckIn({ status: StatusHelp })])
+  pure val OP_ANA_EQUIV_SAFE_HIGHHASH: SignedCanonicalOp =
+    mk_op_id("hi", "ana", 1, 6, 101, [AtomMemberCheckIn({ status: StatusSafe })])
+  pure val OP_DANA_EQUIV_BUL_HI_LOWHASH: SignedCanonicalOp =
+    mk_op_id("lo", "dana", 1, 4, 102, [AtomSetBulletin({ lamport: 5, msg: "evac" })])
+  pure val OP_DANA_EQUIV_BUL_LO_HIGHHASH: SignedCanonicalOp =
+    mk_op_id("hi", "dana", 1, 4, 102, [AtomSetBulletin({ lamport: 4, msg: "water" })])
+  pure val OP_ANA_EQUIV_V2_EMERG_LOWHASH: SignedCanonicalOp =
+    mk_op_id("lo", "ana", 1, 8, 100, [AtomOpenPostV2({
+      slot: 1, slot_inc: 1, slot_seq: 1, post_kind: PostNeed, q_code: 1,
+      urgency: UrgEmergency, confirmed: false, place: "hall", body: "meds", contact: "desk1",
+    })])
+  pure val OP_ANA_EQUIV_V2_STD_HIGHHASH: SignedCanonicalOp =
+    mk_op_id("hi", "ana", 1, 8, 101, [AtomOpenPostV2({
+      slot: 1, slot_inc: 1, slot_seq: 1, post_kind: PostNeed, q_code: 2,
+      urgency: UrgStandard, confirmed: false, place: "ridge", body: "water", contact: "gate2",
+    })])
+  pure val OP_DANA_EQUIV_ASSIGN_HI_LOWHASH: SignedCanonicalOp =
+    mk_op_id("lo", "dana", 1, 8, 100, [AtomAssignPost({
+      target_author: "ana", slot: 1, slot_inc: 1, slot_seq: 1,
+      lamport: 4, state: TaskMatched, confirmed: true, unit: "med2",
+    })])
+  pure val OP_DANA_EQUIV_ASSIGN_LO_HIGHHASH: SignedCanonicalOp =
+    mk_op_id("hi", "dana", 1, 8, 101, [AtomAssignPost({
+      target_author: "ana", slot: 1, slot_inc: 1, slot_seq: 1,
+      lamport: 2, state: TaskDone, confirmed: false, unit: "sar3",
+    })])
+  pure val OP_HUB2_EQUIV_TEAM_HELP_LOWHASH: SignedCanonicalOp =
+    mk_op_id("lo", "hub2", 1, 8, 100, [AtomTeamCheckIn({
+      slot: 0, status: StatusHelp, active_in_field: true, headcount: 4, interval_mins: 15,
+      callsign: "sar3", sector: "ridge",
+    })])
+  pure val OP_HUB2_EQUIV_TEAM_SAFE_HIGHHASH: SignedCanonicalOp =
+    mk_op_id("hi", "hub2", 1, 8, 101, [AtomTeamCheckIn({
+      slot: 0, status: StatusSafe, active_in_field: true, headcount: 6, interval_mins: 30,
+      callsign: "sar3", sector: "ridge",
+    })])
+
+  // D15 + Hub-role ops for vouched candidates (`mia` and `nik`).
+  pure val OP_MIA_SAFE: SignedCanonicalOp =
+    mk_op("mia", 1, 1, 100, [AtomMemberCheckIn({ status: StatusSafe })])
+  pure val OP_MIA_CLOSE_ANA: SignedCanonicalOp =
+    mk_op("mia", 1, 2, 100, [AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 })])
+  pure val OP_MIA_NEED: SignedCanonicalOp =
+    mk_op("mia", 1, 3, 100, [AtomOpenPost({ slot: 0, slot_inc: 1, slot_seq: 1, post_kind: PostNeed, q_code: 1 })])
+  pure val OP_MIA_CLOSE_ANA_AND_SAFE: SignedCanonicalOp =
+    mk_op("mia", 1, 4, 100, [
+      AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 }),
+      AtomMemberCheckIn({ status: StatusSafe }),
+    ])
+  pure val OP_MIA_ANSWER_AND_CLOSE_ANA: SignedCanonicalOp =
+    mk_op("mia", 1, 5, 100, [
+      AtomMarkAnswered({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 }),
+      AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 }),
+    ])
+  pure val OP_BO_ANSWER_ANA_AND_MIA: SignedCanonicalOp =
+    mk_op("bo", 1, 4, 100, [
+      AtomMarkAnswered({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 }),
+      AtomMarkAnswered({ target_author: "mia", slot: 0, slot_inc: 1, slot_seq: 1 }),
+    ])
+  pure val OP_NIK_HELP: SignedCanonicalOp =
+    mk_op("nik", 1, 1, 100, [AtomMemberCheckIn({ status: StatusHelp })])
+  pure val OP_NIK_GUEST0_HELP: SignedCanonicalOp =
+    mk_op("nik", 1, 2, 100, [AtomGuestCheckIn({ slot: 0, status: StatusHelp })])
+  pure val OP_NIK_MIXED_MEMBER_AND_GUEST: SignedCanonicalOp =
+    mk_op("nik", 1, 3, 100, [
+      AtomMemberCheckIn({ status: StatusSafe }),
+      AtomGuestCheckIn({ slot: 0, status: StatusHelp }),
+    ])
+  pure val OP_DANA_KEEP_NIK_G0: SignedCanonicalOp =
+    mk_op("dana", 1, 9, 100, [AtomSetGuestDisposition({
+      disp_action: DispKeep, hub: "nik", slot: 0, target_inc: 1, target_seq: 2,
+    })])
+
+  // D15: relayed `0x28 RosterVouchV1` frames (including vouched Hub `is_hub: true` edges!).
+  pure val V_EVE_MIA: RosterVouch = { voucher: "eve", peer: "mia", is_coord: false, is_hub: false, commit: "", sig_valid: true }
+  pure val V_EVE_MIA_COORD: RosterVouch = { voucher: "eve", peer: "mia", is_coord: true, is_hub: false, commit: "", sig_valid: true }
+  pure val V_EVE_NIK: RosterVouch = { voucher: "eve", peer: "nik", is_coord: false, is_hub: false, commit: "", sig_valid: true }
+  pure val V_EVE_NIK_HUB: RosterVouch = { voucher: "eve", peer: "nik", is_coord: false, is_hub: true, commit: "", sig_valid: true }
+  pure val V_DANA_NIK: RosterVouch = { voucher: "dana", peer: "nik", is_coord: false, is_hub: false, commit: "", sig_valid: true }
+  pure val V_DANA_NIK_HUB: RosterVouch = { voucher: "dana", peer: "nik", is_coord: false, is_hub: true, commit: "", sig_valid: true }
+  pure val V_DANA_MIA: RosterVouch = { voucher: "dana", peer: "mia", is_coord: false, is_hub: false, commit: "", sig_valid: true }
+  pure val V_DANA_MIA_COORD: RosterVouch = { voucher: "dana", peer: "mia", is_coord: true, is_hub: false, commit: "", sig_valid: true }
+  pure val V_MIA_NIK: RosterVouch = { voucher: "mia", peer: "nik", is_coord: false, is_hub: false, commit: "", sig_valid: true }
+  pure val V_ANA_NIK: RosterVouch = { voucher: "ana", peer: "nik", is_coord: false, is_hub: false, commit: "", sig_valid: true }
+  pure val V_EVE_MIA_FORGED: RosterVouch = { voucher: "eve", peer: "mia", is_coord: true, is_hub: true, commit: "", sig_valid: false }
+  pure val V_EVE_MIA_LIE: RosterVouch = { voucher: "eve", peer: "mia", is_coord: true, is_hub: false, commit: "commit_mia_forged", sig_valid: true }
+  pure val V_MIA_SELF: RosterVouch = { voucher: "mia", peer: "mia", is_coord: true, is_hub: false, commit: "commit_mia", sig_valid: true }
+  pure val V_MIA_SELF_STOLEN: RosterVouch = { voucher: "mia", peer: "mia", is_coord: true, is_hub: false, commit: "commit_mia_stolen", sig_valid: true }
+  pure val VOUCH_POOL: Set[RosterVouch] =
+    Set(V_EVE_MIA, V_EVE_MIA_COORD, V_EVE_NIK, V_EVE_NIK_HUB, V_DANA_NIK, V_DANA_NIK_HUB,
+        V_DANA_MIA, V_DANA_MIA_COORD, V_MIA_NIK, V_ANA_NIK, V_EVE_MIA_FORGED,
+        V_EVE_MIA_LIE, V_MIA_SELF, V_MIA_SELF_STOLEN)
+
+  // Explicit sum type for lineage & role-transition events (no string-keyed op catalogue!).
+  type LineageStep =
+    | LStepVouch(RosterVouch)
+    | LStepOp(SignedCanonicalOp)
+    | LStepBurnEve
+    | LStepBlock(str)
+    | LStepBurnMia(str)
+
+  type LineageScenario =
+    | LScenChain
+    | LScenEvict
+    | LScenBurn
+    | LScenCommit
+    | LScenRegain
+    | LScenDemote
+    | LScenHubKeep
+
+  pure def d15_stage(n: NodeState, ev: LineageStep): (NodeState, Set[OpsEffect]) =
+    match ev {
+      | LStepVouch(v) => node_receive_roster_vouch(n, v)
+      | LStepOp(op) => node_receive_batch(n, "dana", true, [op])
+      | LStepBurnEve => node_receive_pq_burn(n, "eve", "preimage_eve")
+      | LStepBlock(p) => node_block_peer(n, p)
+      | LStepBurnMia(pre) => node_receive_pq_burn(n, "mia", pre)
+    }
+
+  pure def d15_next_event(n: NodeState, scenario: LineageScenario): LineageStep = {
+    val edges = n.committed.roster_vouches
+    val has_mia_op = n.committed.op_log.contains(OP_MIA_SAFE)
+    val on_demote_path =
+      edges.exists(e => (e.voucher == "eve") and (e.peer == "mia") and e.is_coord) and
+      edges.exists(e => (e.voucher == "dana") and (e.peer == "mia") and not(e.is_coord))
+    val on_hub_keep_path =
+      edges.exists(e => (e.voucher == "eve") and (e.peer == "nik") and e.is_hub) and
+      not(n.committed.op_log.contains(OP_DANA_KEEP_NIK_G0))
+    if (on_demote_path or (scenario == LScenDemote)) {
+      if (not(edges.exists(e => (e.voucher == "eve") and (e.peer == "mia") and e.is_coord))) LStepVouch(V_EVE_MIA_COORD)
+      else if (not(edges.exists(e => (e.voucher == "dana") and (e.peer == "mia")))) LStepVouch(V_DANA_MIA)
+      else if (not(n.committed.op_log.contains(OP_ANA_NEED_0_1))) LStepOp(OP_ANA_NEED_0_1)
+      else if (not(n.committed.op_log.contains(OP_MIA_CLOSE_ANA))) LStepOp(OP_MIA_CLOSE_ANA)
+      else LStepBurnEve
+    } else if (on_hub_keep_path or (scenario == LScenHubKeep)) {
+      if (not(edges.exists(e => (e.voucher == "eve") and (e.peer == "nik") and e.is_hub))) LStepVouch(V_EVE_NIK_HUB)
+      else if (not(n.committed.op_log.contains(OP_NIK_GUEST0_HELP))) LStepOp(OP_NIK_GUEST0_HELP)
+      else if (not(n.blocked_latch.contains("eve"))) LStepBurnEve
+      else LStepOp(OP_DANA_KEEP_NIK_G0)
+    } else match scenario {
+      | LScenChain =>
+          if (not(edges.exists(e => (e.voucher == "eve") and (e.peer == "mia") and e.is_coord))) LStepVouch(V_EVE_MIA_COORD)
+          else if (not(edges.contains(V_MIA_NIK))) LStepVouch(V_MIA_NIK)
+          else LStepOp(OP_NIK_HELP)
+      | LScenEvict =>
+          if (not(has_mia_op) and not(edges.exists(e => e.peer == "mia"))) LStepVouch(V_EVE_MIA)
+          else if (not(has_mia_op)) LStepOp(OP_MIA_SAFE)
+          else LStepVouch(V_EVE_NIK)
+      | LScenRegain =>
+          if (not(has_mia_op) and not(edges.exists(e => (e.voucher == "eve") and (e.peer == "mia")))) LStepVouch(V_EVE_MIA)
+          else if (not(has_mia_op)) LStepOp(OP_MIA_SAFE)
+          else if (not(n.blocked_latch.contains("eve"))) LStepBurnEve
+          else LStepVouch(V_DANA_MIA)
+      | LScenCommit =>
+          if (not(edges.contains(V_EVE_MIA_LIE))) LStepVouch(V_EVE_MIA_LIE)
+          else if (not(n.committed.self_burn_commits.contains({ peer: "mia", commit: "commit_mia" }))) LStepVouch(V_MIA_SELF)
+          else LStepBurnMia("preimage_mia")
+      | _ =>
+          if (not(edges.exists(e => (e.voucher == "eve") and (e.peer == "mia")))) LStepVouch(V_EVE_MIA)
+          else if (not(has_mia_op)) LStepOp(OP_MIA_SAFE)
+          else LStepBurnEve
+    }
+  }
+
+  // Parametric inbound op pool covering all 12 `OpsAtom` variants + adversarial frames.
+  pure val BULLETIN_OPS: Set[SignedCanonicalOp] = Set(
+    mk_op("dana", 1, 2, 100, [AtomSetBulletin({ lamport: 1, msg: "water" })]),
+    mk_op("eve", 1, 1, 101, [AtomSetBulletin({ lamport: 2, msg: "boil" })]),
+    mk_op("eve", 1, 2, 101, [AtomSetBulletin({ lamport: 1, msg: "tie" })]),
+    mk_op("dana", 1, 3, 102, [AtomSetBulletin({ lamport: 3, msg: "" })]),
+    mk_op("carol", 1, 9, 100, [AtomSetBulletin({ lamport: 9, msg: "fake" })])
+  )
+
+  pure val V2_BOARD_AND_TEAM_OPS: Set[SignedCanonicalOp] = Set(
+    // Carol (plain member, non-coordinator) opens `OpenPostV2` with `confirmed: true` (`C20` gate!)
+    mk_op("carol", 1, 1, 100, [AtomOpenPostV2({
+      slot: 0, slot_inc: 1, slot_seq: 1, post_kind: PostNeed, q_code: 1,
+      urgency: UrgUrgent, confirmed: true, place: "gym", body: "cots", contact: "desk1",
+    })]),
+    // Dana (live coordinator) opens `OpenPostV2` with `confirmed: true`
+    mk_op("dana", 1, 7, 100, [AtomOpenPostV2({
+      slot: 0, slot_inc: 1, slot_seq: 1, post_kind: PostNeed, q_code: 2,
+      urgency: UrgEmergency, confirmed: true, place: "hall", body: "meds", contact: "gate2",
+    })]),
+    // Dana & Eve competing `AssignPost` registers on `(ana, slot 0, 1, 1)` (`F5`)
+    mk_op("dana", 1, 10, 100, [AtomAssignPost({
+      target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1,
+      lamport: 1, state: TaskAssigned, confirmed: false, unit: "eng1",
+    })]),
+    mk_op("eve", 1, 10, 100, [AtomAssignPost({
+      target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1,
+      lamport: 2, state: TaskMatched, confirmed: true, unit: "med2",
+    })]),
+    // Out-of-order `AssignPost` targeting an unseen future version (`C18`)
+    mk_op("eve", 1, 11, 100, [AtomAssignPost({
+      target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 9,
+      lamport: 3, state: TaskHold, confirmed: true, unit: "sar3",
+    })]),
+    // Unauthorized non-coordinator `AssignPost` (rejected!)
+    mk_op("carol", 1, 11, 100, [AtomAssignPost({
+      target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1,
+      lamport: 5, state: TaskDone, confirmed: true, unit: "eng1",
+    })]),
+    // Field team check-ins by both live and revocable principals (`0x0B TeamCheckIn`)
+    mk_op("ana", 1, 9, 100, [AtomTeamCheckIn({
+      slot: 0, status: StatusSafe, active_in_field: true, headcount: 3, interval_mins: 30,
+      callsign: "eng1", sector: "creek",
+    })]),
+    mk_op("hub1", 1, 4, 100, [AtomTeamCheckIn({
+      slot: 1, status: StatusHelp, active_in_field: true, headcount: 5, interval_mins: 15,
+      callsign: "sar3", sector: "north",
+    })]),
+    mk_op("carol", 1, 2, 100, [AtomTeamCheckIn({
+      slot: 0, status: StatusAway, active_in_field: false, headcount: 2, interval_mins: 0,
+      callsign: "med2", sector: "ridge",
+    })])
+  )
+
+  pure val CORE_OPS: Set[SignedCanonicalOp] = Set(
+    mk_op("ana", 1, 1, 100, [AtomMemberCheckIn({ status: StatusSafe })]),
+    mk_op("ana", 1, 3, 101, [AtomMemberCheckIn({ status: StatusSafe })]),
+    OP_ANA_RESTORED_HELP_DEAD_CLOCK,
+    mk_op("bo", 1, 1, 100, [AtomMemberCheckIn({ status: StatusSafe })]),
+    OP_ANA_NEED_0_1,
+    mk_op("bo", 1, 2, 100, [AtomMarkAnswered({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 })]),
+    mk_op("bo", 1, 3, 100, [AtomPinBlob({ blob_id: "map_v1" })]),
+    mk_op("dana", 1, 1, 100, [AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 })]),
+    mk_op("eve", 1, 7, 100, [AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 })]),
+    mk_op("ana", 1, 4, 101, [
+      AtomMemberCheckIn({ status: StatusSafe }),
+      AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 }),
+    ]),
+    mk_op("ana", 1, 5, 102, [AtomOpenPost({ slot: 0, slot_inc: 1, slot_seq: 2, post_kind: PostOffer, q_code: 2 })]),
+    mk_op("carol", 1, 9, 100, [
+      AtomMemberCheckIn({ status: StatusHelp }),
+      AtomGuestCheckIn({ slot: 0, status: StatusHelp }),
+    ]),
+    OP_CAROL_BAD_CLOSE,
+    OP_FORGED_ANA_SAFE_BY_CARRIER,
+    mk_op("hub1", 5, 5, 104, [AtomMemberCheckIn({ status: StatusSafe })]),
+    mk_op("hub1", 1, 9, 100, [AtomPinBlob({ blob_id: "fw_v2" })]),
+    mk_op("ana", 1, 7, 100, [AtomPinBlob({ blob_id: "fw_v2" })]),
+    mk_op("hub1", 1, 1, 100, [AtomGuestCheckIn({ slot: 0, status: StatusHelp })]),
+    mk_op("hub1", 1, 2, 100, [AtomGuestCheckIn({ slot: 1, status: StatusSafe })]),
+    mk_op("eve", 1, 3, 100, [AtomDismissQuarantined({ hub: "hub1", slot: 0 })]),
+    mk_op("carol", 1, 7, 100, [AtomMarkAnswered({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 9 })]),
+    mk_op("eve", 1, 8, 100, [AtomSetGuestDisposition({ disp_action: DispDismiss, hub: "hub1", slot: 0, target_inc: 9, target_seq: 9 })])
+  )
 
   var east: NodeState
   var west: NodeState
@@ -1464,6 +2186,112 @@ module ops_spine {
   var seen_c7_dead_clock_sos_and_age: bool
   var d14_obs: D14Observers
   var hardening_obs: HardeningObservers
+
+  type StepOut = {
+    e: NodeState,
+    w: NodeState,
+    e_eff: Set[OpsEffect],
+    w_eff: Set[OpsEffect],
+    wal_bug: bool,
+    partial_bug: bool,
+    unauth_close_bug: bool,
+    spoof_bug: bool,
+    help_evict_bug: bool,
+    need_evict_bug: bool,
+    zombie_bug: bool,
+    forged_bug: bool,
+    spike_bug: bool,
+    pq_wrong_bug: bool,
+    q_forge_bug: bool,
+    pq_sync_bug: bool,
+    lamp_pin_bug: bool,
+    c1: bool,
+    c2: bool,
+    c3: bool,
+    c4: bool,
+    c5: bool,
+    c6: bool,
+    c7: bool,
+    pq_rep: bool,
+    q_blk: bool,
+    f01: bool,
+    f05: bool,
+    f06: bool,
+    blk_e: Set[str],
+    blk_w: Set[str],
+  }
+
+  pure def base_out(e: NodeState, w: NodeState, ee: Set[OpsEffect], we: Set[OpsEffect]): StepOut = {
+    e: e,
+    w: w,
+    e_eff: ee,
+    w_eff: we,
+    wal_bug: false,
+    partial_bug: false,
+    unauth_close_bug: false,
+    spoof_bug: false,
+    help_evict_bug: false,
+    need_evict_bug: false,
+    zombie_bug: false,
+    forged_bug: false,
+    spike_bug: false,
+    pq_wrong_bug: false,
+    q_forge_bug: false,
+    pq_sync_bug: false,
+    lamp_pin_bug: false,
+    c1: false,
+    c2: false,
+    c3: false,
+    c4: false,
+    c5: false,
+    c6: false,
+    c7: false,
+    pq_rep: false,
+    q_blk: false,
+    f01: false,
+    f05: false,
+    f06: false,
+    blk_e: Set(),
+    blk_w: Set(),
+  }
+
+  action finish_step(o: StepOut): bool = all {
+    east' = o.e,
+    west' = o.w,
+    east_effects' = o.e_eff,
+    west_effects' = o.w_eff,
+    wal_violation_seen' = (wal_violation_seen or o.wal_bug),
+    partial_tx_bug_seen' = (partial_tx_bug_seen or o.partial_bug),
+    unauthorized_close_bug_seen' = (unauthorized_close_bug_seen or o.unauth_close_bug),
+    guest_spoofed_member_bug_seen' = (guest_spoofed_member_bug_seen or o.spoof_bug),
+    help_evicted_before_safe_bug_seen' = (help_evicted_before_safe_bug_seen or o.help_evict_bug),
+    need_evicted_before_offer_bug_seen' = (need_evicted_before_offer_bug_seen or o.need_evict_bug),
+    zombie_resurrection_bug_seen' = (zombie_resurrection_bug_seen or o.zombie_bug),
+    forged_op_accepted_bug_seen' = (forged_op_accepted_bug_seen or o.forged_bug),
+    unquarantined_spike_bug_seen' = (unquarantined_spike_bug_seen or o.spike_bug),
+    seen_c1_ooo_answer_and_close' = (seen_c1_ooo_answer_and_close or o.c1),
+    seen_c2_hub_cap_and_quarantine' = (seen_c2_hub_cap_and_quarantine or o.c2),
+    seen_c3_forged_relay_rejected' = (seen_c3_forged_relay_rejected or o.c3),
+    seen_c4_restore_inc_wins' = (seen_c4_restore_inc_wins or o.c4),
+    seen_c5_slot_reuse_and_anti_zombie' = (seen_c5_slot_reuse_and_anti_zombie or o.c5),
+    seen_c6_member_block_strips_vouches' = (seen_c6_member_block_strips_vouches or o.c6),
+    seen_c7_dead_clock_sos_and_age' = (seen_c7_dead_clock_sos_and_age or o.c7),
+    d14_obs' = {
+      pq_burn_wrong_preimage_bug_seen: (d14_obs.pq_burn_wrong_preimage_bug_seen or o.pq_wrong_bug),
+      quantum_forger_accepted_bug_seen: (d14_obs.quantum_forger_accepted_bug_seen or o.q_forge_bug),
+      pq_burn_sync_missed_bug_seen: (d14_obs.pq_burn_sync_missed_bug_seen or o.pq_sync_bug),
+      seen_pq_burn_replicated: (d14_obs.seen_pq_burn_replicated or o.pq_rep),
+      seen_quantum_forger_blocked: (d14_obs.seen_quantum_forger_blocked or o.q_blk),
+    },
+    hardening_obs' = {
+      lamport_self_pin_bug_seen: (hardening_obs.lamport_self_pin_bug_seen or o.lamp_pin_bug),
+      seen_f01_equiv_compacted_sync: (hardening_obs.seen_f01_equiv_compacted_sync or o.f01),
+      seen_f05_dismiss_revoke_and_reuse: (hardening_obs.seen_f05_dismiss_revoke_and_reuse or o.f05),
+      seen_f06_lamport_self_healed: (hardening_obs.seen_f06_lamport_self_healed or o.f06),
+      ever_blocked_east: hardening_obs.ever_blocked_east.union(o.blk_e),
+      ever_blocked_west: hardening_obs.ever_blocked_west.union(o.blk_w),
+    },
+  }
 
   action init = all {
     east' = make_empty_node("ana"),
@@ -1511,622 +2339,9 @@ module ops_spine {
       | _ => false
     })
 
-  // Catalog of realistic normal + adversarial operations so East & West receive
-  // arbitrary subsets, reorderings, duplicates, and attacks!
-  pure val OP_ANA_SAFE_1: SignedCanonicalOp = {
-    op_id: "ana_safe_1",
-    signer: "ana",
-    inc: 1,
-    seq: 1,
-    epoch_day: 100,
-    atoms: [AtomMemberCheckIn({ status: StatusSafe })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_ANA_SAFE_3: SignedCanonicalOp = {
-    op_id: "ana_safe_3",
-    signer: "ana",
-    inc: 1,
-    seq: 3,
-    epoch_day: 101,
-    atoms: [AtomMemberCheckIn({ status: StatusSafe })],
-    author_sig_valid: true,
-  }
-
-  // Ana's spare-tablet SOS with dead RTC (`epoch_day = 0`, `inc = 2, seq = 1`)
-  pure val OP_ANA_RESTORED_HELP_DEAD_CLOCK: SignedCanonicalOp = {
-    op_id: "ana_inc2_help_0",
-    signer: "ana",
-    inc: 2,
-    seq: 1,
-    epoch_day: 0,
-    atoms: [AtomMemberCheckIn({ status: StatusHelp })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_BO_SAFE_MON: SignedCanonicalOp = {
-    op_id: "bo_safe_mon",
-    signer: "bo",
-    inc: 1,
-    seq: 1,
-    epoch_day: 100,
-    atoms: [AtomMemberCheckIn({ status: StatusSafe })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_ANA_NEED_INSULIN: SignedCanonicalOp = {
-    op_id: "ana_need_0_1",
-    signer: "ana",
-    inc: 1,
-    seq: 2,
-    epoch_day: 100,
-    atoms: [AtomOpenPost({ slot: 0, slot_inc: 1, slot_seq: 1, post_kind: PostNeed, q_code: 1 })],
-    author_sig_valid: true,
-  }
-
-  // Two ops, not one: an answer marks `ana`'s entry and a pin marks nobody's (`C21`).
-  pure val OP_BO_ANSWER_ANA: SignedCanonicalOp = {
-    op_id: "bo_ans_ana",
-    signer: "bo",
-    inc: 1,
-    seq: 2,
-    epoch_day: 100,
-    atoms: [AtomMarkAnswered({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 })],
-    author_sig_valid: true,
-  }
-  pure val OP_BO_PIN_MAP: SignedCanonicalOp = {
-    op_id: "bo_pin_map",
-    signer: "bo",
-    inc: 1,
-    seq: 3,
-    epoch_day: 100,
-    atoms: [AtomPinBlob({ blob_id: "map_v1" })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_DANA_COORD_CLOSE_ANA: SignedCanonicalOp = {
-    op_id: "dana_close_ana_0_1",
-    signer: "dana",
-    inc: 1,
-    seq: 1,
-    epoch_day: 100,
-    atoms: [AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_ANA_SELF_CLOSE_AND_SAFE: SignedCanonicalOp = {
-    op_id: "ana_close_0_1",
-    signer: "ana",
-    inc: 1,
-    seq: 4,
-    epoch_day: 101,
-    atoms: [
-      AtomMemberCheckIn({ status: StatusSafe }),
-      AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 }),
-    ],
-    author_sig_valid: true,
-  }
-
-  pure val OP_ANA_REUSE_SLOT0_SEQ2: SignedCanonicalOp = {
-    op_id: "ana_reuse_0_2",
-    signer: "ana",
-    inc: 1,
-    seq: 5,
-    epoch_day: 102,
-    atoms: [AtomOpenPost({ slot: 0, slot_inc: 1, slot_seq: 2, post_kind: PostOffer, q_code: 2 })],
-    author_sig_valid: true,
-  }
-
-  // Adversarial / boundary packets
-  // P4: one valid atom and one `carol` may not sign (she is no Hub). All of it is dropped.
-  pure val OP_CAROL_BAD_MIXED_TX: SignedCanonicalOp = {
-    op_id: "carol_bad_tx",
-    signer: "carol",
-    inc: 1,
-    seq: 9,
-    epoch_day: 100,
-    atoms: [
-      AtomMemberCheckIn({ status: StatusHelp }),
-      AtomGuestCheckIn({ slot: 0, status: StatusHelp }),
-    ],
-    author_sig_valid: true,
-  }
-
-  // C1: `carol` is no coordinator, so she may not close `ana`'s post. (On its own: an op that
-  // mixed it with a check-in would already fall to `C20`.)
-  pure val OP_CAROL_BAD_CLOSE: SignedCanonicalOp = {
-    op_id: "carol_bad_close",
-    signer: "carol",
-    inc: 1,
-    seq: 10,
-    epoch_day: 100,
-    atoms: [AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_FORGED_ANA_SAFE_BY_CARRIER: SignedCanonicalOp = {
-    op_id: "forged_ana_safe",
-    signer: "ana",
-    inc: 9,
-    seq: 9,
-    epoch_day: 104,
-    atoms: [AtomMemberCheckIn({ status: StatusSafe })],
-    author_sig_valid: false,
-  }
-
-  pure val OP_HUB1_SPOOF_MEMBER_ANA: SignedCanonicalOp = {
-    op_id: "hub1_spoof_ana",
-    signer: "hub1",
-    inc: 5,
-    seq: 5,
-    epoch_day: 104,
-    atoms: [AtomMemberCheckIn({ status: StatusSafe })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_HUB1_GUEST0_HELP: SignedCanonicalOp = {
-    op_id: "hub1_g0_help",
-    signer: "hub1",
-    inc: 1,
-    seq: 1,
-    epoch_day: 100,
-    atoms: [AtomGuestCheckIn({ slot: 0, status: StatusHelp })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_HUB1_GUEST1_SAFE: SignedCanonicalOp = {
-    op_id: "hub1_g1_safe",
-    signer: "hub1",
-    inc: 1,
-    seq: 2,
-    epoch_day: 100,
-    atoms: [AtomGuestCheckIn({ slot: 1, status: StatusSafe })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_EVE_DISMISS_HUB1_G0: SignedCanonicalOp = {
-    op_id: "eve_dismiss_hub1_g0",
-    signer: "eve",
-    inc: 1,
-    seq: 3,
-    epoch_day: 100,
-    atoms: [AtomDismissQuarantined({ hub: "hub1", slot: 0 })],
-    author_sig_valid: true,
-  }
-
-  // C18: marks for versions nobody has published, as a stolen member or coordinator key would
-  // sign them to wipe someone else's entry.
-  pure val OP_CAROL_ANSWER_ANA_UNSEEN: SignedCanonicalOp = {
-    op_id: "carol_ans_ana_unseen",
-    signer: "carol",
-    inc: 1,
-    seq: 7,
-    epoch_day: 100,
-    atoms: [AtomMarkAnswered({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 9 })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_EVE_DISMISS_HUB1_G0_UNSEEN: SignedCanonicalOp = {
-    op_id: "eve_dis_h1_g0_unseen",
-    signer: "eve",
-    inc: 1,
-    seq: 8,
-    epoch_day: 100,
-    atoms: [AtomSetGuestDisposition({ disp_action: DispDismiss, hub: "hub1", slot: 0, target_inc: 9, target_seq: 9 })],
-    author_sig_valid: true,
-  }
-
-  // C8: Coordinator bulletins (dana pins, eve supersedes, eve re-pins at an equal Lamport
-  // counter tying dana, dana clears) + a non-coordinator forgery attempt.
-  pure val OP_DANA_BULLETIN_WATER: SignedCanonicalOp = {
-    op_id: "dana_bulletin_water",
-    signer: "dana",
-    inc: 1,
-    seq: 2,
-    epoch_day: 100,
-    atoms: [AtomSetBulletin({ lamport: 1, msg: "water" })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_EVE_BULLETIN_BOIL: SignedCanonicalOp = {
-    op_id: "eve_bulletin_boil",
-    signer: "eve",
-    inc: 1,
-    seq: 1,
-    epoch_day: 101,
-    atoms: [AtomSetBulletin({ lamport: 2, msg: "boil" })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_EVE_BULLETIN_TIE: SignedCanonicalOp = {
-    op_id: "eve_bulletin_tie",
-    signer: "eve",
-    inc: 1,
-    seq: 2,
-    epoch_day: 101,
-    atoms: [AtomSetBulletin({ lamport: 1, msg: "tie" })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_DANA_BULLETIN_CLEAR: SignedCanonicalOp = {
-    op_id: "dana_bulletin_clear",
-    signer: "dana",
-    inc: 1,
-    seq: 3,
-    epoch_day: 102,
-    atoms: [AtomSetBulletin({ lamport: 3, msg: "" })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_CAROL_FORGED_BULLETIN: SignedCanonicalOp = {
-    op_id: "carol_forged_bulletin",
-    signer: "carol",
-    inc: 1,
-    seq: 9,
-    epoch_day: 100,
-    atoms: [AtomSetBulletin({ lamport: 9, msg: "fake" })],
-    author_sig_valid: true,
-  }
-
-  // F-01: Same-`(inc, seq)` equivocation pairs where the winning payload (`StatusHelp` / higher `lamport`)
-  // deliberately carries a LOWER `op_id_rank` (`OpHash`) than the losing payload (`StatusSafe` / lower `lamport`),
-  // testing both whole-record equivocation join and `compact_op_log` winning-payload verification!
-  pure val OP_ANA_EQUIV_HELP_LOWHASH: SignedCanonicalOp = {
-    op_id: "ana_eq_help_low",
-    signer: "ana",
-    inc: 1,
-    seq: 6,
-    epoch_day: 101,
-    atoms: [AtomMemberCheckIn({ status: StatusHelp })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_ANA_EQUIV_SAFE_HIGHHASH: SignedCanonicalOp = {
-    op_id: "ana_eq_safe_high",
-    signer: "ana",
-    inc: 1,
-    seq: 6,
-    epoch_day: 101,
-    atoms: [AtomMemberCheckIn({ status: StatusSafe })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_DANA_EQUIV_BUL_HI_LOWHASH: SignedCanonicalOp = {
-    op_id: "dana_eq_bul_hi_low",
-    signer: "dana",
-    inc: 1,
-    seq: 4,
-    epoch_day: 102,
-    atoms: [AtomSetBulletin({ lamport: 5, msg: "evac" })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_DANA_EQUIV_BUL_LO_HIGHHASH: SignedCanonicalOp = {
-    op_id: "dana_eq_bul_lo_high",
-    signer: "dana",
-    inc: 1,
-    seq: 4,
-    epoch_day: 102,
-    atoms: [AtomSetBulletin({ lamport: 4, msg: "water" })],
-    author_sig_valid: true,
-  }
-
-  // F-05: Version-bound guest dispositions (`DispDismiss` | `DispKeep`) on `hub2` across active-Hub
-  // dismissal, Coordinator `BlockPeer` revocation, and guest slot reuse at strictly newer `(inc, seq)`.
-  pure val OP_HUB2_G0_SEQ1_SAFE: SignedCanonicalOp = {
-    op_id: "hub2_g0_s1",
-    signer: "hub2",
-    inc: 1,
-    seq: 1,
-    epoch_day: 100,
-    atoms: [AtomGuestCheckIn({ slot: 0, status: StatusSafe })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_EVE_DISMISS_HUB2_G0_SEQ1: SignedCanonicalOp = {
-    op_id: "eve_dis_h2_g0_s1",
-    signer: "eve",
-    inc: 1,
-    seq: 4,
-    epoch_day: 100,
-    atoms: [AtomSetGuestDisposition({ disp_action: DispDismiss, hub: "hub2", slot: 0, target_inc: 1, target_seq: 1 })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_DANA_KEEP_HUB2_G0_SEQ1: SignedCanonicalOp = {
-    op_id: "dana_keep_h2_g0_s1",
-    signer: "dana",
-    inc: 1,
-    seq: 6,
-    epoch_day: 100,
-    atoms: [AtomSetGuestDisposition({ disp_action: DispKeep, hub: "hub2", slot: 0, target_inc: 1, target_seq: 1 })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_HUB2_G0_SEQ4_HELP_REUSE: SignedCanonicalOp = {
-    op_id: "hub2_g0_s4_help",
-    signer: "hub2",
-    inc: 1,
-    seq: 4,
-    epoch_day: 100,
-    atoms: [AtomGuestCheckIn({ slot: 0, status: StatusHelp })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_HUB2_G1_SEQ1_AWAY: SignedCanonicalOp = {
-    op_id: "hub2_g1_s1",
-    signer: "hub2",
-    inc: 1,
-    seq: 2,
-    epoch_day: 100,
-    atoms: [AtomGuestCheckIn({ slot: 1, status: StatusAway })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_DANA_DISMISS_HUB2_G1_SEQ1: SignedCanonicalOp = {
-    op_id: "dana_dis_h2_g1_s1",
-    signer: "dana",
-    inc: 1,
-    seq: 5,
-    epoch_day: 100,
-    atoms: [AtomSetGuestDisposition({ disp_action: DispDismiss, hub: "hub2", slot: 1, target_inc: 1, target_seq: 2 })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_HUB2_G1_SEQ3_HELP_REUSE: SignedCanonicalOp = {
-    op_id: "hub2_g1_s3_reuse",
-    signer: "hub2",
-    inc: 1,
-    seq: 3,
-    epoch_day: 101,
-    atoms: [AtomGuestCheckIn({ slot: 1, status: StatusHelp })],
-    author_sig_valid: true,
-  }
-
-  // F-06: Rogue high-Lamport coordinator bulletin at `MAX_LAMPORT - 1` (`9`).
-  pure val OP_EVE_ROGUE_MAX_MINUS_1: SignedCanonicalOp = {
-    op_id: "eve_bul_rogue_9",
-    signer: "eve",
-    inc: 1,
-    seq: 6,
-    epoch_day: 102,
-    atoms: [AtomSetBulletin({ lamport: 9, msg: "rogue" })],
-    author_sig_valid: true,
-  }
-
-  // Additional adversarial & single-atom witnesses for expanded mutation coverage (`OM37`–`OM40`).
-  pure val OP_EVE_COORD_CLOSE_ANA: SignedCanonicalOp = {
-    op_id: "eve_close_ana_0_1",
-    signer: "eve",
-    inc: 1,
-    seq: 7,
-    epoch_day: 100,
-    atoms: [AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_HUB1_BAD_PIN_BLOB: SignedCanonicalOp = {
-    op_id: "hub1_bad_pin_fw",
-    signer: "hub1",
-    inc: 1,
-    seq: 9,
-    epoch_day: 100,
-    atoms: [AtomPinBlob({ blob_id: "fw_v2" })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_ANA_PIN_FW_V2: SignedCanonicalOp = {
-    op_id: "ana_pin_fw_v2",
-    signer: "ana",
-    inc: 1,
-    seq: 7,
-    epoch_day: 100,
-    atoms: [AtomPinBlob({ blob_id: "fw_v2" })],
-    author_sig_valid: true,
-  }
-
-  pure val BULLETIN_OPS: Set[SignedCanonicalOp] = Set(
-    OP_DANA_BULLETIN_WATER,
-    OP_EVE_BULLETIN_BOIL,
-    OP_EVE_BULLETIN_TIE,
-    OP_DANA_BULLETIN_CLEAR,
-    OP_CAROL_FORGED_BULLETIN
-  )
-
-  pure val CATALOG_OPS: Set[SignedCanonicalOp] = Set(
-    OP_ANA_SAFE_1,
-    OP_ANA_SAFE_3,
-    OP_ANA_RESTORED_HELP_DEAD_CLOCK,
-    OP_BO_SAFE_MON,
-    OP_ANA_NEED_INSULIN,
-    OP_BO_ANSWER_ANA,
-    OP_BO_PIN_MAP,
-    OP_DANA_COORD_CLOSE_ANA,
-    OP_EVE_COORD_CLOSE_ANA,
-    OP_ANA_SELF_CLOSE_AND_SAFE,
-    OP_ANA_REUSE_SLOT0_SEQ2,
-    OP_CAROL_BAD_MIXED_TX,
-    OP_CAROL_BAD_CLOSE,
-    OP_FORGED_ANA_SAFE_BY_CARRIER,
-    OP_HUB1_SPOOF_MEMBER_ANA,
-    OP_HUB1_BAD_PIN_BLOB,
-    OP_ANA_PIN_FW_V2,
-    OP_HUB1_GUEST0_HELP,
-    OP_HUB1_GUEST1_SAFE,
-    OP_EVE_DISMISS_HUB1_G0,
-    OP_DANA_BULLETIN_WATER,
-    OP_EVE_BULLETIN_BOIL,
-    OP_EVE_BULLETIN_TIE,
-    OP_DANA_BULLETIN_CLEAR,
-    OP_CAROL_FORGED_BULLETIN,
-    OP_CAROL_ANSWER_ANA_UNSEEN,
-    OP_EVE_DISMISS_HUB1_G0_UNSEEN
-  )
-
-  // D15: check-ins by principals anchored nowhere (accepted only under a live lineage).
-  pure val OP_MIA_SAFE: SignedCanonicalOp = {
-    op_id: "mia_safe_1",
-    signer: "mia",
-    inc: 1,
-    seq: 1,
-    epoch_day: 100,
-    atoms: [AtomMemberCheckIn({ status: StatusSafe })],
-    author_sig_valid: true,
-  }
-
-  // C20: `mia` closes `ana`'s post, which she may do only as a coordinator.
-  pure val OP_MIA_CLOSE_ANA: SignedCanonicalOp = {
-    op_id: "mia_close_ana_0_1",
-    signer: "mia",
-    inc: 1,
-    seq: 2,
-    epoch_day: 100,
-    atoms: [AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 })],
-    author_sig_valid: true,
-  }
-
-  // C20 + C21, used by the deterministic order checks only: a post of `mia`'s own, an op that
-  // mixes a coordinator close with a check-in, one that both answers and closes `ana`'s post,
-  // and one that answers two authors' posts. The last three are never valid: their atoms wait
-  // on different things.
-  pure val OP_MIA_NEED: SignedCanonicalOp = {
-    op_id: "mia_need_0_1",
-    signer: "mia",
-    inc: 1,
-    seq: 3,
-    epoch_day: 100,
-    atoms: [AtomOpenPost({ slot: 0, slot_inc: 1, slot_seq: 1, post_kind: PostNeed, q_code: 1 })],
-    author_sig_valid: true,
-  }
-  pure val OP_MIA_CLOSE_ANA_AND_SAFE: SignedCanonicalOp = {
-    op_id: "mia_close_ana_and_safe",
-    signer: "mia",
-    inc: 1,
-    seq: 4,
-    epoch_day: 100,
-    atoms: [AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 }), AtomMemberCheckIn({ status: StatusSafe })],
-    author_sig_valid: true,
-  }
-  pure val OP_MIA_ANSWER_AND_CLOSE_ANA: SignedCanonicalOp = {
-    op_id: "mia_ans_and_close_ana",
-    signer: "mia",
-    inc: 1,
-    seq: 5,
-    epoch_day: 100,
-    atoms: [AtomMarkAnswered({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 }), AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 })],
-    author_sig_valid: true,
-  }
-  pure val OP_BO_ANSWER_ANA_AND_MIA: SignedCanonicalOp = {
-    op_id: "bo_ans_ana_and_mia",
-    signer: "bo",
-    inc: 1,
-    seq: 4,
-    epoch_day: 100,
-    atoms: [AtomMarkAnswered({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 }), AtomMarkAnswered({ target_author: "mia", slot: 0, slot_inc: 1, slot_seq: 1 })],
-    author_sig_valid: true,
-  }
-
-  pure val OP_NIK_HELP: SignedCanonicalOp = {
-    op_id: "nik_help_1",
-    signer: "nik",
-    inc: 1,
-    seq: 1,
-    epoch_day: 100,
-    atoms: [AtomMemberCheckIn({ status: StatusHelp })],
-    author_sig_valid: true,
-  }
-
-  // D15: relayed `0x28 RosterVouchV1` frames (the shell re-relays every live edge, so any of
-  // them may arrive at any island, any number of times, in any order).
-  pure val V_EVE_MIA: RosterVouch = { voucher: "eve", peer: "mia", is_coord: false, is_hub: false, commit: "", sig_valid: true }
-  pure val V_EVE_MIA_COORD: RosterVouch = { voucher: "eve", peer: "mia", is_coord: true, is_hub: false, commit: "", sig_valid: true }
-  pure val V_EVE_NIK: RosterVouch = { voucher: "eve", peer: "nik", is_coord: false, is_hub: false, commit: "", sig_valid: true }
-  pure val V_DANA_NIK: RosterVouch = { voucher: "dana", peer: "nik", is_coord: false, is_hub: false, commit: "", sig_valid: true }
-  pure val V_DANA_MIA: RosterVouch = { voucher: "dana", peer: "mia", is_coord: false, is_hub: false, commit: "", sig_valid: true }
-  pure val V_DANA_MIA_COORD: RosterVouch = { voucher: "dana", peer: "mia", is_coord: true, is_hub: false, commit: "", sig_valid: true }
-  pure val V_MIA_NIK: RosterVouch = { voucher: "mia", peer: "nik", is_coord: false, is_hub: false, commit: "", sig_valid: true }
-  // Rejected: `ana` is no coordinator; the forged frame fails Ed25519 verification.
-  pure val V_ANA_NIK: RosterVouch = { voucher: "ana", peer: "nik", is_coord: false, is_hub: false, commit: "", sig_valid: true }
-  pure val V_EVE_MIA_FORGED: RosterVouch = { voucher: "eve", peer: "mia", is_coord: true, is_hub: true, commit: "", sig_valid: false }
-  // C16: `eve` vouches for `mia` with an invented commitment; `mia` and whoever stole her key
-  // each sign one for her.
-  pure val V_EVE_MIA_LIE: RosterVouch = { voucher: "eve", peer: "mia", is_coord: true, is_hub: false, commit: "commit_mia_forged", sig_valid: true }
-  pure val V_MIA_SELF: RosterVouch = { voucher: "mia", peer: "mia", is_coord: true, is_hub: false, commit: "commit_mia", sig_valid: true }
-  pure val V_MIA_SELF_STOLEN: RosterVouch = { voucher: "mia", peer: "mia", is_coord: true, is_hub: false, commit: "commit_mia_stolen", sig_valid: true }
-  pure val VOUCH_POOL: Set[RosterVouch] =
-    Set(V_EVE_MIA, V_EVE_MIA_COORD, V_EVE_NIK, V_DANA_NIK, V_DANA_MIA, V_DANA_MIA_COORD, V_MIA_NIK, V_ANA_NIK, V_EVE_MIA_FORGED,
-        V_EVE_MIA_LIE, V_MIA_SELF, V_MIA_SELF_STOLEN)
-
-  // D15: one inbound event, staged but not committed (shared by Arm 9 and `D15_ORDER_CHECKS`).
-  pure def d15_stage(n: NodeState, ev: str): (NodeState, Set[OpsEffect]) =
-    if (ev == "vouch") node_receive_roster_vouch(n, V_EVE_MIA)
-    else if (ev == "vouch_coord") node_receive_roster_vouch(n, V_EVE_MIA_COORD)
-    else if (ev == "vouch_nik") node_receive_roster_vouch(n, V_EVE_NIK)
-    else if (ev == "vouch_chain") node_receive_roster_vouch(n, V_MIA_NIK)
-    else if (ev == "op") node_receive_batch(n, "dana", true, [OP_MIA_SAFE])
-    else if (ev == "nik_op") node_receive_batch(n, "dana", true, [OP_NIK_HELP])
-    else if (ev == "burn") node_receive_pq_burn(n, "eve", "preimage_eve")
-    else if (ev == "block") node_block_peer(n, "eve")
-    else if (ev == "block_mia") node_block_peer(n, "mia")
-    else if (ev == "vouch_dana") node_receive_roster_vouch(n, V_DANA_MIA)
-    else if (ev == "vouch_dana_coord") node_receive_roster_vouch(n, V_DANA_MIA_COORD)
-    else if (ev == "block_nik") node_block_peer(n, "nik")
-    else if (ev == "ana_post") node_receive_batch(n, "dana", true, [OP_ANA_NEED_INSULIN])
-    else if (ev == "mia_close") node_receive_batch(n, "dana", true, [OP_MIA_CLOSE_ANA])
-    else if (ev == "mia_post") node_receive_batch(n, "dana", true, [OP_MIA_NEED])
-    else if (ev == "mia_mixed") node_receive_batch(n, "dana", true, [OP_MIA_CLOSE_ANA_AND_SAFE])
-    else if (ev == "mia_ans_close") node_receive_batch(n, "dana", true, [OP_MIA_ANSWER_AND_CLOSE_ANA])
-    else if (ev == "bo_ans_both") node_receive_batch(n, "dana", true, [OP_BO_ANSWER_ANA_AND_MIA])
-    else if (ev == "vouch_lie") node_receive_roster_vouch(n, V_EVE_MIA_LIE)
-    else if (ev == "self") node_receive_roster_vouch(n, V_MIA_SELF)
-    else if (ev == "self_stolen") node_receive_roster_vouch(n, V_MIA_SELF_STOLEN)
-    else if (ev == "burn_mia") node_receive_pq_burn(n, "mia", "preimage_mia")
-    else if (ev == "burn_mia_forged") node_receive_pq_burn(n, "mia", "preimage_mia_forged")
-    else (n, Set())
-
-  // D15 scheduling bias (pure, like the C8 race sub-arm): the next event `n` is missing for a
-  // lineage scenario — transitive chain, cap eviction, burning the root coordinator, or burning a
-  // peer whose commitment a vouching coordinator lied about (`C16`).
-  pure def d15_next_event(n: NodeState, scenario: str): str = {
-    val edges = n.committed.roster_vouches
-    val has_mia_op = n.committed.op_log.contains(OP_MIA_SAFE)
-    // Two sponsors granting `mia` different roles only arise on the way to `demote`, so that
-    // path is finished whatever scenario was drawn (it is five events long).
-    val on_demote_path =
-      edges.exists(e => (e.voucher == "eve") and (e.peer == "mia") and e.is_coord) and
-      edges.exists(e => (e.voucher == "dana") and (e.peer == "mia") and not(e.is_coord))
-    if ((scenario == "demote") or on_demote_path) {
-      // C20: `mia` is a coordinator through `eve` and a plain member through `dana`; she closes
-      // `ana`'s post, then `eve` is burned.
-      if (not(edges.exists(e => (e.voucher == "eve") and (e.peer == "mia") and e.is_coord))) "vouch_coord"
-      else if (not(edges.exists(e => (e.voucher == "dana") and (e.peer == "mia")))) "vouch_dana"
-      else if (not(n.committed.op_log.contains(OP_ANA_NEED_INSULIN))) "ana_post"
-      else if (not(n.committed.op_log.contains(OP_MIA_CLOSE_ANA))) "mia_close"
-      else "burn"
-    } else if (scenario == "chain") {
-      if (not(edges.exists(e => (e.voucher == "eve") and (e.peer == "mia") and e.is_coord))) "vouch_coord"
-      else if (not(edges.contains(V_MIA_NIK))) "vouch_chain"
-      else "nik_op"
-    } else if (scenario == "evict") {
-      if (not(has_mia_op) and not(edges.exists(e => e.peer == "mia"))) "vouch"
-      else if (not(has_mia_op)) "op"
-      else "vouch_nik"
-    } else if (scenario == "regain") {
-      // C19: `mia` loses her only lineage to a burn, then `dana` vouches for her.
-      if (not(has_mia_op) and not(edges.exists(e => (e.voucher == "eve") and (e.peer == "mia")))) "vouch"
-      else if (not(has_mia_op)) "op"
-      else if (not(n.blocked_latch.contains("eve"))) "burn"
-      else "vouch_dana"
-    } else if (scenario == "commit") {
-      if (not(edges.contains(V_EVE_MIA_LIE))) "vouch_lie"
-      else if (not(n.committed.self_burn_commits.contains({ peer: "mia", commit: "commit_mia" }))) "self"
-      else "burn_mia"
-    } else {
-      if (not(edges.exists(e => (e.voucher == "eve") and (e.peer == "mia")))) "vouch"
-      else if (not(has_mia_op)) "op"
-      else "burn"
-    }
-  }
+  // Check whether `n` accepted the mixed valid+invalid `carol` batch (`OM02`).
+  pure def partial_carol_tx_accepted(n: NodeState): bool =
+    n.committed.roll_call.keys().contains(SubjMember("carol"))
 
   action step = {
     if (east.staged != StagedOpsNone) {
@@ -2137,163 +2352,83 @@ module ops_spine {
           val effs = res._2
           val v = project_view(n2)
           val k_ana0: BoardKey = { author: "ana", slot: 0 }
-          all {
-            east' = n2,
-            west' = west,
-            east_effects' = effs,
-            west_effects' = Set(),
-            wal_violation_seen' = wal_violation_seen,
-            partial_tx_bug_seen' = (partial_tx_bug_seen or n2.committed.roll_call.keys().contains(SubjMember("carol"))),
-            unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-            guest_spoofed_member_bug_seen' = (guest_spoofed_member_bug_seen or (
+          finish_step({
+            ...base_out(n2, west, effs, Set()),
+            partial_bug: partial_carol_tx_accepted(n2),
+            spoof_bug:
               n2.committed.roll_call.keys().contains(SubjMember("ana")) and
-              n2.committed.roll_call.get(SubjMember("ana")).signer != "ana"
-            )),
-            help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-            need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-            zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-            forged_op_accepted_bug_seen' = (forged_op_accepted_bug_seen or n2.committed.op_log.contains(OP_FORGED_ANA_SAFE_BY_CARRIER)),
-            unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-            seen_c1_ooo_answer_and_close' = (seen_c1_ooo_answer_and_close or (
+              (n2.committed.roll_call.get(SubjMember("ana")).signer != "ana"),
+            forged_bug: n2.committed.op_log.contains(OP_FORGED_ANA_SAFE_BY_CARRIER),
+            c1:
               v.board_view.keys().contains(k_ana0) and
-              v.board_view.get(k_ana0).lifecycle == LifeClosed and
+              (v.board_view.get(k_ana0).lifecycle == LifeClosed) and
               post_responders(n2.committed.board.get(k_ana0)).contains("bo") and
-              post_coord_closers(n2.committed.board.get(k_ana0)).contains("dana")
-            )),
-            seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-            seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-            seen_c4_restore_inc_wins' = (seen_c4_restore_inc_wins or (
-              n2.committed.local_inc >= 2 and
+              post_coord_closers(n2.committed.board.get(k_ana0)).contains("dana"),
+            c4:
+              (n2.committed.local_inc >= 2) and
               n2.committed.roll_call.keys().contains(SubjMember("ana")) and
-              n2.committed.roll_call.get(SubjMember("ana")).inc >= 2 and
-              n2.committed.roll_call.get(SubjMember("ana")).status == StatusHelp
-            )),
-            seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-            seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-            seen_c7_dead_clock_sos_and_age' = (seen_c7_dead_clock_sos_and_age or (
-              n2.committed.epoch_floor == 104 and
+              (n2.committed.roll_call.get(SubjMember("ana")).inc >= 2) and
+              (n2.committed.roll_call.get(SubjMember("ana")).status == StatusHelp),
+            c7:
+              (n2.committed.epoch_floor == 104) and
               v.roll_call_view.keys().contains(SubjMember("bo")) and
-              v.roll_call_view.get(SubjMember("bo")).clock == AgeDays(4) and
+              (v.roll_call_view.get(SubjMember("bo")).clock == AgeDays(4)) and
               v.roll_call_view.keys().contains(SubjMember("ana")) and
-              v.roll_call_view.get(SubjMember("ana")).status == StatusHelp and
-              v.roll_call_view.get(SubjMember("ana")).clock == ClockUnverified and
-              v.roll_call_view.get(SubjMember("ana")).help_pinned_top
-            )),
-            d14_obs' = d14_obs,
-            hardening_obs' = hardening_obs,
-          }
+              (v.roll_call_view.get(SubjMember("ana")).status == StatusHelp) and
+              (v.roll_call_view.get(SubjMember("ana")).clock == ClockUnverified) and
+              v.roll_call_view.get(SubjMember("ana")).help_pinned_top,
+          })
         },
         {
           val res = node_disk_commit_fail(east)
-          all {
-            east' = res._1,
-            west' = west,
-            east_effects' = res._2,
-            west_effects' = Set(),
-            wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2) or (res._1.committed != east.committed)),
-            partial_tx_bug_seen' = partial_tx_bug_seen,
-            unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-            guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-            help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-            need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-            zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-            forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-            unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-            seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-            seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-            seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-            seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-            seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-            seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-            seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-            d14_obs' = d14_obs,
-            hardening_obs' = hardening_obs,
-          }
+          finish_step({
+            ...base_out(res._1, west, res._2, Set()),
+            wal_bug: has_tx_effect(res._2) or (res._1.committed != east.committed),
+          })
         },
         {
           // F2 + P6: In-flight BlockPeer preemption while a WAL delta is staged!
           nondet pre_peer = oneOf(Set("bo", "carol", "hub1", "eve"))
           val r_e = node_block_peer(east, pre_peer)
           val r_w = node_block_peer(west, pre_peer)
-          all {
-            east' = r_e._1,
-            west' = r_w._1,
-            east_effects' = r_e._2,
-            west_effects' = r_w._2,
-            wal_violation_seen' = wal_violation_seen,
-            partial_tx_bug_seen' = partial_tx_bug_seen,
-            unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-            guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-            help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-            need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-            zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-            forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-            unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-            seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-            seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-            seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-            seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-            seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-            seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-            seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-            d14_obs' = d14_obs,
-            hardening_obs' = {
-              ...hardening_obs,
-              ever_blocked_east: hardening_obs.ever_blocked_east.union(Set(pre_peer)),
-              ever_blocked_west: hardening_obs.ever_blocked_west.union(Set(pre_peer)),
-            },
-          }
+          finish_step({
+            ...base_out(r_e._1, r_w._1, r_e._2, r_w._2),
+            blk_e: Set(pre_peer),
+            blk_w: Set(pre_peer),
+          })
         }
       }
     } else if (west.staged != StagedOpsNone) {
       val res = node_disk_commit_ok(west)
       val w2 = res._1
       val effs = res._2
-      all {
-        east' = east,
-        west' = w2,
-        east_effects' = Set(),
-        west_effects' = effs,
-        wal_violation_seen' = wal_violation_seen,
-        partial_tx_bug_seen' = (partial_tx_bug_seen or w2.committed.roll_call.keys().contains(SubjMember("carol"))),
-        unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-        guest_spoofed_member_bug_seen' = (guest_spoofed_member_bug_seen or (
+      finish_step({
+        ...base_out(east, w2, Set(), effs),
+        partial_bug: partial_carol_tx_accepted(w2),
+        spoof_bug:
           w2.committed.roll_call.keys().contains(SubjMember("ana")) and
-          w2.committed.roll_call.get(SubjMember("ana")).signer != "ana"
-        )),
-        help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-        need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-        zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-        forged_op_accepted_bug_seen' = (forged_op_accepted_bug_seen or w2.committed.op_log.contains(OP_FORGED_ANA_SAFE_BY_CARRIER)),
-        unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-        seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-        seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-        seen_c3_forged_relay_rejected' = (seen_c3_forged_relay_rejected or (
+          (w2.committed.roll_call.get(SubjMember("ana")).signer != "ana"),
+        forged_bug: w2.committed.op_log.contains(OP_FORGED_ANA_SAFE_BY_CARRIER),
+        c3:
           w2.committed.op_log.contains(OP_ANA_RESTORED_HELP_DEAD_CLOCK) and
           not(w2.committed.op_log.contains(OP_FORGED_ANA_SAFE_BY_CARRIER)) and
-          w2.committed.roll_call.get(SubjMember("ana")).status == StatusHelp
-        )),
-        seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-        seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-        seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-        seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-            d14_obs' = d14_obs,
-            hardening_obs' = hardening_obs,
-      }
+          (w2.committed.roll_call.get(SubjMember("ana")).status == StatusHelp),
+      })
     } else {
       any {
-        // Arm 1: Random catalog packet arrival on East or West (out-of-order, duplicate, or adversarial!)
+        // Arm 1: Parametric packet arrival on East or West across all 12 atom families
         {
-          // C8: ~1/3 of arrivals draw from the bulletin sub-catalog so multi-coordinator
-          // bulletin races, clears, and revocations are sampled often (pure scheduling bias).
-          nondet pool_pick = oneOf(Set(0, 1, 2))
-          nondet op = oneOf(if (pool_pick == 0) BULLETIN_OPS else CATALOG_OPS)
+          nondet pool_pick = oneOf(Set(0, 1, 2, 3))
+          val pool =
+            if (pool_pick == 0) BULLETIN_OPS
+            else if (pool_pick == 1) V2_BOARD_AND_TEAM_OPS
+            else CORE_OPS
+          nondet op = oneOf(pool)
           nondet carrier = oneOf(Set("ana", "bo", "carol", "hub1", "mallory"))
           nondet sig_ok = oneOf(Set(true, false))
           nondet to_east = oneOf(Set(true, false))
           val target = if (to_east) east else west
           val k_ana0: BoardKey = { author: "ana", slot: 0 }
-          // A close for `(1, 1)` is held: counting on that version, or waiting for it (`C18`).
           val was_closed_before =
             target.committed.board.keys().contains(k_ana0) and
             ((target.committed.board.get(k_ana0).author_closed == (1, 1)) or
@@ -2302,453 +2437,251 @@ module ops_spine {
           val res = node_receive_batch(target, carrier, sig_ok, [op])
           val next_node = res._1
           val effs = res._2
-          // Check if an incoming non-WAL step emitted TX effects prematurely (`P4`),
-          // or if a closed `(1, 1)` slot got resurrected by `OP_ANA_NEED_INSULIN`!
           val zombie_bug = match next_node.staged {
             | StagedOpsNone => false
             | StagedOpsDelta(sd) =>
                 was_closed_before and
-                op.op_id == "ana_need_0_1" and
+                (op == OP_ANA_NEED_0_1) and
                 not(post_author_closed(sd.next_store.board.get(k_ana0))) and
-                post_coord_closers(sd.next_store.board.get(k_ana0)).exclude(sidelined(node_roster(target))).size() == 0
+                (post_coord_closers(sd.next_store.board.get(k_ana0)).exclude(sidelined(node_roster(target))).size() == 0)
           }
           val unauth_close_bug = match next_node.staged {
             | StagedOpsNone => false
             | StagedOpsDelta(sd) =>
-                op.op_id == "carol_bad_close" and
+                (op == OP_CAROL_BAD_CLOSE) and
                 sd.next_store.board.keys().contains(k_ana0) and
                 sd.next_store.board.get(k_ana0).coord_closers.keys().contains("carol")
           }
-          all {
-            east' = if (to_east) next_node else east,
-            west' = if (to_east) west else next_node,
-            east_effects' = if (to_east) effs else Set(),
-            west_effects' = if (to_east) Set() else effs,
-            wal_violation_seen' = (wal_violation_seen or has_tx_effect(effs)),
-            partial_tx_bug_seen' = partial_tx_bug_seen,
-            unauthorized_close_bug_seen' = (unauthorized_close_bug_seen or unauth_close_bug),
-            guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-            help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-            need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-            zombie_resurrection_bug_seen' = (zombie_resurrection_bug_seen or zombie_bug),
-            forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-            unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-            seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-            seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-            seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-            seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-            seen_c5_slot_reuse_and_anti_zombie' = (seen_c5_slot_reuse_and_anti_zombie or (
-              // The late open must really be applied, not dropped as busy or badly signed.
-              was_closed_before and op.op_id == "ana_need_0_1" and not(zombie_bug) and
-              (target.staged == StagedOpsNone) and (next_node.staged != StagedOpsNone)
-            )),
-            seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-            seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-            d14_obs' = d14_obs,
-            hardening_obs' = hardening_obs,
+          finish_step({
+            ...base_out(
+              if (to_east) next_node else east,
+              if (to_east) west else next_node,
+              if (to_east) effs else Set(),
+              if (to_east) Set() else effs
+            ),
+            wal_bug: has_tx_effect(effs),
+            unauth_close_bug: unauth_close_bug,
+            zombie_bug: zombie_bug,
+            c5:
+              was_closed_before and (op == OP_ANA_NEED_0_1) and not(zombie_bug) and
+              (target.staged == StagedOpsNone) and (next_node.staged != StagedOpsNone),
+          })
+        },
+
+        // Arm 2: Out-of-order arrivals (`C1`, `C6`, `C8`, `C15`, `F5`) & C3 mixed authentic + forged relay
+        {
+          nondet sub = oneOf(Set(0, 1, 2, 3, 4))
+          if (sub == 0) {
+            val res = node_receive_batch(west, "carol", true, [OP_ANA_RESTORED_HELP_DEAD_CLOCK, OP_FORGED_ANA_SAFE_BY_CARRIER])
+            finish_step({ ...base_out(east, res._1, Set(), res._2), wal_bug: has_tx_effect(res._2) })
+          } else if (sub == 1) {
+            nondet b_ops = oneOf(Set(
+              [
+                mk_op("bo", 1, 2, 100, [AtomMarkAnswered({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 })]),
+                mk_op("bo", 1, 3, 100, [AtomPinBlob({ blob_id: "map_v1" })]),
+              ],
+              [OP_ANA_NEED_0_1],
+              [mk_op("bo", 1, 1, 100, [AtomMemberCheckIn({ status: StatusSafe })])],
+              [mk_op("dana", 1, 1, 100, [AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 })])],
+              [mk_op("eve", 1, 7, 100, [AtomClosePost({ target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1 })])]
+            ))
+            nondet to_east_b = oneOf(Set(true, false))
+            val target_b = if (to_east_b) east else west
+            val res = node_receive_batch(target_b, b_ops[0].signer, true, b_ops)
+            finish_step({
+              ...base_out(
+                if (to_east_b) res._1 else east,
+                if (to_east_b) west else res._1,
+                if (to_east_b) res._2 else Set(),
+                if (to_east_b) Set() else res._2
+              ),
+              wal_bug: has_tx_effect(res._2),
+            })
+          } else if (sub == 2) {
+            nondet causal_east = oneOf(Set(true, false))
+            val g0_help = mk_op("hub1", 1, 1, 100, [AtomGuestCheckIn({ slot: 0, status: StatusHelp })])
+            val g1_safe = mk_op("hub1", 1, 2, 100, [AtomGuestCheckIn({ slot: 1, status: StatusSafe })])
+            val eve_dis = mk_op("eve", 1, 3, 100, [AtomDismissQuarantined({ hub: "hub1", slot: 0 })])
+            val res =
+              if (causal_east) node_receive_batch(east, "eve", true, [g0_help, g1_safe, eve_dis])
+              else node_receive_batch(west, "eve", true, [eve_dis, g1_safe, g0_help])
+            finish_step({
+              ...base_out(
+                if (causal_east) res._1 else east,
+                if (causal_east) west else res._1,
+                if (causal_east) res._2 else Set(),
+                if (causal_east) Set() else res._2
+              ),
+              wal_bug: has_tx_effect(res._2),
+            })
+          } else if (sub == 3) {
+            val dana_water = mk_op("dana", 1, 2, 100, [AtomSetBulletin({ lamport: 1, msg: "water" })])
+            nondet eve_bul = oneOf(Set(
+              mk_op("eve", 1, 1, 101, [AtomSetBulletin({ lamport: 2, msg: "boil" })]),
+              mk_op("eve", 1, 2, 101, [AtomSetBulletin({ lamport: 1, msg: "tie" })])
+            ))
+            nondet eve_first = oneOf(Set(true, false))
+            val batch_ops = if (eve_first) [eve_bul, dana_water] else [dana_water, eve_bul]
+            val res = node_receive_batch(east, "dana", true, batch_ops)
+            finish_step({ ...base_out(res._1, west, res._2, Set()), wal_bug: has_tx_effect(res._2) })
+          } else {
+            // F5 + H-03: Multi-coordinator `AssignPost` race on `(ana, slot 0, 1, 1)` + `TeamCheckIn`
+            nondet to_east_f5 = oneOf(Set(true, false))
+            nondet eve_first_f5 = oneOf(Set(true, false))
+            val dana_asg = mk_op("dana", 1, 10, 100, [AtomAssignPost({
+              target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1,
+              lamport: 1, state: TaskAssigned, confirmed: false, unit: "eng1",
+            })])
+            val eve_asg = mk_op("eve", 1, 10, 100, [AtomAssignPost({
+              target_author: "ana", slot: 0, slot_inc: 1, slot_seq: 1,
+              lamport: 2, state: TaskMatched, confirmed: true, unit: "med2",
+            })])
+            val ana_tm = mk_op("ana", 1, 9, 100, [AtomTeamCheckIn({
+              slot: 0, status: StatusSafe, active_in_field: true, headcount: 3, interval_mins: 30,
+              callsign: "eng1", sector: "creek",
+            })])
+            val eve_tm = mk_op("eve", 1, 12, 100, [AtomTeamCheckIn({
+              slot: 0, status: StatusHelp, active_in_field: true, headcount: 4, interval_mins: 15,
+              callsign: "sar3", sector: "ridge",
+            })])
+            val carol_v2 = mk_op("carol", 1, 1, 100, [AtomOpenPostV2({
+              slot: 0, slot_inc: 1, slot_seq: 1, post_kind: PostNeed, q_code: 1,
+              urgency: UrgUrgent, confirmed: true, place: "gym", body: "cots", contact: "desk1",
+            })])
+            val ops_f5 =
+              if (eve_first_f5) [OP_ANA_NEED_0_1, carol_v2, eve_asg, dana_asg, ana_tm, eve_tm]
+              else [dana_asg, eve_asg, OP_ANA_NEED_0_1, carol_v2, eve_tm, ana_tm]
+            val target_f5 = if (to_east_f5) east else west
+            val res = node_receive_batch(target_f5, "dana", true, ops_f5)
+            finish_step({
+              ...base_out(
+                if (to_east_f5) res._1 else east,
+                if (to_east_f5) west else res._1,
+                if (to_east_f5) res._2 else Set(),
+                if (to_east_f5) Set() else res._2
+              ),
+              wal_bug: has_tx_effect(res._2),
+            })
           }
         },
 
-        // Arm 2: Out-of-order board arrivals (`C1`, `C6`) & C3 compromised carrier ferrying authentic + forged ops
+        // Arm 3: C2 Hub guest slot allocation + C5/D8 8-tier board slot allocation (`OpenPostV2`)
         {
-          any {
-            {
-              val res = node_receive_batch(west, "carol", true, [OP_ANA_RESTORED_HELP_DEAD_CLOCK, OP_FORGED_ANA_SAFE_BY_CARRIER])
-              all {
-                east' = east,
-                west' = res._1,
-                east_effects' = Set(),
-                west_effects' = res._2,
-                wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
-                partial_tx_bug_seen' = partial_tx_bug_seen,
-                unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-                need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-                zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-                seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-            d14_obs' = d14_obs,
-            hardening_obs' = hardening_obs,
-              }
-            },
-            {
-              // `bo`'s answer and pin are two ops (`C21`) that travel in one batch.
-              nondet b_ops = oneOf(Set([OP_BO_ANSWER_ANA, OP_BO_PIN_MAP], [OP_ANA_NEED_INSULIN], [OP_BO_SAFE_MON], [OP_DANA_COORD_CLOSE_ANA], [OP_EVE_COORD_CLOSE_ANA]))
-              nondet to_east_b = oneOf(Set(true, false))
-              val target_b = if (to_east_b) east else west
-              val res = node_receive_batch(target_b, b_ops[0].signer, true, b_ops)
-              all {
-                east' = if (to_east_b) res._1 else east,
-                west' = if (to_east_b) west else res._1,
-                east_effects' = if (to_east_b) res._2 else Set(),
-                west_effects' = if (to_east_b) Set() else res._2,
-                wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
-                partial_tx_bug_seen' = partial_tx_bug_seen,
-                unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-                need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-                zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-                seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-                d14_obs' = d14_obs,
-                hardening_obs' = hardening_obs,
-              }
-            },
-            // Out-of-order GuestCheckIn vs DismissQuarantined across East (causal) and West (reverse) (`C15`, `C2`, `P1`)
-            {
-              nondet causal_east = oneOf(Set(true, false))
-              val res =
-                if (causal_east) {
-                  node_receive_batch(east, "eve", true, [OP_HUB1_GUEST0_HELP, OP_HUB1_GUEST1_SAFE, OP_EVE_DISMISS_HUB1_G0])
-                } else {
-                  node_receive_batch(west, "eve", true, [OP_EVE_DISMISS_HUB1_G0, OP_HUB1_GUEST1_SAFE, OP_HUB1_GUEST0_HELP])
-                }
-              all {
-                east' = if (causal_east) res._1 else east,
-                west' = if (causal_east) west else res._1,
-                east_effects' = if (causal_east) res._2 else Set(),
-                west_effects' = if (causal_east) Set() else res._2,
-                wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
-                partial_tx_bug_seen' = partial_tx_bug_seen,
-                unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-                need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-                zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-                seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-            d14_obs' = d14_obs,
-            hardening_obs' = hardening_obs,
-              }
-            },
-            // C8 coordinator bulletin race on East: dana pins `water` (lamport 1) and eve either
-            // supersedes it (`boil`, lamport 2) or ties it (`tie`, lamport 1), in either arrival
-            // order. Pure scheduling bias (every op is also in BULLETIN_OPS for Arm 1) so the
-            // `wit_c8_newer_bulletin_wins` / `wit_c8_lamport_tie_broken` witnesses are sampled.
-            {
-              nondet eve_bul = oneOf(Set(OP_EVE_BULLETIN_BOIL, OP_EVE_BULLETIN_TIE))
-              nondet eve_first = oneOf(Set(true, false))
-              val res =
-                if (eve_first) {
-                  node_receive_batch(east, "dana", true, [eve_bul, OP_DANA_BULLETIN_WATER])
-                } else {
-                  node_receive_batch(east, "dana", true, [OP_DANA_BULLETIN_WATER, eve_bul])
-                }
-              all {
-                east' = res._1,
-                west' = west,
-                east_effects' = res._2,
-                west_effects' = Set(),
-                wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
-                partial_tx_bug_seen' = partial_tx_bug_seen,
-                unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-                need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-                zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-                seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-            d14_obs' = d14_obs,
-            hardening_obs' = hardening_obs,
-              }
-            }
-          }
-        },
-
-        // Arm 3: C2 Hub guest slot allocation (`select_hub_guest_slot`) + C5 Author board slot allocation (`select_author_post_slot`)
-        {
-          any {
-            // Sub-arm 3a: Hub1 allocates a guest slot for a new Safe check-in when g0=Help & g1=Safe
-            {
-              val chosen_slot = select_hub_guest_slot(east.committed, "hub1")
-              val g0 = SubjGuest({ hub: "hub1", slot: 0 })
-              val g1 = SubjGuest({ hub: "hub1", slot: 1 })
-              val both_full_0_help_1_safe =
-                east.committed.roll_call.keys().contains(g0) and
-                east.committed.roll_call.keys().contains(g1) and
-                row_has_body(east.committed.roll_call.get(g0)) and
-                row_has_body(east.committed.roll_call.get(g1)) and
-                east.committed.roll_call.get(g0).status == StatusHelp and
-                east.committed.roll_call.get(g1).status == StatusSafe
-              val evicted_help_bug = both_full_0_help_1_safe and (chosen_slot == 0)
-              val rot_op: SignedCanonicalOp = {
-                op_id: "hub1_rot_safe",
-                signer: "hub1",
-                inc: 1,
-                seq: 3,
-                epoch_day: 101,
-                atoms: [AtomGuestCheckIn({ slot: chosen_slot, status: StatusSafe })],
-                author_sig_valid: true,
-              }
-              val res = node_receive_batch(east, "hub1", true, [rot_op])
-              all {
-                east' = res._1,
-                west' = west,
-                east_effects' = res._2,
-                west_effects' = Set(),
-                wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
-                partial_tx_bug_seen' = partial_tx_bug_seen,
-                unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                help_evicted_before_safe_bug_seen' = (help_evicted_before_safe_bug_seen or evicted_help_bug),
-                need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-                zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-                seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-            d14_obs' = d14_obs,
-            hardening_obs' = hardening_obs,
-              }
-            },
-
-            // Sub-arm 3b: West ("bo") or Dana/Carol tests `select_author_post_slot` (`C5` & `P4` WAL)
-            {
-              nondet kind = oneOf(Set(PostNeed, PostOffer))
-              val alloc = select_author_post_slot(west.committed, node_roster(west).revoked, sidelined(node_roster(west)), "bo")
-              val cslot = alloc._1
-              val cinc = alloc._2
-              val cseq = alloc._3
-              val k0: BoardKey = { author: "bo", slot: 0 }
-              val k1: BoardKey = { author: "bo", slot: 1 }
-              val s0_open_need =
-                west.committed.board.keys().contains(k0) and
-                post_has_body(west.committed.board.get(k0)) and
-                west.committed.board.get(k0).post_kind == PostNeed and
-                not(post_author_closed(west.committed.board.get(k0))) and
-                post_coord_closers(west.committed.board.get(k0)).exclude(sidelined(node_roster(west))).size() == 0 and
-                post_responders(west.committed.board.get(k0)).exclude(node_roster(west).revoked).size() == 0
-              val s1_open_offer =
-                west.committed.board.keys().contains(k1) and
-                post_has_body(west.committed.board.get(k1)) and
-                west.committed.board.get(k1).post_kind == PostOffer and
-                not(post_author_closed(west.committed.board.get(k1))) and
-                post_coord_closers(west.committed.board.get(k1)).exclude(sidelined(node_roster(west))).size() == 0
-              val need_evicted_bug = s0_open_need and s1_open_offer and (cslot == 0)
-              val res = node_local_publish(
-                west,
-                "bo_local_post",
-                west.committed.epoch_floor,
-                [AtomOpenPost({ slot: cslot, slot_inc: cinc, slot_seq: cseq, post_kind: kind, q_code: 3 })]
-              )
-              all {
-                east' = east,
-                west' = res._1,
-                east_effects' = Set(),
-                west_effects' = res._2,
-                wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
-                partial_tx_bug_seen' = partial_tx_bug_seen,
-                unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-                need_evicted_before_offer_bug_seen' = (need_evicted_before_offer_bug_seen or need_evicted_bug),
-                zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-                seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-            d14_obs' = d14_obs,
-            hardening_obs' = hardening_obs,
-              }
-            }
+          nondet pick_post = oneOf(Set(false, true))
+          if (not(pick_post)) {
+            val chosen_slot = select_hub_guest_slot(east.committed, "hub1")
+            val g0 = SubjGuest({ hub: "hub1", slot: 0 })
+            val g1 = SubjGuest({ hub: "hub1", slot: 1 })
+            val both_full_0_help_1_safe =
+              east.committed.roll_call.keys().contains(g0) and
+              east.committed.roll_call.keys().contains(g1) and
+              row_has_body(east.committed.roll_call.get(g0)) and
+              row_has_body(east.committed.roll_call.get(g1)) and
+              (east.committed.roll_call.get(g0).status == StatusHelp) and
+              (east.committed.roll_call.get(g1).status == StatusSafe)
+            val evicted_help_bug = both_full_0_help_1_safe and (chosen_slot == 0)
+            val rot_op = mk_op("hub1", 1, 3, 101, [AtomGuestCheckIn({ slot: chosen_slot, status: StatusSafe })])
+            val res = node_receive_batch(east, "hub1", true, [rot_op])
+            finish_step({
+              ...base_out(res._1, west, res._2, Set()),
+              wal_bug: has_tx_effect(res._2),
+              help_evict_bug: evicted_help_bug,
+            })
+          } else {
+            // Parametric V1/V2 post allocation on West ("bo") testing 8-tier `slot_reuse_priority`
+            nondet use_v2 = oneOf(Set(false, true))
+            nondet kind = oneOf(Set(PostNeed, PostOffer))
+            nondet urg = oneOf(Set(UrgStandard, UrgUrgent, UrgEmergency))
+            nondet conf = oneOf(Set(false, true))
+            val r_w = node_roster(west)
+            val blk_w = r_w.revoked
+            val out_w = sidelined(r_w)
+            val alloc = select_author_post_slot(west.committed, blk_w, out_w, "bo")
+            val cslot = alloc._1
+            val cinc = alloc._2
+            val cseq = alloc._3
+            val k0: BoardKey = { author: "bo", slot: 0 }
+            val k1: BoardKey = { author: "bo", slot: 1 }
+            val r0 = if (west.committed.board.keys().contains(k0)) west.committed.board.get(k0) else EMPTY_SLOT_REC
+            val r1 = if (west.committed.board.keys().contains(k1)) west.committed.board.get(k1) else EMPTY_SLOT_REC
+            val p0 = slot_reuse_priority(r0, "bo", blk_w, out_w)
+            val p1 = slot_reuse_priority(r1, "bo", blk_w, out_w)
+            val chosen_prio = if (cslot == 0) p0 else p1
+            val other_prio = if (cslot == 0) p1 else p0
+            val prio_evicted_bug = chosen_prio > other_prio
+            val post_atom =
+              if (use_v2)
+                AtomOpenPostV2({
+                  slot: cslot, slot_inc: cinc, slot_seq: cseq, post_kind: kind, q_code: 3,
+                  urgency: urg, confirmed: conf, place: "hall", body: "fuel", contact: "desk1",
+                })
+              else
+                AtomOpenPost({ slot: cslot, slot_inc: cinc, slot_seq: cseq, post_kind: kind, q_code: 3 })
+            val res = node_local_publish(west, "lo", west.committed.epoch_floor, [post_atom])
+            finish_step({
+              ...base_out(east, res._1, Set(), res._2),
+              wal_bug: has_tx_effect(res._2),
+              need_evict_bug: prio_evicted_bug,
+            })
           }
         },
 
         // Arm 4: C4 Backup restore (`RecoverIncarnation`) + local SOS publish + Epoch advances/spikes (`C7`)
         {
-          any {
-            {
-              val res = node_receive_batch(east, "ana", true, [OP_ANA_SAFE_3])
-              all {
-                east' = res._1,
-                west' = west,
-                east_effects' = res._2,
-                west_effects' = Set(),
-                wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
-                partial_tx_bug_seen' = partial_tx_bug_seen,
-                unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-                need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-                zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-                seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-            d14_obs' = d14_obs,
-            hardening_obs' = hardening_obs,
-              }
-            },
-            {
-              val prev_inc = east.committed.local_inc
-              val res = node_recover_incarnation(east)
-              val post_restore_loses_bug = match res._1.staged {
-                | StagedOpsNone => false
-                | StagedOpsDelta(sd) => {
-                    val pre_crash_neighbor = apply_canonical_op("bo", ANCHOR_ROSTER, make_empty_node("bo").committed, {
-                      ...OP_ANA_SAFE_3,
-                      inc: prev_inc,
-                      seq: 3,
-                    })
-                    val post_sos: SignedCanonicalOp = {
-                      op_id: "ana_post_restore_sos",
-                      signer: "ana",
-                      inc: sd.next_store.local_inc,
-                      seq: sd.next_store.local_seq + 1,
-                      epoch_day: 0,
-                      atoms: [AtomMemberCheckIn({ status: StatusHelp })],
-                      author_sig_valid: true,
-                    }
-                    val after_sos = apply_canonical_op("bo", ANCHOR_ROSTER, pre_crash_neighbor, post_sos)
-                    after_sos.roll_call.get(SubjMember("ana")).status != StatusHelp
-                  }
-              }
-              all {
-                east' = res._1,
-                west' = west,
-                east_effects' = res._2,
-                west_effects' = Set(),
-                wal_violation_seen' = wal_violation_seen,
-                partial_tx_bug_seen' = (partial_tx_bug_seen or post_restore_loses_bug),
-                unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-                need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-                zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-                seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-            d14_obs' = d14_obs,
-            hardening_obs' = hardening_obs,
-              }
-            },
-            {
-              val res = node_local_publish(east, "ana_local_sos", 0, [AtomMemberCheckIn({ status: StatusHelp })])
-              val dropped_sos_bug = match res._1.staged {
-                | StagedOpsNone => false
-                | StagedOpsDelta(sd) => sd.next_store.roll_call.get(SubjMember("ana")).status != StatusHelp
-              }
-              all {
-                east' = res._1,
-                west' = west,
-                east_effects' = res._2,
-                west_effects' = Set(),
-                wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
-                partial_tx_bug_seen' = (partial_tx_bug_seen or dropped_sos_bug),
-                unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-                need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-                zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-                seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-            d14_obs' = d14_obs,
-            hardening_obs' = hardening_obs,
-              }
-            },
-            {
-              nondet obs_ep = oneOf(Set(95, 104, 250))
-              val prev_ep = east.committed.epoch_floor
-              val res = node_advance_epoch(east, obs_ep)
-              val spiked_bug = match res._1.staged {
-                | StagedOpsNone => false
-                | StagedOpsDelta(sd) => (obs_ep > prev_ep + MAX_EPOCH_STEP_DAYS) and (sd.next_store.epoch_floor == obs_ep)
-              }
-              all {
-                east' = res._1,
-                west' = west,
-                east_effects' = res._2,
-                west_effects' = Set(),
-                wal_violation_seen' = wal_violation_seen,
-                partial_tx_bug_seen' = partial_tx_bug_seen,
-                unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-                need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-                zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                unquarantined_spike_bug_seen' = (unquarantined_spike_bug_seen or spiked_bug),
-                seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-            d14_obs' = d14_obs,
-            hardening_obs' = hardening_obs,
-              }
+          nondet sub4 = oneOf(Set(0, 1, 2, 3))
+          if (sub4 == 0) {
+            val res = node_receive_batch(east, "ana", true, [mk_op("ana", 1, 3, 101, [AtomMemberCheckIn({ status: StatusSafe })])])
+            finish_step({ ...base_out(res._1, west, res._2, Set()), wal_bug: has_tx_effect(res._2) })
+          } else if (sub4 == 1) {
+            val prev_inc = east.committed.local_inc
+            val res = node_recover_incarnation(east)
+            val post_restore_loses_bug = match res._1.staged {
+              | StagedOpsNone => false
+              | StagedOpsDelta(sd) => {
+                  val pre_crash_neighbor = apply_canonical_op(
+                    "bo",
+                    ANCHOR_ROSTER,
+                    make_empty_node("bo").committed,
+                    mk_op("ana", prev_inc, 3, 101, [AtomMemberCheckIn({ status: StatusSafe })])
+                  )
+                  val post_sos = mk_op("ana", sd.next_store.local_inc, sd.next_store.local_seq + 1, 0, [AtomMemberCheckIn({ status: StatusHelp })])
+                  val after_sos = apply_canonical_op("bo", ANCHOR_ROSTER, pre_crash_neighbor, post_sos)
+                  after_sos.roll_call.get(SubjMember("ana")).status != StatusHelp
+                }
             }
+            finish_step({ ...base_out(res._1, west, res._2, Set()), partial_bug: post_restore_loses_bug })
+          } else if (sub4 == 2) {
+            val res = node_local_publish(east, "lo", 0, [AtomMemberCheckIn({ status: StatusHelp })])
+            val dropped_sos_bug = match res._1.staged {
+              | StagedOpsNone => false
+              | StagedOpsDelta(sd) => sd.next_store.roll_call.get(SubjMember("ana")).status != StatusHelp
+            }
+            finish_step({
+              ...base_out(res._1, west, res._2, Set()),
+              wal_bug: has_tx_effect(res._2),
+              partial_bug: dropped_sos_bug,
+            })
+          } else {
+            nondet obs_ep = oneOf(Set(95, 104, 250))
+            val prev_ep = east.committed.epoch_floor
+            val res = node_advance_epoch(east, obs_ep)
+            val spiked_bug = match res._1.staged {
+              | StagedOpsNone => false
+              | StagedOpsDelta(sd) => (obs_ep > prev_ep + MAX_EPOCH_STEP_DAYS) and (sd.next_store.epoch_floor == obs_ep)
+            }
+            finish_step({ ...base_out(res._1, west, res._2, Set()), spike_bug: spiked_bug })
           }
         },
 
-        // Arm 5: BlockPeer on compromised Hub ("hub1"), stolen Member ("bo"), or pre-blocked Member ("carol") (`C2`, `C6`, `P6`)
+        // Arm 5: BlockPeer on compromised Hub ("hub1"), stolen Member ("bo"), pre-blocked Member ("carol"), or Coordinator ("eve")
         {
           val k_ana0: BoardKey = { author: "ana", slot: 0 }
           val v_before = project_view(east)
           val bo_ready =
             v_before.board_view.keys().contains(k_ana0) and
-            v_before.board_view.get(k_ana0).lifecycle == LifeAnswered(Set("bo")) and
+            (v_before.board_view.get(k_ana0).lifecycle == LifeAnswered(Set("bo"))) and
             v_before.blob_view.keys().contains("map_v1") and
-            v_before.blob_view.get("map_v1").trust == TrustVerified and
+            (v_before.blob_view.get("map_v1").trust == TrustVerified) and
             v_before.roll_call_view.keys().contains(SubjMember("bo"))
           nondet fallback_peer = oneOf(Set("carol", "hub1", "eve"))
           val bad_peer = if (bo_ready and not(east.blocked_latch.contains("bo"))) "bo" else fallback_peer
@@ -2759,7 +2692,7 @@ module ops_spine {
             (bad_peer == "hub1") and
             v_before.roll_call_view.keys().contains(g0) and
             v_before.roll_call_view.keys().contains(g1) and
-            v_before.roll_call_view.get(g0).status == StatusHelp and
+            (v_before.roll_call_view.get(g0).status == StatusHelp) and
             (east.committed.roll_call.get(g0).dismissed_by.exclude(sidelined(node_roster(east))).size() == 0)
 
           val r_e = node_block_peer(east, bad_peer)
@@ -2768,44 +2701,23 @@ module ops_spine {
 
           val hit_c6 =
             had_bo_vouch and
-            v_after.board_view.get(k_ana0).lifecycle == LifeOpen and
-            v_after.blob_view.get("map_v1").trust == TrustQuarantined and
-            v_after.roll_call_view.get(SubjMember("bo")).trust == TrustQuarantined
+            (v_after.board_view.get(k_ana0).lifecycle == LifeOpen) and
+            (v_after.blob_view.get("map_v1").trust == TrustQuarantined) and
+            (v_after.roll_call_view.get(SubjMember("bo")).trust == TrustQuarantined)
           val hit_c2 =
             had_hub1_guests and
             v_after.roll_call_view.keys().contains(g0) and
             v_after.roll_call_view.keys().contains(g1) and
-            v_after.roll_call_view.get(g0).trust == TrustQuarantined and
-            v_after.roll_call_view.get(g1).trust == TrustQuarantined
+            (v_after.roll_call_view.get(g0).trust == TrustQuarantined) and
+            (v_after.roll_call_view.get(g1).trust == TrustQuarantined)
 
-          all {
-            east' = r_e._1,
-            west' = r_w._1,
-            east_effects' = r_e._2,
-            west_effects' = r_w._2,
-            wal_violation_seen' = wal_violation_seen,
-            partial_tx_bug_seen' = partial_tx_bug_seen,
-            unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-            guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-            help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-            need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-            zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-            forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-            unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-            seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-            seen_c2_hub_cap_and_quarantine' = (seen_c2_hub_cap_and_quarantine or hit_c2),
-            seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-            seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-            seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-            seen_c6_member_block_strips_vouches' = (seen_c6_member_block_strips_vouches or hit_c6),
-            seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-            d14_obs' = d14_obs,
-            hardening_obs' = {
-              ...hardening_obs,
-              ever_blocked_east: hardening_obs.ever_blocked_east.union(Set(bad_peer)),
-              ever_blocked_west: hardening_obs.ever_blocked_west.union(Set(bad_peer)),
-            },
-          }
+          finish_step({
+            ...base_out(r_e._1, r_w._1, r_e._2, r_w._2),
+            c2: hit_c2,
+            c6: hit_c6,
+            blk_e: Set(bad_peer),
+            blk_w: Set(bad_peer),
+          })
         },
 
         // Arm 6: Anti-entropy digest sync (`P7` + `P1` + `D14`) — East repairs West or West repairs East
@@ -2813,8 +2725,6 @@ module ops_spine {
           nondet east_to_west = oneOf(Set(true, false))
           val src = if (east_to_west) east else west
           val dst = if (east_to_west) west else east
-          // P6 + P7: An island never serves anti-entropy repair to a peer it has revoked
-          // (mirrors Rust `ReceiveSyncDigest`, which ignores digests from unknown or revoked peers).
           val src_serves = live_principal(node_roster(src), dst.self_id)
           val missing_set = if (src_serves) compute_repair_ops(src, dst.committed.op_log) else Set()
           val repair_list = missing_set.fold([], (acc, op) => acc.append(op))
@@ -2828,8 +2738,6 @@ module ops_spine {
               (br._1, acc._2.union(br._2))
             })
           val true_missing_burns =
-            // C16: `dst` can only honor a burn whose commitment it already holds; until it hears
-            // the owner's own announcement the burn is offered again on every digest.
             if (src_serves) src.committed.pq_burn_proofs.keys().exclude(dst.committed.pq_burn_proofs.keys())
               .filter(t => verify_pq_burn(dst.committed.self_burn_commits, t, src.committed.pq_burn_proofs.get(t)))
             else Set()
@@ -2839,130 +2747,177 @@ module ops_spine {
           val burn_replicated_now =
             (true_missing_burns.size() > 0) and
             true_missing_burns.forall(t => res._1.blocked_latch.contains(t))
-          all {
-            east' = if (east_to_west) east else res._1,
-            west' = if (east_to_west) res._1 else west,
-            east_effects' = if (east_to_west) (if (src_serves) Set(SendRepairBatch(missing_set)) else Set()) else res._2,
-            west_effects' = if (east_to_west) res._2 else (if (src_serves) Set(SendRepairBatch(missing_set)) else Set()),
-            wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
-            partial_tx_bug_seen' = partial_tx_bug_seen,
-            unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-            guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-            help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-            need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-            zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-            forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-            unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-            seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-            seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-            seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-            seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-            seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-            seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-            seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-            d14_obs' = {
-              ...d14_obs,
-              pq_burn_sync_missed_bug_seen: (d14_obs.pq_burn_sync_missed_bug_seen or sync_missed_burn),
-              seen_pq_burn_replicated: (d14_obs.seen_pq_burn_replicated or burn_replicated_now),
-            },
-            hardening_obs' = hardening_obs,
-          }
+          val send_eff = if (src_serves) Set(SendRepairBatch(missing_set)) else Set()
+          finish_step({
+            ...base_out(
+              if (east_to_west) east else res._1,
+              if (east_to_west) res._1 else west,
+              if (east_to_west) send_eff else res._2,
+              if (east_to_west) res._2 else send_eff
+            ),
+            wal_bug: has_tx_effect(res._2),
+            pq_sync_bug: sync_missed_burn,
+            pq_rep: burn_replicated_now,
+          })
         },
 
         // Arm 7: D14 Post-Quantum Burn (`0x25`) & Strict PQ-PSK Channel MAC (`0x26`) vs Quantum Forger
         {
-          any {
-            // Sub-arm 7a: External Quantum Ed25519 Forger sends bare op (`author_sig_valid=true`, `pq_mac_valid=false`)
-            {
-              val quantum_op: SignedCanonicalOp = {
-                op_id: "quantum_forged_ana_safe",
-                signer: "ana",
-                inc: 99,
-                seq: 99,
-                epoch_day: 105,
-                atoms: [AtomMemberCheckIn({ status: StatusSafe })],
-                author_sig_valid: true,
-              }
-              val res = node_receive_batch_pq(east, "ana", true, false, [quantum_op])
-              val accepted_bug = (res._1 != east) or (res._2 != Set())
-              val blocked_now = (east.staged == StagedOpsNone) and not(east.blocked_latch.contains("ana")) and not(accepted_bug)
-              all {
-                east' = res._1,
-                west' = west,
-                east_effects' = res._2,
-                west_effects' = Set(),
-                wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
-                partial_tx_bug_seen' = partial_tx_bug_seen,
-                unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-                need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-                zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-                seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-                d14_obs' = {
-                  ...d14_obs,
-                  quantum_forger_accepted_bug_seen: (d14_obs.quantum_forger_accepted_bug_seen or accepted_bug),
-                  seen_quantum_forger_blocked: (d14_obs.seen_quantum_forger_blocked or blocked_now),
-                },
-                hardening_obs' = hardening_obs,
-              }
-            },
+          nondet is_burn = oneOf(Set(false, true))
+          if (not(is_burn)) {
+            val quantum_op = mk_op("ana", 99, 99, 105, [AtomMemberCheckIn({ status: StatusSafe })])
+            val res = node_receive_batch_pq(east, "ana", true, false, [quantum_op])
+            val accepted_bug = (res._1 != east) or (res._2 != Set())
+            val blocked_now = (east.staged == StagedOpsNone) and not(east.blocked_latch.contains("ana")) and not(accepted_bug)
+            finish_step({
+              ...base_out(res._1, west, res._2, Set()),
+              wal_bug: has_tx_effect(res._2),
+              q_forge_bug: accepted_bug,
+              q_blk: blocked_now,
+            })
+          } else {
+            nondet target = oneOf(Set("hub1", "hub2", "eve"))
+            nondet preimage = oneOf(Set("preimage_hub1", "preimage_hub2", "preimage_eve", "wrong_preimage"))
+            val was_valid = verify_pq_burn(east.committed.self_burn_commits, target, preimage)
+            val res = node_receive_pq_burn(east, target, preimage)
+            val wrong_preimage_bug = not(was_valid) and ((res._1 != east) or (res._2 != Set()))
+            finish_step({
+              ...base_out(res._1, west, res._2, Set()),
+              wal_bug: has_tx_effect(res._2),
+              pq_wrong_bug: wrong_preimage_bug,
+            })
+          }
+        },
 
-            // Sub-arm 7b: Valid or invalid 32-byte PQ burn preimage (`0x25`) on East
-            {
-              nondet target = oneOf(Set("hub1", "hub2"))
-              nondet preimage = oneOf(Set("preimage_hub1", "preimage_hub2", "wrong_preimage"))
-              val was_valid = verify_pq_burn(east.committed.self_burn_commits, target, preimage)
-              val res = node_receive_pq_burn(east, target, preimage)
-              val wrong_preimage_bug = not(was_valid) and ((res._1 != east) or (res._2 != Set()))
-              all {
-                east' = res._1,
-                west' = west,
-                east_effects' = res._2,
-                west_effects' = Set(),
-                wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
-                partial_tx_bug_seen' = partial_tx_bug_seen,
-                unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-                need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-                zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-                seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-                d14_obs' = {
-                  ...d14_obs,
-                  pq_burn_wrong_preimage_bug_seen: (d14_obs.pq_burn_wrong_preimage_bug_seen or wrong_preimage_bug),
-                },
-                hardening_obs' = hardening_obs,
-              }
+        // Arm 8: Spine 5 & H-03 Hardening (`F-01` Equivocation + `compact_op_log` across V1 & V2 atoms,
+        // `F-05` Version-Bound Guest Disposition + Slot Reuse, `F-06` Self-Excluding Lamport Recovery)
+        {
+          nondet sub8 = oneOf(Set(0, 1, 2))
+          if (sub8 == 0) {
+            nondet mode_f01 = oneOf(Set(0, 1, 2))
+            if (mode_f01 == 0) {
+              val res = node_receive_batch(
+                east,
+                "dana",
+                true,
+                [
+                  OP_ANA_EQUIV_HELP_LOWHASH, OP_ANA_EQUIV_SAFE_HIGHHASH,
+                  OP_DANA_EQUIV_BUL_HI_LOWHASH, OP_DANA_EQUIV_BUL_LO_HIGHHASH,
+                  OP_ANA_EQUIV_V2_EMERG_LOWHASH, OP_ANA_EQUIV_V2_STD_HIGHHASH,
+                  OP_DANA_EQUIV_ASSIGN_HI_LOWHASH, OP_DANA_EQUIV_ASSIGN_LO_HIGHHASH,
+                  OP_HUB2_EQUIV_TEAM_HELP_LOWHASH, OP_HUB2_EQUIV_TEAM_SAFE_HIGHHASH,
+                ]
+              )
+              finish_step({ ...base_out(res._1, west, res._2, Set()), wal_bug: has_tx_effect(res._2) })
+            } else if (mode_f01 == 1) {
+              val res = node_receive_batch(
+                west,
+                "dana",
+                true,
+                [
+                  OP_ANA_EQUIV_SAFE_HIGHHASH, OP_ANA_EQUIV_HELP_LOWHASH,
+                  OP_DANA_EQUIV_BUL_LO_HIGHHASH, OP_DANA_EQUIV_BUL_HI_LOWHASH,
+                  OP_ANA_EQUIV_V2_STD_HIGHHASH, OP_ANA_EQUIV_V2_EMERG_LOWHASH,
+                  OP_DANA_EQUIV_ASSIGN_LO_HIGHHASH, OP_DANA_EQUIV_ASSIGN_HI_LOWHASH,
+                  OP_HUB2_EQUIV_TEAM_SAFE_HIGHHASH, OP_HUB2_EQUIV_TEAM_HELP_LOWHASH,
+                ]
+              )
+              finish_step({ ...base_out(east, res._1, Set(), res._2), wal_bug: has_tx_effect(res._2) })
+            } else {
+              val had_equiv =
+                east.committed.op_log.contains(OP_ANA_EQUIV_HELP_LOWHASH) and
+                east.committed.op_log.contains(OP_ANA_EQUIV_SAFE_HIGHHASH)
+              val comp_east = node_compact_op_log(east)
+              val comp_west = node_compact_op_log(west)
+              val hit_f01 =
+                had_equiv and
+                comp_east.committed.op_log.contains(OP_ANA_EQUIV_HELP_LOWHASH) and
+                not(comp_east.committed.op_log.contains(OP_ANA_EQUIV_SAFE_HIGHHASH))
+              finish_step({ ...base_out(comp_east, comp_west, Set(), Set()), f01: hit_f01 })
+            }
+          } else if (sub8 == 1) {
+            nondet mode_f05 = oneOf(Set(0, 1, 2, 3))
+            val g2_0 = SubjGuest({ hub: "hub2", slot: 0 })
+            val g2_1 = SubjGuest({ hub: "hub2", slot: 1 })
+            val h2_g0_s1 = mk_op("hub2", 1, 1, 100, [AtomGuestCheckIn({ slot: 0, status: StatusSafe })])
+            val eve_dis_g0 = mk_op("eve", 1, 4, 100, [AtomSetGuestDisposition({ disp_action: DispDismiss, hub: "hub2", slot: 0, target_inc: 1, target_seq: 1 })])
+            val dana_keep_g0 = mk_op("dana", 1, 6, 100, [AtomSetGuestDisposition({ disp_action: DispKeep, hub: "hub2", slot: 0, target_inc: 1, target_seq: 1 })])
+            val h2_g0_s4 = mk_op("hub2", 1, 4, 100, [AtomGuestCheckIn({ slot: 0, status: StatusHelp })])
+            val h2_g1_s1 = mk_op("hub2", 1, 2, 100, [AtomGuestCheckIn({ slot: 1, status: StatusAway })])
+            val dana_dis_g1 = mk_op("dana", 1, 5, 100, [AtomSetGuestDisposition({ disp_action: DispDismiss, hub: "hub2", slot: 1, target_inc: 1, target_seq: 2 })])
+            val h2_g1_s3 = mk_op("hub2", 1, 3, 101, [AtomGuestCheckIn({ slot: 1, status: StatusHelp })])
+            val res =
+              if (mode_f05 == 0) node_receive_batch(east, "dana", true, [h2_g0_s1, eve_dis_g0, h2_g1_s1, dana_dis_g1, h2_g1_s3])
+              else if (mode_f05 == 1) node_receive_batch(west, "dana", true, [eve_dis_g0, h2_g0_s1, h2_g1_s3, dana_dis_g1, h2_g1_s1])
+              else if (mode_f05 == 2) node_receive_batch(east, "dana", true, [h2_g0_s1, dana_keep_g0])
+              else node_receive_batch(east, "dana", true, [h2_g0_s1, dana_keep_g0, h2_g0_s4])
+            val to_east = (mode_f05 != 1)
+            val ve_now = project_view(east)
+            val hit_f05 =
+              east.committed.roll_call.keys().contains(g2_0) and
+              east.committed.roll_call.keys().contains(g2_1) and
+              ve_now.roll_call_view.keys().contains(g2_1) and
+              (ve_now.roll_call_view.get(g2_1).status == StatusHelp)
+            finish_step({
+              ...base_out(
+                if (to_east) res._1 else east,
+                if (to_east) west else res._1,
+                if (to_east) res._2 else Set(),
+                if (to_east) Set() else res._2
+              ),
+              wal_bug: has_tx_effect(res._2),
+              f05: hit_f05,
+            })
+          } else {
+            // F-06: Rogue high-Lamport bulletin & AssignPost (`MAX_LAMPORT - 1`) -> Dana honest counter
+            // (`MAX_LAMPORT`) -> BlockPeer("eve") -> Dana self-excluding Lamport recovery (`lamport = 1`)
+            val dana_has_inc2 =
+              east.committed.bulletins.keys().contains("dana") and
+              (east.committed.bulletins.get("dana").inc >= 2)
+            val dana_at_max =
+              dana_has_inc2 and
+              (east.committed.bulletins.get("dana").seq == 1) and
+              (east.committed.bulletins.get("dana").lamport == MAX_LAMPORT)
+            if (not(east.blocked_latch.contains("eve")) and not(dana_has_inc2)) {
+              val eve_rogue = mk_op("eve", 1, 6, 102, [AtomSetBulletin({ lamport: 9, msg: "rogue" })])
+              val after_rogue = apply_canonical_op(east.self_id, node_roster(east), east.committed, eve_rogue)
+              val counter_lamp = next_bulletin_lamport_for(after_rogue, node_roster(east), "dana")
+              val op_dana_counter = mk_op("dana", 2, 1, 102, [AtomSetBulletin({ lamport: counter_lamp, msg: "calm" })])
+              val res = node_receive_batch(east, "dana", true, [eve_rogue, op_dana_counter])
+              finish_step({ ...base_out(res._1, west, res._2, Set()), wal_bug: has_tx_effect(res._2) })
+            } else if (dana_at_max and not(east.blocked_latch.contains("eve"))) {
+              val r_e = node_block_peer(east, "eve")
+              val r_w = node_block_peer(west, "eve")
+              finish_step({
+                ...base_out(r_e._1, r_w._1, r_e._2, r_w._2),
+                blk_e: Set("eve"),
+                blk_w: Set("eve"),
+              })
+            } else if (dana_at_max and east.blocked_latch.contains("eve") and not(east.blocked_latch.contains("dana"))) {
+              val heal_lamp = next_bulletin_lamport_for(east.committed, node_roster(east), "dana")
+              val op_dana_heal = mk_op("dana", 2, 2, 103, [AtomSetBulletin({ lamport: heal_lamp, msg: "all_clear" })])
+              val res = node_receive_batch(east, "dana", true, [op_dana_heal])
+              val wedged_bug = (heal_lamp > MAX_LAMPORT) or (res._1.staged == StagedOpsNone)
+              val healed_ok = not(wedged_bug) and (heal_lamp == 1)
+              finish_step({
+                ...base_out(res._1, west, res._2, Set()),
+                wal_bug: has_tx_effect(res._2),
+                lamp_pin_bug: wedged_bug,
+                f06: healed_ok,
+              })
+            } else {
+              finish_step(base_out(east, west, Set(), Set()))
             }
           }
         },
 
-        // Arm 9: D15/D16 lineage-bound roster — relayed vouches, ops by vouched principals, and
-        // burning the vouching coordinator, on either island in any order (`P1`, `P4`, `P6`).
+        // Arm 9: D15/D16 lineage-bound roster & vouched Hubs (`is_hub: true`)
         {
-          // Kinds 3, 5 and 6 all advance a lineage scenario (pure scheduling bias).
           nondet d15_kind = oneOf(Set(0, 1, 2, 3, 4, 5, 6))
           nondet d15_east = oneOf(Set(true, false))
           nondet vouch = oneOf(VOUCH_POOL)
-          nondet cand_op = oneOf(Set(OP_MIA_SAFE, OP_NIK_HELP, OP_MIA_CLOSE_ANA))
-          nondet scenario = oneOf(Set("chain", "evict", "burn", "commit", "regain", "demote"))
+          nondet cand_op = oneOf(Set(OP_MIA_SAFE, OP_NIK_HELP, OP_MIA_CLOSE_ANA, OP_NIK_GUEST0_HELP, OP_DANA_KEEP_NIK_G0))
+          nondet scenario = oneOf(Set(LScenChain, LScenEvict, LScenBurn, LScenCommit, LScenRegain, LScenDemote, LScenHubKeep))
           nondet mia_preimage = oneOf(Set("preimage_mia", "preimage_mia_stolen", "preimage_mia_forged"))
           val n0 = if (d15_east) east else west
           val res =
@@ -2971,392 +2926,46 @@ module ops_spine {
             else if (d15_kind == 2) node_receive_pq_burn(n0, "eve", "preimage_eve")
             else if (d15_kind == 4) node_receive_pq_burn(n0, "mia", mia_preimage)
             else d15_stage(n0, d15_next_event(n0, scenario))
-          all {
-            east' = if (d15_east) res._1 else east,
-            west' = if (d15_east) west else res._1,
-            east_effects' = if (d15_east) res._2 else Set(),
-            west_effects' = if (d15_east) Set() else res._2,
-            // P4: an inbound vouch / batch / burn only STAGES; nothing commits before DiskCommitOk.
-            wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2) or (res._1.committed != n0.committed)),
-            partial_tx_bug_seen' = partial_tx_bug_seen,
-            unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-            guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-            help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-            need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-            zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-            forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-            unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-            seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-            seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-            seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-            seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-            seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-            seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-            seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-            d14_obs' = d14_obs,
-            hardening_obs' = hardening_obs,
-          }
-        },
-
-        // Arm 8: Spine 5 Hardening (`F-01` Equivocation + `compact_op_log`, `F-05` Version-Bound
-        // Guest Disposition + Slot Reuse, `F-06` Self-Excluding Lamport Recovery After Rogue Block)
-        {
-          any {
-            // Sub-arm 8a: F-01 same-(inc, seq) equivocation in opposite arrival orders + `compact_op_log`
-            {
-              nondet mode_f01 = oneOf(Set(0, 1, 2))
-              if (mode_f01 == 0) {
-                val res = node_receive_batch(
-                  east,
-                  "dana",
-                  true,
-                  [OP_ANA_EQUIV_HELP_LOWHASH, OP_ANA_EQUIV_SAFE_HIGHHASH, OP_DANA_EQUIV_BUL_HI_LOWHASH, OP_DANA_EQUIV_BUL_LO_HIGHHASH]
-                )
-                all {
-                  east' = res._1,
-                  west' = west,
-                  east_effects' = res._2,
-                  west_effects' = Set(),
-                  wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
-                  partial_tx_bug_seen' = partial_tx_bug_seen,
-                  unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                  guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                  help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-                  need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-                  zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                  forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                  unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-                  seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                  seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                  seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                  seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                  seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                  seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                  seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-                  d14_obs' = d14_obs,
-                  hardening_obs' = hardening_obs,
-                }
-              } else if (mode_f01 == 1) {
-                val res = node_receive_batch(
-                  west,
-                  "dana",
-                  true,
-                  [OP_ANA_EQUIV_SAFE_HIGHHASH, OP_ANA_EQUIV_HELP_LOWHASH, OP_DANA_EQUIV_BUL_LO_HIGHHASH, OP_DANA_EQUIV_BUL_HI_LOWHASH]
-                )
-                all {
-                  east' = east,
-                  west' = res._1,
-                  east_effects' = Set(),
-                  west_effects' = res._2,
-                  wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
-                  partial_tx_bug_seen' = partial_tx_bug_seen,
-                  unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                  guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                  help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-                  need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-                  zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                  forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                  unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-                  seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                  seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                  seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                  seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                  seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                  seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                  seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-                  d14_obs' = d14_obs,
-                  hardening_obs' = hardening_obs,
-                }
-              } else {
-                val had_equiv =
-                  east.committed.op_log.contains(OP_ANA_EQUIV_HELP_LOWHASH) and
-                  east.committed.op_log.contains(OP_ANA_EQUIV_SAFE_HIGHHASH)
-                val comp_east = node_compact_op_log(east)
-                val comp_west = node_compact_op_log(west)
-                val hit_f01 =
-                  had_equiv and
-                  comp_east.committed.op_log.contains(OP_ANA_EQUIV_HELP_LOWHASH) and
-                  not(comp_east.committed.op_log.contains(OP_ANA_EQUIV_SAFE_HIGHHASH))
-                all {
-                  east' = comp_east,
-                  west' = comp_west,
-                  east_effects' = Set(),
-                  west_effects' = Set(),
-                  wal_violation_seen' = wal_violation_seen,
-                  partial_tx_bug_seen' = partial_tx_bug_seen,
-                  unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                  guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                  help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-                  need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-                  zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                  forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                  unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-                  seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                  seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                  seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                  seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                  seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                  seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                  seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-                  d14_obs' = d14_obs,
-                  hardening_obs' = {
-                    ...hardening_obs,
-                    seen_f01_equiv_compacted_sync: (hardening_obs.seen_f01_equiv_compacted_sync or hit_f01),
-                  },
-                }
-              }
-            },
-
-            // Sub-arm 8b: F-05 version-bound guest Dismiss | Keep across out-of-order arrivals & slot reuse
-            {
-              nondet mode_f05 = oneOf(Set(0, 1, 2, 3))
-              val g2_0 = SubjGuest({ hub: "hub2", slot: 0 })
-              val g2_1 = SubjGuest({ hub: "hub2", slot: 1 })
-              val res =
-                if (mode_f05 == 0) {
-                  // Active-Hub Dismiss by Eve on (hub2, 0) + causal Dismiss-then-Reuse on (hub2, 1)
-                  node_receive_batch(
-                    east,
-                    "dana",
-                    true,
-                    [OP_HUB2_G0_SEQ1_SAFE, OP_EVE_DISMISS_HUB2_G0_SEQ1, OP_HUB2_G1_SEQ1_AWAY, OP_DANA_DISMISS_HUB2_G1_SEQ1, OP_HUB2_G1_SEQ3_HELP_REUSE]
-                  )
-                } else if (mode_f05 == 1) {
-                  // Out-of-order reverse arrival on West (pre-staged disposition + stale disposition after slot reuse)
-                  node_receive_batch(
-                    west,
-                    "dana",
-                    true,
-                    [OP_EVE_DISMISS_HUB2_G0_SEQ1, OP_HUB2_G0_SEQ1_SAFE, OP_HUB2_G1_SEQ3_HELP_REUSE, OP_DANA_DISMISS_HUB2_G1_SEQ1, OP_HUB2_G1_SEQ1_AWAY]
-                  )
-                } else if (mode_f05 == 2) {
-                  // Version-bound DispKeep on (hub2, 0)
-                  node_receive_batch(east, "dana", true, [OP_HUB2_G0_SEQ1_SAFE, OP_DANA_KEEP_HUB2_G0_SEQ1])
-                } else {
-                  // C15: the kept slot is reused for another guest, who must not inherit the Keep
-                  node_receive_batch(east, "dana", true, [OP_HUB2_G0_SEQ1_SAFE, OP_DANA_KEEP_HUB2_G0_SEQ1, OP_HUB2_G0_SEQ4_HELP_REUSE])
-                }
-              val to_east = (mode_f05 != 1)
-              val ve_now = project_view(east)
-              val hit_f05 =
-                east.committed.roll_call.keys().contains(g2_0) and
-                east.committed.roll_call.keys().contains(g2_1) and
-                ve_now.roll_call_view.keys().contains(g2_1) and
-                (ve_now.roll_call_view.get(g2_1).status == StatusHelp)
-              all {
-                east' = if (to_east) res._1 else east,
-                west' = if (to_east) west else res._1,
-                east_effects' = if (to_east) res._2 else Set(),
-                west_effects' = if (to_east) Set() else res._2,
-                wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
-                partial_tx_bug_seen' = partial_tx_bug_seen,
-                unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-                need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-                zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-                seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-                d14_obs' = d14_obs,
-                hardening_obs' = {
-                  ...hardening_obs,
-                  seen_f05_dismiss_revoke_and_reuse: (hardening_obs.seen_f05_dismiss_revoke_and_reuse or hit_f05),
-                },
-              }
-            },
-
-            // Sub-arm 8c: F-06 Rogue high-Lamport bulletin (`MAX_LAMPORT - 1`) -> Dana honest counter
-            // (`MAX_LAMPORT`) -> BlockPeer("eve") -> Dana self-excluding Lamport recovery (`lamport = 1`)
-            {
-              val dana_has_inc2 =
-                east.committed.bulletins.keys().contains("dana") and
-                (east.committed.bulletins.get("dana").inc >= 2)
-              val dana_at_max =
-                dana_has_inc2 and
-                (east.committed.bulletins.get("dana").seq == 1) and
-                (east.committed.bulletins.get("dana").lamport == MAX_LAMPORT)
-              if (not(east.blocked_latch.contains("eve")) and not(dana_has_inc2)) {
-                val after_rogue = apply_canonical_op(east.self_id, node_roster(east), east.committed, OP_EVE_ROGUE_MAX_MINUS_1)
-                val counter_lamp = next_bulletin_lamport_for(after_rogue, node_roster(east), "dana")
-                val op_dana_counter: SignedCanonicalOp = {
-                  op_id: "dana_bul_counter_10",
-                  signer: "dana",
-                  inc: 2,
-                  seq: 1,
-                  epoch_day: 102,
-                  atoms: [AtomSetBulletin({ lamport: counter_lamp, msg: "calm" })],
-                  author_sig_valid: true,
-                }
-                val res = node_receive_batch(east, "dana", true, [OP_EVE_ROGUE_MAX_MINUS_1, op_dana_counter])
-                all {
-                  east' = res._1,
-                  west' = west,
-                  east_effects' = res._2,
-                  west_effects' = Set(),
-                  wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
-                  partial_tx_bug_seen' = partial_tx_bug_seen,
-                  unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                  guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                  help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-                  need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-                  zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                  forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                  unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-                  seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                  seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                  seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                  seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                  seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                  seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                  seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-                  d14_obs' = d14_obs,
-                  hardening_obs' = hardening_obs,
-                }
-              } else if (dana_at_max and not(east.blocked_latch.contains("eve"))) {
-                val r_e = node_block_peer(east, "eve")
-                val r_w = node_block_peer(west, "eve")
-                all {
-                  east' = r_e._1,
-                  west' = r_w._1,
-                  east_effects' = r_e._2,
-                  west_effects' = r_w._2,
-                  wal_violation_seen' = wal_violation_seen,
-                  partial_tx_bug_seen' = partial_tx_bug_seen,
-                  unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                  guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                  help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-                  need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-                  zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                  forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                  unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-                  seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                  seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                  seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                  seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                  seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                  seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                  seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-                  d14_obs' = d14_obs,
-                  hardening_obs' = {
-                    ...hardening_obs,
-                    ever_blocked_east: hardening_obs.ever_blocked_east.union(Set("eve")),
-                    ever_blocked_west: hardening_obs.ever_blocked_west.union(Set("eve")),
-                  },
-                }
-              } else if (dana_at_max and east.blocked_latch.contains("eve") and not(east.blocked_latch.contains("dana"))) {
-                val heal_lamp = next_bulletin_lamport_for(east.committed, node_roster(east), "dana")
-                val op_dana_heal: SignedCanonicalOp = {
-                  op_id: "dana_bul_heal",
-                  signer: "dana",
-                  inc: 2,
-                  seq: 2,
-                  epoch_day: 103,
-                  atoms: [AtomSetBulletin({ lamport: heal_lamp, msg: "all_clear" })],
-                  author_sig_valid: true,
-                }
-                val res = node_receive_batch(east, "dana", true, [op_dana_heal])
-                val wedged_bug = (heal_lamp > MAX_LAMPORT) or (res._1.staged == StagedOpsNone)
-                val healed_ok = not(wedged_bug) and (heal_lamp == 1)
-                all {
-                  east' = res._1,
-                  west' = west,
-                  east_effects' = res._2,
-                  west_effects' = Set(),
-                  wal_violation_seen' = (wal_violation_seen or has_tx_effect(res._2)),
-                  partial_tx_bug_seen' = partial_tx_bug_seen,
-                  unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                  guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                  help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-                  need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-                  zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                  forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                  unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-                  seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                  seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                  seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                  seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                  seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                  seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                  seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-                  d14_obs' = d14_obs,
-                  hardening_obs' = {
-                    ...hardening_obs,
-                    lamport_self_pin_bug_seen: (hardening_obs.lamport_self_pin_bug_seen or wedged_bug),
-                    seen_f06_lamport_self_healed: (hardening_obs.seen_f06_lamport_self_healed or healed_ok),
-                  },
-                }
-              } else {
-                all {
-                  east' = east,
-                  west' = west,
-                  east_effects' = Set(),
-                  west_effects' = Set(),
-                  wal_violation_seen' = wal_violation_seen,
-                  partial_tx_bug_seen' = partial_tx_bug_seen,
-                  unauthorized_close_bug_seen' = unauthorized_close_bug_seen,
-                  guest_spoofed_member_bug_seen' = guest_spoofed_member_bug_seen,
-                  help_evicted_before_safe_bug_seen' = help_evicted_before_safe_bug_seen,
-                  need_evicted_before_offer_bug_seen' = need_evicted_before_offer_bug_seen,
-                  zombie_resurrection_bug_seen' = zombie_resurrection_bug_seen,
-                  forged_op_accepted_bug_seen' = forged_op_accepted_bug_seen,
-                  unquarantined_spike_bug_seen' = unquarantined_spike_bug_seen,
-                  seen_c1_ooo_answer_and_close' = seen_c1_ooo_answer_and_close,
-                  seen_c2_hub_cap_and_quarantine' = seen_c2_hub_cap_and_quarantine,
-                  seen_c3_forged_relay_rejected' = seen_c3_forged_relay_rejected,
-                  seen_c4_restore_inc_wins' = seen_c4_restore_inc_wins,
-                  seen_c5_slot_reuse_and_anti_zombie' = seen_c5_slot_reuse_and_anti_zombie,
-                  seen_c6_member_block_strips_vouches' = seen_c6_member_block_strips_vouches,
-                  seen_c7_dead_clock_sos_and_age' = seen_c7_dead_clock_sos_and_age,
-                  d14_obs' = d14_obs,
-                  hardening_obs' = hardening_obs,
-                }
-              }
-            }
-          }
+          finish_step({
+            ...base_out(
+              if (d15_east) res._1 else east,
+              if (d15_east) west else res._1,
+              if (d15_east) res._2 else Set(),
+              if (d15_east) Set() else res._2
+            ),
+            wal_bug: has_tx_effect(res._2) or (res._1.committed != n0.committed),
+          })
         }
       }
     }
   }
 
   // ===========================================================================
-  // 7. Safety Invariants (`P1`–`P6`, `C1`–`C7`) & Witness Predicates
+  // 7. Safety Invariants (`P1`–`P7`, `C1`–`C21`, `F5`, `H-03`) & Witnesses
   // ===========================================================================
 
-  // P1 + F-01: Order-Independent & Post-Compaction Convergence —
-  // 1) Whenever East and West have committed the same op_log, blocked_latch, and epoch_floor
-  //    (regardless of arrival order, duplicates, equivocations, or island partitions!), their
-  //    projected views MUST be identical;
-  // 2) Compacting `op_log` via `compact_op_log` and syncing its unblocked ops onto a fresh
-  //    late-joining island MUST preserve the exact projected view of all unblocked principals
-  //    and bulletins (and the full `project_view` whenever `blocked_latch == Set()`).
-  // P1 scope (revoked-principal residue): a row applied BEFORE its author/Hub was revoked stays
-  // in the committed store (shown `TrustQuarantined`, or `TrustGuestViaHub` when a live coordinator
-  // version-bound-Kept it), while an island that only receives it after revocation never applies
-  // it. Once compaction purges revoked signers' ops (Rust `compact_op_log` / `BlockPeer`), two
-  // islands can hold equal op_logs yet differ in that residue, permanently (no repair carries a
-  // revoked signer's op). P1 therefore covers the live-principal view: rows authored by / guests
-  // of unrevoked principals, live blob pins, and the bulletin (matches Rust; see D15 handoff).
-  pure def live_principal_view(v: ProjectedView, blk: Set[str]): ProjectedView = {
-    roll_call_view: v.roll_call_view.keys()
-      .filter(k => match k {
-        | SubjMember(p) => not(blk.contains(p))
-        | SubjGuest(g) => not(blk.contains(g.hub))
-      })
-      .mapBy(k => v.roll_call_view.get(k)),
-    board_view: v.board_view.keys()
-      .filter(k => not(blk.contains(k.author)))
-      .mapBy(k => v.board_view.get(k)),
-    blob_view: v.blob_view.keys()
-      .filter(k => v.blob_view.get(k).active_pinners.size() > 0)
-      .mapBy(k => v.blob_view.get(k)),
-    bulletin: v.bulletin,
+  // Live-principal view (`F3`): rows of unrevoked members, guest rows of currently effective
+  // unrevoked Hubs (`not(unhubbed)`), live blob pins, the bulletin, and unrevoked field teams.
+  pure def live_principal_view(v: ProjectedView, r: Roster): ProjectedView = {
+    val blk = r.revoked
+    {
+      roll_call_view: v.roll_call_view.keys()
+        .filter(k => match k {
+          | SubjMember(p) => not(blk.contains(p))
+          | SubjGuest(g) => not(blk.contains(g.hub)) and r.hubs.contains(g.hub)
+        })
+        .mapBy(k => v.roll_call_view.get(k)),
+      board_view: v.board_view.keys()
+        .filter(k => not(blk.contains(k.author)))
+        .mapBy(k => v.board_view.get(k)),
+      blob_view: v.blob_view.keys()
+        .filter(k => v.blob_view.get(k).active_pinners.size() > 0)
+        .mapBy(k => v.blob_view.get(k)),
+      bulletin: v.bulletin,
+      teams_view: v.teams_view.keys()
+        .filter(tk => not(blk.contains(tk.hub)))
+        .mapBy(tk => v.teams_view.get(tk)),
+    }
   }
 
   val inv_p1_convergence: bool = {
@@ -3384,8 +2993,8 @@ module ops_spine {
         (east.committed.epoch_floor == west.committed.epoch_floor) and
         (east.committed.op_log == west.committed.op_log)
       ) {
-        live_principal_view(project_view(east), node_roster(east).revoked) ==
-          live_principal_view(project_view(west), node_roster(west).revoked)
+        live_principal_view(project_view(east), node_roster(east)) ==
+          live_principal_view(project_view(west), node_roster(west))
       } else {
         true
       }
@@ -3394,41 +3003,21 @@ module ops_spine {
         val r = node_roster(east)
         val blk = r.revoked
         val comp_ops = compact_op_log(east.committed, east.blocked_latch, r).op_log
-          .filter(op => not(blk.contains(op.signer)) and not(op_dormant(op, east.blocked_latch, r)))
+          .filter(op => not(blk.contains(op.signer)) and not(op_dormant(op, east.committed, east.blocked_latch, r)))
         val fresh = replay_ops_onto_fresh("bo", east.blocked_latch, east.committed.roster_vouches, east.committed.epoch_floor, comp_ops)
         val ve = project_view(east)
         val vf = project_view(fresh)
-        if (blk == Set()) {
+        val has_dormant_hub_residue = known_hubs(east.committed, r).exclude(r.hubs).size() > 0
+        if ((blk == Set()) and not(has_dormant_hub_residue)) {
           vf == ve
         } else {
-          (vf.bulletin == ve.bulletin) and
-          r.members.exclude(blk).forall(p => {
-            val mk = SubjMember(p)
-            (vf.roll_call_view.keys().contains(mk) == ve.roll_call_view.keys().contains(mk)) and
-            (vf.roll_call_view.keys().contains(mk) implies (vf.roll_call_view.get(mk) == ve.roll_call_view.get(mk)))
-          }) and
-          r.hubs.exclude(blk).forall(h => GUEST_SLOTS.forall(s => {
-            val gk = SubjGuest({ hub: h, slot: s })
-            (vf.roll_call_view.keys().contains(gk) == ve.roll_call_view.keys().contains(gk)) and
-            (vf.roll_call_view.keys().contains(gk) implies (vf.roll_call_view.get(gk) == ve.roll_call_view.get(gk)))
-          })) and
-          r.members.exclude(blk).forall(a => POST_SLOTS.forall(s => {
-            val bk: BoardKey = { author: a, slot: s }
-            (vf.board_view.keys().contains(bk) == ve.board_view.keys().contains(bk)) and
-            (vf.board_view.keys().contains(bk) implies (vf.board_view.get(bk) == ve.board_view.get(bk)))
-          })) and
-          KNOWN_BLOBS.forall(bid => {
-            val east_live = if (ve.blob_view.keys().contains(bid)) ve.blob_view.get(bid).active_pinners else Set()
-            val fresh_live = if (vf.blob_view.keys().contains(bid)) vf.blob_view.get(bid).active_pinners else Set()
-            fresh_live == east_live
-          })
+          live_principal_view(vf, node_roster(fresh)) == live_principal_view(ve, r)
         }
       } else {
         true
       }
     history_eq and two_island_eq and compacted_sync_eq and
-    // C1 + P1 + C18: an out-of-order MarkAnswered / ClosePost is never dropped before its OpenPost.
-    // It waits in the signer's register, which only ever moves to a newer version.
+    // C1 + P1 + C18: an out-of-order MarkAnswered / ClosePost / AssignPost is never dropped before its OpenPost.
     east.committed.op_log.forall(op => op.atoms.foldl(true, (ok, at) => ok and match at {
       | AtomMarkAnswered(a) => {
           val bk: BoardKey = { author: a.target_author, slot: a.slot }
@@ -3449,18 +3038,32 @@ module ops_spine {
                    not(ver_lt(east.committed.board.get(bk).coord_closers.get(op.signer), ver))))
           )
         }
+      | AtomAssignPost(ap) => {
+          val bk: BoardKey = { author: ap.target_author, slot: ap.slot }
+          val ver = (ap.slot_inc, ap.slot_seq)
+          east.committed.board.keys().contains(bk) and (
+            ver_gt(post_ver(east.committed.board.get(bk)), ver) or
+            (east.committed.board.get(bk).assignments.keys().contains(op.signer) and
+             not(ver_lt(east.committed.board.get(bk).assignments.get(op.signer).target_ver, ver)))
+          )
+        }
       | _ => true
     })) and
-    // C18: only an entry's own author or Hub moves its version, so a mark by anyone else can
-    // never hide or replace the entry. Every stored body is backed by its owner's op unless
-    // that owner is revoked, and is never older than a body this node has applied.
+    // C18: only an entry's own author or Hub moves its version.
     Set(east, west).forall(n => {
-      val rv = node_roster(n).revoked
+      val r = node_roster(n)
+      val rv = r.revoked
+      val unhub = unhubbed(n.committed, r)
       n.committed.applied_log.forall(op => op.atoms.foldl(true, (ok, at) => ok and match at {
         | AtomOpenPost(o) => {
             val bk: BoardKey = { author: op.signer, slot: o.slot }
             n.committed.board.keys().contains(bk) and
             not(ver_lt(post_ver(n.committed.board.get(bk)), (o.slot_inc, o.slot_seq)))
+          }
+        | AtomOpenPostV2(o2) => {
+            val bk: BoardKey = { author: op.signer, slot: o2.slot }
+            n.committed.board.keys().contains(bk) and
+            not(ver_lt(post_ver(n.committed.board.get(bk)), (o2.slot_inc, o2.slot_seq)))
           }
         | AtomMemberCheckIn(_) =>
             n.committed.roll_call.keys().contains(SubjMember(op.signer)) and
@@ -3470,6 +3073,11 @@ module ops_spine {
             n.committed.roll_call.keys().contains(gk) and
             not(ver_lt(row_ver(n.committed.roll_call.get(gk)), (op.inc, op.seq)))
           }
+        | AtomTeamCheckIn(tc) => {
+            val tk: TeamKey = { hub: op.signer, slot: tc.slot }
+            n.committed.teams.keys().contains(tk) and
+            not(pair_lt(n.committed.teams.get(tk).inc, n.committed.teams.get(tk).seq, op.inc, op.seq))
+          }
         | _ => true
       })) and
       n.committed.board.keys().forall(bk => {
@@ -3477,6 +3085,7 @@ module ops_spine {
         (post_has_body(rec) and not(rv.contains(bk.author))) implies
           n.committed.applied_log.exists(op => (op.signer == bk.author) and op.atoms.foldl(false, (hit, at) => hit or match at {
             | AtomOpenPost(o) => (o.slot == bk.slot) and ((o.slot_inc, o.slot_seq) == post_ver(rec))
+            | AtomOpenPostV2(o2) => (o2.slot == bk.slot) and ((o2.slot_inc, o2.slot_seq) == post_ver(rec))
             | _ => false
           }))
       }) and
@@ -3485,11 +3094,9 @@ module ops_spine {
         (row_has_body(rec) and not(rv.contains(rec.signer))) implies
           n.committed.applied_log.exists(op => (op.signer == rec.signer) and (op.inc == rec.inc) and (op.seq == rec.seq))
       }) and
-      // ... and a mark changes what is shown only when it names the version on screen, and a
-      // coordinator's mark only while that signer is a live coordinator (`C20`).
       {
         val v = project_view(n)
-        val out = sidelined(node_roster(n))
+        val out = sidelined(r)
         v.board_view.keys().forall(bk => {
           val rec = n.committed.board.get(bk)
           val ver = (rec.slot_inc, rec.slot_seq)
@@ -3508,10 +3115,10 @@ module ops_spine {
               val ver = (rec.inc, rec.seq)
               val exact_dismiss = rec.ver_dismissed_by.keys().exists(c => not(out.contains(c)) and (rec.ver_dismissed_by.get(c) == ver))
               val exact_keep = rec.ver_cleared_by.keys().exists(c => not(out.contains(c)) and (rec.ver_cleared_by.get(c) == ver))
-              val slot_dismiss = rv.contains(g.hub) and (rec.dismissed_by.exclude(out).size() > 0)
+              val slot_dismiss = unhub.contains(g.hub) and (rec.dismissed_by.exclude(out).size() > 0)
               if (not(row_has_body(rec))) true
               else if (not(v.roll_call_view.keys().contains(subj))) exact_dismiss or slot_dismiss
-              else (rv.contains(g.hub) and (v.roll_call_view.get(subj).trust == TrustGuestViaHub)) implies exact_keep
+              else (unhub.contains(g.hub) and (v.roll_call_view.get(subj).trust == TrustGuestViaHub)) implies exact_keep
             }
         })
       }
@@ -3524,10 +3131,10 @@ module ops_spine {
     not(guest_spoofed_member_bug_seen) and
     east.committed.roll_call.keys().forall(subj => match subj {
       | SubjMember(p) => MEMBERS.union(VOUCH_CANDIDATES).contains(p) and (east.committed.roll_call.get(subj).signer == p)
-      | SubjGuest(g) => HUB_RELAYS.contains(g.hub) and GUEST_SLOTS.contains(g.slot) and (east.committed.roll_call.get(subj).signer == g.hub)
+      | SubjGuest(g) => HUB_RELAYS.union(VOUCH_CANDIDATES).contains(g.hub) and GUEST_SLOTS.contains(g.slot) and (east.committed.roll_call.get(subj).signer == g.hub)
     }) and
-    east.committed.blob_pins.keys().forall(bid => east.committed.blob_pins.get(bid).subseteq(MEMBERS)) and
-    west.committed.blob_pins.keys().forall(bid => west.committed.blob_pins.get(bid).subseteq(MEMBERS))
+    east.committed.blob_pins.keys().forall(bid => east.committed.blob_pins.get(bid).subseteq(MEMBERS.union(VOUCH_CANDIDATES))) and
+    west.committed.blob_pins.keys().forall(bid => west.committed.blob_pins.get(bid).subseteq(MEMBERS.union(VOUCH_CANDIDATES)))
 
   // P3 + C4: Clockless `(inc, seq)` monotonicity & HELP-first pinning
   val inv_p3_clockless_help_first: bool = {
@@ -3542,29 +3149,41 @@ module ops_spine {
     ))
   }
 
+  // P4: All-or-nothing multi-atom validation check for same-standing transactions (`OM02`)
+  pure val P4_ALL_OR_NOTHING_CHECK: bool = {
+    val n0 = make_empty_node("bo")
+    val r0 = node_roster(n0)
+    val mixed_same_standing = mk_op("carol", 1, 99, 100, [
+      AtomMemberCheckIn({ status: StatusSafe }),
+      AtomOpenPost({ slot: 99, slot_inc: 1, slot_seq: 1, post_kind: PostOffer, q_code: 0 }),
+    ])
+    not(op_valid_for_node(r0, r0.hubs, mixed_same_standing))
+  }
+
   // P4: Atomic multi-op transactions & WAL durability gate
   val inv_p4_atomic_wal: bool =
+    P4_ALL_OR_NOTHING_CHECK and
     not(wal_violation_seen) and
     not(partial_tx_bug_seen)
 
-  // P5 + C2 + C5: Fixed per-principal memory bounds, Help/Need protection, and anti-zombie pruning
+  // P5 + C2 + C5: Fixed per-principal memory bounds, Help/Need/Urgency protection, and anti-zombie pruning
   val inv_p5_bounded_anti_zombie: bool =
     not(help_evicted_before_safe_bug_seen) and
     not(need_evicted_before_offer_bug_seen) and
     not(zombie_resurrection_bug_seen) and
-    (east.committed.board.keys().forall(k => MEMBERS.contains(k.author) and POST_SLOTS.contains(k.slot)))
+    east.committed.board.keys().forall(k => MEMBERS.union(VOUCH_CANDIDATES).contains(k.author) and POST_SLOTS.contains(k.slot))
 
   // P6 + C1 + C2 + C6: Immediate blocked-peer & Hub containment
   val inv_p6_revoked_containment: bool = {
     val ve = project_view(east)
-    val rv_e = node_roster(east).revoked
-    val out_e = sidelined(node_roster(east))
+    val r_e = node_roster(east)
+    val rv_e = r_e.revoked
+    val out_e = sidelined(r_e)
+    val unhub_e = unhubbed(east.committed, r_e)
     val rv_w = node_roster(west).revoked
     not(unauthorized_close_bug_seen) and
-    // Permanent revocation latch across DiskCommitFail (`P6`, `F2`)
     hardening_obs.ever_blocked_east.subseteq(east.blocked_latch) and
     hardening_obs.ever_blocked_west.subseteq(west.blocked_latch) and
-    // No in-flight staged delta may carry or be signed by a blocked peer (`P6`, `C3`)
     (match east.staged {
       | StagedOpsNone => true
       | StagedOpsDelta(sd) => sd.signers_used.intersect(east.blocked_latch).size() == 0
@@ -3573,7 +3192,6 @@ module ops_spine {
       | StagedOpsNone => true
       | StagedOpsDelta(sd) => sd.signers_used.intersect(west.blocked_latch).size() == 0
     }) and
-    // Anti-entropy & broadcast effects never transmit ops signed by a revoked principal (`P6`, `P7`, `D15`)
     east_effects.forall(e => match e {
       | BroadcastOpsFrame(op) => not(rv_e.contains(op.signer))
       | SendRepairBatch(ops) => ops.forall(op => not(rv_e.contains(op.signer)))
@@ -3584,7 +3202,6 @@ module ops_spine {
       | SendRepairBatch(ops) => ops.forall(op => not(rv_w.contains(op.signer)))
       | _ => true
     }) and
-    // No blocked peer ever remains in an active Answered, Coordinator Close, or active BlobPin pinner set
     ve.board_view.keys().forall(k => match ve.board_view.get(k).lifecycle {
       | LifeAnswered(rs) => rs.intersect(rv_e).size() == 0
       | LifeClosed =>
@@ -3596,20 +3213,18 @@ module ops_spine {
       ve.blob_view.get(bid).active_pinners.intersect(rv_e).size() == 0 and
       ((ve.blob_view.get(bid).active_pinners.size() == 0) implies (ve.blob_view.get(bid).trust == TrustQuarantined))
     ) and
-    // Blocked Hub guests are Quarantined unless explicitly kept by an UNBLOCKED Coordinator (`C2`, `C6`, `C15`, `F-05`)
     east.committed.roll_call.keys().forall(subj => match subj {
       | SubjGuest(g) => {
           val rec = east.committed.roll_call.get(subj)
           val live_dismissed =
             (row_dismissed(rec).exclude(out_e).size() > 0) or
-            (rv_e.contains(g.hub) and (rec.dismissed_by.exclude(out_e).size() > 0))
-          // C15: only a Keep bound to this exact version (`node_guest_disp_sound`) counts.
+            (unhub_e.contains(g.hub) and (rec.dismissed_by.exclude(out_e).size() > 0))
           val live_cleared = row_cleared(rec).exclude(out_e).size() > 0
           if (not(row_has_body(rec)) or live_dismissed) {
             not(ve.roll_call_view.keys().contains(subj))
           } else {
             ve.roll_call_view.keys().contains(subj) and
-            ((rv_e.contains(g.hub) and not(live_cleared)) implies
+            ((unhub_e.contains(g.hub) and not(live_cleared)) implies
               (ve.roll_call_view.get(subj).trust == TrustQuarantined))
           }
         }
@@ -3632,8 +3247,7 @@ module ops_spine {
   val inv_c8_bulletin_authority: bool = {
     val st = east.committed
     val live = st.bulletins.keys().exclude(sidelined(node_roster(east)))
-    st.bulletins.keys().forall(a => COORDINATORS.contains(a)) and
-    // C4 register monotonicity: no committed bulletin op from `a` is newer than `a`'s register.
+    st.bulletins.keys().forall(a => COORDINATORS.union(VOUCH_CANDIDATES).contains(a)) and
     st.bulletins.keys().forall(a => st.op_log.forall(op =>
       ((op.signer == a) and op_sets_bulletin(op)) implies
         not(pair_gt(op.inc, op.seq, st.bulletins.get(a).inc, st.bulletins.get(a).seq))
@@ -3665,10 +3279,7 @@ module ops_spine {
       west.blocked_latch.contains(t)
     )
 
-  // F-05 + C18: Version-bound guest disposition soundness — a coordinator's `ver_dismissed_by` /
-  // `ver_cleared_by` mark counts only on the exact `(inc, seq)` it names (never inherited across
-  // slot reuse!), is never older than the row, is backed by that coordinator's own op, and
-  // blocking a dismissing coordinator immediately restores visibility.
+  // F-05 + C18: Version-bound guest disposition soundness
   pure def op_has_guest_disp(
     op: SignedCanonicalOp,
     coord: str,
@@ -3687,8 +3298,10 @@ module ops_spine {
 
   pure def node_guest_disp_sound(node: NodeState): bool = {
     val st = node.committed
-    val blk = node_roster(node).revoked
-    val out = sidelined(node_roster(node))
+    val r = node_roster(node)
+    val blk = r.revoked
+    val out = sidelined(r)
+    val unhub = unhubbed(st, r)
     val v = project_view(node)
     st.roll_call.keys().forall(subj => match subj {
       | SubjMember(_) => true
@@ -3696,20 +3309,17 @@ module ops_spine {
           val rec = st.roll_call.get(subj)
           val dis_live =
             (row_dismissed(rec).exclude(out).size() > 0) or
-            (blk.contains(g.hub) and (rec.dismissed_by.exclude(out).size() > 0))
+            (unhub.contains(g.hub) and (rec.dismissed_by.exclude(out).size() > 0))
           val vis_ok =
             if (row_has_body(rec) and not(dis_live)) v.roll_call_view.keys().contains(subj)
             else not(v.roll_call_view.keys().contains(subj))
-          // Provenance is required for every LIVE disposition mark; a blocked coordinator's mark
-          // never affects any view, and compaction purges revoked signers' ops (`P6`).
-          // This covers marks still waiting for a version this node has not seen (`C18`).
           val dis_ver_ok = rec.ver_dismissed_by.keys().exclude(blk).forall(c =>
-            COORDINATORS.contains(c) and
+            COORDINATORS.union(VOUCH_CANDIDATES).contains(c) and
             not(ver_lt(rec.ver_dismissed_by.get(c), row_ver(rec))) and
             st.op_log.exists(op => op_has_guest_disp(op, c, DispDismiss, g.hub, g.slot, rec.ver_dismissed_by.get(c)._1, rec.ver_dismissed_by.get(c)._2))
           )
           val clr_ver_ok = rec.ver_cleared_by.keys().exclude(blk).forall(c =>
-            COORDINATORS.contains(c) and
+            COORDINATORS.union(VOUCH_CANDIDATES).contains(c) and
             not(ver_lt(rec.ver_cleared_by.get(c), row_ver(rec))) and
             st.op_log.exists(op => op_has_guest_disp(op, c, DispKeep, g.hub, g.slot, rec.ver_cleared_by.get(c)._1, rec.ver_cleared_by.get(c)._2))
           )
@@ -3721,8 +3331,7 @@ module ops_spine {
   val inv_f05_guest_disposition: bool =
     node_guest_disp_sound(east) and node_guest_disp_sound(west)
 
-  // F-06: Bounded Lamport ceiling + self-excluding `next_bulletin_lamport_for` recovery after blocking
-  // a high-Lamport rogue coordinator (honest coordinators never self-pin at `MAX_LAMPORT`).
+  // F-06: Bounded Lamport ceiling + self-excluding `next_bulletin_lamport_for` recovery
   val inv_f06_lamport_recovery: bool =
     not(hardening_obs.lamport_self_pin_bug_seen) and
     east.committed.bulletins.keys().forall(a =>
@@ -3743,11 +3352,224 @@ module ops_spine {
     }
 
   // ---------------------------------------------------------------------------
-  // D15 / D16: lineage-bound roster invariants
+  // H-03 + F5: V2 Board (`OpenPostV2`, `AssignPost`, 8-tier priority, `F-06` assign Lamport)
   // ---------------------------------------------------------------------------
 
-  // Stored edges (committed and staged) are verified, unique per `(voucher, peer)`, and within
-  // the per-voucher cap (`P5`).
+  pure def op_has_assign_post(
+    op: SignedCanonicalOp,
+    coord: str,
+    author: str,
+    slot: int,
+    ar: AssignRecord
+  ): bool =
+    (op.signer == coord) and (op.inc == ar.inc) and (op.seq == ar.seq) and (op.epoch_day == ar.epoch_day) and
+    op.atoms.foldl(false, (acc, at) => acc or match at {
+      | AtomAssignPost(ap) =>
+          (ap.target_author == author) and (ap.slot == slot) and
+          ((ap.slot_inc, ap.slot_seq) == ar.target_ver) and
+          (ap.lamport == ar.lamport) and (ap.state == ar.state) and
+          (ap.confirmed == ar.confirmed) and (ap.unit == ar.unit)
+      | _ => false
+    })
+
+  pure def node_board_v2_and_assign_sound(n: NodeState): bool = {
+    val st = n.committed
+    val r = node_roster(n)
+    val blk = r.revoked
+    val out = sidelined(r)
+    val v = project_view(n)
+    st.board.keys().forall(bk => {
+      val rec = st.board.get(bk)
+      val ver = post_ver(rec)
+      val live_asg = rec.assignments.keys().exclude(out).filter(c => rec.assignments.get(c).target_ver == ver)
+      val winners = live_asg.filter(c1 =>
+        live_asg.forall(c2 => (c1 == c2) or assign_beats(rec.assignments.get(c1), c1, rec.assignments.get(c2), c2))
+      )
+      val exp_state = winners.fold(TaskUnassigned, (_acc, c) => rec.assignments.get(c).state)
+      val exp_unit = winners.fold("", (_acc, c) => rec.assignments.get(c).unit)
+      val exp_conf = (rec.confirmed and not(out.contains(bk.author))) or winners.exists(c => rec.assignments.get(c).confirmed)
+      // Provenance & C18 pruning of every stored assignment register
+      val regs_ok = rec.assignments.keys().forall(c => {
+        val ar = rec.assignments.get(c)
+        COORDINATORS.union(VOUCH_CANDIDATES).contains(c) and
+        (ar.lamport >= 1) and (ar.lamport <= MAX_LAMPORT) and
+        not(ver_lt(ar.target_ver, ver)) and
+        (not(blk.contains(c)) implies st.op_log.exists(op => op_has_assign_post(op, c, bk.author, bk.slot, ar)))
+      })
+      // F-06 self-excluding next_assign_lamport_for never pins on `c`'s own register
+      val lamport_heal_ok = r.coords.exclude(blk).forall(c => {
+        val other_live = live_asg.filter(o => o != c)
+        val others_below_max = other_live.forall(o => rec.assignments.get(o).lamport < MAX_LAMPORT)
+        others_below_max implies (next_assign_lamport_for(rec, out, c) <= MAX_LAMPORT)
+      })
+      // Projected view matches F5 winner & C20 coordinator-gated `confirmed`
+      val view_ok =
+        if (post_has_body(rec)) {
+          v.board_view.keys().contains(bk) and
+          (v.board_view.get(bk).task_state == exp_state) and
+          (v.board_view.get(bk).assigned_unit == exp_unit) and
+          (v.board_view.get(bk).confirmed == exp_conf) and
+          (v.board_view.get(bk).urgency == rec.urgency) and
+          (v.board_view.get(bk).place == rec.place) and
+          (v.board_view.get(bk).body == rec.body) and
+          (v.board_view.get(bk).contact == rec.contact)
+        } else {
+          not(v.board_view.keys().contains(bk))
+        }
+      regs_ok and lamport_heal_ok and view_ok
+    })
+  }
+
+  // Deterministic H-03 lattice, 8-tier slot reuse, F-06 assign Lamport & compaction checks
+  pure def commit_now(res: (NodeState, Set[OpsEffect])): NodeState = node_disk_commit_ok(res._1)._1
+
+  pure val H03_BOARD_CHECKS: bool = {
+    // (1) Non-coordinator `carol` cannot spoof `confirmed == true` or tier-7 `Confirmed Need`:
+    //     her `UrgUrgent` post with `confirmed = true` has `slot_reuse_priority == 5` (NOT 7!),
+    //     and `select_author_post_slot` evicts her `UrgStandard` slot (prio 4) before `UrgUrgent` (prio 5)
+    //     and evicts `UrgUrgent` (prio 5) before `UrgEmergency` (prio 6).
+    val carol_std = mk_op("carol", 1, 1, 100, [AtomOpenPostV2({
+      slot: 0, slot_inc: 1, slot_seq: 1, post_kind: PostNeed, q_code: 1,
+      urgency: UrgStandard, confirmed: false, place: "gym", body: "cots", contact: "",
+    })])
+    val carol_spoof_urg = mk_op("carol", 1, 2, 100, [AtomOpenPostV2({
+      slot: 1, slot_inc: 1, slot_seq: 1, post_kind: PostNeed, q_code: 2,
+      urgency: UrgUrgent, confirmed: true, place: "hall", body: "meds", contact: "desk1",
+    })])
+    val carol_emerg = mk_op("carol", 1, 3, 100, [AtomOpenPostV2({
+      slot: 0, slot_inc: 1, slot_seq: 2, post_kind: PostNeed, q_code: 3,
+      urgency: UrgEmergency, confirmed: false, place: "ridge", body: "fuel", contact: "gate2",
+    })])
+    val carol_bad_asg = mk_op("carol", 1, 11, 100, [AtomAssignPost({
+      target_author: "carol", slot: 1, slot_inc: 1, slot_seq: 1,
+      lamport: 5, state: TaskDone, confirmed: true, unit: "eng1",
+    })])
+    val n_carol = commit_now(node_receive_batch(make_empty_node("bo"), "dana", true, [carol_std, carol_spoof_urg, carol_bad_asg]))
+    val r_c = node_roster(n_carol)
+    val k_c1: BoardKey = { author: "carol", slot: 1 }
+    val spoof_blocked =
+      not(n_carol.committed.board.get(k_c1).assignments.keys().contains("carol")) and
+      not(project_view(n_carol).board_view.get(k_c1).confirmed) and
+      (slot_reuse_priority(n_carol.committed.board.get(k_c1), "carol", r_c.revoked, sidelined(r_c)) == 5) and
+      (select_author_post_slot(n_carol.committed, r_c.revoked, sidelined(r_c), "carol")._1 == 0)
+    val n_carol2 = commit_now(node_receive_batch(n_carol, "dana", true, [carol_emerg]))
+    val emerg_protected =
+      (select_author_post_slot(n_carol2.committed, r_c.revoked, sidelined(r_c), "carol")._1 == 1)
+    // (2) Live coordinator `AssignPost(confirmed=true)` promotes post to tier-7 `Confirmed Need`
+    //     (protecting it even ahead of an unconfirmed `UrgEmergency` Need in the other slot!),
+    //     and blocking that coordinator immediately drops both the assignment and tier-7 protection.
+    val dana_confirm_c1 = mk_op("eve", 1, 1, 100, [AtomAssignPost({
+      target_author: "carol", slot: 1, slot_inc: 1, slot_seq: 1,
+      lamport: 9, state: TaskMatched, confirmed: true, unit: "med2",
+    })])
+    val n_conf = commit_now(node_receive_batch(n_carol2, "dana", true, [dana_confirm_c1]))
+    val conf_protects =
+      project_view(n_conf).board_view.get(k_c1).confirmed and
+      (project_view(n_conf).board_view.get(k_c1).task_state == TaskMatched) and
+      (select_author_post_slot(n_conf.committed, r_c.revoked, sidelined(r_c), "carol")._1 == 0)
+    // Counter at MAX_LAMPORT by `dana`, then `BlockPeer("eve")`, then self-excluding `next_assign_lamport_for` heals to 1!
+    val dana_counter_10 = mk_op("dana", 1, 1, 100, [AtomAssignPost({
+      target_author: "carol", slot: 1, slot_inc: 1, slot_seq: 1,
+      lamport: 10, state: TaskAssigned, confirmed: false, unit: "eng1",
+    })])
+    val n_rogue_countered = commit_now(node_receive_batch(n_conf, "dana", true, [dana_counter_10]))
+    val n_eve_blk = commit_now(node_block_peer(n_conf, "eve"))
+    val n_counter_blk = commit_now(node_block_peer(n_rogue_countered, "eve"))
+    val r_blk = node_roster(n_counter_blk)
+    val assign_heals =
+      not(project_view(n_eve_blk).board_view.get(k_c1).confirmed) and
+      (project_view(n_eve_blk).board_view.get(k_c1).task_state == TaskUnassigned) and
+      (next_assign_lamport_for(n_counter_blk.committed.board.get(k_c1), sidelined(r_blk), "dana") == 1)
+    // (3) Order-independence & compaction preservation for `OpenPostV2` + `AssignPost` equivocations:
+    val n_fwd = node_compact_op_log(commit_now(node_receive_batch(
+      make_empty_node("bo"), "dana", true,
+      [OP_ANA_EQUIV_V2_EMERG_LOWHASH, OP_ANA_EQUIV_V2_STD_HIGHHASH, OP_DANA_EQUIV_ASSIGN_HI_LOWHASH, OP_DANA_EQUIV_ASSIGN_LO_HIGHHASH]
+    )))
+    val n_rev = node_compact_op_log(commit_now(node_receive_batch(
+      make_empty_node("bo"), "dana", true,
+      [OP_DANA_EQUIV_ASSIGN_LO_HIGHHASH, OP_DANA_EQUIV_ASSIGN_HI_LOWHASH, OP_ANA_EQUIV_V2_STD_HIGHHASH, OP_ANA_EQUIV_V2_EMERG_LOWHASH]
+    )))
+    val fresh_from_comp = replay_ops_onto_fresh("ana", Set(), Set(), 100, n_fwd.committed.op_log)
+    val equiv_and_compact_ok =
+      (project_view(n_fwd) == project_view(n_rev)) and
+      (project_view(fresh_from_comp) == project_view(n_fwd)) and
+      (project_view(n_fwd).board_view.get({ author: "ana", slot: 1 }).urgency == UrgEmergency) and
+      (project_view(n_fwd).board_view.get({ author: "ana", slot: 1 }).task_state == TaskMatched)
+    val carol_offer = mk_op("carol", 1, 4, 100, [AtomOpenPost({
+      slot: 1, slot_inc: 1, slot_seq: 1, post_kind: PostOffer, q_code: 1,
+    })])
+    val n_offer_need = commit_now(node_receive_batch(make_empty_node("bo"), "dana", true, [carol_std, carol_offer]))
+    val r_on = node_roster(n_offer_need)
+    val offer_below_need =
+      (slot_reuse_priority(n_offer_need.committed.board.get({ author: "carol", slot: 1 }), "carol", r_on.revoked, sidelined(r_on)) <
+       slot_reuse_priority(n_offer_need.committed.board.get({ author: "carol", slot: 0 }), "carol", r_on.revoked, sidelined(r_on))) and
+      (select_author_post_slot(n_offer_need.committed, r_on.revoked, sidelined(r_on), "carol")._1 == 1)
+    spoof_blocked and emerg_protected and conf_protects and assign_heals and equiv_and_compact_ok and offer_below_need
+  }
+
+  val inv_f5_board_v2_and_assign: bool =
+    H03_BOARD_CHECKS and
+    node_board_v2_and_assign_sound(east) and
+    node_board_v2_and_assign_sound(west)
+
+  // ---------------------------------------------------------------------------
+  // H-03 (`0x0B TeamCheckIn`): per-signer bounded slots, provenance & revocation quarantine
+  // ---------------------------------------------------------------------------
+
+  pure def node_teams_sound(n: NodeState): bool = {
+    val st = n.committed
+    val r = node_roster(n)
+    val blk = r.revoked
+    val v = project_view(n)
+    (v.teams_view.keys() == st.teams.keys()) and
+    st.teams.keys().forall(tk => {
+      val rec = st.teams.get(tk)
+      val exp_trust = if (blk.contains(tk.hub)) TrustQuarantined else TrustVerified
+      KNOWN_IDS.contains(tk.hub) and
+      TEAM_SLOTS.contains(tk.slot) and
+      (rec.signer == tk.hub) and
+      (rec.callsign != "") and
+      (rec.inc >= 1) and
+      (rec.seq >= 1) and
+      (v.teams_view.get(tk).trust == exp_trust) and
+      (v.teams_view.get(tk).status == rec.status) and
+      (not(blk.contains(tk.hub)) implies
+        st.applied_log.exists(op => (op.signer == tk.hub) and (op.inc == rec.inc) and (op.seq == rec.seq)))
+    })
+  }
+
+  pure val H03_TEAM_CHECKS: bool = {
+    val t_h1 = mk_op("hub1", 1, 1, 100, [AtomTeamCheckIn({
+      slot: 0, status: StatusHelp, active_in_field: true, headcount: 4, interval_mins: 15,
+      callsign: "sar3", sector: "north",
+    })])
+    val t_h2 = mk_op("hub2", 1, 2, 100, [AtomTeamCheckIn({
+      slot: 0, status: StatusSafe, active_in_field: true, headcount: 3, interval_mins: 30,
+      callsign: "eng1", sector: "creek",
+    })])
+    val n1 = node_compact_op_log(commit_now(node_receive_batch(
+      make_empty_node("bo"), "dana", true,
+      [t_h1, t_h2, OP_HUB2_EQUIV_TEAM_SAFE_HIGHHASH, OP_HUB2_EQUIV_TEAM_HELP_LOWHASH]
+    )))
+    val fresh = replay_ops_onto_fresh("ana", Set(), Set(), 100, n1.committed.op_log)
+    val n_blk = commit_now(node_block_peer(n1, "hub1"))
+    // Per-signer isolation (`hub1` and `hub2` both keep slot 0!), compaction retention, and block quarantine:
+    n1.committed.teams.keys().contains({ hub: "hub1", slot: 0 }) and
+    n1.committed.teams.keys().contains({ hub: "hub2", slot: 0 }) and
+    (project_view(fresh) == project_view(n1)) and
+    (project_view(n_blk).teams_view.get({ hub: "hub1", slot: 0 }).trust == TrustQuarantined) and
+    (project_view(n_blk).teams_view.get({ hub: "hub2", slot: 0 }).trust == TrustVerified)
+  }
+
+  val inv_h03_team_checkins: bool =
+    H03_TEAM_CHECKS and
+    node_teams_sound(east) and
+    node_teams_sound(west)
+
+  // ---------------------------------------------------------------------------
+  // D15 / D16: lineage-bound roster & vouched-Hub invariants
+  // ---------------------------------------------------------------------------
+
   pure def node_edges_well_formed(n: NodeState): bool = {
     val stores = match n.staged {
       | StagedOpsNone => Set(n.committed)
@@ -3761,8 +3583,6 @@ module ops_spine {
     })
   }
 
-  // P2 + P6: a member row or post projects `Verified` only for a LIVE principal (anchored, or
-  // with a live lineage) — never for residue of a principal whose lineage is gone.
   pure def node_verified_implies_live(n: NodeState): bool = {
     val r = node_roster(n)
     val v = project_view(n)
@@ -3770,39 +3590,34 @@ module ops_spine {
       | SubjMember(p) => (v.roll_call_view.get(k).trust == TrustVerified) implies live_principal(r, p)
       | SubjGuest(_) => true
     }) and
-    v.board_view.keys().forall(k => (v.board_view.get(k).trust == TrustVerified) implies live_principal(r, k.author))
+    v.board_view.keys().forall(k => (v.board_view.get(k).trust == TrustVerified) implies live_principal(r, k.author)) and
+    v.teams_view.keys().forall(tk => (v.teams_view.get(tk).trust == TrustVerified) implies live_principal(r, tk.hub))
   }
 
-  // Every committed op was signed by a principal that is live or revoked (never one unknown to
-  // the roster), and the sync-digest set excludes every revoked signer (`P7`).
   pure def node_op_log_rooted(n: NodeState): bool = {
     val r = node_roster(n)
     n.committed.op_log.forall(op => live_principal(r, op.signer) or r.revoked.contains(op.signer)) and
-    compute_repair_ops(n, Set()).forall(op => live_principal(r, op.signer))
-  }
-
-  // Deterministic D15 scenarios on one island (each event committed before the next).
-  pure def commit_now(res: (NodeState, Set[OpsEffect])): NodeState = node_disk_commit_ok(res._1)._1
-
-  pure def d15_event(n: NodeState, ev: str): NodeState = commit_now(d15_stage(n, ev))
-
-  pure def d15_run(evs: List[str]): NodeState =
-    evs.foldl(make_empty_node("bo"), (n, ev) => d15_event(n, ev))
-
-  // What P1 must agree on: live-principal view, live principals, sync-digest op set, and the
-  // compacted op_log.
-  pure def d15_observe(n: NodeState): (ProjectedView, Set[str], Set[SignedCanonicalOp], Set[SignedCanonicalOp]) = {
-    val r = node_roster(n)
-    (
-      live_principal_view(project_view(n), r.revoked),
-      KNOWN_IDS.filter(p => live_principal(r, p)),
-      n.committed.op_log.filter(op => not(r.revoked.contains(op.signer)) and not(op_dormant(op, n.blocked_latch, r))),
-      // Dormant ops are residue that may differ between islands (`C19`, `C20`, like `F3`).
-      node_compact_op_log(n).committed.op_log.filter(op => not(op_dormant(op, n.blocked_latch, r))),
+    compute_repair_ops(n, Set()).forall(op =>
+      live_principal(r, op.signer) and not(op_dormant(op, n.committed, n.blocked_latch, r))
     )
   }
 
-  pure def d15_all_agree(runs: List[List[str]]): bool = {
+  pure def d15_event(n: NodeState, ev: LineageStep): NodeState = commit_now(d15_stage(n, ev))
+
+  pure def d15_run(evs: List[LineageStep]): NodeState =
+    evs.foldl(make_empty_node("bo"), (n, ev) => d15_event(n, ev))
+
+  pure def d15_observe(n: NodeState): (ProjectedView, Set[str], Set[SignedCanonicalOp], Set[SignedCanonicalOp]) = {
+    val r = node_roster(n)
+    (
+      live_principal_view(project_view(n), r),
+      KNOWN_IDS.filter(p => live_principal(r, p)),
+      n.committed.op_log.filter(op => not(r.revoked.contains(op.signer)) and not(op_dormant(op, n.committed, n.blocked_latch, r))),
+      node_compact_op_log(n).committed.op_log.filter(op => not(op_dormant(op, n.committed, n.blocked_latch, r))),
+    )
+  }
+
+  pure def d15_all_agree(runs: List[List[LineageStep]]): bool = {
     val o0 = d15_observe(d15_run(runs[0]))
     runs.foldl(true, (ok, evs) => ok and (d15_observe(d15_run(evs)) == o0))
   }
@@ -3814,107 +3629,146 @@ module ops_spine {
 
   pure val D15_VALID_VOUCHES: Set[RosterVouch] = VOUCH_POOL.filter(v => v.sig_valid)
 
-  // D15 + P1 + P5 + P6 + P7, checked deterministically (independent of simulation sampling):
   pure val D15_ORDER_CHECKS: bool = {
-    // (1) all 6 orders of [vouch(eve→mia), mia's op, burn(eve)] converge (and with BlockPeer);
+    val sv = LStepVouch(V_EVE_MIA)
+    val svc = LStepVouch(V_EVE_MIA_COORD)
+    val svn = LStepVouch(V_EVE_NIK)
+    val svnh = LStepVouch(V_EVE_NIK_HUB)
+    val svdn = LStepVouch(V_DANA_NIK)
+    val svdnh = LStepVouch(V_DANA_NIK_HUB)
+    val svch = LStepVouch(V_MIA_NIK)
+    val svd = LStepVouch(V_DANA_MIA)
+    val svdc = LStepVouch(V_DANA_MIA_COORD)
+    val sop = LStepOp(OP_MIA_SAFE)
+    val snik = LStepOp(OP_NIK_HELP)
+    val snikg = LStepOp(OP_NIK_GUEST0_HELP)
+    val snik_mix = LStepOp(OP_NIK_MIXED_MEMBER_AND_GUEST)
+    val skeep_nik = LStepOp(OP_DANA_KEEP_NIK_G0)
+    val sburn = LStepBurnEve
+    val sblk = LStepBlock("eve")
+    // (1) all 6 orders of [vouch(eve->mia), mia's op, burn(eve)] converge (and with BlockPeer);
     val six = d15_all_agree([
-      ["vouch", "op", "burn"], ["vouch", "burn", "op"], ["op", "vouch", "burn"],
-      ["op", "burn", "vouch"], ["burn", "vouch", "op"], ["burn", "op", "vouch"],
+      [sv, sop, sburn], [sv, sburn, sop], [sop, sv, sburn],
+      [sop, sburn, sv], [sburn, sv, sop], [sburn, sop, sv],
     ])
     val six_block = d15_all_agree([
-      ["vouch", "op", "block"], ["vouch", "block", "op"], ["op", "vouch", "block"],
-      ["op", "block", "vouch"], ["block", "vouch", "op"], ["block", "op", "vouch"],
+      [sv, sop, sblk], [sv, sblk, sop], [sop, sv, sblk],
+      [sop, sblk, sv], [sblk, sv, sop], [sblk, sop, sv],
     ])
-    // ... and the burned voucher's lineage is really gone: residue Quarantined, op out of digest.
-    val burned = d15_run(["vouch", "op", "burn"])
+    val burned = d15_run([sv, sop, sburn])
     val burn_revokes =
       not(live_principal(node_roster(burned), "mia")) and
-      d15_member_trust(burned, "mia") == Set(TrustQuarantined) and
-      compute_repair_ops(burned, Set()) == Set() and
-      // C19: her op is kept, unsent, and comes back whole when someone else vouches for her.
+      (d15_member_trust(burned, "mia") == Set(TrustQuarantined)) and
+      (compute_repair_ops(burned, Set()) == Set()) and
       node_compact_op_log(burned).committed.op_log.contains(OP_MIA_SAFE)
-    val regained = d15_run(["vouch", "op", "burn", "vouch_dana"])
+    val regained = d15_run([sv, sop, sburn, svd])
     val regain_ok =
       live_principal(node_roster(regained), "mia") and
-      d15_member_trust(regained, "mia") == Set(TrustVerified) and
-      compute_repair_ops(regained, Set()) == Set(OP_MIA_SAFE) and
+      (d15_member_trust(regained, "mia") == Set(TrustVerified)) and
+      (compute_repair_ops(regained, Set()) == Set(OP_MIA_SAFE)) and
       node_compact_op_log(regained).committed.op_log.contains(OP_MIA_SAFE) and
-      // ... while a block of her own key removes it for good.
-      not(node_compact_op_log(d15_run(["vouch", "op", "burn", "block_mia", "vouch_dana"])).committed.op_log.contains(OP_MIA_SAFE))
-    // (2) an op that arrived before its lineage is accepted on repair (re-delivery) after it;
-    val repaired = d15_run(["op", "vouch", "op"])
+      not(node_compact_op_log(d15_run([sv, sop, sburn, LStepBlock("mia"), svd])).committed.op_log.contains(OP_MIA_SAFE))
+    // (2) op before vouch converges after repair;
+    val repaired = d15_run([sop, sv, sop])
     val repair_ok =
-      (project_view(repaired) == project_view(d15_run(["vouch", "op"]))) and
-      d15_member_trust(repaired, "mia") == Set(TrustVerified)
-    // (3) transitive lineage through a vouched coordinator, re-relayed after an early rejection,
-    //     and cut when the root coordinator is burned;
-    val chain = d15_run(["vouch_coord", "vouch_chain", "nik_op"])
-    val chain_late = d15_run(["vouch_chain", "nik_op", "vouch_coord", "vouch_chain", "nik_op"])
-    val chain_burned = d15_run(["vouch_coord", "vouch_chain", "nik_op", "burn"])
+      (project_view(repaired) == project_view(d15_run([sv, sop]))) and
+      (d15_member_trust(repaired, "mia") == Set(TrustVerified))
+    // (3) transitive lineage through vouched coordinator;
+    val chain = d15_run([svc, svch, snik])
+    val chain_late = d15_run([svch, snik, svc, svch, snik])
+    val chain_burned = d15_run([svc, svch, snik, sburn])
     val chain_ok =
-      d15_member_trust(chain, "nik") == Set(TrustVerified) and
-      // ... only through an `is_coord` edge: a member-only vouch grants no vouching authority;
-      not(live_principal(node_roster(d15_run(["vouch", "vouch_chain", "nik_op"])), "nik")) and
-      project_view(chain_late) == project_view(chain) and
+      (d15_member_trust(chain, "nik") == Set(TrustVerified)) and
+      not(live_principal(node_roster(d15_run([sv, svch, snik])), "nik")) and
+      (project_view(chain_late) == project_view(chain)) and
       not(live_principal(node_roster(chain_burned), "nik")) and
-      d15_member_trust(chain_burned, "nik") == Set(TrustQuarantined) and
-      compute_repair_ops(chain_burned, Set()) == Set()
-    // (4) cap eviction (eve→nik outranks eve→mia) revokes mia in every order;
-    val evict = d15_all_agree([["vouch", "op", "vouch_nik"], ["vouch", "vouch_nik", "op"], ["vouch_nik", "vouch", "op"]])
-    val evicted = d15_run(["vouch", "op", "vouch_nik"])
+      (d15_member_trust(chain_burned, "nik") == Set(TrustQuarantined)) and
+      (compute_repair_ops(chain_burned, Set()) == Set())
+    // (4) cap eviction (eve->nik outranks eve->mia) revokes mia in every order;
+    val evict = d15_all_agree([[sv, sop, svn], [sv, svn, sop], [svn, sv, sop]])
+    val evicted = d15_run([sv, sop, svn])
     val evict_revokes = d15_member_trust(evicted, "mia") == Set(TrustQuarantined)
-    // (5) the edge join is commutative and idempotent (duplicates + cap; P1, P5).
+    // (5) edge join is commutative and idempotent across all valid vouches (including `is_hub: true`);
     val join_ok = D15_VALID_VOUCHES.forall(a => D15_VALID_VOUCHES.forall(b => {
       val ea = edge_join(Set(), a)
       (edge_join(ea, a) == ea) and
       D15_VALID_VOUCHES.forall(c => edge_join(edge_join(ea, b), c) == edge_join(edge_join(ea, c), b))
     }))
-    // (6) C14: a vouch for a blocked peer is stored like any other, so the edge set and who is
-    //     trusted do not depend on whether the block or the vouch came first;
-    val blocked_orders = [["vouch_nik", "block_nik", "vouch"], ["block_nik", "vouch_nik", "vouch"], ["vouch", "block_nik", "vouch_nik"]]
+    // (6) C14: vouch for a blocked peer is stored identically in every order;
+    val bnik = LStepBlock("nik")
+    val blocked_orders = [[svn, bnik, sv], [bnik, svn, sv], [sv, bnik, svn]]
     val blocked_vouch_ok =
       d15_all_agree(blocked_orders) and
       blocked_orders.foldl(true, (ok, evs) => ok and (d15_run(evs).committed.roster_vouches == Set(V_EVE_NIK)))
-    // (7) C20: a close signed as coordinator stops counting once the signer is only a member, in
-    //     every order, is kept unsent meanwhile, and counts again when the role returns.
+    // (7) C20: coordinator close stops counting on demotion to member, stays dormant, and returns on re-vouch;
     val k_ana0: BoardKey = { author: "ana", slot: 0 }
-    val demoted = d15_run(["vouch_coord", "vouch_dana", "ana_post", "mia_close", "burn"])
+    val sana = LStepOp(OP_ANA_NEED_0_1)
+    val smclose = LStepOp(OP_MIA_CLOSE_ANA)
+    val demoted = d15_run([svc, svd, sana, smclose, sburn])
     val demote_ok =
       d15_all_agree([
-        ["vouch_coord", "vouch_dana", "ana_post", "mia_close", "burn"],
-        ["vouch_coord", "vouch_dana", "ana_post", "burn", "mia_close"],
-        ["burn", "vouch_coord", "vouch_dana", "ana_post", "mia_close"],
-        ["vouch_dana", "ana_post", "mia_close", "vouch_coord", "burn"],
+        [svc, svd, sana, smclose, sburn],
+        [svc, svd, sana, sburn, smclose],
+        [sburn, svc, svd, sana, smclose],
+        [svd, sana, smclose, svc, sburn],
       ]) and
-      project_view(d15_run(["vouch_coord", "vouch_dana", "ana_post", "mia_close"])).board_view.get(k_ana0).lifecycle == LifeClosed and
-      project_view(demoted).board_view.get(k_ana0).lifecycle == LifeOpen and
+      (project_view(d15_run([svc, svd, sana, smclose])).board_view.get(k_ana0).lifecycle == LifeClosed) and
+      (project_view(demoted).board_view.get(k_ana0).lifecycle == LifeOpen) and
       live_principal(node_roster(demoted), "mia") and
       node_compact_op_log(demoted).committed.op_log.contains(OP_MIA_CLOSE_ANA) and
       not(compute_repair_ops(demoted, Set()).contains(OP_MIA_CLOSE_ANA)) and
       {
-        val again = d15_event(demoted, "vouch_dana_coord")
-        project_view(again).board_view.get(k_ana0).lifecycle == LifeClosed and
+        val again = d15_event(demoted, svdc)
+        (project_view(again).board_view.get(k_ana0).lifecycle == LifeClosed) and
         compute_repair_ops(again, Set()).contains(OP_MIA_CLOSE_ANA)
       }
-    // (8) C21: one signature covers a whole op, so its atoms must all wait on the same things.
-    //     An op mixing a coordinator close with a check-in, or answering two authors' posts, is
-    //     refused whole; otherwise part of it would show on one node and never reach another.
+    // (8) C21: mixed standings (including Hub + Member `[MemberCheckIn, GuestCheckIn]`) are refused whole;
     val roles_ok =
       d15_all_agree([
-        ["vouch_coord", "vouch_dana", "ana_post", "mia_mixed", "burn"],
-        ["burn", "vouch_coord", "vouch_dana", "ana_post", "mia_mixed"],
+        [svc, svd, sana, LStepOp(OP_MIA_CLOSE_ANA_AND_SAFE), sburn],
+        [sburn, svc, svd, sana, LStepOp(OP_MIA_CLOSE_ANA_AND_SAFE)],
       ]) and
       d15_all_agree([
-        ["vouch_coord", "vouch_dana", "ana_post", "mia_ans_close", "burn"],
-        ["burn", "vouch_coord", "vouch_dana", "ana_post", "mia_ans_close"],
+        [svc, svd, sana, LStepOp(OP_MIA_ANSWER_AND_CLOSE_ANA), sburn],
+        [sburn, svc, svd, sana, LStepOp(OP_MIA_ANSWER_AND_CLOSE_ANA)],
       ]) and
       d15_all_agree([
-        ["vouch", "ana_post", "mia_post", "bo_ans_both", "burn"],
-        ["vouch", "ana_post", "mia_post", "burn", "bo_ans_both"],
+        [sv, sana, LStepOp(OP_MIA_NEED), LStepOp(OP_BO_ANSWER_ANA_AND_MIA), sburn],
+        [sv, sana, LStepOp(OP_MIA_NEED), sburn, LStepOp(OP_BO_ANSWER_ANA_AND_MIA)],
       ]) and
-      project_view(d15_run(["vouch", "ana_post", "mia_post", "bo_ans_both"])).board_view.get(k_ana0).lifecycle == LifeOpen
+      d15_all_agree([
+        [svnh, svdn, snik_mix, sburn],
+        [svnh, svdn, sburn, snik_mix],
+      ]) and
+      not(d15_run([svnh, svdn, snik_mix]).committed.op_log.contains(OP_NIK_MIXED_MEMBER_AND_GUEST)) and
+      (project_view(d15_run([sv, sana, LStepOp(OP_MIA_NEED), LStepOp(OP_BO_ANSWER_ANA_AND_MIA)])).board_view.get(k_ana0).lifecycle == LifeOpen)
+    // (9) F4 + C20 (Vouched Hub): `nik` vouched as Hub (`is_hub: true`) checks in guest slot 0,
+    //     then loses Hub standing (both completely via `burn(eve)` AND demoted to member-only via
+    //     `dana -> nik (is_hub: false)`): `Keep` signed BEFORE or AFTER revocation lifts guest slot 0
+    //     to `TrustGuestViaHub`, stays dormant/unsent while unhubbed, and wakes up once `dana` upgrades
+    //     `nik` to `is_hub: true`!
+    val g_nik0 = SubjGuest({ hub: "nik", slot: 0 })
+    val hub_keep_before = d15_run([svnh, snikg, skeep_nik, sburn])
+    val hub_keep_after = d15_run([svnh, snikg, sburn, skeep_nik])
+    val hub_demoted = d15_run([svnh, svdn, snik, snikg, sburn])
+    val hub_demoted_kept = d15_event(hub_demoted, skeep_nik)
+    val hub_restored = d15_event(hub_demoted_kept, svdnh)
+    val vouched_hub_ok =
+      (project_view(hub_keep_before) == project_view(hub_keep_after)) and
+      (project_view(hub_keep_after).roll_call_view.get(g_nik0).trust == TrustGuestViaHub) and
+      node_compact_op_log(hub_keep_after).committed.op_log.contains(OP_DANA_KEEP_NIK_G0) and
+      not(compute_repair_ops(hub_keep_after, Set()).contains(OP_DANA_KEEP_NIK_G0)) and
+      live_principal(node_roster(hub_demoted), "nik") and
+      not(node_roster(hub_demoted).hubs.contains("nik")) and
+      (d15_member_trust(hub_demoted, "nik") == Set(TrustVerified)) and
+      (project_view(hub_demoted).roll_call_view.get(g_nik0).trust == TrustQuarantined) and
+      (compute_repair_ops(hub_demoted, Set()) == Set(OP_NIK_HELP)) and
+      (project_view(hub_demoted_kept).roll_call_view.get(g_nik0).trust == TrustGuestViaHub) and
+      not(compute_repair_ops(hub_demoted_kept, Set()).contains(OP_DANA_KEEP_NIK_G0)) and
+      compute_repair_ops(hub_restored, Set()).contains(OP_NIK_GUEST0_HELP) and
+      compute_repair_ops(hub_restored, Set()).contains(OP_DANA_KEEP_NIK_G0)
     six and six_block and burn_revokes and regain_ok and repair_ok and chain_ok and evict and evict_revokes and join_ok and
-    blocked_vouch_ok and demote_ok and roles_ok
+    blocked_vouch_ok and demote_ok and roles_ok and vouched_hub_ok
   }
 
   val inv_d15_roster_lineage: bool =
@@ -3925,26 +3779,32 @@ module ops_spine {
     east.blocked_latch.subseteq(node_roster(east).revoked) and
     west.blocked_latch.subseteq(node_roster(west).revoked)
 
-  // C16: deterministic burn-commitment scenarios, independent of simulation sampling. The genuine
-  // code works whoever spoke first and whatever else `mia`'s stolen key signs; `eve`'s invented
-  // code, or a genuine one nobody but `eve` has spoken for, never does.
-  pure def c16_burned(evs: List[str]): Set[str] = {
+  // C16: deterministic burn-commitment scenarios
+  pure def c16_burned(evs: List[LineageStep]): Set[str] = {
     val n = d15_run(evs)
     if (n.blocked_latch.contains("mia")) Set(n.committed.pq_burn_proofs.get("mia")) else Set()
   }
-  pure val C16_ORDER_CHECKS: bool =
+  pure val C16_ORDER_CHECKS: bool = {
+    val slie = LStepVouch(V_EVE_MIA_LIE)
+    val sself = LStepVouch(V_MIA_SELF)
+    val sstolen = LStepVouch(V_MIA_SELF_STOLEN)
+    val svc = LStepVouch(V_EVE_MIA_COORD)
+    val svch = LStepVouch(V_MIA_NIK)
+    val sbmia = LStepBurnMia("preimage_mia")
+    val sbforged = LStepBurnMia("preimage_mia_forged")
     Set(
-      ["vouch_lie", "self", "burn_mia"],
-      ["vouch_coord", "self", "vouch_lie", "burn_mia"],
-      ["vouch_lie", "self_stolen", "self", "burn_mia"],
-      ["vouch_lie", "self", "self_stolen", "burn_mia"],
-      ["vouch_lie", "vouch_chain", "self", "burn_mia"],
+      [slie, sself, sbmia],
+      [svc, sself, slie, sbmia],
+      [slie, sstolen, sself, sbmia],
+      [slie, sself, sstolen, sbmia],
+      [slie, svch, sself, sbmia],
     ).forall(evs => c16_burned(evs) == Set("preimage_mia")) and
     Set(
-      ["vouch_lie", "burn_mia"],
-      ["vouch_lie", "burn_mia_forged"],
-      ["vouch_lie", "self", "burn_mia_forged"],
+      [slie, sbmia],
+      [slie, sbforged],
+      [slie, sself, sbforged],
     ).forall(evs => c16_burned(evs) == Set())
+  }
 
   pure def node_burn_commits_owned(n: NodeState): bool = {
     val stores = match n.staged {
@@ -3960,6 +3820,8 @@ module ops_spine {
     C16_ORDER_CHECKS and node_burn_commits_owned(east) and node_burn_commits_owned(west)
 
   val inv: bool =
+    inv_h03_team_checkins and
+    inv_f5_board_v2_and_assign and
     inv_c16_burn_commit_provenance and
     inv_d15_roster_lineage and
     inv_f05_guest_disposition and
@@ -3979,13 +3841,12 @@ module ops_spine {
   val wit_f05_dismiss_revoke_and_reuse: bool = hardening_obs.seen_f05_dismiss_revoke_and_reuse
   val wit_f06_lamport_self_healed: bool = hardening_obs.seen_f06_lamport_self_healed
 
-  // D14 non-vacuity witness: both a verified PQ burn replicated across islands AND a Quantum
-  // Ed25519 Forger rejected under StrictPqMac!
+  // D14 non-vacuity witness
   val wit_d14_pq_burn_and_mac_verified: bool =
     d14_obs.seen_pq_burn_replicated and
     d14_obs.seen_quantum_forger_blocked
 
-  // Non-vacuity witness predicates (`quint run --invariant=not(wit_c*)` MUST find violation!)
+  // Core non-vacuity witness predicates (`C1`..`C7`)
   val wit_c1_ooo_answer_and_close: bool = seen_c1_ooo_answer_and_close
   val wit_c2_hub_cap_and_quarantine: bool = seen_c2_hub_cap_and_quarantine
   val wit_c3_forged_relay_rejected: bool = seen_c3_forged_relay_rejected
@@ -3994,29 +3855,24 @@ module ops_spine {
   val wit_c6_member_block_strips_vouches: bool = seen_c6_member_block_strips_vouches
   val wit_c7_dead_clock_sos_and_age: bool = seen_c7_dead_clock_sos_and_age
 
-  // C8 witnesses (state predicates over `east`):
-  // a newer coordinator bulletin supersedes another coordinator's older one,
+  // C8 witnesses (state predicates over `east`)
   val wit_c8_newer_bulletin_wins: bool =
     east.committed.bulletins.keys().contains("dana") and
     project_view(east).bulletin == Pinned({ author: "eve", lamport: 2, msg: "boil" })
-  // equal Lamport counters resolve deterministically by coordinator rank,
   val wit_c8_lamport_tie_broken: bool =
     east.committed.bulletins.keys() == Set("dana", "eve") and
     east.committed.bulletins.get("dana").lamport == east.committed.bulletins.get("eve").lamport and
     project_view(east).bulletin == Pinned({ author: "eve", lamport: 1, msg: "tie" })
-  // a winning clear hides every older bulletin,
   val wit_c8_clear_hides_bulletin: bool =
     east.committed.bulletins.keys() == Set("dana", "eve") and
     east.committed.bulletins.get("dana").msg == "" and
     project_view(east).bulletin == NoBulletin
-  // and blocking the winning coordinator falls back to the next unblocked bulletin.
   val wit_c8_block_falls_back: bool =
     east.blocked_latch.contains("eve") and
     east.committed.bulletins.keys().contains("eve") and
     project_view(east).bulletin == Pinned({ author: "dana", lamport: 1, msg: "water" })
 
-  // C18 witnesses: a mark for a version nobody has published waits in its signer's register
-  // while the real entry stays on screen untouched.
+  // C18 witnesses
   pure def c18_post_mark_waits(n: NodeState): bool = {
     val k: BoardKey = { author: "ana", slot: 0 }
     val v = project_view(n)
@@ -4042,8 +3898,7 @@ module ops_spine {
   }
   val wit_c18_unseen_dismiss_waits: bool = c18_guest_mark_waits(east) or c18_guest_mark_waits(west)
 
-  // C19 witness: `mia` lost her lineage to a burn and was vouched for again; her earlier
-  // check-in is still held and is offered to peers again.
+  // C19 witness
   pure def c19_regained(n: NodeState): bool =
     n.blocked_latch.contains("eve") and
     live_principal(node_roster(n), "mia") and
@@ -4051,8 +3906,7 @@ module ops_spine {
     compute_repair_ops(n, Set()).contains(OP_MIA_SAFE)
   val wit_c19_dormant_op_regained: bool = c19_regained(east) or c19_regained(west)
 
-  // C20: `mia` closed `ana`'s post as a coordinator and is now only a member: the close is
-  // held but does not count, and is not offered to other nodes.
+  // C20 witness
   pure def c20_demoted_close_waits(n: NodeState): bool = {
     val k: BoardKey = { author: "ana", slot: 0 }
     val r = node_roster(n)
@@ -4065,8 +3919,7 @@ module ops_spine {
   }
   val wit_c20_demoted_close_waits: bool = c20_demoted_close_waits(east) or c20_demoted_close_waits(west)
 
-  // C15 + F4 witness: a Hub is burned after a live coordinator kept one exact guest entry. That
-  // entry stays trusted.
+  // C15 + F4 witnesses
   pure def c15_kept(n: NodeState): bool = {
     val g0 = SubjGuest({ hub: "hub2", slot: 0 })
     val v = project_view(n)
@@ -4076,8 +3929,6 @@ module ops_spine {
   }
   val wit_c15_exact_keep_outlives_hub_burn: bool = c15_kept(east) or c15_kept(west)
 
-  // C15 witness: a blocked Hub's slot was dismissed by a coordinator who was then blocked too, so
-  // the row is visible again, as Quarantined (`C6`).
   val wit_c15_slot_dismiss_and_coord_revoke: bool = {
     val g0 = SubjGuest({ hub: "hub1", slot: 0 })
     east.blocked_latch.contains("hub1") and
@@ -4089,9 +3940,7 @@ module ops_spine {
     project_view(east).roll_call_view.get(g0).trust == TrustQuarantined
   }
 
-  // D15 witnesses: burning the vouching coordinator revokes the peer it alone vouched for (its
-  // applied row stays as Quarantined residue), a vouched coordinator extends lineage
-  // transitively, and a cap eviction revokes the evicted peer.
+  // D15 witnesses
   pure def d15_burn_revokes(n: NodeState): bool =
     n.committed.pq_burn_proofs.keys().contains("eve") and
     n.committed.roster_vouches.exists(e => (e.voucher == "eve") and (e.peer == "mia")) and
@@ -4111,11 +3960,80 @@ module ops_spine {
     d15_member_trust(n, "mia") == Set(TrustQuarantined)
   val wit_d15_cap_eviction_revokes: bool = d15_cap_evicted(east) or d15_cap_evicted(west)
 
-  // C16 witness: `mia`'s genuine code latches her although `eve`'s invented commitment is stored.
+  // C16 witness
   pure def c16_genuine_burn(n: NodeState): bool =
     n.committed.roster_vouches.contains(V_EVE_MIA_LIE) and
     n.committed.pq_burn_proofs.keys().contains("mia") and
     n.committed.pq_burn_proofs.get("mia") == "preimage_mia"
   val wit_c16_genuine_burn_despite_lie: bool = c16_genuine_burn(east) or c16_genuine_burn(west)
+
+  // H-03 + F5 + Vouched-Hub witnesses:
+  // (1) Non-coordinator `OpenPostV2(confirmed=true)` stores `rec.confirmed == true` with urgency/place/body,
+  //     yet projects `confirmed == false` while author lacks coordinator standing (`C20`, `D8`).
+  pure def h03_v2_confirmed_gated(n: NodeState): bool = {
+    val r = node_roster(n)
+    val v = project_view(n)
+    v.board_view.keys().exists(bk => {
+      val rec = n.committed.board.get(bk)
+      rec.confirmed and
+      (rec.urgency != UrgStandard) and
+      not(live_coordinator(r, bk.author)) and
+      not(v.board_view.get(bk).confirmed)
+    })
+  }
+  val wit_h03_open_post_v2_confirmed_gate: bool =
+    h03_v2_confirmed_gated(east) or h03_v2_confirmed_gated(west)
+
+  // (2) F5: Higher-Lamport coordinator `AssignPost` is revoked, falling back cleanly to the remaining
+  //     live coordinator's `AssignPost` (`task_state != TaskUnassigned`).
+  pure def f5_assign_fallback(n: NodeState): bool = {
+    val r = node_roster(n)
+    val out = sidelined(r)
+    val v = project_view(n)
+    v.board_view.keys().exists(bk => {
+      val rec = n.committed.board.get(bk)
+      val ver = post_ver(rec)
+      val has_revoked_higher = rec.assignments.keys().exists(c_bad =>
+        out.contains(c_bad) and
+        (rec.assignments.get(c_bad).target_ver == ver) and
+        rec.assignments.keys().exclude(out).exists(c_live =>
+          (rec.assignments.get(c_live).target_ver == ver) and
+          assign_beats(rec.assignments.get(c_bad), c_bad, rec.assignments.get(c_live), c_live)
+        )
+      )
+      has_revoked_higher and (v.board_view.get(bk).task_state != TaskUnassigned)
+    })
+  }
+  val wit_f5_assign_post_fallback: bool =
+    f5_assign_fallback(east) or f5_assign_fallback(west)
+
+  // (3) H-03 (`0x0B TeamCheckIn`): live principal's field team projects `TrustVerified` alongside a
+  //     revoked principal's `TrustQuarantined` field team.
+  pure def h03_team_quarantined(n: NodeState): bool = {
+    val v = project_view(n)
+    v.teams_view.keys().exists(tk => v.teams_view.get(tk).trust == TrustVerified) and
+    v.teams_view.keys().exists(tk => v.teams_view.get(tk).trust == TrustQuarantined)
+  }
+  val wit_h03_team_checkin_quarantined: bool =
+    h03_team_quarantined(east) or h03_team_quarantined(west)
+
+  // (4) D15 + F4 (Vouched Hub): a non-anchored vouched Hub (`is_hub: true`) published a `GuestCheckIn`,
+  //     lost its Hub lineage (`unhubbed`), and a live coordinator's `SetGuestDisposition(DispKeep)`
+  //     keeps that guest row projecting `TrustGuestViaHub`.
+  pure def d15_vouched_hub_kept(n: NodeState): bool = {
+    val r = node_roster(n)
+    val unhub = unhubbed(n.committed, r)
+    val v = project_view(n)
+    VOUCH_CANDIDATES.exists(h =>
+      unhub.contains(h) and
+      GUEST_SLOTS.exists(s => {
+        val gk = SubjGuest({ hub: h, slot: s })
+        v.roll_call_view.keys().contains(gk) and
+        (v.roll_call_view.get(gk).trust == TrustGuestViaHub)
+      })
+    )
+  }
+  val wit_d15_vouched_hub_keep_after_revoke: bool =
+    d15_vouched_hub_kept(east) or d15_vouched_hub_kept(west)
 
 }

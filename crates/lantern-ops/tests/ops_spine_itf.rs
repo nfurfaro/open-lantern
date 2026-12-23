@@ -18,9 +18,10 @@ use lantern_crypto::{MaskKeypair, derive_key, derive_pq_burn_commit};
 use lantern_ops::{
     BlobHash, BoardKey, ChannelAuthMode, ClearQuarantineAction, CommittedOpsStore, OpsAlarmReason,
     OpsAtom, OpsAtomWire, OpsConfig, OpsEffect, OpsEvent, OpsState, PeerId, PostKind,
-    ProjectedView, QCode, RosterVouchV1, SignedOpsTxV1, SubjectKey, WelfareStatus, WireError,
-    compact_op_log, compute_sync_digest, decode_wire_frame_with_auth, project_view,
-    seal_pq_auth_frame, step as step_ops,
+    ProjectedView, QCode, RosterVouchV1, SignedOpsTxV1, SubjectKey, TaskState, TeamKey, TrustBadge,
+    Urgency, WelfareStatus, WireError, compact_op_log, compute_sync_digest,
+    decode_wire_frame_with_auth, project_view, seal_pq_auth_frame, slot_reuse_priority,
+    step as step_ops,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -29,8 +30,9 @@ use serde_json::Value;
 mod quint_oracle;
 
 use quint_oracle::{
-    CanonicalBulletin, CanonicalCheckIn, CanonicalPostSlot, CanonicalProjectedView, CanonicalVouch,
-    SpecAnchors, SpecRows, canonical_vouches, spec_project_view, spec_roster,
+    CanonicalAssignment, CanonicalBulletin, CanonicalCheckIn, CanonicalPostSlot,
+    CanonicalProjectedView, CanonicalTeamCheckIn, CanonicalVouch, SpecAnchors, SpecRows,
+    SpineSpecOracle, canonical_vouches, spec_project_view_hubs, spec_roster,
 };
 
 /// Canonical Spine 5 (`lantern-ops`) effect names locked against `docs/spec/ops_spine.qnt`.
@@ -373,6 +375,37 @@ enum CanonicalAtom {
         lamport: u32,
         msg: String,
     },
+    OpenPostV2 {
+        slot: u8,
+        slot_inc: u32,
+        slot_seq: u32,
+        post_kind: PostKind,
+        q_code: u8,
+        urgency: Urgency,
+        confirmed: bool,
+        place: String,
+        body: String,
+        contact: String,
+    },
+    AssignPost {
+        target_author: PeerId,
+        slot: u8,
+        slot_inc: u32,
+        slot_seq: u32,
+        lamport: u32,
+        state: TaskState,
+        confirmed: bool,
+        unit: String,
+    },
+    TeamCheckIn {
+        slot: u8,
+        status: WelfareStatus,
+        active_in_field: bool,
+        headcount: u8,
+        interval_mins: u8,
+        callsign: String,
+        sector: String,
+    },
 }
 
 impl CanonicalAtom {
@@ -451,6 +484,67 @@ impl CanonicalAtom {
             Self::SetBulletin { lamport, msg } => OpsAtomWire::SetBulletin {
                 lamport: *lamport,
                 body: msg.clone(),
+            },
+            Self::OpenPostV2 {
+                slot,
+                slot_inc,
+                slot_seq,
+                post_kind,
+                q_code,
+                urgency,
+                confirmed,
+                place,
+                body,
+                contact,
+            } => OpsAtomWire::OpenPostV2 {
+                post_kind: *post_kind,
+                slot: *slot,
+                slot_inc: *slot_inc,
+                slot_seq: *slot_seq,
+                q_code: QCode::from_byte(*q_code),
+                urgency: *urgency,
+                confirmed: *confirmed,
+                geo: None,
+                place: place.clone(),
+                body: body.clone(),
+                contact: contact.clone(),
+            },
+            Self::AssignPost {
+                target_author,
+                slot,
+                slot_inc,
+                slot_seq,
+                lamport,
+                state,
+                confirmed,
+                unit,
+            } => OpsAtomWire::AssignPost {
+                target_author_prefix: target_author.prefix8(),
+                slot: *slot,
+                slot_inc: *slot_inc,
+                slot_seq: *slot_seq,
+                lamport: *lamport,
+                state: *state,
+                confirmed: *confirmed,
+                unit: unit.clone(),
+            },
+            Self::TeamCheckIn {
+                slot,
+                status,
+                active_in_field,
+                headcount,
+                interval_mins,
+                callsign,
+                sector,
+            } => OpsAtomWire::TeamCheckIn {
+                slot: *slot,
+                status: *status,
+                active_in_field: *active_in_field,
+                headcount: *headcount,
+                interval_mins: *interval_mins,
+                geo: None,
+                callsign: callsign.clone(),
+                sector: sector.clone(),
             },
         }
     }
@@ -534,15 +628,67 @@ impl CanonicalAtom {
                 target_inc: *target_inc,
                 target_seq: *target_seq,
             },
-            // Exhaustiveness gate: these wire atoms exist in Rust but are not yet modeled in
-            // `ops_spine.qnt` (Plan 3). No wildcard arm, so any NEW `OpsAtomWire` variant fails to
-            // compile here until it is either modeled or explicitly listed as unmodeled.
-            OpsAtomWire::OpenPostV2 { .. }
-            | OpsAtomWire::AssignPost { .. }
-            | OpsAtomWire::TeamCheckIn { .. } => panic!(
-                "UNMODELED_ATOM_DRIFT: Rust op_log holds {atom:?}, which ops_spine.qnt does not \
-                 model; extend the Quint spec + CanonicalAtom before replaying it"
-            ),
+            OpsAtomWire::OpenPostV2 {
+                post_kind,
+                slot,
+                slot_inc,
+                slot_seq,
+                q_code,
+                urgency,
+                confirmed,
+                place,
+                body,
+                contact,
+                ..
+            } => Self::OpenPostV2 {
+                slot: *slot,
+                slot_inc: *slot_inc,
+                slot_seq: *slot_seq,
+                post_kind: *post_kind,
+                q_code: q_code.to_byte(),
+                urgency: *urgency,
+                confirmed: *confirmed,
+                place: place.clone(),
+                body: body.clone(),
+                contact: contact.clone(),
+            },
+            OpsAtomWire::AssignPost {
+                target_author_prefix,
+                slot,
+                slot_inc,
+                slot_seq,
+                lamport,
+                state,
+                confirmed,
+                unit,
+            } => Self::AssignPost {
+                target_author: resolve(target_author_prefix),
+                slot: *slot,
+                slot_inc: *slot_inc,
+                slot_seq: *slot_seq,
+                lamport: *lamport,
+                state: *state,
+                confirmed: *confirmed,
+                unit: unit.clone(),
+            },
+            OpsAtomWire::TeamCheckIn {
+                slot,
+                status,
+                active_in_field,
+                headcount,
+                interval_mins,
+                callsign,
+                sector,
+                ..
+            } => Self::TeamCheckIn {
+                slot: *slot,
+                status: *status,
+                active_in_field: *active_in_field,
+                headcount: *headcount,
+                interval_mins: *interval_mins,
+                callsign: callsign.clone(),
+                sector: sector.clone(),
+            },
         }
     }
 }
@@ -583,6 +729,7 @@ struct CanonicalStore {
     board: BTreeMap<BoardKey, CanonicalPostSlot>,
     blob_pins: BTreeMap<BlobHash, BTreeSet<PeerId>>,
     bulletins: BTreeMap<PeerId, CanonicalBulletin>,
+    teams: BTreeMap<TeamKey, CanonicalTeamCheckIn>,
     /// `D14`: verified burn target -> revealed 32-byte preimage.
     pq_burn_proofs: BTreeMap<PeerId, [u8; 32]>,
     /// `D15`/`D16`: verified lineage edges.
@@ -642,6 +789,7 @@ impl CanonicalNode {
                 board: rows.board,
                 blob_pins: rows.blob_pins,
                 bulletins: rows.bulletins,
+                teams: rows.teams,
                 pq_burn_proofs: st.pq_burn_proofs.clone(),
                 roster_vouches: canonical_vouches(st),
                 self_burn_commits: st.self_burn_commits.keys().copied().collect(),
@@ -677,11 +825,17 @@ impl CanonicalNode {
             hub_relays: ids(QUINT_HUB_RELAYS),
             vouch_candidates: ids(QUINT_VOUCH_CANDIDATES),
         };
-        spec_roster(
+        let mut roster = spec_roster(
             &anchors,
             &self.committed.roster_vouches,
             &self.blocked_latch,
-        )
+        );
+        for subj in self.committed.roll_call.keys() {
+            if let SubjectKey::Guest { hub, .. } = subj {
+                roster.known_hubs.insert(*hub);
+            }
+        }
+        roster
     }
 
     /// Reference Quint `project_view` computed directly on a decoded Quint `CanonicalNode`.
@@ -693,9 +847,15 @@ impl CanonicalNode {
             board: st.board.clone(),
             blob_pins: st.blob_pins.clone(),
             bulletins: st.bulletins.clone(),
+            teams: st.teams.clone(),
         };
         let roster = self.quint_roster(bank);
-        spec_project_view(&rows, &roster.revoked, &roster.sidelined())
+        spec_project_view_hubs(
+            &rows,
+            &roster.revoked,
+            &roster.unhubbed(),
+            &roster.sidelined(),
+        )
     }
 }
 
@@ -724,6 +884,26 @@ fn decode_post_kind(v: &Value) -> PostKind {
     }
 }
 
+fn decode_urgency(v: &Value) -> Urgency {
+    match itf_tag_name(v) {
+        "UrgStandard" => Urgency::Standard,
+        "UrgUrgent" => Urgency::Urgent,
+        "UrgEmergency" => Urgency::Emergency,
+        other => panic!("unknown Quint PostUrgency tag `{other}`"),
+    }
+}
+
+fn decode_task_state(v: &Value) -> TaskState {
+    match itf_tag_name(v) {
+        "TaskUnassigned" => TaskState::Unassigned,
+        "TaskAssigned" => TaskState::Assigned,
+        "TaskMatched" => TaskState::Matched,
+        "TaskHold" => TaskState::Hold,
+        "TaskDone" => TaskState::Done,
+        other => panic!("unknown Quint TaskState tag `{other}`"),
+    }
+}
+
 fn decode_subject_key(v: &Value, bank: &QuintOpsKeyBank) -> SubjectKey {
     let val = &v["value"];
     match itf_tag_name(v) {
@@ -739,6 +919,13 @@ fn decode_subject_key(v: &Value, bank: &QuintOpsKeyBank) -> SubjectKey {
 fn decode_board_key(v: &Value, bank: &QuintOpsKeyBank) -> BoardKey {
     BoardKey {
         author: bank.peer(v["author"].as_str().expect("author name")),
+        slot: itf_bigint_u8(&v["slot"]),
+    }
+}
+
+fn decode_team_key(v: &Value, bank: &QuintOpsKeyBank) -> TeamKey {
+    TeamKey {
+        hub: bank.peer(v["hub"].as_str().expect("team hub name")),
         slot: itf_bigint_u8(&v["slot"]),
     }
 }
@@ -796,6 +983,37 @@ fn decode_atom(v: &Value, bank: &QuintOpsKeyBank) -> CanonicalAtom {
             lamport: itf_bigint_u32(&val["lamport"]),
             msg: val["msg"].as_str().expect("msg").to_string(),
         },
+        "AtomOpenPostV2" => CanonicalAtom::OpenPostV2 {
+            slot: itf_bigint_u8(&val["slot"]),
+            slot_inc: itf_bigint_u32(&val["slot_inc"]),
+            slot_seq: itf_bigint_u32(&val["slot_seq"]),
+            post_kind: decode_post_kind(&val["post_kind"]),
+            q_code: itf_bigint_u8(&val["q_code"]),
+            urgency: decode_urgency(&val["urgency"]),
+            confirmed: val["confirmed"].as_bool().expect("confirmed"),
+            place: val["place"].as_str().expect("place").to_string(),
+            body: val["body"].as_str().expect("body").to_string(),
+            contact: val["contact"].as_str().expect("contact").to_string(),
+        },
+        "AtomAssignPost" => CanonicalAtom::AssignPost {
+            target_author: bank.peer(val["target_author"].as_str().expect("target_author")),
+            slot: itf_bigint_u8(&val["slot"]),
+            slot_inc: itf_bigint_u32(&val["slot_inc"]),
+            slot_seq: itf_bigint_u32(&val["slot_seq"]),
+            lamport: itf_bigint_u32(&val["lamport"]),
+            state: decode_task_state(&val["state"]),
+            confirmed: val["confirmed"].as_bool().expect("confirmed"),
+            unit: val["unit"].as_str().expect("unit").to_string(),
+        },
+        "AtomTeamCheckIn" => CanonicalAtom::TeamCheckIn {
+            slot: itf_bigint_u8(&val["slot"]),
+            status: decode_welfare_status(&val["status"]),
+            active_in_field: val["active_in_field"].as_bool().expect("active_in_field"),
+            headcount: itf_bigint_u8(&val["headcount"]),
+            interval_mins: itf_bigint_u8(&val["interval_mins"]),
+            callsign: val["callsign"].as_str().expect("callsign").to_string(),
+            sector: val["sector"].as_str().expect("sector").to_string(),
+        },
         other => panic!("unknown Quint OpsAtom tag `{other}`"),
     }
 }
@@ -821,6 +1039,27 @@ fn decode_version<S>(v: &Value, seq: fn(&Value) -> S) -> (u32, S) {
     let parts = v["#tup"].as_array().expect("version tuple");
     assert_eq!(parts.len(), 2, "version tuple has two parts");
     (itf_bigint_u32(&parts[0]), seq(&parts[1]))
+}
+
+fn decode_assignments(v: &Value, bank: &QuintOpsKeyBank) -> BTreeMap<PeerId, CanonicalAssignment> {
+    itf_map_entries(v)
+        .into_iter()
+        .map(|(p, r)| {
+            (
+                bank.peer(p.as_str().expect("assign coordinator")),
+                CanonicalAssignment {
+                    target_ver: decode_version(&r["target_ver"], itf_bigint_u32),
+                    inc: itf_bigint_u32(&r["inc"]),
+                    seq: itf_bigint_u64(&r["seq"]),
+                    lamport: itf_bigint_u32(&r["lamport"]),
+                    state: decode_task_state(&r["state"]),
+                    confirmed: r["confirmed"].as_bool().expect("confirmed"),
+                    unit: r["unit"].as_str().expect("unit").to_string(),
+                    epoch_day: itf_bigint_u32(&r["epoch_day"]),
+                },
+            )
+        })
+        .collect()
 }
 
 /// A `C18` mark register: signer to the newest version they marked.
@@ -867,10 +1106,16 @@ fn decode_store(v: &Value, bank: &QuintOpsKeyBank) -> CanonicalStore {
                 slot_seq: itf_bigint_u32(&r["slot_seq"]),
                 post_kind: decode_post_kind(&r["post_kind"]),
                 q_code: itf_bigint_u8(&r["q_code"]),
+                urgency: decode_urgency(&r["urgency"]),
+                confirmed: r["confirmed"].as_bool().expect("confirmed"),
+                place: r["place"].as_str().expect("place").to_string(),
+                body: r["body"].as_str().expect("body").to_string(),
+                contact: r["contact"].as_str().expect("contact").to_string(),
                 epoch_day: itf_bigint_u32(&r["epoch_day"]),
                 responders: decode_marks(&r["responders"], bank, itf_bigint_u32),
                 author_closed: decode_version(&r["author_closed"], itf_bigint_u32),
                 coord_closers: decode_marks(&r["coord_closers"], bank, itf_bigint_u32),
+                assignments: decode_assignments(&r["assignments"], bank),
             },
         );
     }
@@ -894,6 +1139,25 @@ fn decode_store(v: &Value, bank: &QuintOpsKeyBank) -> CanonicalStore {
                 seq: itf_bigint_u64(&r["seq"]),
                 lamport: itf_bigint_u32(&r["lamport"]),
                 msg: r["msg"].as_str().expect("msg").to_string(),
+            },
+        );
+    }
+
+    let mut teams = BTreeMap::new();
+    for (k, r) in itf_map_entries(&v["teams"]) {
+        teams.insert(
+            decode_team_key(k, bank),
+            CanonicalTeamCheckIn {
+                inc: itf_bigint_u32(&r["inc"]),
+                seq: itf_bigint_u64(&r["seq"]),
+                status: decode_welfare_status(&r["status"]),
+                active_in_field: r["active_in_field"].as_bool().expect("active_in_field"),
+                headcount: itf_bigint_u8(&r["headcount"]),
+                interval_mins: itf_bigint_u8(&r["interval_mins"]),
+                callsign: r["callsign"].as_str().expect("callsign").to_string(),
+                sector: r["sector"].as_str().expect("sector").to_string(),
+                epoch_day: itf_bigint_u32(&r["epoch_day"]),
+                signer: bank.peer(r["signer"].as_str().expect("team signer")),
             },
         );
     }
@@ -950,6 +1214,7 @@ fn decode_store(v: &Value, bank: &QuintOpsKeyBank) -> CanonicalStore {
         board,
         blob_pins,
         bulletins,
+        teams,
         pq_burn_proofs,
         roster_vouches,
         self_burn_commits,
@@ -1059,11 +1324,9 @@ impl ReplayStats {
                 OpsAtomWire::DismissQuarantined { .. } => "atom:DismissQuarantined",
                 OpsAtomWire::SetBulletin { .. } => "atom:SetBulletin",
                 OpsAtomWire::SetGuestDisposition { .. } => "atom:SetGuestDisposition",
-                OpsAtomWire::OpenPostV2 { .. }
-                | OpsAtomWire::AssignPost { .. }
-                | OpsAtomWire::TeamCheckIn { .. } => {
-                    panic!("UNMODELED_ATOM_DRIFT: replayed {atom:?}")
-                }
+                OpsAtomWire::OpenPostV2 { .. } => "atom:OpenPostV2",
+                OpsAtomWire::AssignPost { .. } => "atom:AssignPost",
+                OpsAtomWire::TeamCheckIn { .. } => "atom:TeamCheckIn",
             });
         }
     }
@@ -1159,6 +1422,7 @@ fn describe_node_diff(
         field!(board);
         field!(blob_pins);
         field!(bulletins);
+        field!(teams);
         field!(pq_burn_proofs);
         field!(roster_vouches);
         field!(self_burn_commits);
@@ -1648,20 +1912,21 @@ fn assert_strict_pq_mac_rejects_quantum_forger(state: &OpsState, bank: &QuintOps
 
 /// `ops_spine.qnt` `live_principal_view`: the projection without rows of revoked principals.
 fn live_principal_view(state: &OpsState) -> ProjectedView {
-    let revoked = state.effective_roster().revoked;
+    let eff = state.effective_roster();
     let live_subject = |s: &SubjectKey| match s {
-        SubjectKey::Member(p) => !revoked.contains(p),
-        SubjectKey::Guest { hub, .. } => !revoked.contains(hub),
+        SubjectKey::Member(p) => !eff.revoked.contains(p),
+        SubjectKey::Guest { hub, .. } => !eff.revoked.contains(hub) && eff.hub_relays.contains(hub),
     };
     let mut v = project_view(state);
     v.roll_call_view.retain(|k, _| live_subject(k));
     v.roll_call_sorted.retain(|r| live_subject(&r.subject));
-    v.board_view.retain(|k, _| !revoked.contains(&k.author));
-    v.board_sorted.retain(|p| !revoked.contains(&p.key.author));
+    v.board_view.retain(|k, _| !eff.revoked.contains(&k.author));
+    v.board_sorted
+        .retain(|p| !eff.revoked.contains(&p.key.author));
     v.blob_view.retain(|_, b| !b.active_pinners.is_empty());
     v.blob_sorted.retain(|b| !b.active_pinners.is_empty());
-    v.teams_view.retain(|k, _| !revoked.contains(&k.hub));
-    v.teams_sorted.retain(|t| !revoked.contains(&t.key.hub));
+    v.teams_view.retain(|k, _| !eff.revoked.contains(&k.hub));
+    v.teams_sorted.retain(|t| !eff.revoked.contains(&t.key.hub));
     v
 }
 
@@ -1726,6 +1991,17 @@ fn replay_spine5_ops_itf_str(raw: &str) -> ReplayOutcome {
     let mut stats = ReplayStats::default();
     let mut cur_east = bank.initial_state("ana");
     let mut cur_west = bank.initial_state("bo");
+    let ids = |names: &[&str]| names.iter().map(|n| bank.peer(n)).collect();
+    let mut oracle = SpineSpecOracle::new(
+        SpecAnchors {
+            members: ids(QUINT_MEMBERS),
+            coordinators: ids(QUINT_COORDINATORS),
+            hub_relays: ids(QUINT_HUB_RELAYS),
+            vouch_candidates: ids(QUINT_VOUCH_CANDIDATES),
+        },
+        &[cur_east.clone(), cur_west.clone()],
+    );
+    oracle.assert_all(&[cur_east.clone(), cur_west.clone()]);
 
     let mut prev_q_east = decode_node(&env.states[0]["east"], &bank);
     let mut prev_q_west = decode_node(&env.states[0]["west"], &bank);
@@ -1830,6 +2106,19 @@ fn replay_spine5_ops_itf_str(raw: &str) -> ReplayOutcome {
 
         cur_east = next_rust_east;
         cur_west = next_rust_west;
+        oracle.ghosts[0]
+            .ever_blocked
+            .extend(cur_east.blocked_latch.iter().copied());
+        oracle.ghosts[0]
+            .applied
+            .extend(cur_east.committed.op_log.clone());
+        oracle.ghosts[1]
+            .ever_blocked
+            .extend(cur_west.blocked_latch.iter().copied());
+        oracle.ghosts[1]
+            .applied
+            .extend(cur_west.committed.op_log.clone());
+        oracle.assert_all(&[cur_east.clone(), cur_west.clone()]);
         prev_q_east = next_q_east;
         prev_q_west = next_q_west;
     }
@@ -1955,6 +2244,46 @@ fn verify_spine5_dual_rejection_suite() {
     )
     .unwrap();
 
+    // Non-coordinator member attempting an `AssignPost` (`F5`, `C20`).
+    let member_assign_tx = SignedOpsTxV1::sign(
+        bank.keypair("carol"),
+        &QUINT_SPINE5_CHANNEL_ID,
+        1,
+        2,
+        100,
+        vec![OpsAtomWire::AssignPost {
+            target_author_prefix: bank.peer("ana").prefix8(),
+            slot: 0,
+            slot_inc: 1,
+            slot_seq: 1,
+            lamport: 1,
+            state: TaskState::Assigned,
+            confirmed: true,
+            unit: "eng1".into(),
+        }],
+    )
+    .unwrap();
+
+    // `TeamCheckIn` exceeding `max_teams_per_hub` (`2` in `quint_spine5`, `P5`).
+    let oob_team_tx = SignedOpsTxV1::sign(
+        bank.keypair("hub1"),
+        &QUINT_SPINE5_CHANNEL_ID,
+        1,
+        2,
+        100,
+        vec![OpsAtomWire::TeamCheckIn {
+            slot: 2,
+            status: WelfareStatus::Safe,
+            active_in_field: true,
+            headcount: 3,
+            interval_mins: 15,
+            geo: None,
+            callsign: "sar3".into(),
+            sector: "ridge".into(),
+        }],
+    )
+    .unwrap();
+
     let silent_rejections = [
         // Stranger carrier
         OpsEvent::ReceiveOpsBatch {
@@ -1997,6 +2326,18 @@ fn verify_spine5_dual_rejection_suite() {
             carrier: bank.peer("bo"),
             carrier_sig_valid: true,
             ops: vec![member_guest_tx],
+        },
+        // Non-coordinator signing AssignPost (`F5`, `C20`)
+        OpsEvent::ReceiveOpsBatch {
+            carrier: bank.peer("carol"),
+            carrier_sig_valid: true,
+            ops: vec![member_assign_tx],
+        },
+        // Out-of-bounds TeamCheckIn slot (`P5`)
+        OpsEvent::ReceiveOpsBatch {
+            carrier: bank.peer("hub1"),
+            carrier_sig_valid: true,
+            ops: vec![oob_team_tx],
         },
     ];
 
@@ -2168,6 +2509,202 @@ fn verify_spine5_dual_rejection_suite() {
         fail_effs,
         vec![OpsEffect::EmitOpsAlarm(OpsAlarmReason::DiskCommitFailed)]
     );
+
+    // H-03 + C20 + C21: non-coordinator `OpenPostV2(confirmed=true)` is stored as signed but
+    // gated to `confirmed == false` and priority 5 (`Urgent`), and a vouched Hub (`is_hub: true`)
+    // cannot mix `MemberCheckIn` + `GuestCheckIn` in one transaction (`WireError::MixedStanding`),
+    // while coordinator `SetGuestDisposition(Keep)` after vouched-Hub revocation lifts quarantine.
+    let carol_v2_spoof = SignedOpsTxV1::sign(
+        bank.keypair("carol"),
+        &QUINT_SPINE5_CHANNEL_ID,
+        1,
+        1,
+        100,
+        vec![OpsAtomWire::OpenPostV2 {
+            post_kind: PostKind::Need,
+            slot: 0,
+            slot_inc: 1,
+            slot_seq: 1,
+            q_code: QCode::Med,
+            urgency: Urgency::Urgent,
+            confirmed: true,
+            geo: None,
+            place: "hall".into(),
+            body: "meds".into(),
+            contact: "desk1".into(),
+        }],
+    )
+    .unwrap();
+    let (s_v2, _) = step_all(
+        &s0,
+        vec![
+            OpsEvent::ReceiveOpsBatch {
+                carrier: bank.peer("carol"),
+                carrier_sig_valid: true,
+                ops: vec![carol_v2_spoof],
+            },
+            OpsEvent::DiskCommitOk,
+        ],
+        &bank,
+    );
+    let k_carol0 = BoardKey {
+        author: bank.peer("carol"),
+        slot: 0,
+    };
+    assert!(s_v2.committed.board[&k_carol0].confirmed);
+    assert!(!project_view(&s_v2).board_view[&k_carol0].confirmed);
+    assert_eq!(
+        slot_reuse_priority(
+            &s_v2.committed.board[&k_carol0],
+            &bank.peer("carol"),
+            &s_v2.revoked_set(),
+            &s_v2.sidelined_set(),
+        ),
+        5
+    );
+
+    assert_eq!(
+        s0.build_local_tx(
+            bank.keypair("nik"),
+            100,
+            &[
+                OpsAtom::MemberCheckIn {
+                    status: WelfareStatus::Safe,
+                    q_code: QCode::NONE,
+                    note: String::new(),
+                },
+                OpsAtom::GuestCheckIn {
+                    slot: 0,
+                    status: WelfareStatus::Help,
+                    handle: "g0".into(),
+                    note: String::new(),
+                },
+            ],
+        ),
+        Err(WireError::MixedStanding)
+    );
+    let mixed_hub_member = SignedOpsTxV1::sign(
+        bank.keypair("nik"),
+        &QUINT_SPINE5_CHANNEL_ID,
+        1,
+        1,
+        100,
+        vec![
+            OpsAtomWire::MemberCheckIn {
+                status: WelfareStatus::Safe,
+                q_code: QCode::NONE,
+                note: String::new(),
+            },
+            OpsAtomWire::GuestCheckIn {
+                slot: 0,
+                status: WelfareStatus::Help,
+                handle: "g0".into(),
+                note: String::new(),
+            },
+        ],
+    )
+    .unwrap();
+    assert!(mixed_hub_member.standing().is_none());
+
+    let eve_nik_hub = bank.sign_vouch(&CanonicalVouch {
+        voucher: bank.peer("eve"),
+        peer: bank.peer("nik"),
+        is_coord: false,
+        is_hub: true,
+        pq_burn_commit: None,
+    });
+    let (s_nik_hub, _) = step_all(
+        &s0,
+        vec![
+            OpsEvent::ReceiveRosterVouch {
+                vouch: eve_nik_hub.clone(),
+            },
+            OpsEvent::DiskCommitOk,
+        ],
+        &bank,
+    );
+    let (s_mixed_refused, eff_mixed_refused) = step_ops(
+        &s_nik_hub,
+        OpsEvent::ReceiveOpsBatch {
+            carrier: bank.peer("dana"),
+            carrier_sig_valid: true,
+            ops: vec![mixed_hub_member],
+        },
+    );
+    assert_eq!(s_mixed_refused, s_nik_hub);
+    assert!(eff_mixed_refused.is_empty());
+    let nik_guest = SignedOpsTxV1::sign(
+        bank.keypair("nik"),
+        &QUINT_SPINE5_CHANNEL_ID,
+        1,
+        2,
+        100,
+        vec![OpsAtomWire::GuestCheckIn {
+            slot: 0,
+            status: WelfareStatus::Help,
+            handle: "g0".into(),
+            note: String::new(),
+        }],
+    )
+    .unwrap();
+    let dana_keep_nik = SignedOpsTxV1::sign(
+        bank.keypair("dana"),
+        &QUINT_SPINE5_CHANNEL_ID,
+        1,
+        9,
+        100,
+        vec![OpsAtomWire::SetGuestDisposition {
+            action: ClearQuarantineAction::Keep,
+            hub_prefix: bank.peer("nik").prefix8(),
+            slot: 0,
+            target_inc: 1,
+            target_seq: 2,
+        }],
+    )
+    .unwrap();
+    let (s_hub_burned, _) = step_all(
+        &s0,
+        vec![
+            OpsEvent::ReceiveRosterVouch { vouch: eve_nik_hub },
+            OpsEvent::DiskCommitOk,
+            OpsEvent::ReceiveOpsBatch {
+                carrier: bank.peer("dana"),
+                carrier_sig_valid: true,
+                ops: vec![nik_guest],
+            },
+            OpsEvent::DiskCommitOk,
+            OpsEvent::ReceivePqBurn {
+                target: bank.peer("eve"),
+                preimage: bank.preimage("preimage_eve"),
+            },
+            OpsEvent::DiskCommitOk,
+        ],
+        &bank,
+    );
+    let g_nik0 = SubjectKey::Guest {
+        hub: bank.peer("nik"),
+        slot: 0,
+    };
+    assert_eq!(
+        project_view(&s_hub_burned).roll_call_view[&g_nik0].trust,
+        TrustBadge::Quarantined
+    );
+    let (s_hub_kept, _) = step_all(
+        &s_hub_burned,
+        vec![
+            OpsEvent::ReceiveOpsBatch {
+                carrier: bank.peer("dana"),
+                carrier_sig_valid: true,
+                ops: vec![dana_keep_nik],
+            },
+            OpsEvent::DiskCommitOk,
+        ],
+        &bank,
+    );
+    assert_eq!(
+        project_view(&s_hub_kept).roll_call_view[&g_nik0].trust,
+        TrustBadge::GuestViaHub
+    );
 }
 
 /// Committed witness corpus (`docs/spec/traces/<witness>.itf.json`, harvested by
@@ -2276,14 +2813,45 @@ const WITNESS_TRACES: &[(&str, &[&str])] = &[
             "block_peer|receive_pq_burn",
         ],
     ),
+    ("wit_h03_open_post_v2_confirmed_gate", &["atom:OpenPostV2"]),
+    (
+        "wit_f5_assign_post_fallback",
+        &["atom:AssignPost", "block_peer|receive_pq_burn"],
+    ),
+    (
+        "wit_h03_team_checkin_quarantined",
+        &["atom:TeamCheckIn", "block_peer|receive_pq_burn"],
+    ),
+    (
+        "wit_d15_vouched_hub_keep_after_revoke",
+        &[
+            "receive_roster_vouch",
+            "atom:GuestCheckIn",
+            "atom:SetGuestDisposition",
+            "block_peer|receive_pq_burn",
+        ],
+    ),
 ];
 
-/// Transitions the corpus as a whole must exercise beyond the per-witness requirements.
+/// Transitions the corpus as a whole must exercise beyond the per-witness requirements,
+/// including all 12/12 `OpsAtomWire` tags (`0x01`..=`0x0C`).
 const CORPUS_REQUIRED_TRANSITIONS: &[&str] = &[
     "disk_commit_ok",
     "disk_commit_fail",
     "local_publish",
     "sync_digest_repair",
+    "atom:MemberCheckIn",
+    "atom:GuestCheckIn",
+    "atom:OpenPost",
+    "atom:MarkAnswered",
+    "atom:ClosePost",
+    "atom:PinBlob",
+    "atom:DismissQuarantined",
+    "atom:SetBulletin",
+    "atom:OpenPostV2",
+    "atom:AssignPost",
+    "atom:TeamCheckIn",
+    "atom:SetGuestDisposition",
 ];
 
 fn witness_manifest_names() -> BTreeSet<String> {

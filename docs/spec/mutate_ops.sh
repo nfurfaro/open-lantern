@@ -7,6 +7,7 @@
 set -euo pipefail
 
 SPEC="docs/spec/ops_spine.qnt"
+QUINT_BIN="${QUINT_BIN:-quint}"
 TMP_DIR="$(mktemp -d /tmp/lantern_quint_ops_mut.XXXXXX)"
 
 detect_default_jobs() {
@@ -69,7 +70,7 @@ open('$mut_file', 'w').write(s.replace(old, new, 1))
     return 2
   fi
 
-  if ! quint typecheck "$mut_file" >"$out_file" 2>&1; then
+  if ! "$QUINT_BIN" typecheck "$mut_file" >"$out_file" 2>&1; then
     {
       echo "BROKEN MUTANT (typecheck failed!): $id — $desc"
       cat "$out_file"
@@ -79,7 +80,7 @@ open('$mut_file', 'w').write(s.replace(old, new, 1))
   fi
 
   if [[ "$check_mode" == "inv" ]]; then
-    if quint run --backend=typescript "$mut_file" --invariant=inv --max-samples="$samples" --max-steps="$steps" --seed=0x42 >"$out_file" 2>&1; then
+    if "$QUINT_BIN" run --backend=typescript "$mut_file" --invariant=inv --max-samples="$samples" --max-steps="$steps" --seed=0x42 >"$out_file" 2>&1; then
       echo "[SURVIVED] $id — $desc" >"$res_file"
       echo "SURVIVED" >"$st_file"
     else
@@ -97,7 +98,7 @@ open('$mut_file', 'w').write(s.replace(old, new, 1))
     fi
   else
     local wit="${check_mode#lost_wit:}"
-    if quint run --backend=typescript "$mut_file" --invariant="not($wit)" --max-samples=800 --max-steps=45 --seed=0x42 >"$out_file" 2>&1; then
+    if "$QUINT_BIN" run --backend=typescript "$mut_file" --invariant="not($wit)" --max-samples=800 --max-steps=45 --seed=0x42 >"$out_file" 2>&1; then
       echo "[KILLED (lost witness $wit)] $id — $desc" >"$res_file"
       echo "KILLED" >"$st_file"
     else
@@ -176,7 +177,7 @@ run_mutant() {
   fi
 }
 
-echo "=== Open Lantern Spine 5 (lantern-ops) Mutation Suite (61 Mutants, jobs=$MUTATE_JOBS) ==="
+echo "=== Open Lantern Spine 5 (lantern-ops) Mutation Suite (87 Mutants, jobs=$MUTATE_JOBS) ==="
 
 run_mutant "OM01_broadcast_before_wal_commit" \
   "P4: Emit BroadcastOpsFrame immediately on LocalPublishTx before DiskCommitOk" \
@@ -184,7 +185,7 @@ run_mutant "OM01_broadcast_before_wal_commit" \
 
 run_mutant "OM02_partial_tx_on_invalid_atom" \
   "P4: Apply valid atoms of a multi-op OpsTx when another atom in the batch is unauthorized" \
-  '("op.atoms.foldl(true, (acc, at) => acc and atom_authorized(r, op.signer, at))", "op.atoms.foldl(false, (acc, at) => acc or atom_authorized(r, op.signer, at))")'
+  '("op.atoms.foldl(true, (acc, at) => acc and atom_authorized(r, khubs, op.signer, at))", "op.atoms.foldl(false, (acc, at) => acc or atom_authorized(r, khubs, op.signer, at))")'
 
 run_mutant "OM03_regular_member_closes_others_post" \
   "C1: Allow any regular Flock member to Close another author's board post" \
@@ -201,7 +202,7 @@ run_mutant "OM05_hub_evicts_help_guest_before_safe" \
 
 run_mutant "OM06_hub_block_leaves_guests_unquarantined" \
   "C2 / P6: BlockPeer(hub) fails to quarantine prior [Guest via Hub] rows" \
-  '("else if (blk.contains(g.hub)) TrustQuarantined", "else if (false) TrustQuarantined")'
+  '("else if (unhub.contains(g.hub)) TrustQuarantined", "else if (false) TrustQuarantined")'
 
 run_mutant "OM07_carrier_sig_accepted_without_author_sig" \
   "C3 / P2: Trust valid outer carrier signature without verifying inner author_sig_valid" \
@@ -217,11 +218,11 @@ run_mutant "OM09_wallclock_epoch_overrides_seq" \
 
 run_mutant "OM10_slot_reuse_overwrites_open_need_over_offer" \
   "C5 / P5: Local slot allocator reuses Open Need slot ahead of Open Offer slot" \
-  '("else if (rec.post_kind == PostOffer) 3\n      else 4", "else if (rec.post_kind == PostOffer) 5\n      else 4")'
+  '("else if (rec.post_kind == PostOffer) 3", "else if (rec.post_kind == PostOffer) 8")'
 
 run_mutant "OM11_stale_usb_open_resurrects_closed_post" \
   "C5 / P1: Incoming AtomOpenPost clears author_closed / coord_closers for its own (slot_inc, slot_seq)" \
-  '("              author_closed: if (ver_lt(cur.author_closed, ver)) (0, 0) else cur.author_closed,\n              coord_closers: prune_marks(cur.coord_closers, ver),", "              author_closed: (0, 0),\n              coord_closers: Map(),")' \
+  '("        author_closed: if (ver_lt(cur.author_closed, ver)) (0, 0) else cur.author_closed,\n        coord_closers: prune_marks(cur.coord_closers, ver),", "        author_closed: (0, 0),\n        coord_closers: Map(),")' \
   inv 1500:45
 
 run_mutant "OM12_member_block_keeps_answered_vouch" \
@@ -269,7 +270,7 @@ run_mutant "OM20_ooo_slot_dismiss_dropped" \
 
 run_mutant "OM21_blocked_coord_slot_dismiss_keeps_counting" \
   "C15 / C6: Keep counting a blocked Coordinator's slot-wide dismissal" \
-  '("val slot_dismissed = blk.contains(r.signer) and (r.dismissed_by.exclude(out).size() > 0)", "val slot_dismissed = blk.contains(r.signer) and (r.dismissed_by.size() > 0)")' \
+  '("val slot_dismissed = unhub.contains(r.signer) and (r.dismissed_by.exclude(out).size() > 0)", "val slot_dismissed = unhub.contains(r.signer) and (r.dismissed_by.size() > 0)")' \
   inv 1500:45
 
 # D14 Post-Quantum Burn (`0x25`) & Strict PQ-PSK Channel MAC (`0x26`) safety mutants.
@@ -384,7 +385,7 @@ run_mutant "OM42_blocked_self_can_publish" \
   inv 1500:45
 
 run_mutant "OM43_anti_entropy_leaks_blocked_signer" \
-  "P6 / P7: compute_repair_ops omits the revoked filter on op.signer and leaks revoked signers' ops" \
+  "P6 / P7: compact_op_log omits the revoked filter on op.signer and retains revoked signers' live facts" \
   '(".filter(op => not(revoked.contains(op.signer)))", "")' \
   inv 1500:45
 
@@ -418,7 +419,7 @@ run_mutant "OM49_vouch_cap_keeps_first_arrivals" \
 
 run_mutant "OM50_repair_leaks_lineage_revoked_signer" \
   "D15 / P7: anti-entropy repair filters blocked_latch instead of the lineage-revoked set" \
-  '("      .filter(op => not(r.revoked.contains(op.signer)) and not(op_dormant(op, sender.blocked_latch, r)))", "      .filter(op => not(sender.blocked_latch.contains(op.signer)))")'
+  '("      .filter(op => not(r.revoked.contains(op.signer)) and not(op_dormant(op, sender.committed, sender.blocked_latch, r)))", "      .filter(op => not(sender.blocked_latch.contains(op.signer)))")'
 
 run_mutant "OM51_compaction_purges_peers_without_lineage" \
   "C19 / D15: compaction purges ops of peers that only lost their lineage, so a re-vouch leaves rows no node can pass on" \
@@ -468,12 +469,12 @@ run_mutant "OM59_keep_inherited_by_next_guest_in_slot" \
 
 run_mutant "OM60_slot_dismiss_lifts_quarantine" \
   "C15: a slot-wide disposition makes a revoked Hub's row look trusted" \
-  '("else if (blk.contains(g.hub)) TrustQuarantined", "else if (blk.contains(g.hub) and (rec.dismissed_by.size() == 0)) TrustQuarantined")' \
+  '("else if (unhub.contains(g.hub)) TrustQuarantined", "else if (unhub.contains(g.hub) and (rec.dismissed_by.size() == 0)) TrustQuarantined")' \
   inv 8000:45
 
 run_mutant "OM61_slot_dismiss_hides_active_hub_rows" \
   "C15 / C2: a slot-wide dismissal hides guests of a Hub that is not revoked" \
-  '("val slot_dismissed = blk.contains(r.signer) and", "val slot_dismissed = true and")' \
+  '("val slot_dismissed = unhub.contains(r.signer) and", "val slot_dismissed = true and")' \
   inv 8000:45
 
 # ---------------------------------------------------------------------------
@@ -501,7 +502,7 @@ run_mutant "OM65_stale_marks_kept_on_newer_entry" \
 
 run_mutant "OM66_compaction_keeps_blocked_signers" \
   "C19 / P6: compaction keeps ops of blocked signers as if they only waited on a lineage" \
-  '("val dormant_ops = store.op_log.filter(op => not(blocked.contains(op.signer)) and op_dormant(op, blocked, r))", "val dormant_ops = store.op_log.filter(op => op_dormant(op, Set(), r))")'
+  '("val dormant_ops = store.op_log.filter(op => not(blocked.contains(op.signer)) and op_dormant(op, store, blocked, r))", "val dormant_ops = store.op_log.filter(op => op_dormant(op, store, Set(), r))")'
 
 run_mutant "OM67_close_for_unseen_version_replaces_post" \
   "C18 / P1+P6: a coordinator ClosePost for a version nobody published moves the slot to that version" \
@@ -517,7 +518,7 @@ run_mutant "OM68_vouch_for_blocked_peer_refused" \
 
 run_mutant "OM69_demoted_coordinator_close_still_counts" \
   "C20 / P1: a close signed as coordinator keeps counting after the signer is only a member" \
-  '("    val out = sidelined(node_roster(node))\n\n    val rc_keys", "    val out = blk\n\n    val rc_keys")'
+  '("    val out = sidelined(r_eff)", "    val out = blk")'
 
 run_mutant "OM70_demoted_coordinator_op_still_offered" \
   "C20 / P7: an op that acts as coordinator is still offered to other nodes after its signer lost the role" \
@@ -534,6 +535,65 @@ run_mutant "OM72_op_may_mark_two_authors" \
 run_mutant "OM73_op_may_mix_roles" \
   "C21 / C20: an op may mix atoms that need the coordinator role with atoms that do not" \
   '("        (atom_needs_coordinator(op.signer, at) == atom_needs_coordinator(op.signer, first)) and\n", "")'
+
+# ---------------------------------------------------------------------------
+# H-03 V2 CRDT atoms (`OpenPostV2`, `AssignPost`, `TeamCheckIn`) & vouched Hubs (OM74+)
+# ---------------------------------------------------------------------------
+run_mutant "OM74_non_coordinator_spoofs_open_post_v2_confirmed" \
+  "H-03 / C20: non-coordinator OpenPostV2(confirmed=true) counts as confirmed in projection and tier-7 slot protection" \
+  '("    (rec.confirmed and not(out.contains(author))) or", "    rec.confirmed or")'
+
+run_mutant "OM75_slot_reuse_evicts_emergency_before_standard_need" \
+  "H-03 / C5+D8: 8-tier slot_reuse_priority evicts Emergency Need before Standard Need" \
+  '("        | UrgStandard => 4\n        | UrgUrgent => 5\n        | UrgEmergency => 6", "        | UrgStandard => 6\n        | UrgUrgent => 5\n        | UrgEmergency => 4")'
+
+run_mutant "OM76_slot_reuse_evicts_confirmed_before_emergency_need" \
+  "H-03 / C5+D8: 8-tier slot_reuse_priority evicts Confirmed Need before unconfirmed Emergency Need" \
+  '("      else if (post_confirmed_live(rec, author, out)) 7", "      else if (post_confirmed_live(rec, author, out)) 5")'
+
+run_mutant "OM77_open_post_v2_equiv_order_dependent" \
+  "H-03 / F-01+P1: OpenPostV2 equal-version equivocation overwrites by arrival order instead of post_body_rank" \
+  '("    val equal_wins = (ver == post_ver(cur)) and post_equiv_beats(incoming, cur)", "    val equal_wins = (ver == post_ver(cur))")'
+
+run_mutant "OM78_non_coordinator_assigns_post" \
+  "H-03 / F5+C20: atom_authorized allows plain non-coordinator members to sign AssignPost" \
+  '("          r.coords.contains(signer) and r.members.contains(ap.target_author) and", "          r.members.contains(signer) and r.members.contains(ap.target_author) and")'
+
+run_mutant "OM79_sidelined_coordinator_assign_still_counts" \
+  "H-03 / F5+C20+P6: blocked or demoted coordinator AssignPost continues counting in board projection" \
+  '("    rec.assignments.keys().exclude(out).filter(c => rec.assignments.get(c).target_ver == post_ver(rec))", "    rec.assignments.keys().filter(c => rec.assignments.get(c).target_ver == post_ver(rec))")'
+
+run_mutant "OM80_assign_lamport_self_pin_wedges_recovery" \
+  "H-03 / F5+F-06: next_assign_lamport_for includes self register and wedges at MAX_LAMPORT after rogue coordinator block" \
+  '("    val others = post_live_assign_coords(rec, out).filter(c => c != coord)", "    val others = post_live_assign_coords(rec, out)")'
+
+run_mutant "OM81_compact_drops_winning_assign_post" \
+  "H-03 / F-01+P1: compact_op_log omits FactBoardAssign and drops winning coordinator AssignPost ops" \
+  '("            Set(FactBoardAssign({ author: ap.target_author, slot: ap.slot, coord: op.signer }))", "            Set()")'
+
+run_mutant "OM82_compact_drops_winning_open_post_v2" \
+  "H-03 / F-01+P1: compact_op_log omits FactBoardOpen for OpenPostV2 and drops winning V2 posts" \
+  '("            Set(FactBoardOpen(bkey))", "            Set()")'
+
+run_mutant "OM83_compact_drops_winning_team_checkin" \
+  "H-03 / F-01+P1: compact_op_log omits FactTeamCheckIn and drops live field-team check-in ops" \
+  '("            Set(FactTeamCheckIn({ signer: op.signer, slot: tc.slot }))", "            Set()")'
+
+run_mutant "OM84_team_checkin_cross_signer_slot_eviction" \
+  "H-03 / P2+P5: TeamCheckIn keys by slot without signer isolation, letting one principal overwrite another's team slot" \
+  '("          val tkey: TeamKey = { hub: op.signer, slot: tc.slot }\n          val incoming: TeamRecord = {", "          val tkey: TeamKey = { hub: \"hub1\", slot: tc.slot }\n          val incoming: TeamRecord = {")'
+
+run_mutant "OM85_revoked_team_checkin_stays_verified" \
+  "H-03 / P6+C6: revoking a principal leaves its TeamCheckIn projecting TrustVerified instead of TrustQuarantined" \
+  '("      val trust = if (blk.contains(tk.hub)) TrustQuarantined else TrustVerified", "      val trust = TrustVerified")'
+
+run_mutant "OM86_vouched_hub_keep_rejected_after_hub_revocation" \
+  "D15 / F4+C15: SetGuestDisposition checks effective r.hubs instead of known_hubs, rejecting Keep after vouched Hub revocation" \
+  '("          r.coords.contains(signer) and khubs.contains(gd.hub) and GUEST_SLOTS.contains(gd.slot) and", "          r.coords.contains(signer) and r.hubs.contains(gd.hub) and GUEST_SLOTS.contains(gd.slot) and")'
+
+run_mutant "OM87_op_may_mix_hub_and_member_roles" \
+  "D15 / C20+C21: op_one_standing allows mixing GuestCheckIn (needs_hub) and MemberCheckIn in one transaction" \
+  '("        (atom_needs_hub(at) == atom_needs_hub(first)) and\n", "")'
 
 if [[ "$MUTATE_JOBS" -gt 1 ]]; then
   reap_until_below 1
