@@ -302,7 +302,7 @@ pub(crate) fn resolve_known_hub(
     live.or_else(|| resolve_prefix8(known_hubs, prefix))
 }
 
-/// Ops that wait on someone's standing (`C19`, `C20`, `F4`): on a peer who has lost every live
+/// Ops that wait on someone's standing (`C20`, `C22`, `F4`): on a peer who has lost every live
 /// lineage without being blocked, on a non-effective vouched Hub whose quarantined guests a
 /// coordinator marked (`Keep`/`Dismiss`), or on a signer who acted as coordinator or Hub and is
 /// not one now.
@@ -396,7 +396,7 @@ impl DormantOps {
 }
 
 /// Committed ops this node does not offer to peers: those signed by a revoked peer, and dormant
-/// ones (`P7`, `C19`).
+/// ones (`P7`, `C20`).
 struct UnsentOps<'a> {
     revoked: Cow<'a, BTreeSet<PeerId>>,
     dormant: DormantOps,
@@ -624,7 +624,7 @@ fn collect_supporting_facts(
                             && rec.slot_seq == *slot_seq
                             && rec.post_kind == *post_kind
                             && rec.urgency == *urgency
-                            // The flag is stored as signed (`C20`).
+                            // The flag is stored as signed (`C22`).
                             && rec.confirmed == *confirmed
                             && rec.q_code == *q_code
                             && rec.body == *body
@@ -743,7 +743,7 @@ fn collect_supporting_facts(
 /// transaction per live register/vouch/pin/clear/bulletin (`P5` + `P7`).
 ///
 /// `config` and `revoked` are the effective roster (`D15`). Ops of `blocked` signers are purged.
-/// Dormant ops are kept as they are (`C19`): they would otherwise be gone if the peer they wait
+/// Dormant ops are kept as they are (`C20`): they would otherwise be gone if the peer they wait
 /// on is vouched for again, leaving rows no node could pass on.
 pub fn compact_op_log(
     store: &mut CommittedOpsStore,

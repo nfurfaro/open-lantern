@@ -1666,7 +1666,7 @@ pub struct SignedOpsTxV1 {
     pub author_sig: [u8; 64],
 }
 
-/// What an atom needs, beyond a live signer, in order to count (`C20`, `C21`). Decided from the
+/// What an atom needs, beyond a live signer, in order to count (`C22`, `C23`). Decided from the
 /// bytes alone, so every node agrees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AtomStanding {
@@ -1739,7 +1739,7 @@ impl OpsAtomWire {
 }
 
 impl SignedOpsTxV1 {
-    /// True if this transaction acts as a coordinator (`C20`): it carries an atom only a
+    /// True if this transaction acts as a coordinator (`C22`): it carries an atom only a
     /// coordinator may sign, and so counts only while its signer is a live coordinator.
     pub fn acts_as_coordinator(&self) -> bool {
         self.atoms
@@ -1758,9 +1758,9 @@ impl SignedOpsTxV1 {
     /// The standing every atom of this transaction shares, or `None` if they differ.
     ///
     /// One signature covers all atoms, and a node holds a transaction back whole while its
-    /// signer lacks the coordinator or Hub role (`C20`) or the peer whose entry it marks has no
-    /// lineage (`C19`). So all atoms must wait on the same things; otherwise part of a transaction
-    /// would be visible on one node and never reach another (`C21`).
+    /// signer lacks the coordinator or Hub role (`C22`) or the peer whose entry it marks has no
+    /// lineage (`C20`). So all atoms must wait on the same things; otherwise part of a transaction
+    /// would be visible on one node and never reach another (`C23`).
     pub fn standing(&self) -> Option<AtomStanding> {
         let mut atoms = self.atoms.iter().map(|a| a.standing(&self.signer));
         let first = atoms.next()?;

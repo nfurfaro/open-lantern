@@ -8098,7 +8098,7 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                     slot_seq,
                 });
             }
-            // One transaction per standing (`C21`): closing the Hub's own post does not need the
+            // One transaction per standing (`C23`): closing the Hub's own post does not need the
             // coordinator role that assigning does, so the two cannot share a signature.
             for group in lantern_ops::split_by_standing(&self_id, &atoms) {
                 let tx = match state.runtime.state.build_local_tx(
@@ -8243,7 +8243,7 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                 });
             }
 
-            // One transaction per post author (`C21`): a transaction that marked two authors'
+            // One transaction per post author (`C23`): a transaction that marked two authors'
             // posts would be held back whole if either author lost their lineage.
             for group in lantern_ops::split_by_standing(&self_id, &atoms) {
                 let tx = match state.runtime.state.build_local_tx(

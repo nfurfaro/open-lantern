@@ -340,7 +340,7 @@ impl OpsState {
         self.lineage().1
     }
 
-    /// Everyone whose coordinator marks do not count right now (`C6`, `C20`): the revoked set
+    /// Everyone whose coordinator marks do not count right now (`C6`, `C22`): the revoked set
     /// plus every known peer who is not a coordinator.
     pub fn sidelined_set(&self) -> BTreeSet<PeerId> {
         let (config, revoked) = self.lineage();
@@ -388,7 +388,7 @@ impl OpsState {
             epoch_day,
             wire_atoms,
         )?;
-        // `C21`: every node would refuse it, this one included. Use [`split_by_standing`].
+        // `C23`: every node would refuse it, this one included. Use [`split_by_standing`].
         if tx.standing().is_none() {
             return Err(WireError::MixedStanding);
         }
@@ -609,7 +609,7 @@ pub fn select_hub_guest_slot_live(
 }
 
 /// Everyone whose coordinator marks do not count under `config` (the effective roster) and its
-/// `revoked` set: the revoked, and known peers without the coordinator role (`C6`, `C20`).
+/// `revoked` set: the revoked, and known peers without the coordinator role (`C6`, `C22`).
 pub fn sidelined_peers(config: &OpsConfig, revoked: &BTreeSet<PeerId>) -> BTreeSet<PeerId> {
     let mut out = revoked.clone();
     out.extend(
@@ -646,7 +646,7 @@ fn unhubbed_peers(
 }
 
 /// Split `atoms` into the groups that may each travel in one transaction signed by `signer`
-/// (`C21`): atoms that share a standing, in first-appearance order.
+/// (`C23`): atoms that share a standing, in first-appearance order.
 pub fn split_by_standing(signer: &PeerId, atoms: &[OpsAtom]) -> Vec<Vec<OpsAtom>> {
     let mut groups: Vec<(crate::wire::AtomStanding, Vec<OpsAtom>)> = Vec::new();
     for atom in atoms {
@@ -663,7 +663,7 @@ pub fn split_by_standing(signer: &PeerId, atoms: &[OpsAtom]) -> Vec<Vec<OpsAtom>
 /// `Unused(0) < Closed(1) < Answered(2) < Open Offer(3) < Unconfirmed Standard Need(4)
 ///  < Unconfirmed Urgent Need(5) < Unconfirmed Emergency Need(6) < Confirmed Need(7)`.
 ///
-/// `revoked` filters members' answers, `sidelined` filters coordinator marks (`C20`).
+/// `revoked` filters members' answers, `sidelined` filters coordinator marks (`C22`).
 pub fn slot_reuse_priority(
     rec: &PostSlotRecord,
     author: &PeerId,
@@ -908,7 +908,7 @@ fn resolve_and_authorize_atom(
                 post_kind: *post_kind,
                 q_code: *q_code,
                 urgency: *urgency,
-                // Kept as signed; it counts only while the author is a live coordinator (`C20`).
+                // Kept as signed; it counts only while the author is a live coordinator (`C22`).
                 confirmed: *confirmed,
                 geo: *geo,
                 place: place.clone(),
@@ -1016,7 +1016,7 @@ fn validate_and_resolve_tx(
     {
         return None;
     }
-    // `C21`: every atom must wait on the same standing.
+    // `C23`: every atom must wait on the same standing.
     tx.standing()?;
     tx.verify(&config.channel_id).ok()?;
     let op_hash = tx.op_hash().ok()?;
@@ -1536,7 +1536,7 @@ pub fn project_view(state: &OpsState) -> ProjectedView {
     let st = &state.committed;
     let (eff_cfg, revoked) = state.lineage();
     let blk: &BTreeSet<PeerId> = &revoked;
-    // `C20`: coordinator marks count only while their signer is a live coordinator.
+    // `C22`: coordinator marks count only while their signer is a live coordinator.
     let sidelined = sidelined_peers(&eff_cfg, blk);
     let out: &BTreeSet<PeerId> = &sidelined;
     // Guest rows of a Hub without live Hub standing are residue (`C2`, `C15`, `D15`).
@@ -1598,7 +1598,7 @@ pub fn project_view(state: &OpsState) -> ProjectedView {
         if !rec.has_open_body() {
             continue;
         }
-        // C6 + C18 + C20: only marks for this exact post version count, from unblocked members
+        // C6 + C18 + C22: only marks for this exact post version count, from unblocked members
         // and live coordinators.
         let live_coords = rec.coord_closers_live(out);
         let live_resps = rec.responders_live(blk);
@@ -1696,7 +1696,7 @@ pub fn project_view(state: &OpsState) -> ProjectedView {
             .then_with(|| a.blob_hash.cmp(&b.blob_hash))
     });
 
-    // C8 + C6 + C20: newest `(lamport, author)` register among live coordinators wins; a winning
+    // C8 + C6 + C22: newest `(lamport, author)` register among live coordinators wins; a winning
     // empty body is a clear and shows nothing (it never falls back to an older bulletin).
     let bulletin = st
         .bulletins
@@ -1855,7 +1855,7 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
                 next.staged = None;
             }
             if next.config.compact_op_log {
-                // `C19`: only `peer`'s own ops go. Peers whose lineage ran through `peer` keep
+                // `C20`: only `peer`'s own ops go. Peers whose lineage ran through `peer` keep
                 // theirs, unsent, in case someone else vouches for them.
                 next.committed.op_log.retain(|_, tx| tx.signer != peer);
                 if let Some(sd) = &mut next.staged {
@@ -1887,7 +1887,7 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
                 next.staged = None;
             }
             let burn_frame = PqBurnRevocationV1::new(&state.config.channel_id, target, preimage);
-            // `C19`: only `target`'s own ops go; peers it vouched for keep theirs, unsent.
+            // `C20`: only `target`'s own ops go; peers it vouched for keep theirs, unsent.
             if let Some(sd) = &mut next.staged {
                 sd.next_store.pq_burn_proofs.insert(target, preimage);
                 if next.config.compact_op_log {
