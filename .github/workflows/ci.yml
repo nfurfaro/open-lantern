@@ -82,6 +82,25 @@ jobs:
       - name: Spec mutation suite (every mutant killed)
         run: bash docs/spec/mutate_ops.sh
 
+      - name: Typecheck Spine 6 transport spec
+        run: quint typecheck docs/spec/transport_spine.qnt
+
+      - name: Simulate Spine 6 transport invariants
+        run: >-
+          quint run --backend=typescript docs/spec/transport_spine.qnt --invariant=inv
+          --max-samples=2000 --max-steps=40 --seed=0x42
+
+      - name: Spine 6 witness ITF corpus is reproducible
+        run: bash scripts/harvest-transport-traces.sh --check
+
+      - name: Replay 20 fresh random-seed traces against Spine 6 transport
+        run: |
+          bash scripts/harvest-transport-traces.sh --random "$RUNNER_TEMP/transport_itf" 0x600 20 40
+          BF_TRANSPORT_ITF_DIR="$RUNNER_TEMP/transport_itf" cargo test -p lantern --test transport_spine_itf
+
+      - name: Spine 6 transport mutation suite (every mutant killed)
+        run: bash docs/spec/mutate_transport.sh
+
       - name: Bridge & boundary negative controls (NC1-NC5)
         run: |
           cargo fetch --locked
