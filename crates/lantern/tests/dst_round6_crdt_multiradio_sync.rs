@@ -994,24 +994,26 @@ async fn dst_r6_s5_instant_udp_wifi_halow_and_encrypted_lantern_sync_sneakernet_
     publish_atoms(
         &mut hub_d,
         BASE_EPOCH,
-        &[
-            OpsAtom::GuestCheckIn {
-                slot: 0,
-                status: WelfareStatus::Help,
-                handle: "Island-D Evac".into(),
-                note: "Bridge washed out at km 14".into(),
-            },
-            OpsAtom::TeamCheckIn {
-                slot: 0,
-                status: WelfareStatus::Safe,
-                active_in_field: true,
-                headcount: 3,
-                interval_mins: 45,
-                geo: GeoPoint::new(49_55000, -117_25000),
-                callsign: "Bridge Crew".into(),
-                sector: "Km 14 Washout".into(),
-            },
-        ],
+        &[OpsAtom::GuestCheckIn {
+            slot: 0,
+            status: WelfareStatus::Help,
+            handle: "Island-D Evac".into(),
+            note: "Bridge washed out at km 14".into(),
+        }],
+    );
+    publish_atoms(
+        &mut hub_d,
+        BASE_EPOCH,
+        &[OpsAtom::TeamCheckIn {
+            slot: 0,
+            status: WelfareStatus::Safe,
+            active_in_field: true,
+            headcount: 3,
+            interval_mins: 45,
+            geo: GeoPoint::new(49_55000, -117_25000),
+            callsign: "Bridge Crew".into(),
+            sector: "Km 14 Washout".into(),
+        }],
     );
 
     // Export Hub B -> `.lantern-sync` encrypted bundle & verify white-noise properties!
