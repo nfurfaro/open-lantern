@@ -13,7 +13,7 @@ use lantern::kdf::Argon2Params;
 use lantern::lantern_vault::{
     LanternVault, derive_lantern_keyfile_session_key, derive_lantern_session_key,
     generate_fleet_kits, humanize_channel_name, load_lantern_vault_with_session_key,
-    save_lantern_vault_with_session_key, truncate_petname,
+    read_last_save, save_lantern_vault_with_session_key, truncate_petname,
 };
 use lantern::ops_hub::{
     MeshCoreBridgeMode, MeshCoreCivicConfig, allow_peer_in_vault, export_peer_invite_from_vault,
@@ -188,6 +188,11 @@ struct Cli {
     /// Import an encrypted `.bfferry` sync bundle into the Hub vault (when Hub is stopped) and exit.
     #[arg(long)]
     import_ferry: Option<PathBuf>,
+
+    /// Run once after restoring this Hub from a backup, SD card copy or kit folder, then exit.
+    /// Until it has caught up with a neighbour, the restored Hub takes no new entries.
+    #[arg(long)]
+    restored: bool,
 
     /// Enforce strict 16-byte PQ-PSK channel MAC (`0x26`) on all sync frames (no bare downgrade, D14).
     #[arg(long)]
@@ -477,6 +482,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let desk_pin = resolve_desk_pin(&cli, &mut rng)?;
 
     let will_mutate_offline = cli.init
+        || cli.restored
         || cli.join.is_some()
         || !cli.allow_peers.is_empty()
         || !cli.block_peers.is_empty()
@@ -491,9 +497,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    // Read before the vault: see `LanternVault::check_is_latest`.
+    let last_save = read_last_save(&cli.vault)?;
     let (mut vault, session_key): (LanternVault, VaultSessionKey) = if cli.vault.exists() {
-        load_lantern_vault_with_session_key(&cli.vault, cred.as_open_secret())?
-    } else if cli.init {
+        let (mut vault, session_key) =
+            load_lantern_vault_with_session_key(&cli.vault, cred.as_open_secret())?;
+        if cli.restored {
+            vault.mark_restored(last_save.as_ref(), current_utc_day_epoch())?;
+            save_lantern_vault_with_session_key(&cli.vault, &session_key, &mut vault, &mut rng)?;
+            println!(
+                "Marked as restored. Start the Hub again without --restored. It takes new entries once a neighbour confirms it has everything, or when staff open it at /desk."
+            );
+            return Ok(());
+        }
+        vault.check_is_latest(last_save.as_ref())?;
+        (vault, session_key)
+    } else if cli.init && !cli.restored {
         if let Some(parent) = cli.vault.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -508,7 +527,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut v = LanternVault::initialize(petname, &mut rng);
         v.ensure_channel(&cli.channel, &mut rng)?;
         let sk = cred.derive_new_session_key(&mut rng)?;
-        save_lantern_vault_with_session_key(&cli.vault, &sk, &v, &mut rng)?;
+        save_lantern_vault_with_session_key(&cli.vault, &sk, &mut v, &mut rng)?;
         (v, sk)
     } else {
         return Err(format!(
@@ -582,6 +601,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         || cli.clear_bulletin
     {
         let observed = current_utc_day_epoch();
+        if vault.resolve_channel(&active_channel)?.catching_up
+            && (cli.clear_bulletin || cli.set_bulletin.is_some())
+        {
+            return Err(lantern::ops_runtime::OpsRuntimeError::CatchingUp
+                .to_string()
+                .into());
+        }
         let mut rt = vault.load_ops_runtime(&active_channel, observed)?;
         let fid = rt.flock_id_hex.clone();
         for peer_hex in &cli.block_peers {
@@ -662,7 +688,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
         let added = rt.state.committed.op_log.len().saturating_sub(before);
         vault_dirty = false;
-        save_lantern_vault_with_session_key(&cli.vault, &session_key, &vault, &mut rng)?;
+        save_lantern_vault_with_session_key(&cli.vault, &session_key, &mut vault, &mut rng)?;
         let _ = offline_lock.take();
         println!(
             "ferry_imported={} decoded={decoded} newly_committed={added}",
@@ -674,7 +700,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if vault_dirty {
-        save_lantern_vault_with_session_key(&cli.vault, &session_key, &vault, &mut rng)?;
+        save_lantern_vault_with_session_key(&cli.vault, &session_key, &mut vault, &mut rng)?;
     }
     let _ = offline_lock.take();
 

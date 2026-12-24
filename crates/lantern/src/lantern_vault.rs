@@ -76,6 +76,10 @@ pub struct LanternChannel {
     /// Channel-level symmetric PQ-PSK wire authentication policy (`D14`).
     #[serde(default)]
     pub channel_auth_mode: ChannelAuthMode,
+    /// Restored from a backup: no new local entries until a neighbour confirms this Hub has
+    /// everything, or staff open it anyway (`C4`, `H5`).
+    #[serde(default)]
+    pub catching_up: bool,
 }
 
 /// Slim encrypted-at-rest Lantern Hub vault (`LNVT1`).
@@ -85,6 +89,9 @@ pub struct LanternVault {
     pub petname: String,
     pub local_mask_seed_hex: String,
     pub channels: BTreeMap<String, LanternChannel>,
+    /// Number of times this vault was saved, compared with `<vault>.last-save` on start (`H5`).
+    #[serde(default)]
+    pub save_seq: u64,
 }
 
 impl Drop for LanternVault {
@@ -123,6 +130,7 @@ impl LanternVault {
             petname: petname.into(),
             local_mask_seed_hex,
             channels: BTreeMap::new(),
+            save_seq: 0,
         }
     }
 
@@ -210,6 +218,7 @@ impl LanternVault {
                 peer_petnames: BTreeMap::new(),
                 pq_burn_commits_hex: BTreeMap::new(),
                 channel_auth_mode: ChannelAuthMode::HybridOptional,
+                catching_up: false,
             },
         );
         Ok(cid_hex)
@@ -328,6 +337,55 @@ impl LanternVault {
         Ok(rt)
     }
 
+    /// Refuse a vault that isn't the latest one saved on this device (`H5`). `last_save` must be
+    /// read BEFORE the vault, so a running Hub saving in between can't look like a restore.
+    ///
+    /// Undetectable here: a copy of the whole folder or disk, which brings its record along, and a
+    /// vault that never ran. Staff must pass `--restored` for those.
+    pub fn check_is_latest(&self, last_save: Option<&LastSave>) -> Result<(), OpsRuntimeError> {
+        let hub = self.active_mask()?.public_key().into();
+        match last_save.filter(|l| l.hub == hub) {
+            Some(l) if self.save_seq >= l.save_seq => Ok(()),
+            Some(_) => Err(OpsRuntimeError::Operation(
+                "this vault is older than the last one saved on this device, so it looks like a restored backup. Run once with --restored, then start the Hub again".into(),
+            )),
+            None if self.channels.values().all(|c| c.snapshot_hex.is_empty()) => Ok(()),
+            None => Err(OpsRuntimeError::Operation(
+                "this vault has been used, but this device has no record of saving it, so it looks like a restored backup. Run once with --restored, then start the Hub again".into(),
+            )),
+        }
+    }
+
+    /// Prepare a restored vault (`C4`, `H5`): start a new incarnation on every channel and hold new
+    /// local entries until the Hub has caught up. The caller must save the vault afterwards.
+    pub fn mark_restored(
+        &mut self,
+        last_save: Option<&LastSave>,
+        observed_epoch: u32,
+    ) -> Result<(), OpsRuntimeError> {
+        let hub: PeerId = self.active_mask()?.public_key().into();
+        let fids: Vec<String> = self.channels.keys().cloned().collect();
+        for fid in fids {
+            let mut rt = self.load_ops_runtime(&fid, observed_epoch)?;
+            let before = rt.state.committed.local_inc;
+            rt.drive_event_with_persist(OpsEvent::RecoverIncarnation, |pending| {
+                self.save_pending_ops(&fid, pending)
+            })?;
+            if rt.state.committed.local_inc <= before {
+                return Err(OpsRuntimeError::Operation(format!(
+                    "could not start a new incarnation on channel {fid}"
+                )));
+            }
+            if let Some(ch) = self.channels.get_mut(&fid) {
+                ch.catching_up = true;
+            }
+        }
+        if let Some(l) = last_save.filter(|l| l.hub == hub) {
+            self.save_seq = self.save_seq.max(l.save_seq);
+        }
+        Ok(())
+    }
+
     /// Seal and persist a pending or committed `BFOPS1` snapshot into `self.channels[flock_id_hex]`.
     pub fn save_pending_ops(
         &mut self,
@@ -395,6 +453,7 @@ impl LanternVault {
                     peer_petnames: BTreeMap::new(),
                     pq_burn_commits_hex,
                     channel_auth_mode: pending.config.channel_auth_mode,
+                    catching_up: false,
                 },
             );
         }
@@ -522,6 +581,7 @@ impl LanternVault {
                 peer_petnames: BTreeMap::new(),
                 pq_burn_commits_hex: BTreeMap::new(),
                 channel_auth_mode: ChannelAuthMode::HybridOptional,
+                catching_up: false,
             });
         ch.name = invite.channel_name.clone();
         ch.ferry_secret_hex = Some(hex::encode(invite.ferry_secret));
@@ -781,6 +841,7 @@ pub fn generate_fleet_kits<R: RngCore + CryptoRng>(
                 peer_petnames: all_petnames.clone(),
                 pq_burn_commits_hex: all_pq_burn_commits.clone(),
                 channel_auth_mode: ChannelAuthMode::StrictPqMac,
+                catching_up: false,
             },
         );
 
@@ -797,7 +858,7 @@ pub fn generate_fleet_kits<R: RngCore + CryptoRng>(
 
         write_atomic_0600(&key_path, format!("{key_hex}\n").as_bytes(), rng)
             .map_err(|e| OpsRuntimeError::Persistence(e.to_string()))?;
-        save_lantern_vault_with_session_key(&vault_path, &sk, &vault, rng)
+        save_lantern_vault_with_session_key(&vault_path, &sk, &mut vault, rng)
             .map_err(|e| OpsRuntimeError::Persistence(e.to_string()))?;
 
         let desk_pin = DeskPin::generate(rng);
@@ -1346,7 +1407,7 @@ impl OpsPersistence for LanternVaultPersistence {
         save_lantern_vault_with_session_key(
             &self.vault_path,
             &self.session_key,
-            &self.vault,
+            &mut self.vault,
             &mut rng,
         )
         .map_err(|e| OpsRuntimeError::Persistence(e.to_string()))?;
@@ -1360,10 +1421,33 @@ impl OpsPersistence for LanternVaultPersistence {
         save_lantern_vault_with_session_key(
             &self.vault_path,
             &self.session_key,
-            &self.vault,
+            &mut self.vault,
             &mut rng,
         )
         .map_err(|e| OpsRuntimeError::Persistence(e.to_string()))?;
+        Ok(())
+    }
+
+    fn is_catching_up(&self, flock_id_hex: &str) -> bool {
+        self.vault
+            .channels
+            .get(flock_id_hex)
+            .is_some_and(|c| c.catching_up)
+    }
+
+    fn finish_catch_up(&mut self, flock_id_hex: &str) -> Result<(), OpsRuntimeError> {
+        let mut staged = self.vault.clone();
+        if let Some(ch) = staged.channels.get_mut(flock_id_hex) {
+            ch.catching_up = false;
+        }
+        save_lantern_vault_with_session_key(
+            &self.vault_path,
+            &self.session_key,
+            &mut staged,
+            &mut OsRng,
+        )
+        .map_err(|e| OpsRuntimeError::Persistence(e.to_string()))?;
+        self.vault = staged;
         Ok(())
     }
 
@@ -1402,7 +1486,7 @@ impl OpsPersistence for LanternVaultPersistence {
         save_lantern_vault_with_session_key(
             &self.vault_path,
             &self.session_key,
-            &self.vault,
+            &mut self.vault,
             &mut rng,
         )
         .map_err(|e| OpsRuntimeError::Persistence(e.to_string()))?;
@@ -1467,8 +1551,13 @@ impl OpsPersistence for LanternVaultPersistence {
             }
         }
         let mut rng = OsRng;
-        save_lantern_vault_with_session_key(&self.vault_path, &self.session_key, &staged, &mut rng)
-            .map_err(|e| OpsRuntimeError::Persistence(e.to_string()))?;
+        save_lantern_vault_with_session_key(
+            &self.vault_path,
+            &self.session_key,
+            &mut staged,
+            &mut rng,
+        )
+        .map_err(|e| OpsRuntimeError::Persistence(e.to_string()))?;
         self.vault = staged;
         Ok(())
     }
@@ -1512,14 +1601,65 @@ pub fn derive_lantern_session_key_for_test<R: RngCore + CryptoRng>(
     )
 }
 
-/// Atomically save a [`LanternVault`] encrypted under `LNVT1` with `session_key`.
+/// Record of the latest vault saved on this device, kept beside the vault (`H5`). An older vault
+/// is a restored backup. Holds only the Hub's public key and a counter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastSave {
+    pub hub: PeerId,
+    pub save_seq: u64,
+}
+
+/// Path of the [`LastSave`] record for `vault_path` (`<vault>.last-save`).
+pub fn last_save_path(vault_path: &Path) -> PathBuf {
+    let mut os = vault_path.as_os_str().to_owned();
+    os.push(".last-save");
+    PathBuf::from(os)
+}
+
+/// Read the [`LastSave`] record. A missing or malformed record is `None`, which
+/// [`LanternVault::check_is_latest`] refuses for a vault that has been used.
+pub fn read_last_save(vault_path: &Path) -> Result<Option<LastSave>, std::io::Error> {
+    let raw = match std::fs::read(last_save_path(vault_path)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(std::str::from_utf8(&raw).ok().and_then(|text| {
+        let (hub, seq) = text.trim_end().split_once(' ')?;
+        Some(LastSave {
+            hub: PeerId::from_hex(hub).ok()?,
+            save_seq: seq.parse().ok()?,
+        })
+    }))
+}
+
+/// Atomically save a [`LanternVault`] encrypted under `LNVT1` with `session_key`, then record the
+/// save in `<vault>.last-save`.
+///
+/// The vault goes first: a power cut in between leaves an older record, which is still accepted.
+/// Failing to write the record can't undo the saved vault, so it is logged and fixed by the next
+/// save.
 pub fn save_lantern_vault_with_session_key<R: RngCore + CryptoRng>(
     path: &Path,
     session_key: &VaultSessionKey,
-    vault: &LanternVault,
+    vault: &mut LanternVault,
     rng: &mut R,
 ) -> Result<(), VaultContainerError> {
-    save_encrypted_json_with_session_key(path, LANTERN_VAULT_MAGIC, session_key, vault, rng)
+    vault.save_seq = vault.save_seq.saturating_add(1);
+    save_encrypted_json_with_session_key(path, LANTERN_VAULT_MAGIC, session_key, vault, rng)?;
+    let recorded = vault
+        .active_mask()
+        .map_err(|e| e.to_string())
+        .and_then(|kp| {
+            let hub = PeerId::from(kp.public_key()).to_hex();
+            let line = format!("{hub} {}\n", vault.save_seq);
+            write_atomic_0600(&last_save_path(path), line.as_bytes(), rng)
+                .map_err(|e| e.to_string())
+        });
+    if let Err(e) = recorded {
+        eprintln!("lantern: vault saved, but its last-save record wasn't: {e}");
+    }
+    Ok(())
 }
 
 /// Load and decrypt an `LNVT1` [`LanternVault`] enforcing production Argon2id bounds.
@@ -1575,7 +1715,7 @@ mod tests {
         let mut vault = LanternVault::initialize("oak-hall", &mut rng);
         let cid_hex = vault.ensure_channel("emergency", &mut rng).unwrap();
         let sk = derive_lantern_session_key_for_test("hunter2-lantern", &mut rng).unwrap();
-        save_lantern_vault_with_session_key(&path, &sk, &vault, &mut rng).unwrap();
+        save_lantern_vault_with_session_key(&path, &sk, &mut vault, &mut rng).unwrap();
 
         // Raw file must begin with `LNVT1` magic.
         let raw = std::fs::read(&path).unwrap();

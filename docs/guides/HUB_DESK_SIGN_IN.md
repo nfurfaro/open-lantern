@@ -65,10 +65,24 @@ Desk mode turns on only in **that one browser**. Every staff phone or laptop sig
 - **Field Teams:** Open **Desk** → **Field Team Check-In** to record team name, area, number of people, status, and expected check-in interval. Overdue teams automatically highlight at the top of the board.
 - **1-Tap Nearby Hub Linking:** Open **Desk** → **Nearby Hubs** and tap **Scan Nearby Hubs**. When another hall's Hub responds over LoRa or local Wi-Fi/HaLow, compare the two **Match words** (for example, `AMBER SPRUCE`) by voice or radio, then have both coordinators tap **Link & Sync**. Both halls automatically merge their check-ins and posts with zero codes to type. You can also link out-of-range halls via **Team Hubs** (`lantern1:...` invite) or carry updates on a USB stick/phone using **USB / Phone Sync File** (`.lantern-sync`; legacy `.bfferry` uploads are also accepted).
 - **Revoke a lost or compromised Hub:** Under **Desk** → **Team Hubs**, tap **Revoke Hub** next to the compromised hall. Its future updates are permanently dropped and its existing entries are marked **Unverified**.
+- **If it says "not saved yet":** the block is already active, but this Hub couldn't write to its storage. It retries every 10 seconds and the warning clears once the save works. If the Hub restarts before then, revoke again. An emergency revoke is passed on to other halls only after it is saved, so keep the burn code.
 
 ---
 
-## 5. Sign out and timeouts
+## 5. Restoring a Hub from a backup
+
+A restored Hub doesn't know who checked in after the backup was made. If it took new entries straight away, it could replace those people's entries, including a call for help.
+
+1. Stop the Hub, put the backup in place, and run `lantern` once with the same `--vault` and `--channel` plus `--restored`. On the appliance: `sudo systemctl stop lantern`, then `sudo -u lantern lantern --vault /var/lib/lantern/lantern.enc --restored`, then `sudo systemctl start lantern`.
+2. Start the Hub normally. It shows that it is catching up, and takes no new entries until another hall confirms it has everything. Direct radio messages get a "NOT LOGGED" reply. People who need help should be told to come to the desk.
+3. If no hall is in reach, upload a sync file from one if you can, then sign in at **Desk** and tap **Open now anyway**. Entries made here after the backup may then be replaced.
+4. Revoke again any Hub you revoked after the backup was made. Emergency revokes come back from other halls by themselves, but ordinary ones don't.
+
+The Hub refuses to start if its vault is older than the last one saved on this device, or if a used vault has no record here (`<vault>.last-save`). It **can't** notice when a whole folder or SD card was copied back, or when a kit folder that was never started is used again, so always run `--restored` in those cases.
+
+---
+
+## 6. Sign out and timeouts
 
 - **Sign out:** tap **Desk** in the top-right header (or **Desk mode is on · sign out** in the footer), then tap **Sign out of desk mode**.
 - **Auto sign-out:** a session ends automatically after **12 hours** (one long shift).
@@ -77,7 +91,7 @@ Desk mode turns on only in **that one browser**. Every staff phone or laptop sig
 
 ---
 
-## 6. Turning desk mode on, or changing the PIN
+## 7. Turning desk mode on, or changing the PIN
 
 - **Turn it on:** start the Hub once with `--init`. This creates the `.desk` file if missing without overwriting an existing one.
 - **Change the PIN** (for example, after a shift change or leak): stop the Hub, delete `<vault>.desk`, and start it again with `--init` to generate a new random PIN — or write your own 8-character PIN using `23456789ABCDEFGHJKMNPQRSTUVWXYZ`.
@@ -85,14 +99,14 @@ Desk mode turns on only in **that one browser**. Every staff phone or laptop sig
 
 ---
 
-## 7. Wrong PINs and lockout
+## 8. Wrong PINs and lockout
 
 - A wrong PIN shows *"That PIN didn't work."*
 - After **5 wrong PINs** from one IP address, that IP is locked out for **10 minutes** (even if other devices connect, locked-out IPs are preserved during table eviction).
 
 ---
 
-## 8. Security notes
+## 9. Security notes
 
 - **The PIN is shared.** Actions are signed with the Hub's key. Share the PIN only with trusted shelter coordinators.
 - **The Hub serves plain HTTP** on offline shelter Wi-Fi so any phone captive portal opens without certificate warnings. Enable `ap_isolate=1` in `hostapd` (default in `deploy/appliance/hostapd-lantern.conf`) to block client-to-client Wi-Fi sniffing, and rotate the PIN if you suspect compromise.

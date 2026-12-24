@@ -160,7 +160,7 @@ async fn dst_r5_s1_vault_snapshot_bitrot_fuzzer_and_fat32_trailing_nuls() {
     let mut vault = LanternVault::initialize("bitrot-hub", &mut rng);
     vault.ensure_channel("pine-ridge", &mut rng).unwrap();
     let sk = derive_lantern_session_key("bitrot-pass", Argon2Params::DESKTOP, &mut rng).unwrap();
-    save_lantern_vault_with_session_key(&valid_vault_path, &sk, &vault, &mut rng).unwrap();
+    save_lantern_vault_with_session_key(&valid_vault_path, &sk, &mut vault, &mut rng).unwrap();
     let seed_vault_bytes = fs::read(&valid_vault_path).unwrap();
 
     let rt = vault.load_ops_runtime("pine-ridge", DAY0).unwrap();

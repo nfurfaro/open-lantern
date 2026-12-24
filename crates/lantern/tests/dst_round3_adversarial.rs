@@ -1,7 +1,7 @@
 //! Round 3 Adversarial, Chaos & Multi-Day Soak DST Suite (`dst_round3_adversarial.rs`)
 //!
 //! Throws hostile, Byzantine, hardware-chaos, and 7-day soak scenarios at hardened `lantern`:
-//! - **R3-S1 (`ClearQuarantine::Dismiss` on Live Unblocked Hub Slot Reuse):** Coordinator dismisses
+//! - **R3-S1 (`DismissQuarantined` on Live Unblocked Hub Slot Reuse):** Coordinator dismisses
 //!   troll guest rows on an active Hub, then real injured residents check in once slots wrap.
 //! - **R3-S2 (3-Hub Star-Invite Partial Roster Trap & Infinite RF Repair Storm):** Hub North invites
 //!   Hub South and Hub East via `lantern1:` (`North` runs `--allow-peer South --allow-peer East`,
@@ -48,10 +48,9 @@ use lantern::ops_runtime::OpsRuntime;
 use lantern_crypto::{MaskKeypair, derive_key, v2::seal_siv_v2_in_place};
 use lantern_meshcore::meshcore::{MAX_RAW_PAYLOAD_LEN, MeshCoreEvent};
 use lantern_ops::{
-    BlobHash, ClearQuarantineAction, DOMAIN_V2_OPS_FERRY_KEY, MAX_GUEST_HANDLE_LEN,
-    MAX_GUEST_NOTE_LEN, MAX_POST_BODY_LEN, OpsAtom, OpsAtomWire, OpsConfig, OpsEvent, OpsState,
-    OpsTxHalfV1, PeerId, PostKind, QCode, SignedOpsTxV1, TrustBadge, WelfareStatus,
-    compute_sync_digest, encode_tx_for_mtu,
+    BlobHash, DOMAIN_V2_OPS_FERRY_KEY, MAX_GUEST_HANDLE_LEN, MAX_GUEST_NOTE_LEN, MAX_POST_BODY_LEN,
+    OpsAtom, OpsAtomWire, OpsConfig, OpsEvent, OpsState, OpsTxHalfV1, PeerId, PostKind, QCode,
+    SignedOpsTxV1, TrustBadge, WelfareStatus, compute_sync_digest, encode_tx_for_mtu,
 };
 use rand::{Rng, RngCore, SeedableRng};
 use rand_chacha::ChaCha20Rng;
@@ -117,7 +116,7 @@ fn extract_cookie(headers: &str, name: &str) -> Option<String> {
 }
 
 // ============================================================================
-// R3-S1: `ClearQuarantine(Dismiss)` on Live Unblocked Hub Slot Reuse Audit
+// R3-S1: `DismissQuarantined` on Live Unblocked Hub Slot Reuse Audit
 // ============================================================================
 
 #[test]
@@ -154,13 +153,9 @@ fn dst_r3_s1_dismissed_guest_slot_reuse_on_live_hub() {
     }
     assert_eq!(rt.project_view().roll_call_sorted.len(), 32);
 
-    // 2. Coordinator dismisses all 32 spam slots via `ClearQuarantine::Dismiss`:
+    // 2. Coordinator dismisses all 32 spam slots via `DismissQuarantined`:
     for slot in 0..32u16 {
-        let atom = OpsAtomWire::from(&OpsAtom::ClearQuarantine {
-            action: ClearQuarantineAction::Dismiss,
-            hub: hub_id,
-            slot,
-        });
+        let atom = OpsAtomWire::from(&OpsAtom::DismissQuarantined { hub: hub_id, slot });
         let tx =
             SignedOpsTxV1::sign(&coord_kp, &cid, 1, u64::from(slot) + 1, DAY0, vec![atom]).unwrap();
         rt.drive_event_with_persist(
@@ -173,7 +168,7 @@ fn dst_r3_s1_dismissed_guest_slot_reuse_on_live_hub() {
         )
         .unwrap();
     }
-    // On an active UNBLOCKED Hub, `ClearQuarantine::Dismiss` must NOT censor or black-hole live rows!
+    // On an active UNBLOCKED Hub, `DismissQuarantined` must NOT censor or black-hole live rows!
     assert_eq!(rt.project_view().roll_call_sorted.len(), 32);
 
     // 3. Now 5 real injured residents walk into the shelter and check in with `HELP` on Hub A:
@@ -196,10 +191,10 @@ fn dst_r3_s1_dismissed_guest_slot_reuse_on_live_hub() {
         .count();
     assert_eq!(
         real_patients_visible, 5,
-        "ClearQuarantine::Dismiss on an unblocked live Hub must never black-hole active guest slots"
+        "DismissQuarantined on an unblocked live Hub must never black-hole active guest slots"
     );
 
-    // 4. Only once `hub_id` IS blocked (`BlockPeer`), pre-staged `ClearQuarantine::Dismiss` takes effect:
+    // 4. Only once `hub_id` IS blocked (`BlockPeer`), pre-staged `DismissQuarantined` takes effect:
     rt.drive_event_with_persist(OpsEvent::BlockPeer { peer: hub_id }, |_| Ok(()))
         .unwrap();
     assert_eq!(rt.project_view().roll_call_sorted.len(), 0);
@@ -1039,8 +1034,7 @@ async fn dst_r3_s6_compromised_coordinator_revocation_all_orders() {
                 slot_inc: 1,
                 slot_seq: 1,
             }),
-            OpsAtomWire::from(&OpsAtom::ClearQuarantine {
-                action: ClearQuarantineAction::Dismiss,
+            OpsAtomWire::from(&OpsAtom::DismissQuarantined {
                 hub: hub_id,
                 slot: 0,
             }),

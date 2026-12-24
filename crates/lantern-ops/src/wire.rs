@@ -153,7 +153,7 @@ pub const ATOM_TAG_OPEN_POST: u8 = 0x03;
 pub const ATOM_TAG_MARK_ANSWERED: u8 = 0x04;
 pub const ATOM_TAG_CLOSE_POST: u8 = 0x05;
 pub const ATOM_TAG_PIN_BLOB: u8 = 0x06;
-pub const ATOM_TAG_CLEAR_QUARANTINE: u8 = 0x07;
+pub const ATOM_TAG_DISMISS_QUARANTINED: u8 = 0x07;
 /// Atom tag for a coordinator `SetBulletin` (`C8`): `[0x08][lamport u32 LE][len u8][body]`.
 pub const ATOM_TAG_SET_BULLETIN: u8 = 0x08;
 /// Atom tag for `OpenPostV2` (`0x09`): urgency, confirmed flag, landmark, optional 8B geo pin.
@@ -256,6 +256,8 @@ pub enum WireError {
     InvalidSlotVersion,
     #[error("invalid bulletin Lamport counter (must be >= 1)")]
     InvalidBulletinLamport,
+    #[error("atoms that wait on different roles or peers cannot share a transaction")]
+    MixedStanding,
     #[error("invalid urgency or task state bits 0x{0:02x}")]
     InvalidFlags(u8),
     #[error("invalid geo coordinate out of WGS84/NAD83 bounds")]
@@ -702,8 +704,7 @@ pub enum OpsAtomWire {
         kind: u8,
         filename: String,
     },
-    ClearQuarantine {
-        action: ClearQuarantineAction,
+    DismissQuarantined {
         hub_prefix: [u8; 8],
         slot: u16,
     },
@@ -825,8 +826,7 @@ impl From<&OpsAtom> for OpsAtomWire {
                 kind: *kind,
                 filename: filename.clone(),
             },
-            OpsAtom::ClearQuarantine { action, hub, slot } => Self::ClearQuarantine {
-                action: *action,
+            OpsAtom::DismissQuarantined { hub, slot } => Self::DismissQuarantined {
                 hub_prefix: hub.prefix8(),
                 slot: *slot,
             },
@@ -1049,19 +1049,15 @@ impl OpsAtomWire {
                 out.push(fb.len() as u8);
                 out.extend_from_slice(fb);
             }
-            Self::ClearQuarantine {
-                action,
-                hub_prefix,
-                slot,
-            } => {
+            Self::DismissQuarantined { hub_prefix, slot } => {
                 if *slot > MAX_WIRE_GUEST_SLOT {
                     return Err(WireError::SlotOutOfBounds {
                         slot: *slot,
                         max: MAX_WIRE_GUEST_SLOT,
                     });
                 }
-                out.push(ATOM_TAG_CLEAR_QUARANTINE);
-                out.push(action.to_byte());
+                out.push(ATOM_TAG_DISMISS_QUARANTINED);
+                out.push(ClearQuarantineAction::Dismiss.to_byte());
                 out.extend_from_slice(hub_prefix);
                 out.extend_from_slice(&slot.to_le_bytes());
             }
@@ -1417,10 +1413,12 @@ impl OpsAtomWire {
                     filename,
                 })
             }
-            ATOM_TAG_CLEAR_QUARANTINE => {
+            ATOM_TAG_DISMISS_QUARANTINED => {
                 let b = take(11, cursor)?;
-                let action = ClearQuarantineAction::from_byte(b[0])
-                    .ok_or(WireError::InvalidClearAction(b[0]))?;
+                // C15: a slot-wide Keep names no row version, so it is not a valid atom.
+                if b[0] != ClearQuarantineAction::Dismiss.to_byte() {
+                    return Err(WireError::InvalidClearAction(b[0]));
+                }
                 let mut hub_prefix = [0u8; 8];
                 hub_prefix.copy_from_slice(&b[1..9]);
                 let slot = u16::from_le_bytes([b[9], b[10]]);
@@ -1430,11 +1428,7 @@ impl OpsAtomWire {
                         max: MAX_WIRE_GUEST_SLOT,
                     });
                 }
-                Ok(Self::ClearQuarantine {
-                    action,
-                    hub_prefix,
-                    slot,
-                })
+                Ok(Self::DismissQuarantined { hub_prefix, slot })
             }
             ATOM_TAG_SET_BULLETIN => {
                 let hdr = take(5, cursor)?;
@@ -1672,7 +1666,107 @@ pub struct SignedOpsTxV1 {
     pub author_sig: [u8; 64],
 }
 
+/// What an atom needs, beyond a live signer, in order to count (`C22`, `C23`). Decided from the
+/// bytes alone, so every node agrees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtomStanding {
+    /// Only a coordinator may sign it: every coordinator-only kind, and a close of someone
+    /// else's post.
+    pub needs_coordinator: bool,
+    /// Only a Hub may sign it: a `GuestCheckIn`. A vouched Hub can lose the Hub role and stay a
+    /// member, so this waits on its own standing.
+    pub needs_hub: bool,
+    /// Prefix of the other peer whose entry it marks, if any.
+    pub marks_entry_of: Option<[u8; 8]>,
+}
+
+impl OpsAtomWire {
+    /// See [`AtomStanding`].
+    pub fn standing(&self, signer: &PeerId) -> AtomStanding {
+        let other = |prefix: &[u8; 8]| (*prefix != signer.prefix8()).then_some(*prefix);
+        match self {
+            OpsAtomWire::MarkAnswered {
+                target_author_prefix,
+                ..
+            } => AtomStanding {
+                needs_coordinator: false,
+                needs_hub: false,
+                marks_entry_of: other(target_author_prefix),
+            },
+            OpsAtomWire::ClosePost {
+                target_author_prefix,
+                ..
+            } => AtomStanding {
+                needs_coordinator: other(target_author_prefix).is_some(),
+                needs_hub: false,
+                marks_entry_of: other(target_author_prefix),
+            },
+            OpsAtomWire::AssignPost {
+                target_author_prefix,
+                ..
+            } => AtomStanding {
+                needs_coordinator: true,
+                needs_hub: false,
+                marks_entry_of: other(target_author_prefix),
+            },
+            OpsAtomWire::DismissQuarantined { hub_prefix, .. }
+            | OpsAtomWire::SetGuestDisposition { hub_prefix, .. } => AtomStanding {
+                needs_coordinator: true,
+                needs_hub: false,
+                marks_entry_of: other(hub_prefix),
+            },
+            OpsAtomWire::SetBulletin { .. } => AtomStanding {
+                needs_coordinator: true,
+                needs_hub: false,
+                marks_entry_of: None,
+            },
+            OpsAtomWire::GuestCheckIn { .. } => AtomStanding {
+                needs_coordinator: false,
+                needs_hub: true,
+                marks_entry_of: None,
+            },
+            OpsAtomWire::MemberCheckIn { .. }
+            | OpsAtomWire::OpenPost { .. }
+            | OpsAtomWire::PinBlob { .. }
+            | OpsAtomWire::OpenPostV2 { .. }
+            | OpsAtomWire::TeamCheckIn { .. } => AtomStanding {
+                needs_coordinator: false,
+                needs_hub: false,
+                marks_entry_of: None,
+            },
+        }
+    }
+}
+
 impl SignedOpsTxV1 {
+    /// True if this transaction acts as a coordinator (`C22`): it carries an atom only a
+    /// coordinator may sign, and so counts only while its signer is a live coordinator.
+    pub fn acts_as_coordinator(&self) -> bool {
+        self.atoms
+            .iter()
+            .any(|a| a.standing(&self.signer).needs_coordinator)
+    }
+
+    /// True if this transaction acts as a Hub: it carries a `GuestCheckIn`, and so counts only
+    /// while its signer is an effective Hub (`C2`, `D15`).
+    pub fn acts_as_hub(&self) -> bool {
+        self.atoms
+            .iter()
+            .any(|a| a.standing(&self.signer).needs_hub)
+    }
+
+    /// The standing every atom of this transaction shares, or `None` if they differ.
+    ///
+    /// One signature covers all atoms, and a node holds a transaction back whole while its
+    /// signer lacks the coordinator or Hub role (`C22`) or the peer whose entry it marks has no
+    /// lineage (`C20`). So all atoms must wait on the same things; otherwise part of a transaction
+    /// would be visible on one node and never reach another (`C23`).
+    pub fn standing(&self) -> Option<AtomStanding> {
+        let mut atoms = self.atoms.iter().map(|a| a.standing(&self.signer));
+        let first = atoms.next()?;
+        atoms.all(|s| s == first).then_some(first)
+    }
+
     /// Encode the unsigned `50 + M` header+atoms prefix (`bytes[0..50+M]`).
     fn encode_unsigned_body(
         signer: PeerId,
@@ -2101,11 +2195,11 @@ fn validate_partial_atom_prefix(rem: &[u8], budget: usize, atoms_left: usize) ->
             }
             true
         }
-        ATOM_TAG_CLEAR_QUARANTINE => {
+        ATOM_TAG_DISMISS_QUARANTINED => {
             if !check_exact(12) {
                 return false;
             }
-            if rem.len() >= 2 && ClearQuarantineAction::from_byte(rem[1]).is_none() {
+            if rem.len() >= 2 && rem[1] != ClearQuarantineAction::Dismiss.to_byte() {
                 return false;
             }
             true
@@ -3576,7 +3670,7 @@ mod tests {
         ans[10] = 1;
         assert!(validate_partial_atom_prefix(&ans, 18, 1));
 
-        // 0x06 PinBlob, 0x07 ClearQuarantine, 0x08 SetBulletin, 0x09 OpenPostV2,
+        // 0x06 PinBlob, 0x07 DismissQuarantined, 0x08 SetBulletin, 0x09 OpenPostV2,
         // 0x0A AssignPost, 0x0B TeamCheckIn, 0x0C GuestDispositionV2.
         assert!(!validate_partial_atom_prefix(&[ATOM_TAG_PIN_BLOB], 39, 1));
         let mut pin = [0u8; 39];
@@ -3587,12 +3681,12 @@ mod tests {
         assert!(validate_partial_atom_prefix(&pin, 44, 1));
 
         assert!(!validate_partial_atom_prefix(
-            &[ATOM_TAG_CLEAR_QUARANTINE, 0],
+            &[ATOM_TAG_DISMISS_QUARANTINED, 0],
             12,
             1
         ));
         assert!(validate_partial_atom_prefix(
-            &[ATOM_TAG_CLEAR_QUARANTINE, 1],
+            &[ATOM_TAG_DISMISS_QUARANTINED, 2],
             12,
             1
         ));
