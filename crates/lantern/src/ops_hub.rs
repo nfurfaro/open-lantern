@@ -3418,6 +3418,11 @@ fn page_start(title: &str, ctx: &PageCtx<'_>) -> String {
         "<p class=stl>{}</p>",
         render_status_chips(&ctx.status)
     ));
+    if let Some(addr) = ctx.board_addr {
+        out.push_str(&format!(
+            "<p class=stl>To come back later, open <b>{addr}</b> in your browser.</p>"
+        ));
+    }
     if ctx.is_desk() {
         let who = ctx
             .coordinator_name
@@ -3671,6 +3676,31 @@ pub struct PageCtx<'a> {
     pub unsaved_burns: &'a [PeerId],
     /// Restored from a backup and still holding new entries (`C4`, `H5`).
     pub catching_up: bool,
+    /// Address to show guests for coming back to the board (set on `GET /` only).
+    pub board_addr: Option<BoardAddr>,
+}
+
+/// Address this Hub was reached on, as a phone's browser can open it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoardAddr(SocketAddr);
+
+impl BoardAddr {
+    /// `None` for addresses other devices cannot open (loopback, e.g. behind a local proxy).
+    pub fn from_local(local: SocketAddr) -> Option<Self> {
+        let ip = local.ip().to_canonical();
+        (!ip.is_loopback() && !ip.is_unspecified()).then(|| Self(SocketAddr::new(ip, local.port())))
+    }
+}
+
+/// `10.0.0.1` on port 80, otherwise `10.0.0.1:8080`.
+impl std::fmt::Display for BoardAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            SocketAddr::V4(a) if a.port() == 80 => write!(f, "{}", a.ip()),
+            SocketAddr::V6(a) if a.port() == 80 => write!(f, "[{}]", a.ip()),
+            a => write!(f, "{a}"),
+        }
+    }
 }
 
 impl PageCtx<'_> {
@@ -6690,6 +6720,7 @@ fn page_ctx<'a>(
         unsaved_blocks: &[],
         unsaved_burns: &[],
         catching_up: state.catching_up,
+        board_addr: None,
     }
 }
 
@@ -7309,7 +7340,12 @@ fn render_index_notice_banner(query: &str) -> &'static str {
     }
 }
 
-fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest) -> HttpResponse {
+fn handle_request(
+    state: &mut HubServerState,
+    peer_ip: IpAddr,
+    board_addr: Option<BoardAddr>,
+    req: HttpRequest,
+) -> HttpResponse {
     if !state.check_rate_limit(peer_ip) {
         return HttpResponse::html_error(
             "429 Too Many Requests",
@@ -7342,8 +7378,9 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => {
             let view = state.project_deduped_view();
-            let mut html = render_hub_index_html(
-                &page_ctx(
+            let ctx = PageCtx {
+                board_addr,
+                ..page_ctx(
                     state,
                     &req.cookies,
                     viewer,
@@ -7351,9 +7388,9 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
                     &req_csrf,
                     &remote_peers,
                     now,
-                ),
-                &view,
-            );
+                )
+            };
+            let mut html = render_hub_index_html(&ctx, &view);
             let mut top_banners = String::new();
             let banner = render_index_notice_banner(&req.query);
             if !banner.is_empty() {
@@ -8846,7 +8883,12 @@ fn handle_request(state: &mut HubServerState, peer_ip: IpAddr, req: HttpRequest)
             status: "302 Found",
             content_type: "text/plain; charset=utf-8",
             extra_headers: vec![
-                ("Location".into(), "/".into()),
+                // Leave the probe's hostname: it differs between probes (so cookies would not
+                // carry over) and shows guests an address that is not the board's.
+                (
+                    "Location".into(),
+                    board_addr.map_or_else(|| "/".into(), |a| format!("http://{a}/")),
+                ),
                 ("Cache-Control".into(), "no-store".into()),
             ],
             body: b"Lantern Neighborhood Hub -> /\n".to_vec(),
@@ -8924,8 +8966,19 @@ impl Drop for PerIpConnGuard {
 /// Serve a single HTTP/1.1 request/response over any async byte stream (`TcpStream` in production,
 /// or `tokio::io::duplex` in sandboxed integration tests).
 pub async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    peer_ip: IpAddr,
+    state: Arc<Mutex<HubServerState>>,
+) {
+    handle_http_stream_at(stream, peer_ip, None, state).await;
+}
+
+/// [`handle_http_stream`] for a connection accepted on a known address, which captive-portal
+/// redirects and the board page then show.
+pub async fn handle_http_stream_at<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     peer_ip: IpAddr,
+    board_addr: Option<BoardAddr>,
     state: Arc<Mutex<HubServerState>>,
 ) {
     let st_for_desk = Arc::clone(&state);
@@ -8979,7 +9032,7 @@ pub async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        handle_request(&mut guard, peer_ip, req)
+        handle_request(&mut guard, peer_ip, board_addr, req)
     }
     .gzip_if_accepted(accepts_gzip);
     let wire = resp.to_wire_bytes();
@@ -8992,7 +9045,8 @@ async fn handle_connection(
     peer_addr: SocketAddr,
     state: Arc<Mutex<HubServerState>>,
 ) {
-    handle_http_stream(stream, peer_addr.ip(), state).await;
+    let board_addr = stream.local_addr().ok().and_then(BoardAddr::from_local);
+    handle_http_stream_at(stream, peer_addr.ip(), board_addr, state).await;
 }
 
 async fn reject_busy_stream<S: AsyncWrite + Unpin>(mut stream: S, reason: &str) {
@@ -10499,6 +10553,11 @@ pub struct MeshCoreCivicConfig {
     pub meshtastic_provision_channel: bool,
     /// Meshtastic LoRa `hop_limit` (`1..=7`, default `3`) for `PRIVATE_APP` CRDT sync broadcasts.
     pub meshtastic_hop_limit: u8,
+    /// Interval of the "DM this node to check in" beacon on the Meshtastic primary channel
+    /// (`0` = off).
+    pub meshtastic_beacon_interval_secs: u64,
+    /// Rename the Meshtastic radio to `Lantern <hall>` / `LNTN` so people can find it to DM.
+    pub meshtastic_name_radio: bool,
 }
 
 /// Bounded bidirectional UDP peer table tracking both static `--udp-peer` endpoints and
@@ -10785,6 +10844,30 @@ pub fn format_civic_beacon(state: &HubServerState, wifi_ssid: &str) -> String {
         "Lantern Hub [{}]: {help} HELP, {needs} NEED | Join {LANTERN_HASHTAG_CHANNEL} or Wi-Fi: {wifi_ssid}",
         state.runtime.channel_name
     )
+}
+
+/// How many times one hub run renames its Meshtastic radio before giving up.
+const MAX_MESHTASTIC_RENAME_ATTEMPTS: u32 = 2;
+
+/// Longest text a stock Meshtastic app will send or show in one message (bytes).
+pub const MESHTASTIC_TEXT_MAX_BYTES: usize = 200;
+
+/// Public beacon for the Meshtastic primary channel: tells anyone in range how to check in by
+/// direct message to this radio, with no channel to set up.
+///
+/// Unlike [`format_civic_beacon`] it carries no HELP/NEED counts: the primary channel is open
+/// to everyone, and the beacon is also sent in `DmOnly` mode, where the board stays private.
+pub fn format_meshtastic_dm_beacon(state: &HubServerState, wifi_ssid: &str) -> String {
+    let mut msg = format!(
+        "Lantern Hub {}: to check in, send this node a direct message: SAFE, HELP <what's wrong> or NEED <item>.",
+        state.local_petname()
+    );
+    let ssid = wifi_ssid.trim();
+    if !ssid.is_empty() {
+        msg.push_str(" Wi-Fi: ");
+        msg.push_str(ssid);
+    }
+    truncate_utf8(&msg, MESHTASTIC_TEXT_MAX_BYTES)
 }
 
 /// Ingest a single inbound [`MeshCoreEvent`] into [`HubServerState`] in default `Bridge` mode
@@ -12536,16 +12619,29 @@ pub fn run_meshcore_civic_hub<R: RngCore + rand::CryptoRng>(
         let provision = civic.meshtastic_provision_channel;
         let hop_limit = civic.meshtastic_hop_limit.clamp(1, 7);
         let ssid = civic.wifi_ssid.clone();
-        let beacon_secs = civic.beacon_interval_secs;
+        let beacon_secs = civic.meshtastic_beacon_interval_secs;
         let sync_secs = civic
             .sync_interval_secs
             .max(crate::radio_transport::MESHTASTIC_DEFAULT_SYNC_SECS);
+        // Name the radio only where its DMs are read, so nobody is invited to message a
+        // radio that ignores them.
+        let radio_name = (civic.meshtastic_name_radio && mode != MeshCoreBridgeMode::SyncOnly)
+            .then(|| {
+                let guard = match hub_state.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                crate::radio_transport::lantern_radio_long_name(&guard.local_petname())
+            });
         std::thread::spawn(move || {
             use crate::radio_transport::{
                 MeshtasticTransport, RadioBridgeParams, RadioBridgeSession,
             };
             let mut salt: u32 = 1001;
             let mut logged_down = false;
+            // Renames sent so far; capped so a radio that never keeps the name (or restarts
+            // on every rename) is not renamed in a loop.
+            let mut rename_attempts: u32 = 0;
             loop {
                 let serial = match resolve_radio_port(&mt_path)
                     .and_then(|port| lantern_meshtastic::SerialPort::open_115200(&port, 1))
@@ -12575,9 +12671,16 @@ pub fn run_meshcore_civic_hub<R: RngCore + rand::CryptoRng>(
                         continue;
                     }
                 };
+                let rename = radio_name
+                    .clone()
+                    .filter(|_| rename_attempts < MAX_MESHTASTIC_RENAME_ATTEMPTS);
                 let Ok(mut transport) =
                     MeshtasticTransport::connect_and_init(serial, ch_idx, mode, provision)
                         .and_then(|t| t.with_hop_limit(hop_limit))
+                        .and_then(|t| match rename {
+                            Some(name) => t.with_owner_name(name),
+                            None => Ok(t),
+                        })
                 else {
                     if let Ok(mut guard) = st_mt.lock() {
                         guard.set_transport_link(transport_id, RadioLink::Down);
@@ -12610,6 +12713,9 @@ pub fn run_meshcore_civic_hub<R: RngCore + rand::CryptoRng>(
                         }
                         SerialPollOutcome::Disconnected => {
                             salt = session.current_salt().wrapping_add(1);
+                            if transport.owner_name_sent() {
+                                rename_attempts += 1;
+                            }
                             eprintln!(
                                 "lantern: Meshtastic serial {} disconnected; releasing port for reconnect",
                                 mt_path.display()

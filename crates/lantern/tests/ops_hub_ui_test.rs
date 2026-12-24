@@ -76,6 +76,7 @@ fn guest_ctx<'a>(
         unsaved_blocks: &[],
         unsaved_burns: &[],
         catching_up: false,
+        board_addr: None,
     }
 }
 
@@ -1147,6 +1148,7 @@ fn stage1_f11_desk_emergency_pq_revoke_form_zero_js_and_budget() {
         unsaved_blocks: &remote_peers,
         unsaved_burns: &remote_peers,
         catching_up: false,
+        board_addr: None,
     };
 
     for notice in [

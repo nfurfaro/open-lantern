@@ -397,6 +397,12 @@
   }
   .port-mini-copy:hover { border-color: var(--amber); color: var(--ink); }
 
+  .advanced { border-top: 1px solid var(--line); margin-top: 18px; padding-top: 14px; }
+  .advanced > summary { cursor: pointer; font-weight: 600; color: var(--amber-hi); font-size: 0.92rem; }
+  .advanced[open] > summary { margin-bottom: 14px; }
+  .guide-note { margin: 0 0 14px; font-size: 0.88rem; color: var(--ink-soft); }
+  .guide-note a { color: var(--amber-hi); }
+
   .hidden { display: none !important; }
 
   /* Output side */
@@ -504,7 +510,7 @@
     </a>
     <nav class="nav-pills" aria-label="Primary navigation">
       <a class="nav-pill back" href="index.html">&larr; Back to Home</a>
-      <a class="nav-pill" href="index.html#journeys">User Journeys</a>
+      <a class="nav-pill" href="raspberry-pi.html">Raspberry Pi Guide</a>
       <a class="nav-pill" href="index.html#architecture">Architecture</a>
       <a class="nav-pill" href="https://github.com/nfurfaro/open-lantern" target="_blank" rel="noopener">GitHub &nearr;</a>
     </nav>
@@ -514,14 +520,14 @@
     <span class="kicker">Deploy Config Builder &middot; Zero AI &middot; Deterministic</span>
     <h1>Build your exact Lantern command.</h1>
     <p class="lead">
-      Pick your shelter setup, capacity, Desk PIN preference, and radio or network links. Copy the exact, verified command&mdash;runs 100% locally in your browser with zero external requests or tracking.
+      Answer a few questions and copy the commands. This page runs entirely in your browser and sends nothing anywhere. Setting up your first Pi? Follow the <a href="raspberry-pi.html" style="color:var(--amber-hi)">step-by-step Raspberry Pi guide</a> instead.
     </p>
   </section>
 
   <div class="builder">
     <!-- LEFT: CONTROLS -->
     <div class="panel">
-      <div class="sec-title">1. Deployment Type</div>
+      <div class="sec-title">1. What are you setting up?</div>
       <div class="seg" id="modeSeg" role="group" aria-label="Deployment mode">
         <button type="button" class="seg-btn active" data-mode="single" aria-pressed="true">
           Single Hub
@@ -529,7 +535,7 @@
         </button>
         <button type="button" class="seg-btn" data-mode="pi" aria-pressed="false">
           Pi Appliance
-          <small>Port 80 captive portal</small>
+          <small>Makes its own Wi-Fi</small>
         </button>
         <button type="button" class="seg-btn" data-mode="fleet" aria-pressed="false">
           Town Fleet
@@ -537,14 +543,10 @@
         </button>
       </div>
 
-      <div class="row-2">
-        <div class="field">
-          <label for="channel">Channel Name <span class="hint">lowercase slug</span></label>
-          <input type="text" id="channel" value="pine-ridge" placeholder="pine-ridge">
-        </div>
+      <div>
         <div class="field" id="singleHallWrap">
-          <label for="hallName">Hall Display Name <span class="hint">&le; 20 bytes</span></label>
-          <input type="text" id="hallName" value="Pine Ridge" maxlength="20">
+          <label for="hallName">Hall name <span class="hint">up to 20 letters</span></label>
+          <input type="text" id="hallName" placeholder="Pine Ridge" maxlength="20">
         </div>
         <div class="field hidden" id="fleetCountWrap">
           <label for="hubCount">Number of Halls <span class="hint">2&ndash;32</span></label>
@@ -557,26 +559,81 @@
         <textarea id="fleetNames">Pine Ridge Arena, Oak School, Firehall 2</textarea>
       </div>
 
+      <div class="sec-title">2. Do you have a radio?</div>
+      <div class="field">
+        <label for="radioType">USB radio</label>
+        <select id="radioType">
+          <option value="none" selected>No radio, just Wi-Fi</option>
+          <option value="meshcore">MeshCore (Companion USB firmware)</option>
+          <option value="meshtastic">Meshtastic</option>
+          <option value="both">Both (bridges the two networks)</option>
+        </select>
+      </div>
+
+      <div id="portsBasic">
+      <div id="portFields">
+      <div id="meshcoreRow">
+        <div class="field">
+          <label for="mcPort">MeshCore Port <span class="hint">leave blank for the default</span></label>
+          <input type="text" id="mcPort" placeholder="/dev/ttyACM0">
+        </div>
+      </div>
+
+      <div class="hidden" id="meshtasticRow">
+        <div class="field">
+          <label for="mtPort">Meshtastic Port <span class="hint">leave blank for the default</span></label>
+          <input type="text" id="mtPort" placeholder="/dev/ttyUSB0">
+        </div>
+      </div>
+
+      <details class="port-help" id="portHelp">
+        <summary>How do I find my radio&rsquo;s USB port?</summary>
+        <div class="port-help-body">
+          <div>Plug in your radio with a data USB cable, then run:</div>
+          <div class="port-cmd-row">
+            <code>lantern --list-ports</code>
+            <button type="button" class="port-mini-copy" data-copy-literal="lantern --list-ports">Copy</button>
+          </div>
+          <div>Or without <code>lantern</code> installed yet:</div>
+          <div class="port-cmd-row">
+            <span><strong>Linux / Pi:</strong> <code>ls /dev/ttyACM* /dev/ttyUSB* 2&gt;/dev/null</code></span>
+            <button type="button" class="port-mini-copy" data-copy-literal="ls /dev/ttyACM* /dev/ttyUSB* 2>/dev/null">Copy</button>
+          </div>
+          <div class="port-cmd-row">
+            <span><strong>macOS:</strong> <code>ls /dev/cu.usbmodem* /dev/cu.usbserial* 2&gt;/dev/null</code></span>
+            <button type="button" class="port-mini-copy" data-copy-literal="ls /dev/cu.usbmodem* /dev/cu.usbserial* 2>/dev/null">Copy</button>
+          </div>
+          <div style="color:var(--ink-mute);font-size:0.78rem">Native USB boards (T-Echo, Wio Tracker L1, RAK4631, Heltec V3/V4) usually show as <code>/dev/ttyACM0</code> on Linux; CP210x/CH340 boards show as <code>/dev/ttyUSB0</code>.</div>
+        </div>
+      </details>
+      </div>
+      </div>
+
+      <details class="advanced" id="advanced">
+        <summary>Advanced options</summary>
+        <div class="field">
+          <label for="channel">Channel <span class="hint">same on every linked hall</span></label>
+          <input type="text" id="channel" placeholder="pine-ridge">
+        </div>
       <div class="row-2 hidden" id="piWifiRow">
         <div class="field">
-          <label for="piSsid">Wi-Fi SSID <span class="hint">--ssid</span></label>
-          <input type="text" id="piSsid" value="Lantern" placeholder="Lantern">
+          <label for="piSsid">Wi-Fi name <span class="hint">--ssid</span></label>
+          <input type="text" id="piSsid" maxlength="32" placeholder="Lantern">
         </div>
         <div class="field">
           <label for="piIface">Wi-Fi Interface <span class="hint">--iface</span></label>
-          <input type="text" id="piIface" value="wlan0" placeholder="wlan0">
+          <input type="text" id="piIface" placeholder="wlan0">
         </div>
       </div>
 
       <div class="checks hidden" id="piFlagsRow" style="margin-bottom:8px">
-        <label class="check"><input type="checkbox" id="piMinimalWifi"> Pi minimal Wi-Fi firmware (<code>--pi-minimal-wifi</code>)</label>
-        <label class="check"><input type="checkbox" id="piNoApt"> Skip <code>apt-get</code> (<code>--no-apt</code>)</label>
+        <label class="check"><input type="checkbox" id="piMinimalWifi"> More phones at once (<code>--pi-minimal-wifi</code>, needs a restart)</label>
+        <label class="check"><input type="checkbox" id="piNoApt"> Offline install (<code>--no-apt</code>, packages already present)</label>
       </div>
 
-      <div class="sec-title">2. Capacity, Access &amp; Desk PIN</div>
       <div class="field">
         <label for="maxGuests">
-          Max Guests per Hub (<code>--max-guests</code>)
+          <span>Saved check-ins per hall <span class="hint">not phones connected at once</span></span>
           <span class="range-val" id="maxGuestsVal">1,024</span>
         </label>
         <input type="range" id="maxGuests" min="128" max="4096" step="128" value="1024">
@@ -602,27 +659,13 @@
 
       <div class="field hidden" id="customPinWrap">
         <label for="customPin">Custom Desk PIN <span class="hint">8 chars (2&ndash;9, A&ndash;Z; no 0/1/I/L/O)</span></label>
-        <input type="text" id="customPin" value="CAMP-4829" placeholder="CAMP-4829" autocomplete="off" spellcheck="false">
+        <input type="text" id="customPin" placeholder="8 characters of your own" autocomplete="off" spellcheck="false">
         <div class="field-error hidden" id="pinError"></div>
       </div>
 
-      <div class="sec-title">3. Radios &amp; Multi-Hall Sync</div>
-      <div class="field">
-        <label for="radioType">USB LoRa Radio(s)</label>
-        <select id="radioType">
-          <option value="none">None (Local Wi-Fi board only)</option>
-          <option value="meshcore" selected>Stock MeshCore Companion USB</option>
-          <option value="meshtastic">Stock Meshtastic USB</option>
-          <option value="both">Dual-Radio Bridge (MeshCore + Meshtastic)</option>
-        </select>
-      </div>
-
-      <div class="row-2" id="meshcoreRow">
-        <div class="field">
-          <label for="mcPort">MeshCore Port <span class="hint">direct /dev/tty*</span></label>
-          <input type="text" id="mcPort" value="/dev/ttyACM0">
-        </div>
-        <div class="field">
+        <div id="portsAdvanced"></div>
+        <div class="row-2">
+        <div class="field" id="mcModeWrap">
           <label for="mcMode">MeshCore Role</label>
           <select id="mcMode">
             <option value="bridge" selected>bridge (DMs + #lantern + sync)</option>
@@ -630,14 +673,7 @@
             <option value="sync-only">sync-only (2nd Hub in same RF area)</option>
           </select>
         </div>
-      </div>
-
-      <div class="row-2 hidden" id="meshtasticRow">
-        <div class="field">
-          <label for="mtPort">Meshtastic Port <span class="hint">direct /dev/tty*</span></label>
-          <input type="text" id="mtPort" value="/dev/ttyUSB0">
-        </div>
-        <div class="field">
+        <div class="field" id="mtModeWrap">
           <label for="mtMode">Meshtastic Role</label>
           <select id="mtMode">
             <option value="bridge" selected>bridge (DMs + ch1 lantern + sync)</option>
@@ -645,29 +681,7 @@
             <option value="sync-only">sync-only (2nd Hub in same RF area)</option>
           </select>
         </div>
-      </div>
-
-      <details class="port-help" id="portHelp">
-        <summary>How do I find my radio&rsquo;s USB port?</summary>
-        <div class="port-help-body">
-          <div>Plug in your radio with a data USB cable, then run:</div>
-          <div class="port-cmd-row">
-            <code>lantern --list-ports</code>
-            <button type="button" class="port-mini-copy" data-copy-literal="lantern --list-ports">Copy</button>
-          </div>
-          <div>Or without <code>lantern</code> installed yet:</div>
-          <div class="port-cmd-row">
-            <span><strong>Linux / Pi:</strong> <code>ls /dev/ttyACM* /dev/ttyUSB* 2&gt;/dev/null</code></span>
-            <button type="button" class="port-mini-copy" data-copy-literal="ls /dev/ttyACM* /dev/ttyUSB* 2>/dev/null">Copy</button>
-          </div>
-          <div class="port-cmd-row">
-            <span><strong>macOS:</strong> <code>ls /dev/cu.usbmodem* /dev/cu.usbserial* 2&gt;/dev/null</code></span>
-            <button type="button" class="port-mini-copy" data-copy-literal="ls /dev/cu.usbmodem* /dev/cu.usbserial* 2>/dev/null">Copy</button>
-          </div>
-          <div style="color:var(--ink-mute);font-size:0.78rem">Native USB boards (T-Echo, Wio Tracker L1, RAK4631, Heltec V3/V4) usually show as <code>/dev/ttyACM0</code> on Linux; CP210x/CH340 boards show as <code>/dev/ttyUSB0</code>.</div>
         </div>
-      </details>
-
       <div class="checks">
         <label class="check"><input type="checkbox" id="useUdp"> Add Wi-Fi / HaLow UDP sync</label>
         <label class="check" id="blobsWrap"><input type="checkbox" id="useBlobs" checked> Offline file shelf (<code>--blob-dir</code>)</label>
@@ -685,11 +699,13 @@
           <input type="text" id="udpPeer" value="192.168.4.2:4242">
         </div>
       </div>
+      </details>
     </div>
 
     <!-- RIGHT: GENERATED COMMANDS -->
     <div class="panel sticky-out">
-      <div class="sec-title">Generated Deployment Commands</div>
+      <div class="sec-title">Your commands</div>
+      <p class="guide-note hidden" id="piNote">Run these on the Pi, connected by Ethernet. New to this? The <a href="raspberry-pi.html">step-by-step guide</a> starts from a blank card.</p>
 
       <div class="out-block hidden" id="step0Block">
         <div class="out-head">
@@ -715,7 +731,15 @@
         <pre class="cmd" id="cmdStep2"></pre>
       </div>
 
-      <div class="sec-title">Plain-English Summary</div>
+      <div class="out-block hidden" id="step3Block">
+        <div class="out-head">
+          <span class="out-label">On a newly installed Pi &middot; Load this hall&rsquo;s kit</span>
+          <button type="button" class="copy-btn" data-copy-target="cmdStep3">Copy</button>
+        </div>
+        <pre class="cmd" id="cmdStep3"></pre>
+      </div>
+
+      <div class="sec-title">What this does</div>
       <ul class="summary-list" id="summaryList"></ul>
 
       <div class="warn-box" id="warnBox"></div>
@@ -739,12 +763,23 @@
 
   const $ = id => document.getElementById(id);
   const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const sanitizeSlug = s => (s || 'emergency').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '') || 'emergency';
+  const sanitizeSlug = s => (s || 'emergency').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'emergency';
   const shellQuote = s => `'${String(s).replace(/'/g, `'\\''`)}'`;
+
+  const PI_INSTALL = 'sudo ~/lantern/appliance/install-appliance.sh';
+  const PI_DOWNLOAD = [
+    'mkdir -p ~/lantern && cd ~/lantern',
+    'SITE=https://github.com/nfurfaro/open-lantern/releases',
+    `VERSION=$(curl -fsSLI -o /dev/null -w '%{url_effective}' $SITE/latest | sed 's|.*/||')`,
+    'FILE=lantern-$VERSION-aarch64-unknown-linux-musl.tar.gz',
+    'curl -fLO $SITE/download/$VERSION/$FILE',
+    'curl -fLO $SITE/download/$VERSION/SHA256SUMS',
+    'sha256sum -c --ignore-missing SHA256SUMS && tar -xzf $FILE --strip-components=1 && echo "Lantern $VERSION is ready to install"'
+  ].join('\n');
 
   function validateCustomPin(raw) {
     const norm = String(raw || '').replace(/[\s-]+/g, '').toUpperCase();
-    if (!norm) return { ok: false, msg: 'Enter an 8-character PIN (e.g. CAMP-4829).' };
+    if (!norm) return { ok: false, msg: 'Enter an 8-character PIN.' };
     if (!PIN_ALPHABET.test(norm)) {
       return { ok: false, msg: 'Only digits 2–9 and letters A–Z excluding 0, 1, I, L, and O are allowed.' };
     }
@@ -767,8 +802,11 @@
 
   function render() {
     const mode = state.mode;
-    const channel = sanitizeSlug($('channel').value);
-    const hallName = ($('hallName').value || 'Pine Ridge').trim();
+    const hallName = $('hallName').value.trim() || 'Pine Ridge';
+    // The Pi installer derives the same channel from the hall name; a fleet shares one for the town.
+    const derivedChannel = mode === 'fleet' ? 'emergency' : sanitizeSlug(hallName);
+    const channel = $('channel').value.trim() ? sanitizeSlug($('channel').value) : derivedChannel;
+    $('channel').placeholder = derivedChannel;
     const piSsid = ($('piSsid').value || 'Lantern').trim();
     const piIface = ($('piIface').value || 'wlan0').trim();
     const piMinimalWifi = $('piMinimalWifi').checked;
@@ -779,9 +817,21 @@
     const customPinRaw = ($('customPin').value || '').trim();
     const pinCheck = pinMode === 'custom' ? validateCustomPin(customPinRaw) : { ok: true };
     const radioType = $('radioType').value;
-    const mcPort = ($('mcPort').value || '/dev/ttyACM0').trim();
+    // One radio on a Pi gets a fixed name from the installer; two would compete for it, so the
+    // installer names each from its /dev/serial/by-id ID instead.
+    const piFindsRadio = mode === 'pi' && radioType !== 'both';
+    const piTwoRadios = mode === 'pi' && radioType === 'both';
+    const mcDefault = piFindsRadio ? '/dev/ttyLANTERN_RADIO'
+      : piTwoRadios ? '/dev/serial/by-id/PASTE-MESHCORE-ID' : '/dev/ttyACM0';
+    const mtDefault = piFindsRadio ? '/dev/ttyLANTERN_RADIO'
+      : piTwoRadios ? '/dev/serial/by-id/PASTE-MESHTASTIC-ID' : '/dev/ttyUSB0';
+    $('mcPort').placeholder = mcDefault;
+    $('mtPort').placeholder = mtDefault;
+    const portHome = $(piFindsRadio ? 'portsAdvanced' : 'portsBasic');
+    if ($('portFields').parentElement !== portHome) portHome.append($('portFields'));
+    const mcPort = $('mcPort').value.trim() || mcDefault;
     const mcMode = $('mcMode').value;
-    const mtPort = ($('mtPort').value || '/dev/ttyUSB0').trim();
+    const mtPort = $('mtPort').value.trim() || mtDefault;
     const mtMode = $('mtMode').value;
     const useUdp = $('useUdp').checked;
     const udpBind = ($('udpBind').value || '0.0.0.0:4242').trim();
@@ -803,6 +853,9 @@
     $('customPinWrap').classList.toggle('hidden', pinMode !== 'custom');
     $('meshcoreRow').classList.toggle('hidden', !(radioType === 'meshcore' || radioType === 'both'));
     $('meshtasticRow').classList.toggle('hidden', !(radioType === 'meshtastic' || radioType === 'both'));
+    $('mcModeWrap').classList.toggle('hidden', !(radioType === 'meshcore' || radioType === 'both'));
+    $('mtModeWrap').classList.toggle('hidden', !(radioType === 'meshtastic' || radioType === 'both'));
+    $('piNote').classList.toggle('hidden', mode !== 'pi');
     $('portHelp').classList.toggle('hidden', radioType === 'none');
     $('udpRow').classList.toggle('hidden', !useUdp);
     $('pqWrap').classList.toggle('hidden', mode !== 'single');
@@ -838,17 +891,18 @@
     // Reset output blocks
     $('step0Block').classList.add('hidden');
     $('step2Block').classList.add('hidden');
+    $('step3Block').classList.add('hidden');
 
     const summary = [];
     const warnings = [];
 
     if (mode === 'pi') {
-      $('step1Label').textContent = 'Step 1 · Run on Raspberry Pi (Captive Portal Installer)';
-      const lines = [
-        `sudo ./install-appliance.sh`,
-        `  --hall-name ${shellQuote(hallName)}`,
-        `  --channel ${channel}`
-      ];
+      $('step0Block').classList.remove('hidden');
+      $('step0Label').textContent = 'Step 1 · Download Lantern';
+      $('cmdStep0').textContent = PI_DOWNLOAD;
+      $('step1Label').textContent = 'Step 2 · Install';
+      const lines = [PI_INSTALL, `  --hall-name ${shellQuote(hallName)}`];
+      if (channel !== derivedChannel) lines.push(`  --channel ${channel}`);
       if (piSsid && piSsid !== 'Lantern') lines.push(`  --ssid ${shellQuote(piSsid)}`);
       if (piIface && piIface !== 'wlan0') lines.push(`  --iface ${piIface}`);
       if (radioType === 'meshcore' || radioType === 'both') {
@@ -885,18 +939,23 @@
         postLines.push(
           `# Override auto-generated Desk PIN (0600)`,
           `printf '%s\\n' ${shellQuote(pinCheck.formatted)} | sudo tee /var/lib/lantern/lantern.enc.desk >/dev/null`,
-          `sudo chmod 600 /var/lib/lantern/lantern.enc.desk && sudo chown lantern:lantern /var/lib/lantern/lantern.enc.desk`
+          `sudo chmod 600 /var/lib/lantern/lantern.enc.desk && sudo chown lantern:lantern /var/lib/lantern/lantern.enc.desk`,
+          `sudo sed -i 's/Desk PIN  : .*/Desk PIN  : ${pinCheck.formatted}/' /var/lib/lantern/KIT-CARD.txt`
         );
       }
       if (postLines.length) {
         postLines.push(`sudo systemctl restart lantern`);
         $('step2Block').classList.remove('hidden');
-        $('step2Label').textContent = 'Step 2 · Apply Post-Install Overrides & Restart';
+        $('step2Label').textContent = 'Step 3 · Apply your advanced options';
         $('cmdStep2').textContent = postLines.join('\n');
       }
 
-      summary.push(`<strong>Captive portal on port 80:</strong> Sets up <code>${escapeHtml(piSsid)}</code> Wi-Fi hotspot on <code>${escapeHtml(piIface)}</code>, automatic phone popup, verified file shelf at <code>/var/lib/lantern/files</code>, and systemd auto-start.`);
-      summary.push(`<strong>Kit Card:</strong> Writes a ready-to-laminate <code>/var/lib/lantern/KIT-CARD.txt</code> (<code>0600</code>) with the staff Desk PIN.`);
+      summary.push(`<strong>Its own Wi-Fi:</strong> Phones join <code>${escapeHtml(piSsid)}</code> and the board opens, with no internet needed. If it doesn&rsquo;t open, go to <code>http://10.0.0.1</code>.`);
+      summary.push(`<strong>Starts by itself:</strong> After an outage, just plug the Pi in.`);
+      summary.push(`<strong>Desk PIN:</strong> Run <code>sudo cat /var/lib/lantern/KIT-CARD.txt</code> to see the card for your volunteers.`);
+      warnings.push(`<strong>Phones at once:</strong> A Pi 4&rsquo;s built-in Wi-Fi is reported to hold about 8, or about 20 with the &ldquo;More phones at once&rdquo; option.`);
+      warnings.push(`<strong>Keep this command.</strong> Use the same hall name and options when you update. The hall name can&rsquo;t be changed later.`);
+      if (piEnvExtras.length) warnings.push(`Running the installer again resets the options in Step 3, so repeat that step afterwards.`);
     } else if (mode === 'single') {
       if (pinMode === 'custom' && pinCheck.ok) {
         $('step0Block').classList.remove('hidden');
@@ -948,9 +1007,24 @@
         $('step0Label').textContent = 'Optional · Override Hall 1 Desk PIN After Minting';
         $('cmdStep0').textContent =
           `printf '%s\\n' ${shellQuote(pinCheck.formatted)} > ./town-kits/01-${firstHallSlug}/lantern.enc.desk\n` +
-          `chmod 600 ./town-kits/01-${firstHallSlug}/lantern.enc.desk`;
+          `chmod 600 ./town-kits/01-${firstHallSlug}/lantern.enc.desk\n` +
+          `# Then correct the Desk PIN on ./town-kits/01-${firstHallSlug}/KIT-CARD.txt before printing it`;
       }
       $('cmdStep2').textContent = launchParts.join(' \\\n  ');
+
+      $('step3Block').classList.remove('hidden');
+      const fleetPiRadio = radioType === 'both'
+        ? ` --meshcore-port ${mcPort} --meshtastic-port ${mtPort}`
+        : radioType === 'none' ? '' : ` --${radioType}-port /dev/ttyLANTERN_RADIO`;
+      $('cmdStep3').textContent = [
+        `# First download Lantern (see Pi Appliance), then copy this hall's folder to the Pi's home folder`,
+        `${PI_INSTALL} --hall-name ${shellQuote(hallsList[0] || 'Hall 1')} --channel ${channel}${fleetPiRadio} && \\`,
+        `sudo systemctl stop lantern && \\`,
+        `cd ~/01-${firstHallSlug} && \\`,
+        `sudo install -o lantern -g lantern -m 600 lantern.enc lantern.enc.key lantern.enc.desk KIT-CARD.txt /var/lib/lantern/ && \\`,
+        `sudo systemctl start lantern`
+      ].join('\n');
+      warnings.push(`<strong>New Pis only:</strong> Loading a kit replaces any board already on that Pi, including its posts.`);
 
       summary.push(`<strong>Pre-paired fleet (${hallsList.length} halls):</strong> Generates one ready-to-copy folder per hall with shared keys and <code>StrictPqMac</code> enabled&mdash;zero pairing codes needed during an outage.`);
       summary.push(`<strong>Total town capacity:</strong> Up to <strong>${(hallsList.length * maxGuests).toLocaleString()}</strong> guest check-ins across ${hallsList.length} synced halls (${maxGuests.toLocaleString()} per hall).`);
@@ -959,7 +1033,13 @@
 
     if (radioType !== 'none') {
       summary.push(`<strong>Radio bridge:</strong> Talks directly to stock ${radioType === 'both' ? 'MeshCore + Meshtastic' : radioType} USB firmware (no reflashing required).`);
-      warnings.push(`Pass the direct USB device node (e.g. <code>/dev/ttyACM0</code> or <code>/dev/ttyUSB0</code>) rather than a symlink&mdash;Lantern rejects serial symlinks via <code>O_NOFOLLOW</code>.`);
+      if (piFindsRadio) {
+        warnings.push(`<strong>Plug the radio in before installing.</strong> The Pi finds it as <code>/dev/ttyLANTERN_RADIO</code>, even if you move it to another USB port.`);
+      } else if (piTwoRadios) {
+        warnings.push(`<strong>Two radios need their own IDs</strong>, even of the same model. Plug in one radio, run <code>ls /dev/serial/by-id/</code>, then plug in the other and run it again: the new line is the second radio. Put each <code>/dev/serial/by-id/...</code> path in its port box. Needs Lantern v0.1.3 or later.`);
+      } else {
+        warnings.push(`Use the radio&rsquo;s direct port, such as <code>/dev/ttyACM0</code> or <code>/dev/ttyUSB0</code>. Lantern refuses shortcuts (symlinks) to it.`);
+      }
     }
     if (pinMode === 'custom') {
       warnings.push(`Sign into <code>/desk</code> over Ethernet or WPA2/WPA3 Wi-Fi&mdash;the offline portal uses plain HTTP so any phone can open it without certificate errors.`);
@@ -972,16 +1052,17 @@
     $('warnBox').innerHTML = warnings.map(w => `<div>&bull; ${w}</div>`).join('');
   }
 
-  document.querySelectorAll('.seg-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-      state.mode = btn.dataset.mode;
-      document.querySelectorAll('.seg-btn').forEach(b => {
-        const active = b === btn;
-        b.classList.toggle('active', active);
-        b.setAttribute('aria-pressed', active ? 'true' : 'false');
-      });
-      render();
+  function setMode(mode) {
+    state.mode = mode;
+    document.querySelectorAll('.seg-btn').forEach(b => {
+      const active = b.dataset.mode === mode;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
+    render();
+  }
+  document.querySelectorAll('.seg-btn').forEach(btn => {
+    btn.addEventListener('click', () => setMode(btn.dataset.mode));
   });
 
   $('hubCount').addEventListener('input', () => { syncFleetNamesToCount(); render(); });
@@ -1031,7 +1112,8 @@
     });
   });
 
-  render();
+  const linkedMode = location.hash.slice(1);
+  setMode(['single', 'pi', 'fleet'].includes(linkedMode) ? linkedMode : 'single');
 </script>
 </body>
 </html>

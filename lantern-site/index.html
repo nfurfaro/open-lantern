@@ -932,7 +932,7 @@
       <a class="nav-pill" href="#screens">Portal</a>
       <a class="nav-pill" href="#architecture">Architecture</a>
       <a class="nav-pill" href="#crdt">Sync Core</a>
-      <a class="nav-pill cta" href="deploy.html">Deploy Builder &rarr;</a>
+      <a class="nav-pill cta" href="raspberry-pi.html">Set Up a Pi &rarr;</a>
     </nav>
   </header>
 
@@ -946,7 +946,7 @@
 
     <div class="hero-actions">
       <a class="btn btn-primary" href="https://github.com/nfurfaro/open-lantern" target="_blank" rel="noopener">View on GitHub &nearr;</a>
-      <a class="btn btn-secondary" href="deploy.html">Deploy Config Builder &rarr;</a>
+      <a class="btn btn-secondary" href="raspberry-pi.html">Set up a Raspberry Pi &rarr;</a>
     </div>
 
     <div class="metrics" role="list">
@@ -980,7 +980,7 @@
         <span class="kicker c-amber">01 &middot; Field Storyboard</span>
         <h2>60 seconds from closet to live</h2>
       </div>
-      <p class="sec-sub">Built for community volunteers, not network engineers. Zero accounts, zero cloud, zero training.</p>
+      <p class="sec-sub">Once a kit is set up, anyone can switch it on. Built for community volunteers, not network engineers. Zero accounts, zero cloud, zero training.</p>
     </div>
 
     <div class="story-grid">
@@ -1196,7 +1196,7 @@
       </div>
     </div>
 
-    <p class="journey-cta">Ready to set up a single laptop, Raspberry Pi appliance, or multi-hall fleet? <a href="deploy.html">Open the interactive Deploy Config Builder &rarr;</a></p>
+    <p class="journey-cta">Ready to start? <a href="raspberry-pi.html">Follow the Raspberry Pi guide &rarr;</a> For a laptop or several halls, <a href="deploy.html">use the Deploy Builder &rarr;</a></p>
   </section>
 
   <!-- 03: LIVE PORTAL SCREENSHOTS -->
@@ -1476,16 +1476,16 @@
   <!-- CLOSING LAUNCH BANNER -->
   <section id="deploy" class="closing">
     <div>
-      <span class="kicker c-amber">Ready in 60 Seconds</span>
+      <span class="kicker c-amber">Get started</span>
       <h2>One spare laptop&mdash;or a dedicated Pi &amp; LoRa kit. Zero specialists.</h2>
       <p>Reuse an old laptop you already have, or assemble a self-contained Pi 4 + prebuilt LoRa radio + battery kit (~$250&ndash;$300 CAD all-in). Flip the switch and your whole town has a self-healing, multi-radio emergency board&mdash;even when everything else is dark.</p>
-      <p style="margin-top:18px"><a class="btn btn-primary" href="deploy.html">Open Deploy Config Builder &rarr;</a></p>
+      <p style="margin-top:18px"><a class="btn btn-primary" href="raspberry-pi.html">Set up a Raspberry Pi &rarr;</a> <a class="btn btn-secondary" href="deploy.html">Laptop or several halls &rarr;</a></p>
       <p class="contact">Questions, or want Lantern for your town? Email <a href="mailto:openlanterninfo@proton.me">openlanterninfo@proton.me</a>.</p>
     </div>
     <div class="cmd-box" aria-label="Install commands">
-      <div><span class="dim"># Pi / Linux appliance from a prebuilt release</span></div>
-      <div><span class="hl">sudo</span> ./install-appliance.sh --hall-name <span class="hl2">"Pine Ridge"</span> \</div>
-      <div>&nbsp;&nbsp;--meshcore-port /dev/ttyACM0</div>
+      <div><span class="dim"># Raspberry Pi, after downloading a release (see the guide)</span></div>
+      <div><span class="hl">sudo</span> ~/lantern/appliance/install-appliance.sh \</div>
+      <div>&nbsp;&nbsp;--hall-name <span class="hl2">"Pine Ridge"</span></div>
       <div style="margin-top:12px"><span class="dim"># Or build &amp; run with MeshCore and/or Meshtastic</span></div>
       <div><span class="hl">cargo</span> build --release -p lantern</div>
       <div><span class="hl">target/release/lantern</span> --init \</div>
@@ -1500,6 +1500,7 @@
   <footer>
     <span><strong>Lantern</strong> &mdash; Dual-licensed MIT / Apache-2.0. Zero cloud. Zero tracking.</span>
     <span>
+      <a href="raspberry-pi.html">Raspberry Pi Guide</a> &nbsp;&middot;&nbsp;
       <a href="deploy.html">Deploy Builder</a> &nbsp;&middot;&nbsp;
       <a href="mailto:openlanterninfo@proton.me">Contact</a> &nbsp;&middot;&nbsp;
       <a href="https://github.com/nfurfaro/open-lantern" target="_blank" rel="noopener">GitHub &nearr;</a> &nbsp;&middot;&nbsp;

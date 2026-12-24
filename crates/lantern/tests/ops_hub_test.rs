@@ -972,6 +972,7 @@ fn match_groups_only_pair_open_verified_tagged_posts() {
         unsaved_blocks: &[],
         unsaved_burns: &[],
         catching_up: false,
+        board_addr: None,
     };
     let page = render_matches_html(&ctx, &view);
     assert_eq!(page.matches("can be met by").count(), 2, "{page}");
@@ -3186,7 +3187,7 @@ async fn wp2_3_plain_language_matches_summary_done_autoclose_and_utf8_400_preser
 async fn desk_lock_match_removes_offer_notifies_radio_dm_and_wifi_phone() {
     use lantern::ops_hub::{MeshCoreBridgeMode, MeshSerialIo};
     use lantern::radio_transport::{
-        MeshCoreTransport, RadioBridgeParams, RadioBridgeSession, RadioInbound,
+        BeaconStyle, MeshCoreTransport, RadioBridgeParams, RadioBridgeSession, RadioInbound,
     };
     use lantern_meshcore::meshcore::{
         CMD_SEND_CHANNEL_TXT_MSG, CMD_SEND_TXT_MSG, FRAME_HOST_TO_RADIO,
@@ -3416,6 +3417,7 @@ async fn desk_lock_match_removes_offer_notifies_radio_dm_and_wifi_phone() {
             mode: MeshCoreBridgeMode::DmOnly,
             ssid: "Lantern".into(),
             beacon_secs: 0,
+            beacon_style: BeaconStyle::MeshCoreHashtag,
             sync_secs: 3600,
             tx_pace: Duration::ZERO,
         },

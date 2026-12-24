@@ -326,7 +326,10 @@ fn wp3_2_meshtastic_boot_noise_chunked_serial_admin_channel_provisioning_and_d9_
     assert_eq!(admin_pkt.to, 0x0001_0001);
     let data = admin_pkt.decoded.as_ref().unwrap();
     assert_eq!(data.portnum, PORTNUM_ADMIN_APP);
-    let AdminMessage::SetChannel(ch) = AdminMessage::from_protobuf_bytes(&data.payload).unwrap();
+    let AdminMessage::SetChannel(ch) = AdminMessage::from_protobuf_bytes(&data.payload).unwrap()
+    else {
+        panic!("expected AdminMessage.set_channel");
+    };
     assert_eq!(ch.index, 1);
     assert_eq!(ch.role, ChannelRole::Secondary);
     assert_eq!(ch.settings.name, "lantern");
@@ -973,6 +976,7 @@ fn wp3_2_three_hub_heterogeneous_meshcore_meshtastic_bridge_30pct_drop_and_one_t
             unsaved_blocks: &[],
             unsaved_burns: &[],
             catching_up: false,
+            board_addr: None,
         };
         render_matches_html(&ctx, &view_a)
     };
@@ -1448,6 +1452,7 @@ fn meshcore_dm_only_contact_name_resolution_startup_advert_and_private_receipt()
         unsaved_blocks: &[],
         unsaved_burns: &[],
         catching_up: false,
+        board_addr: None,
     };
     let home_html = lantern::ops_hub::render_hub_index_html(&ctx, &v4);
     assert!(
@@ -1458,4 +1463,352 @@ fn meshcore_dm_only_contact_name_resolution_startup_advert_and_private_receipt()
         !home_html.contains(">AWAY<"),
         "home Roll Call badge must not display AWAY"
     );
+}
+
+// =============================================================================
+// DM discovery: a stock Meshtastic user checks in with no channel set up
+// =============================================================================
+
+const MT_SELF: u32 = 0x0A0B_0C0D;
+
+/// Config stream of a radio whose own `User` carries `long_name` / `short_name`.
+fn mt_handshake(long_name: &str, short_name: &str) -> Vec<u8> {
+    let mut hs = Vec::new();
+    for f in [
+        FromRadio {
+            id: 1,
+            payload: FromRadioPayload::MyInfo {
+                my_node_num: MT_SELF,
+            },
+        },
+        FromRadio {
+            id: 2,
+            payload: FromRadioPayload::NodeInfo(NodeInfo {
+                num: MT_SELF,
+                user: Some(MeshtasticUser {
+                    id: "!0a0b0c0d".into(),
+                    long_name: long_name.into(),
+                    short_name: short_name.into(),
+                }),
+            }),
+        },
+        FromRadio {
+            id: 3,
+            payload: FromRadioPayload::Channel(MeshtasticChannel::lantern_secondary(1)),
+        },
+        FromRadio {
+            id: 4,
+            payload: FromRadioPayload::ConfigCompleteId(0x4C4E_5452),
+        },
+    ] {
+        hs.extend_from_slice(&f.to_serial_frame().unwrap());
+    }
+    hs
+}
+
+fn set_owner_packets(tx: &[u8]) -> Vec<(MeshPacket, MeshtasticUser)> {
+    parse_meshtastic_tx_frames(tx)
+        .into_iter()
+        .filter_map(|f| match f {
+            ToRadio::Packet(p) => {
+                let d = p.decoded.as_ref()?;
+                if d.portnum != PORTNUM_ADMIN_APP {
+                    return None;
+                }
+                match AdminMessage::from_protobuf_bytes(&d.payload).ok()? {
+                    AdminMessage::SetOwner(u) => Some((p, u)),
+                    AdminMessage::SetChannel(_) => None,
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn feed_packets(
+    transport: &mut MeshtasticTransport<SimSerialPipe>,
+    hub: &Arc<Mutex<HubServerState>>,
+    slot_id: usize,
+    pkts: Vec<MeshPacket>,
+) {
+    let mut rx = Vec::new();
+    for (i, p) in pkts.into_iter().enumerate() {
+        rx.extend_from_slice(
+            &FromRadio {
+                id: 100 + i as u32,
+                payload: FromRadioPayload::Packet(p),
+            }
+            .to_serial_frame()
+            .unwrap(),
+        );
+    }
+    transport.serial_mut().push_rx(&rx);
+    let now = Instant::now();
+    for ev in transport.poll_inbound().unwrap() {
+        hub.lock()
+            .unwrap()
+            .ingest_radio_inbound(slot_id, ev, true, now)
+            .unwrap();
+    }
+}
+
+#[test]
+fn meshtastic_radio_is_renamed_and_a_stranger_dm_on_the_default_channel_checks_in() {
+    use lantern::radio_transport::{LANTERN_RADIO_SHORT_NAME, lantern_radio_long_name};
+
+    for mode in [MeshCoreBridgeMode::Bridge, MeshCoreBridgeMode::DmOnly] {
+        let mut rng = ChaCha20Rng::from_seed([0x44; 32]);
+        let kp = MaskKeypair::generate(&mut rng);
+        let hub = make_isolated_hub(
+            "pine-ridge",
+            "Pine Ridge",
+            kp,
+            [0xC1; 16],
+            [0xF3; 32],
+            &mut rng,
+        );
+        let slot_id = hub
+            .lock()
+            .unwrap()
+            .register_radio_transport(RadioLink::Starting);
+
+        let mut transport =
+            MeshtasticTransport::connect_and_init(SimSerialPipe::new(256), 1, mode, false)
+                .unwrap()
+                .with_owner_name(lantern_radio_long_name("Pine Ridge"))
+                .unwrap();
+        let _ = transport.serial_mut().take_tx();
+
+        // A radio fresh out of the box: default name.
+        transport
+            .serial_mut()
+            .push_rx(&mt_handshake("Meshtastic 0c0d", "0c0d"));
+        let _ = transport.poll_inbound().unwrap();
+
+        assert!(transport.owner_name_sent(), "{mode:?}");
+        let renames = set_owner_packets(&transport.serial_mut().take_tx());
+        assert_eq!(renames.len(), 1, "{mode:?}: exactly one rename");
+        let (pkt, user) = &renames[0];
+        assert_eq!((pkt.from, pkt.to), (MT_SELF, MT_SELF));
+        assert_eq!(user.long_name, "Lantern Pine Ridge");
+        assert_eq!(user.short_name, LANTERN_RADIO_SHORT_NAME);
+        assert!(user.id.is_empty(), "the node ID must not be rewritten");
+
+        // A stranger on stock settings: a public LongFast message is ignored...
+        let stranger = 0x5555_1234u32;
+        let mut public = MeshPacket::native_text(BROADCAST_NODE_NUM, 0, 30, 3, "SAFE fine");
+        public.from = stranger;
+        feed_packets(&mut transport, &hub, slot_id, vec![public]);
+        assert!(
+            hub.lock()
+                .unwrap()
+                .runtime
+                .project_view()
+                .roll_call_sorted
+                .is_empty(),
+            "{mode:?}: public primary-channel chatter must not check anyone in"
+        );
+
+        // ...but a DM to the Lantern radio on that same default channel checks them in.
+        let mut dm = MeshPacket::native_text(MT_SELF, 0, 31, 3, "SAFE at home");
+        dm.from = stranger;
+        feed_packets(&mut transport, &hub, slot_id, vec![dm]);
+        let view = hub.lock().unwrap().runtime.project_view();
+        assert!(
+            view.roll_call_sorted
+                .iter()
+                .any(|r| r.status == WelfareStatus::Safe && r.note == "at home"),
+            "{mode:?}: DM on channel 0 must check in: {:?}",
+            view.roll_call_sorted
+        );
+    }
+}
+
+#[test]
+fn meshtastic_rename_is_skipped_when_already_named_or_not_asked_and_bad_names_are_refused() {
+    use lantern::radio_transport::{LANTERN_RADIO_SHORT_NAME, lantern_radio_long_name};
+
+    // Already carries the Lantern name: no flash write.
+    let mut named = MeshtasticTransport::connect_and_init(
+        SimSerialPipe::new(256),
+        1,
+        MeshCoreBridgeMode::Bridge,
+        false,
+    )
+    .unwrap()
+    .with_owner_name(lantern_radio_long_name("Pine Ridge"))
+    .unwrap();
+    named.serial_mut().push_rx(&mt_handshake(
+        "Lantern Pine Ridge",
+        LANTERN_RADIO_SHORT_NAME,
+    ));
+    let _ = named.poll_inbound().unwrap();
+    assert!(!named.owner_name_sent());
+    assert!(set_owner_packets(&named.serial_mut().take_tx()).is_empty());
+
+    // Same long name but a different short name: renamed.
+    let mut short_differs = MeshtasticTransport::connect_and_init(
+        SimSerialPipe::new(256),
+        1,
+        MeshCoreBridgeMode::Bridge,
+        false,
+    )
+    .unwrap()
+    .with_owner_name(lantern_radio_long_name("Pine Ridge"))
+    .unwrap();
+    short_differs
+        .serial_mut()
+        .push_rx(&mt_handshake("Lantern Pine Ridge", "PR"));
+    let _ = short_differs.poll_inbound().unwrap();
+    assert_eq!(
+        set_owner_packets(&short_differs.serial_mut().take_tx()).len(),
+        1
+    );
+
+    // No name asked for: the radio's own name is left alone.
+    let mut untouched = MeshtasticTransport::connect_and_init(
+        SimSerialPipe::new(256),
+        1,
+        MeshCoreBridgeMode::Bridge,
+        false,
+    )
+    .unwrap();
+    untouched
+        .serial_mut()
+        .push_rx(&mt_handshake("Meshtastic 0c0d", "0c0d"));
+    let _ = untouched.poll_inbound().unwrap();
+    assert!(!untouched.owner_name_sent());
+    assert!(set_owner_packets(&untouched.serial_mut().take_tx()).is_empty());
+
+    for bad in [String::new(), "x".repeat(40)] {
+        let t = MeshtasticTransport::connect_and_init(
+            SimSerialPipe::new(256),
+            1,
+            MeshCoreBridgeMode::Bridge,
+            false,
+        )
+        .unwrap();
+        assert!(t.with_owner_name(bad.clone()).is_err(), "{bad:?}");
+    }
+}
+
+/// Every Meshtastic text broadcast on the primary channel the session wrote.
+fn primary_channel_texts(tx: &[u8]) -> Vec<String> {
+    parse_meshtastic_tx_frames(tx)
+        .into_iter()
+        .filter_map(|f| match f {
+            ToRadio::Packet(p) if p.to == BROADCAST_NODE_NUM && p.channel == 0 => {
+                p.try_extract_text().map(str::to_string)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn meshtastic_dm_beacon_goes_out_two_minutes_after_connect_then_hourly_and_never_in_sync_only() {
+    use lantern::radio_transport::DEFAULT_MESHTASTIC_BEACON_SECS;
+
+    for (mode, expect_beacons) in [
+        (MeshCoreBridgeMode::Bridge, true),
+        (MeshCoreBridgeMode::DmOnly, true),
+        (MeshCoreBridgeMode::SyncOnly, false),
+    ] {
+        let mut rng = ChaCha20Rng::from_seed([0x55; 32]);
+        let kp = MaskKeypair::generate(&mut rng);
+        let self_id = PeerId(*kp.public_key().as_bytes());
+        let hub = make_isolated_hub(
+            "pine-ridge",
+            "Pine Ridge",
+            kp,
+            [0xC2; 16],
+            [0xF4; 32],
+            &mut rng,
+        );
+        let slot_id = hub
+            .lock()
+            .unwrap()
+            .register_radio_transport(RadioLink::Starting);
+        let mut transport =
+            MeshtasticTransport::connect_and_init(SimSerialPipe::new(256), 1, mode, false).unwrap();
+        let _ = transport.serial_mut().take_tx();
+
+        let t0 = Instant::now();
+        let mut session = RadioBridgeSession::new(
+            RadioBridgeParams::meshtastic_default(
+                slot_id,
+                self_id,
+                mode,
+                "Oak School".into(),
+                DEFAULT_MESHTASTIC_BEACON_SECS,
+                120,
+            ),
+            1,
+            t0,
+        );
+        let mut beacons_at = Vec::new();
+        let mut texts = Vec::new();
+        // Poll every 5 s for a little over two hours.
+        for step in 0..=1_500u64 {
+            let at = Duration::from_secs(step * 5);
+            session.poll_once(&mut transport, &hub, |_| {}, t0 + at);
+            let sent = primary_channel_texts(&transport.serial_mut().take_tx());
+            if !sent.is_empty() {
+                beacons_at.push(at.as_secs());
+            }
+            texts.extend(sent);
+        }
+
+        if !expect_beacons {
+            assert!(texts.is_empty(), "{mode:?} must not beacon: {texts:?}");
+            continue;
+        }
+        assert_eq!(beacons_at, vec![120, 3_720, 7_320], "{mode:?}");
+        let text = &texts[0];
+        assert!(text.starts_with("Lantern Hub Pine Ridge:"), "{text}");
+        assert!(text.contains("send this node a direct message"), "{text}");
+        assert!(text.ends_with("Wi-Fi: Oak School"), "{text}");
+        assert!(
+            !text.contains("HELP,") && !text.contains("NEED |"),
+            "no counts on the open channel: {text}"
+        );
+    }
+}
+
+#[test]
+fn meshtastic_dm_beacon_fits_one_message_and_its_commands_parse() {
+    use lantern::ops_hub::{
+        MESHTASTIC_TEXT_MAX_BYTES, format_meshtastic_dm_beacon, parse_stock_radio_ops_text,
+    };
+
+    let mut rng = ChaCha20Rng::from_seed([0x66; 32]);
+    let kp = MaskKeypair::generate(&mut rng);
+    // Widest possible hall name (multi-byte characters) and a 32-byte Wi-Fi name.
+    let hall = "🏮".repeat(40);
+    let hub = make_isolated_hub("pine-ridge", &hall, kp, [0xC3; 16], [0xF5; 32], &mut rng);
+    let text = format_meshtastic_dm_beacon(&hub.lock().unwrap(), &"W".repeat(32));
+    assert!(
+        text.len() <= MESHTASTIC_TEXT_MAX_BYTES,
+        "{} bytes",
+        text.len()
+    );
+
+    let plain = make_isolated_hub(
+        "pine-ridge",
+        "Pine Ridge",
+        MaskKeypair::generate(&mut rng),
+        [0xC4; 16],
+        [0xF6; 32],
+        &mut rng,
+    );
+    let no_wifi = format_meshtastic_dm_beacon(&plain.lock().unwrap(), "  ");
+    assert!(!no_wifi.contains("Wi-Fi"), "{no_wifi}");
+
+    // The commands the beacon advertises are the ones the hub accepts.
+    for cmd in ["SAFE", "HELP trapped on the roof", "NEED water"] {
+        assert!(
+            parse_stock_radio_ops_text(cmd).is_some(),
+            "{cmd} must parse"
+        );
+    }
 }

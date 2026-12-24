@@ -6,12 +6,16 @@
 # Also grants dialout group access so the unprivileged `lantern` service user
 # can open the serial radio without root privileges.
 #
-# For dual-radio bridges (MeshCore + Meshtastic on the same Pi), match by
-# ATTRS{serial}=="..." to assign /dev/ttyLANTERN_MESHCORE and
-# /dev/ttyLANTERN_MESHTASTIC explicitly.
+# Every radio below gets the same name, so this only suits one radio. For two
+# (MeshCore + Meshtastic on the same Pi, even of the same model), pass each one's
+# /dev/serial/by-id/... path to install-appliance.sh: it writes
+# 98-lantern-radio-ids.rules naming them /dev/ttyLANTERN_MESHCORE and
+# /dev/ttyLANTERN_MESHTASTIC.
 
 # Seeed Studio Wio Tracker L1 / XIAO nRF52840
 SUBSYSTEM=="tty", ATTRS{idVendor}=="2886", ATTRS{idProduct}=="1667", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"
+# Wio Tracker L1 running Meshtastic reports its own product ID
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2886", ATTRS{idProduct}=="1668", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"
 SUBSYSTEM=="tty", ATTRS{idVendor}=="2886", ATTRS{idProduct}=="0045", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"
 SUBSYSTEM=="tty", ATTRS{idVendor}=="2886", ATTRS{idProduct}=="0057", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"
 SUBSYSTEM=="tty", ATTRS{idVendor}=="2886", ATTRS{idProduct}=="802f", GROUP="dialout", MODE="0660", SYMLINK+="ttyLANTERN_RADIO"

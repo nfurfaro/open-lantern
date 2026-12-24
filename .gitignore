@@ -23,6 +23,7 @@ docs/reports/LANTERN_DST_HARDENING_REPORT.html
 docs/reports/LANTERN_SYNC_VISUAL_GUIDE.html
 docs/spec/ops.events.jsonl
 docs/mockups/
+docs/handoffs/
 
 # Local cargo-mutants output directories
 mutants.out/

@@ -28,8 +28,8 @@ use thiserror::Error;
 
 use crate::ops_hub::{
     HUB_BEACON_INTERVAL_SECS, HubServerState, MESHCORE_UART_PACE, MeshCoreBridgeMode, MeshSerialIo,
-    RadioLink, SerialPollOutcome, format_civic_beacon, parse_stock_radio_ops_proxy,
-    trickle_jittered_interval,
+    RadioLink, SerialPollOutcome, format_civic_beacon, format_meshtastic_dm_beacon,
+    parse_stock_radio_ops_proxy, trickle_jittered_interval, truncate_utf8,
 };
 
 /// Single-frame raw binary sync payload budget enforced across ALL LoRa transports (`<= 172B`).
@@ -43,6 +43,31 @@ pub const MESHTASTIC_DEFAULT_SYNC_SECS: u64 = 90;
 
 /// Default Meshtastic `MeshPacket.hop_limit` for raw CRDT sync broadcasts (`3`, range `1..=7`).
 pub const DEFAULT_MESHTASTIC_HOP_LIMIT: u8 = 3;
+
+/// Short name every Lantern Meshtastic radio shows in node lists (firmware limit: 4 bytes).
+pub const LANTERN_RADIO_SHORT_NAME: &str = "LNTN";
+
+/// Default interval for the Meshtastic "DM this node to check in" beacon on the primary channel.
+pub const DEFAULT_MESHTASTIC_BEACON_SECS: u64 = 3600;
+
+/// Shortest allowed Meshtastic beacon interval: the primary channel is shared with everyone.
+pub const MIN_MESHTASTIC_BEACON_SECS: u64 = 900;
+
+/// Delay before the first Meshtastic beacon after the radio connects, so people nearby learn
+/// about the hall soon after it powers on rather than an interval later.
+pub const MESHTASTIC_FIRST_BEACON_DELAY: Duration = Duration::from_secs(120);
+
+/// Name a Lantern Meshtastic radio shows to other Meshtastic users: `Lantern <hall>`, cut to
+/// the firmware's long-name limit on a character boundary.
+pub fn lantern_radio_long_name(hall_name: &str) -> String {
+    let hall = hall_name.trim();
+    let name = if hall.is_empty() {
+        "Lantern Hub".to_string()
+    } else {
+        format!("Lantern {hall}")
+    };
+    truncate_utf8(&name, lantern_meshtastic::MAX_OWNER_LONG_NAME_BYTES)
+}
 pub const MIN_MESHTASTIC_HOP_LIMIT: u8 = 1;
 pub const MAX_MESHTASTIC_HOP_LIMIT: u8 = 7;
 
@@ -646,6 +671,9 @@ pub struct MeshtasticTransport<P: MeshtasticSerialIo> {
     self_user: Option<MeshtasticUser>,
     poll_tick: u64,
     nodeinfo_requested_at: BTreeMap<u32, u64>,
+    /// Long name this radio should carry (`None`: leave the radio's name alone).
+    owner_long_name: Option<String>,
+    owner_name_sent: bool,
 }
 
 impl<P: MeshtasticSerialIo> MeshtasticTransport<P> {
@@ -678,7 +706,28 @@ impl<P: MeshtasticSerialIo> MeshtasticTransport<P> {
             self_user: None,
             poll_tick: 0,
             nodeinfo_requested_at: BTreeMap::new(),
+            owner_long_name: None,
+            owner_name_sent: false,
         })
+    }
+
+    /// Rename the radio to `long_name` / [`LANTERN_RADIO_SHORT_NAME`] once its config arrives,
+    /// unless it already carries those names (so reconnects don't rewrite the radio's flash).
+    pub fn with_owner_name(mut self, long_name: String) -> Result<Self, RadioError> {
+        if long_name.is_empty() || long_name.len() > lantern_meshtastic::MAX_OWNER_LONG_NAME_BYTES {
+            return Err(RadioError::Protocol(format!(
+                "meshtastic radio name must be 1..={} bytes, got {}",
+                lantern_meshtastic::MAX_OWNER_LONG_NAME_BYTES,
+                long_name.len()
+            )));
+        }
+        self.owner_long_name = Some(long_name);
+        Ok(self)
+    }
+
+    /// Whether `AdminMessage.set_owner` was sent on this connection.
+    pub fn owner_name_sent(&self) -> bool {
+        self.owner_name_sent
     }
 
     /// Learned `MyNodeInfo.my_node_num` once the initial config stream arrives.
@@ -807,6 +856,37 @@ impl<P: MeshtasticSerialIo> MeshtasticTransport<P> {
         self.provisioned_sent = true;
         Ok(())
     }
+
+    fn maybe_set_owner_name(&mut self) -> Result<(), RadioError> {
+        let (Some(long_name), Some(my_node)) = (self.owner_long_name.as_deref(), self.my_node_num)
+        else {
+            return Ok(());
+        };
+        if self.owner_name_sent {
+            return Ok(());
+        }
+        let already_named = self
+            .self_user
+            .as_ref()
+            .is_some_and(|u| u.long_name == long_name && u.short_name == LANTERN_RADIO_SHORT_NAME);
+        if already_named {
+            return Ok(());
+        }
+        let long_name = long_name.to_string();
+        let pkt_id = self.alloc_packet_id();
+        let pkt =
+            MeshPacket::admin_set_owner(my_node, pkt_id, &long_name, LANTERN_RADIO_SHORT_NAME)
+                .map_err(|e| RadioError::Protocol(e.to_string()))?;
+        let frame = ToRadio::Packet(pkt)
+            .to_serial_frame()
+            .map_err(|e| RadioError::Protocol(e.to_string()))?;
+        self.serial.write_all(&frame).map_err(|_| {
+            self.status = RadioLinkStatus::Down;
+            RadioError::Disconnected
+        })?;
+        self.owner_name_sent = true;
+        Ok(())
+    }
 }
 
 impl<P: MeshtasticSerialIo> RadioTransport for MeshtasticTransport<P> {
@@ -857,6 +937,7 @@ impl<P: MeshtasticSerialIo> RadioTransport for MeshtasticTransport<P> {
                         }
                         FromRadioPayload::ConfigCompleteId(_) => {
                             self.maybe_provision_lantern_channel()?;
+                            self.maybe_set_owner_name()?;
                         }
                         FromRadioPayload::Packet(pkt) => {
                             // Ignore self-echoed packets from our own radio node.
@@ -1021,8 +1102,36 @@ pub struct RadioBridgeParams {
     pub mode: MeshCoreBridgeMode,
     pub ssid: String,
     pub beacon_secs: u64,
+    pub beacon_style: BeaconStyle,
     pub sync_secs: u64,
     pub tx_pace: Duration,
+}
+
+/// What the human-readable public beacon says, and when a radio sends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeaconStyle {
+    /// MeshCore: "Join #lantern or Wi-Fi", sent only in `Bridge` mode, first after one interval.
+    MeshCoreHashtag,
+    /// Meshtastic: "send this node a direct message", sent in `Bridge` and `DmOnly` modes
+    /// (DMs are read in both), first [`MESHTASTIC_FIRST_BEACON_DELAY`] after connecting.
+    MeshtasticDm,
+}
+
+impl BeaconStyle {
+    fn sends_in(self, mode: MeshCoreBridgeMode) -> bool {
+        match self {
+            Self::MeshCoreHashtag => mode == MeshCoreBridgeMode::Bridge,
+            Self::MeshtasticDm => mode != MeshCoreBridgeMode::SyncOnly,
+        }
+    }
+
+    fn first_delay(self, beacon_secs: u64) -> Duration {
+        let interval = Duration::from_secs(beacon_secs);
+        match self {
+            Self::MeshCoreHashtag => interval,
+            Self::MeshtasticDm => interval.min(MESHTASTIC_FIRST_BEACON_DELAY),
+        }
+    }
 }
 
 impl RadioBridgeParams {
@@ -1040,6 +1149,7 @@ impl RadioBridgeParams {
             mode,
             ssid,
             beacon_secs,
+            beacon_style: BeaconStyle::MeshCoreHashtag,
             sync_secs: sync_secs.max(15),
             tx_pace: MESHCORE_UART_PACE,
         }
@@ -1059,6 +1169,7 @@ impl RadioBridgeParams {
             mode,
             ssid,
             beacon_secs,
+            beacon_style: BeaconStyle::MeshtasticDm,
             sync_secs: sync_secs.max(15),
             tx_pace: MESHTASTIC_UART_PACE,
         }
@@ -1077,6 +1188,7 @@ pub struct RadioBridgeSession {
     mode: MeshCoreBridgeMode,
     ssid: String,
     beacon_secs: u64,
+    beacon_style: BeaconStyle,
     i_min_secs: u64,
     i_max_secs: u64,
     cur_interval_secs: u64,
@@ -1087,7 +1199,7 @@ pub struct RadioBridgeSession {
     salt: u32,
     next_sync_due: Instant,
     next_hub_beacon_due: Instant,
-    last_beacon: Instant,
+    next_beacon_due: Instant,
     lora_params: (u8, u32, u8),
     repair_tokens_ms: u64,
     token_refill_rem: u64,
@@ -1115,6 +1227,7 @@ impl RadioBridgeSession {
             mode: params.mode,
             ssid: params.ssid,
             beacon_secs: params.beacon_secs,
+            beacon_style: params.beacon_style,
             i_min_secs,
             i_max_secs,
             cur_interval_secs: i_min_secs,
@@ -1126,7 +1239,7 @@ impl RadioBridgeSession {
             next_sync_due: now + Duration::from_millis(250),
             next_hub_beacon_due: now
                 + trickle_jittered_interval(HUB_BEACON_INTERVAL_SECS, params.self_id, initial_salt),
-            last_beacon: now,
+            next_beacon_due: now + params.beacon_style.first_delay(params.beacon_secs),
             lora_params,
             repair_tokens_ms: initial_single_toa.saturating_mul(MAX_RADIO_REPAIR_BURST_TXS as u64),
             token_refill_rem: 0,
@@ -1511,18 +1624,20 @@ impl RadioBridgeSession {
             }
         }
 
-        if self.mode == MeshCoreBridgeMode::Bridge
+        if self.beacon_style.sends_in(self.mode)
             && self.beacon_secs > 0
-            && now.saturating_duration_since(self.last_beacon)
-                >= Duration::from_secs(self.beacon_secs)
+            && now >= self.next_beacon_due
         {
-            self.last_beacon = now;
+            self.next_beacon_due = now + Duration::from_secs(self.beacon_secs);
             let msg = {
                 let guard = match st.lock() {
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
                 };
-                format_civic_beacon(&guard, &self.ssid)
+                match self.beacon_style {
+                    BeaconStyle::MeshCoreHashtag => format_civic_beacon(&guard, &self.ssid),
+                    BeaconStyle::MeshtasticDm => format_meshtastic_dm_beacon(&guard, &self.ssid),
+                }
             };
             if transport.send_public_beacon(&msg).is_err() {
                 if let Ok(mut guard) = st.lock() {
@@ -1541,6 +1656,21 @@ pub const DEFAULT_MESHTASTIC_CHANNEL_IDX: u8 = LANTERN_MESHTASTIC_CHANNEL_IDX;
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn lantern_radio_long_name_prefixes_hall_and_fits_the_firmware_limit() {
+        assert_eq!(lantern_radio_long_name("Pine Ridge"), "Lantern Pine Ridge");
+        assert_eq!(
+            lantern_radio_long_name("  Pine Ridge "),
+            "Lantern Pine Ridge"
+        );
+        assert_eq!(lantern_radio_long_name("   "), "Lantern Hub");
+        let wide = lantern_radio_long_name(&"🏮".repeat(20));
+        assert!(wide.len() <= lantern_meshtastic::MAX_OWNER_LONG_NAME_BYTES);
+        assert!(wide.starts_with("Lantern 🏮"));
+        assert!(LANTERN_RADIO_SHORT_NAME.len() <= lantern_meshtastic::MAX_OWNER_SHORT_NAME_BYTES);
+    }
+
     use super::*;
     use crate::ops_hub::HubConfig;
     use crate::ops_runtime::OpsRuntime;
