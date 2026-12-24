@@ -81,45 +81,91 @@ with open(dst, "w") as f:
 PY
 }
 
-failures=0
-harvested=0
+HARVEST_JOBS="${HARVEST_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)}"
+if ! [[ "$HARVEST_JOBS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "invalid HARVEST_JOBS='$HARVEST_JOBS'" >&2
+  exit 2
+fi
+
+run_one_witness() {
+  local wit="$1" seed="$2" samples="$3" steps="$4"
+  local raw="$TMP_DIR/$wit.raw.itf.json"
+  local log="$TMP_DIR/$wit.log"
+  local out="$TMP_DIR/$wit.out"
+  local err="$TMP_DIR/$wit.err"
+  local status="$TMP_DIR/$wit.status"
+
+  # A witness is reached iff `not(<wit>)` is violated; exit 0 means the budget never reached it.
+  if quint run --backend=typescript "$SPEC" --invariant="not($wit)" \
+    --max-samples="$samples" --max-steps="$steps" --seed="$seed" \
+    --out-itf="$raw" >"$log" 2>&1; then
+    echo "[UNREACHED] $wit (seed=$seed samples=$samples steps=$steps): pick a new seed/budget" >"$err"
+    echo "FAIL" >"$status"
+    return
+  fi
+  if ! grep -q "\[violation\]" "$log"; then
+    {
+      echo "[ERROR]     $wit: quint failed without a witness violation:"
+      cat "$log"
+    } >"$err"
+    echo "FAIL" >"$status"
+    return
+  fi
+  local norm="$TMP_DIR/$wit.itf.json"
+  if ! normalize_itf "$raw" "$norm" 2>"$err"; then
+    echo "FAIL" >"$status"
+    return
+  fi
+  local dest="$TRACE_DIR/$wit.itf.json"
+  if [[ "$mode" == "check" ]]; then
+    if ! cmp -s "$norm" "$dest"; then
+      echo "[DRIFT]     $wit: committed $dest differs from a fresh harvest (rerun without --check)" >"$err"
+      echo "FAIL" >"$status"
+      return
+    fi
+    echo "[OK]        $wit" >"$out"
+  else
+    cp "$norm" "$dest"
+    echo "[HARVESTED] $wit -> $dest" >"$out"
+  fi
+  echo "OK" >"$status"
+}
+
+WITS=()
+running=0
 while IFS=$'\t' read -r wit seed samples steps; do
   [[ -z "$wit" || "$wit" == \#* ]] && continue
   if [[ -n "$only" && "$wit" != "$only" ]]; then
     continue
   fi
-  raw="$TMP_DIR/$wit.raw.itf.json"
-  log="$TMP_DIR/$wit.log"
-  # A witness is reached iff `not(<wit>)` is violated; exit 0 means the budget never reached it.
-  if quint run --backend=typescript "$SPEC" --invariant="not($wit)" \
-    --max-samples="$samples" --max-steps="$steps" --seed="$seed" \
-    --out-itf="$raw" >"$log" 2>&1; then
-    echo "[UNREACHED] $wit (seed=$seed samples=$samples steps=$steps): pick a new seed/budget" >&2
-    failures=$((failures + 1))
-    continue
-  fi
-  if ! grep -q "\[violation\]" "$log"; then
-    echo "[ERROR]     $wit: quint failed without a witness violation:" >&2
-    cat "$log" >&2
-    failures=$((failures + 1))
-    continue
-  fi
-  norm="$TMP_DIR/$wit.itf.json"
-  normalize_itf "$raw" "$norm"
-  dest="$TRACE_DIR/$wit.itf.json"
-  if [[ "$mode" == "check" ]]; then
-    if ! cmp -s "$norm" "$dest"; then
-      echo "[DRIFT]     $wit: committed $dest differs from a fresh harvest (rerun without --check)" >&2
-      failures=$((failures + 1))
-      continue
-    fi
-    echo "[OK]        $wit"
+  WITS+=("$wit")
+  if [[ "$HARVEST_JOBS" -gt 1 ]]; then
+    while [[ "$running" -ge "$HARVEST_JOBS" ]]; do
+      wait -n || true
+      running=$((running - 1))
+    done
+    run_one_witness "$wit" "$seed" "$samples" "$steps" &
+    running=$((running + 1))
   else
-    cp "$norm" "$dest"
-    echo "[HARVESTED] $wit -> $dest"
+    run_one_witness "$wit" "$seed" "$samples" "$steps"
   fi
-  harvested=$((harvested + 1))
 done <"$MANIFEST"
+
+if [[ "$HARVEST_JOBS" -gt 1 ]]; then
+  wait || true
+fi
+
+failures=0
+harvested=0
+for wit in "${WITS[@]}"; do
+  [[ -f "$TMP_DIR/$wit.out" ]] && cat "$TMP_DIR/$wit.out"
+  [[ -f "$TMP_DIR/$wit.err" ]] && cat "$TMP_DIR/$wit.err" >&2
+  if [[ "$(cat "$TMP_DIR/$wit.status" 2>/dev/null || echo FAIL)" == "OK" ]]; then
+    harvested=$((harvested + 1))
+  else
+    failures=$((failures + 1))
+  fi
+done
 
 if [[ -n "$only" && "$harvested" -eq 0 && "$failures" -eq 0 ]]; then
   echo "witness '$only' not found in $MANIFEST" >&2

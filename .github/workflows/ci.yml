@@ -79,8 +79,64 @@ jobs:
           bash scripts/quint-random-itf.sh "$RUNNER_TEMP/itf" 0x100 25
           BF_SPINE5_ITF_DIR="$RUNNER_TEMP/itf" cargo test -p lantern-ops --test ops_spine_itf
 
+  spine5-mutants:
+    name: Formal Spec Mutants (Quint Spine 5)
+    runs-on: ubuntu-latest
+    env:
+      QUINT_VERSION: 0.35.0
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Cache npm (pinned Quint)
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: npm-quint-${{ env.QUINT_VERSION }}
+
+      - name: Install pinned Quint
+        run: |
+          npm install --global "@informalsystems/quint@${QUINT_VERSION}"
+          test "$(quint --version | tail -n 1)" = "$QUINT_VERSION"
+          echo "QUINT_BIN=$(command -v quint)" >> "$GITHUB_ENV"
+
       - name: Spec mutation suite (every mutant killed)
         run: bash docs/spec/mutate_ops.sh
+
+  spine6-and-negative-controls:
+    name: Formal Spec (Spine 6) & Negative Controls
+    runs-on: ubuntu-latest
+    env:
+      QUINT_VERSION: 0.35.0
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Cache npm (pinned Quint)
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: npm-quint-${{ env.QUINT_VERSION }}
+
+      - name: Install pinned Quint
+        run: |
+          npm install --global "@informalsystems/quint@${QUINT_VERSION}"
+          test "$(quint --version | tail -n 1)" = "$QUINT_VERSION"
+          echo "QUINT_BIN=$(command -v quint)" >> "$GITHUB_ENV"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
 
       - name: Typecheck Spine 6 transport spec
         run: quint typecheck docs/spec/transport_spine.qnt

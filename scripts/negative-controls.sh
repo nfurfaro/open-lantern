@@ -325,11 +325,11 @@ NC5_REL="docs/spec/ops_spine.qnt"
 restore_clean_file "$NC5_REL"
 
 NC5_OLD='  val inv: bool =
-    inv_c16_burn_commit_provenance and'
+    inv_h03_team_checkins and'
 
 NC5_NEW='  val inv: bool =
     (east.committed.epoch_floor < 0) and
-    inv_c16_burn_commit_provenance and'
+    inv_h03_team_checkins and'
 
 if ! apply_unique_patch "NC5" "$WORK/$NC5_REL" "$NC5_OLD" "$NC5_NEW" >"$NC5_OUT" 2>&1; then
   cat "$NC5_OUT" >&2
