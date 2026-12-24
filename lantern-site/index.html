@@ -573,7 +573,7 @@
   /* Live Portal Screenshots */
   .shot-grid {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(2, 1fr);
     gap: 18px;
   }
 
@@ -996,7 +996,7 @@
         <img class="panel-art" src="img/story-2-setup.jpg" alt="Volunteer hands plugging a compact Raspberry Pi box and LoRa radio into a USB-C power bank" loading="lazy">
         <div class="panel-copy">
           <div class="panel-step">02 &middot; POWER UP &amp; SHARE WI-FI</div>
-          <h3>Power up + 1 USB radio</h3>
+          <h3>Power up + USB radio</h3>
           <p>Plug your Lantern into a USB-C power bank, 12V/solar battery, or generator&mdash;offline Wi-Fi comes up automatically, ready to share with everyone nearby.</p>
         </div>
       </article>
@@ -1052,20 +1052,20 @@
         <div class="step-card">
           <div class="step-num">Step 1 &middot; 5 sec</div>
           <h4>Join &ldquo;Lantern&rdquo; Wi-Fi</h4>
-          <p>Connects to the open shelter Wi-Fi. The phone pops up the Lantern board automatically&mdash;no URL to type, no app to download, no login.</p>
+          <p>Connects to the open shelter Wi-Fi. The phone pops up the Lantern board automatically&mdash;no app or login, and the page shows its own address (<code>http://10.0.0.1</code>) if they close the popup.</p>
           <div class="screen-chip">Captive portal &rarr; /</div>
         </div>
         <div class="step-card">
           <div class="step-num">Step 2 &middot; 15 sec</div>
           <h4>Check In (SAFE / HELP)</h4>
-          <p>Taps their status, types their name and a short note (e.g. &ldquo;Family of 3 at Pine Ridge Arena&rdquo;). Active <strong>NEED HELP</strong> rows pin to the very top.</p>
-          <div class="screen-chip">Roll Call &middot; HELP-first</div>
+          <p>Taps <strong>Check in</strong>, picks their status, and types their name and a short note (e.g. &ldquo;Family of 3 at Pine Ridge Arena&rdquo;). Active <strong>NEED HELP</strong> rows pin to the very top.</p>
+          <div class="screen-chip">/checkin &middot; HELP-first</div>
         </div>
         <div class="step-card">
           <div class="step-num">Step 3 &middot; 20 sec</div>
           <h4>Post a Need or Offer</h4>
-          <p>Posts &ldquo;NEED: baby formula&rdquo; or &ldquo;OFFER: 20L jerry can + chainsaws&rdquo; with a contact note. Immediately visible at this hall and synced to other halls.</p>
-          <div class="screen-chip">Needs &amp; Offers &middot; /rose</div>
+          <p>Taps <strong>Ask or offer</strong> to post &ldquo;NEED: baby formula&rdquo; or &ldquo;OFFER: 20L jerry can&rdquo; with a contact note. Visible at this hall and synced to other halls.</p>
+          <div class="screen-chip">/ask &middot; /rose shortages</div>
         </div>
         <div class="step-card">
           <div class="step-num">Step 4 &middot; Optional</div>
@@ -1092,7 +1092,7 @@
         <div class="step-card">
           <div class="step-num">Step 1 &middot; Zero config</div>
           <h4>See the Hub in Contacts</h4>
-          <p>No custom firmware needed. The shelter&rsquo;s Hub advertises itself on MeshCore (<code>#lantern</code>) or listens on Meshtastic DMs and secondary channel <code>ch1 = &ldquo;lantern&rdquo;</code>.</p>
+          <p>No custom firmware needed. The Hub advertises itself on MeshCore (<code>#lantern</code>) and names its Meshtastic radio <code>Lantern &lt;hall&gt;</code> with a periodic discovery beacon on the default channel so stock users can DM it directly (plus optional <code>ch1 = &ldquo;lantern&rdquo;</code>).</p>
           <div class="screen-chip">Stock MeshCore / Meshtastic</div>
         </div>
         <div class="step-card">
@@ -1211,27 +1211,35 @@
 
     <div class="shot-grid">
       <a class="shot-card" href="img/lantern-board.jpg" target="_blank" rel="noopener">
-        <img src="img/lantern-board.jpg" alt="Lantern main community board showing pinned coordinator bulletin, check-in form, Triage Rose chart, and Needs/Offers cards" loading="lazy">
+        <img src="img/lantern-board.jpg" alt="Lantern phone-first home board showing pinned coordinator notice, Check in and Ask or offer buttons, live counts, and HELP-first roll call" loading="lazy">
         <div class="shot-meta">
-          <div class="shot-route">HOME BOARD &middot; INSTANT LOAD</div>
-          <h3>Roll Call &amp; Triage Rose</h3>
-          <p>Pinned coordinator notice, at-a-glance colorblind-safe Needs vs. Offers chart that spotlights shortages immediately, and HELP-first check-ins.</p>
+          <div class="shot-route">HOME BOARD &middot; /</div>
+          <h3>Phone-First Home Board</h3>
+          <p>Built for small phone screens with Cabin, Lantern, and Maple themes (light &amp; dark), a pinned coordinator notice, one-tap Check In / Ask or Offer, and HELP-first triage.</p>
+        </div>
+      </a>
+      <a class="shot-card" href="img/lantern-rose.jpg" target="_blank" rel="noopener">
+        <img src="img/lantern-rose.jpg" alt="Lantern Needs vs. Offers page showing the colorblind-safe Triage Rose radial chart and per-category shortage bars" loading="lazy">
+        <div class="shot-meta">
+          <div class="shot-route">NEEDS VS. OFFERS &middot; /rose</div>
+          <h3>Triage Rose &amp; Shortage Bars</h3>
+          <p>At-a-glance colorblind-safe Needs vs. Offers chart paired with per-category coverage bars and radio codes so shortages stand out immediately.</p>
         </div>
       </a>
       <a class="shot-card" href="img/lantern-matches.jpg" target="_blank" rel="noopener">
-        <img src="img/lantern-matches.jpg" alt="Lantern Possible Matches view pairing open Needs in orange with local Offers in glacier blue" loading="lazy">
+        <img src="img/lantern-matches.jpg" alt="Lantern Possible Matches view pairing open Needs with matching local Offers by category" loading="lazy">
         <div class="shot-meta">
-          <div class="shot-route">MUTUAL AID &middot; AUTO-MATCHED</div>
+          <div class="shot-route">MUTUAL AID &middot; /matches</div>
           <h3>Instant Need &#8644; Offer Matches</h3>
           <p>Pairs open community requests alongside matching local offers by category so volunteers connect neighbours fast.</p>
         </div>
       </a>
       <a class="shot-card" href="img/lantern-info.jpg" target="_blank" rel="noopener">
-        <img src="img/lantern-info.jpg" alt="Lantern Info and Files page showing BLAKE3-verified Android APK, UF2 radio firmware, offline map, and municipal guide downloads" loading="lazy">
+        <img src="img/lantern-info.jpg" alt="Lantern Info and Files page showing BLAKE3-verified offline maps, emergency guides, Android APK, and radio firmware downloads" loading="lazy">
         <div class="shot-meta">
-          <div class="shot-route">INFO &amp; FILES &middot; BLAKE3 VERIFIED</div>
+          <div class="shot-route">INFO &amp; FILES &middot; /info</div>
           <h3>Offline Info Pack &amp; App Shelf</h3>
-          <p>Download trusted local maps, warming-centre notices, phone apps, and radio updates right over Wi-Fi&mdash;tamper-checked live against each file's BLAKE3 hash.</p>
+          <p>Download trusted local maps, warming-centre notices, phone apps, and radio updates right over Wi-Fi&mdash;tamper-checked live against each file&rsquo;s BLAKE3 hash.</p>
         </div>
       </a>
     </div>
@@ -1330,14 +1338,14 @@
 
           <rect x="14" y="58" width="118" height="44" rx="8" fill="#17223b" stroke="rgba(148,163,184,0.18)"/>
           <text x="24" y="76" fill="#fdba74" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">ZERO-JS BOARD</text>
-          <text x="24" y="92" fill="#cbd5e1" font-family="-apple-system,sans-serif" font-size="10.5">Tiny + Triage Rose</text>
+          <text x="24" y="92" fill="#cbd5e1" font-family="-apple-system,sans-serif" font-size="10.5">Phone-first &middot; &lt;16 KB</text>
 
           <rect x="144" y="58" width="118" height="44" rx="8" fill="#17223b" stroke="rgba(148,163,184,0.18)"/>
           <text x="154" y="76" fill="#7dd3fc" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">VERIFIED PACK</text>
           <text x="154" y="92" fill="#cbd5e1" font-family="-apple-system,sans-serif" font-size="10.5">BLAKE3 .apk / .uf2</text>
 
           <rect x="14" y="110" width="248" height="34" rx="8" fill="#090e1b" stroke="rgba(249,115,22,0.45)"/>
-          <text x="138" y="131" text-anchor="middle" fill="#fb923c" font-family="ui-monospace,monospace" font-size="9.6" font-weight="700">USB RADIO &middot; MESHCORE / MESHTASTIC</text>
+          <text x="138" y="131" text-anchor="middle" fill="#fb923c" font-family="ui-monospace,monospace" font-size="9.4" font-weight="700">USB RADIO(S) &middot; MESHCORE + MESHTASTIC</text>
         </g>
 
         <line x1="596" y1="114" x2="596" y2="72" stroke="#fb923c" stroke-width="3" stroke-linecap="round"/>
