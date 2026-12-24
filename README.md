@@ -9,13 +9,13 @@ Lantern is an offline, zero-JavaScript community check-in board, mutual-aid tria
 - **Hardware:** a spare laptop you already own, or a dedicated Raspberry Pi + prebuilt LoRa radio kit (~$250–$300 CAD all-in). See the [Hardware & Power Guide](docs/reports/LANTERN_HARDWARE_REPORT.html).
 - **License:** Dual-licensed under `MIT OR Apache-2.0`
 
-![Lantern community check-in board, Triage Rose, and Needs & Offers](lantern-site/img/lantern-board.jpg)
+![Lantern phone-first community check-in board](lantern-site/img/lantern-board.jpg)
 
 ## What Lantern Does
 
-- **Zero-JS Web Portal (`<16 KB` first load):** Serves HELP-first Roll Call (`1,024` guests per hall by default, configurable up to `4,096` with `--max-guests`; `N ×` that across synced halls), Needs & Offers mutual-aid matching with poster contact info, pinned Official Notices, and a colorblind-safe Needs vs. Offers SVG chart that loads instantly on any phone over local Wi-Fi.
+- **Phone-First Zero-JS Web Portal (`<16 KB` first load):** Serves HELP-first Roll Call (`1,024` guests per hall by default, configurable up to `4,096` with `--max-guests`; `N ×` that across synced halls), Needs & Offers mutual-aid matching with poster contact info, pinned Official Notices, Cabin/Lantern/Maple light & dark themes, and a colorblind-safe Needs vs. Offers Triage Rose SVG chart (`/rose`) that loads instantly on any phone over local Wi-Fi.
 - **Verified Offline Shelf (`/blob/<blake3>`):** Distributes local emergency maps, guides, Android `.apk` installers, and radio `.uf2` firmware over Wi-Fi—each checked live against its 32-byte BLAKE3 hash.
-- **DM the Hub from Any Stock Radio:** Field users privately DM the Hub `HELP`, `SAFE`, `EVAC`, `NEED …`, `OFFER …` (or `FOR Name: …` to check someone else in; `URGENT` / `SOS` flag priority) from an unmodified MeshCore or Meshtastic handheld. The entry lands on the board and the sender gets a private `OK: logged on <hall>` reply. When a Desk volunteer locks a Need ↔ Offer match, both radio users get a private DM.
+- **DM the Hub from Any Stock Radio:** Field users privately DM the Hub `HELP`, `SAFE`, `EVAC`, `NEED …`, `OFFER …` (or `FOR Name: …` to check someone else in; `URGENT` / `SOS` flag priority) from an unmodified MeshCore or Meshtastic handheld. On Meshtastic, the Hub auto-names its radio `Lantern <hall>` and sends a periodic discovery beacon on the default channel so stock users can DM it without extra setup. The entry lands on the board and the sender gets a private `OK: logged on <hall>` reply. When a Desk volunteer locks a Need ↔ Offer match, both radio users get a private DM.
 - **Stock MeshCore & Meshtastic LoRa Bridge & Sync:** Connects over USB serial to stock MeshCore Companion radios (DMs + `#lantern`), stock Meshtastic radios (DMs + secondary `ch1 = "lantern"` via `TEXT_MESSAGE_APP` + `PRIVATE_APP 256`), or **both simultaneously** on one Hub to bridge Roll Call, Mutual-Aid posts, and Official Notices between MeshCore and Meshtastic halls and handhelds.
 - **Zero-Code Multi-Hall Linking & Wi-Fi / HaLow UDP Sync:** Pre-pair a whole town's shelters before a storm (`--init-fleet`), or tap `[ Link & Sync ]` in `/desk` on live `HubBeaconV1` discovery frames—with automatic `Adopt & Merge`, eager push, RFC 6206 Trickle suppression, and order-independent CRDT convergence.
 - **Encrypted Local Vault (`LNVT1`):** Persists hub keys, encrypted ownership tables, and ops WAL in an atomic `0600` encrypted vault (raw 32-byte keyfile or Argon2id + BLAKE3-SIV-ChaCha20) with `0600` sidecars.
@@ -106,7 +106,7 @@ lantern --vault lantern.enc --channel pine-ridge --listen 0.0.0.0:8080 \
   --meshtastic-port /dev/ttyUSB0 --meshtastic-mode bridge
 ```
 
-- Field radios DM the Hub directly (both MeshCore and Meshtastic); the Hub sends a startup advert so nearby MeshCore users see it as a contact.
+- Field radios DM the Hub directly (both MeshCore and Meshtastic); the Hub sends a startup advert on MeshCore, and on Meshtastic auto-names its radio `Lantern <hall>` and sends a periodic discovery beacon on the primary channel (`--meshtastic-name-radio`, `--meshtastic-beacon-interval-secs`).
 - MeshCore auto-provisions `#lantern` on `ch1` (`--channel-idx 1`).
 - Meshtastic auto-provisions secondary channel `ch1 = "lantern"` (`PSK = SHA256("#lantern")[0..16]`) so primary `ch0` (`LongFast`) is never spammed with raw sync frames.
 - Radio modes (`--meshcore-mode` / `--meshtastic-mode`): `bridge` (default: DMs + channel text + sync), `dm-only` (private DMs + sync; channel text ignored), or `sync-only` (for a second Hub within the same RF footprint, to avoid duplicate text ingestion while keeping full raw sync active).
