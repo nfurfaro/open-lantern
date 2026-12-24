@@ -26,7 +26,7 @@ Because Lantern runs completely offline without internet certificate authorities
 - Sign into `/desk` over a **trusted link** whenever possible—ideally wired Ethernet or a **WPA2/WPA3-protected** Wi-Fi network rather than an open AP.
 - Never print the desk PIN on public signs or embed it in a QR code; share it in person only with trusted coordinators.
 - If you suspect the desk PIN has leaked or a volunteer's device was lost, stop the Hub, delete the `.desk` file, and restart with `--init` to generate a fresh PIN (restarting also invalidates all active in-memory desk sessions).
-- See [docs/guides/HUB_DESK_SIGN_IN.md](docs/guides/HUB_DESK_SIGN_IN.md#7-security-notes-read-before-a-real-deployment) for operational guidance.
+- See [docs/guides/HUB_DESK_SIGN_IN.md](docs/guides/HUB_DESK_SIGN_IN.md#9-security-notes) for operational guidance.
 
 ## Known Limitation: Cleartext Over-the-Air RF & Local UDP Sync
 

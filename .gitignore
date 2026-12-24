@@ -5,6 +5,7 @@
 *.desk
 *.guests
 *.posts
+*.last-save
 *.lock
 !Cargo.lock
 *.tmp

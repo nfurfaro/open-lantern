@@ -3,21 +3,32 @@
 //! All transitions are pure: `step(&OpsState, OpsEvent) -> (OpsState, Vec<OpsEffect>)`.
 //! Zero `HashMap`/`HashSet`, zero wall-clock calls, zero ambient RNG.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use lantern_crypto::{MaskKeypair, verify_pq_burn_preimage};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::sync::{compact_op_log, compute_repair_ops, compute_repair_pq_burns, resolve_prefix8};
+use crate::codebook::QCode;
+use crate::roster::{
+    EffectiveRoster, MAX_ROSTER_VOUCHES_PER_VOUCHER, RosterVouchEdges, SelfBurnCommits,
+    compute_effective_roster, join_roster_vouch, join_self_burn_commit, self_burn_commits_of,
+    verify_roster_vouch,
+};
+use crate::sync::{
+    compact_op_log, compute_repair_ops, compute_repair_pq_burns, known_hub_relays,
+    resolve_known_hub, resolve_prefix8,
+};
 use crate::types::{
     BlobHash, BlobPinEntry, BlobPinRecord, BlobPinView, BoardKey, BulletinRecord, BulletinView,
     ChannelAuthMode, CheckInRecord, CheckInView, ClearQuarantineAction, ClockBadge,
     DEFAULT_MAX_BLOBS_PER_MEMBER, DEFAULT_MAX_EPOCH_STEP_DAYS, DEFAULT_MAX_GUESTS_PER_HUB,
-    DEFAULT_MAX_POST_SLOTS, DEFAULT_MAX_TEAMS_PER_HUB, FlockTag, MAX_TX_ATOMS, MAX_WIRE_GUEST_SLOT,
-    OpHash, OpsAlarmReason, OpsAtom, OpsEffect, OpsEvent, PeerId, PostAssignmentRecord, PostKind,
-    PostLifecycleView, PostSlotRecord, PostView, ProjectedView, SubjectKey, TaskState,
-    TeamCheckInRecord, TeamKey, TeamView, TrustBadge, Urgency, WelfareStatus,
+    DEFAULT_MAX_POST_SLOTS, DEFAULT_MAX_TEAMS_PER_HUB, FlockTag, GeoPoint, MAX_TX_ATOMS,
+    MAX_WIRE_GUEST_SLOT, OpHash, OpsAlarmReason, OpsAtom, OpsEffect, OpsEvent, PeerId,
+    PostAssignmentRecord, PostKind, PostLifecycleView, PostSlotRecord, PostView, ProjectedView,
+    SubjectKey, TaskState, TeamCheckInRecord, TeamKey, TeamView, TrustBadge, Urgency,
+    WelfareStatus,
 };
 use crate::wire::{
     OpsAtomWire, PqBurnRevocationV1, SIGNED_TX_MAX_ATOMS_BYTES, SignedOpsTxV1, WireError,
@@ -55,6 +66,10 @@ const fn default_max_teams_per_hub() -> u8 {
     DEFAULT_MAX_TEAMS_PER_HUB
 }
 
+const fn default_max_roster_vouches_per_voucher() -> u16 {
+    MAX_ROSTER_VOUCHES_PER_VOUCHER
+}
+
 /// Parameterizable configuration for [`OpsState`], supporting both production defaults
 /// (`32` guest slots/Hub, `32` post slots/member, `32` blob pins/member) and exact Spine 5 Quint ITF replay (`2` / `2` / `2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +85,9 @@ pub struct OpsConfig {
     pub max_blobs_per_member: u8,
     #[serde(default = "default_max_teams_per_hub")]
     pub max_teams_per_hub: u8,
+    /// Per-voucher cap on stored `D15` lineage edges (`P5`); overflow keeps the lowest `PeerId`s.
+    #[serde(default = "default_max_roster_vouches_per_voucher")]
+    pub max_roster_vouches_per_voucher: u16,
     pub max_epoch_step_days: u32,
     /// When `true` (production default), superseded transactions are pruned from `op_log` on commit.
     pub compact_op_log: bool,
@@ -100,6 +118,7 @@ impl OpsConfig {
             max_post_slots: DEFAULT_MAX_POST_SLOTS,
             max_blobs_per_member: DEFAULT_MAX_BLOBS_PER_MEMBER,
             max_teams_per_hub: DEFAULT_MAX_TEAMS_PER_HUB,
+            max_roster_vouches_per_voucher: MAX_ROSTER_VOUCHES_PER_VOUCHER,
             max_epoch_step_days: DEFAULT_MAX_EPOCH_STEP_DAYS,
             compact_op_log: true,
             pq_burn_commits: BTreeMap::new(),
@@ -125,6 +144,7 @@ impl OpsConfig {
             max_post_slots: 2,
             max_blobs_per_member: 2,
             max_teams_per_hub: 2,
+            max_roster_vouches_per_voucher: 1,
             max_epoch_step_days: DEFAULT_MAX_EPOCH_STEP_DAYS,
             compact_op_log: false,
             pq_burn_commits: BTreeMap::new(),
@@ -159,6 +179,14 @@ pub struct CommittedOpsStore {
     /// Verified public 32-byte PQ burn preimage proofs replicated across islands (`D14`).
     #[serde(default)]
     pub pq_burn_proofs: BTreeMap<PeerId, [u8; 32]>,
+    /// Verified signed `0x28 RosterVouchV1` lineage edges (`D15`, `D16`). `#[serde(default)]`
+    /// loads pre-`D16` snapshots with no edges; older builds ignore the field.
+    #[serde(default)]
+    pub roster_vouches: RosterVouchEdges,
+    /// PQ burn commitments signed by the peer they belong to (`C16`). `#[serde(default)]` loads
+    /// older snapshots with none; peers re-announce theirs.
+    #[serde(default, with = "serde_entry_btree")]
+    pub self_burn_commits: SelfBurnCommits,
     pub op_log: BTreeMap<OpHash, SignedOpsTxV1>,
 }
 
@@ -175,6 +203,8 @@ impl CommittedOpsStore {
             bulletins: BTreeMap::new(),
             teams: BTreeMap::new(),
             pq_burn_proofs: BTreeMap::new(),
+            roster_vouches: BTreeMap::new(),
+            self_burn_commits: BTreeMap::new(),
             op_log: BTreeMap::new(),
         }
     }
@@ -197,6 +227,46 @@ pub struct OpsState {
     pub staged: Option<StagedOpsDelta>,
 }
 
+/// Every principal referenced by `store`: roll-call subjects, signers and Coordinator marks;
+/// board authors, responders, closers and task assignees; blob pinners; bulletin and team
+/// registers; burned peers; op-log signers; and lineage-edge endpoints (`D15` residue scan).
+fn store_principals(store: &CommittedOpsStore) -> BTreeSet<PeerId> {
+    let mut out = BTreeSet::new();
+    for (subj, rec) in &store.roll_call {
+        match subj {
+            SubjectKey::Member(p) => out.insert(*p),
+            SubjectKey::Guest { hub, .. } => out.insert(*hub),
+        };
+        out.insert(rec.signer);
+        out.extend(rec.dismissed_by.iter().copied());
+        out.extend(rec.ver_cleared_by.keys().copied());
+        out.extend(rec.ver_dismissed_by.keys().copied());
+    }
+    for (key, rec) in &store.board {
+        out.insert(key.author);
+        out.extend(rec.responders.keys().copied());
+        out.extend(rec.coord_closers.keys().copied());
+        out.extend(rec.assignments.keys().copied());
+    }
+    for rec in store.blob_pins.values() {
+        out.extend(rec.pinners.iter().copied());
+        out.extend(rec.pinner_entries.keys().copied());
+    }
+    out.extend(store.bulletins.keys().copied());
+    for (key, rec) in &store.teams {
+        out.insert(key.hub);
+        out.insert(rec.signer);
+    }
+    out.extend(store.pq_burn_proofs.keys().copied());
+    out.extend(store.self_burn_commits.keys().map(|(peer, _)| *peer));
+    out.extend(store.op_log.values().map(|tx| tx.signer));
+    for (voucher, edges) in &store.roster_vouches {
+        out.insert(*voucher);
+        out.extend(edges.keys().copied());
+    }
+    out
+}
+
 impl OpsState {
     /// Construct a fresh node state starting at `initial_epoch_floor`.
     pub fn new(config: OpsConfig, initial_epoch_floor: u32) -> Self {
@@ -208,11 +278,82 @@ impl OpsState {
         }
     }
 
+    /// True if `preimage` opens a burn commitment for `target` set by the Desk
+    /// (`config.pq_burn_commits`) or signed by `target` itself (`C16`).
+    fn burn_preimage_is_accepted(&self, target: &PeerId, preimage: &[u8; 32]) -> bool {
+        self.config
+            .pq_burn_commits
+            .get(target)
+            .into_iter()
+            .chain(self_burn_commits_of(
+                &self.committed.self_burn_commits,
+                target,
+            ))
+            .any(|commit| verify_pq_burn_preimage(target.as_bytes(), preimage, commit))
+    }
+
+    /// `D15` effective roster over the committed lineage edges.
+    ///
+    /// Once any lineage edge exists, `revoked` also covers every principal the committed store
+    /// still references (rows, marks, registers, op signers) that is no longer effective. A peer
+    /// whose only edge was evicted by the per-voucher cap is "a vouched peer that is no longer
+    /// effective" too: without this, its residue would keep projecting `Verified` and its ops
+    /// would stay in the sync digest that no peer can accept (`P2`, `P6`, `P7`).
+    pub fn effective_roster(&self) -> EffectiveRoster {
+        let mut eff = compute_effective_roster(
+            &self.config,
+            &self.committed.roster_vouches,
+            &self.blocked_latch,
+        );
+        if !self.committed.roster_vouches.is_empty() {
+            let unrooted: Vec<PeerId> = store_principals(&self.committed)
+                .into_iter()
+                .filter(|p| {
+                    !(eff.members.contains(p)
+                        || eff.hub_relays.contains(p)
+                        || eff.coordinators.contains(p))
+                })
+                .collect();
+            eff.revoked.extend(unrooted);
+        }
+        eff
+    }
+
+    /// `(effective config, revoked set)` used wherever the engine previously consulted
+    /// `(config, blocked_latch)` for trust (`D15`). Borrows when there are no lineage edges.
+    pub(crate) fn lineage(&self) -> (Cow<'_, OpsConfig>, Cow<'_, BTreeSet<PeerId>>) {
+        if self.committed.roster_vouches.is_empty() {
+            return (
+                Cow::Borrowed(&self.config),
+                Cow::Borrowed(&self.blocked_latch),
+            );
+        }
+        let eff = self.effective_roster();
+        (
+            Cow::Owned(eff.apply_to(&self.config)),
+            Cow::Owned(eff.revoked),
+        )
+    }
+
+    /// `D15` revocation filter: `blocked_latch` ∪ vouched peers with no live lineage.
+    pub fn revoked_set(&self) -> Cow<'_, BTreeSet<PeerId>> {
+        self.lineage().1
+    }
+
+    /// Everyone whose coordinator marks do not count right now (`C6`, `C22`): the revoked set
+    /// plus every known peer who is not a coordinator.
+    pub fn sidelined_set(&self) -> BTreeSet<PeerId> {
+        let (config, revoked) = self.lineage();
+        sidelined_peers(&config, &revoked)
+    }
+
     /// Select the next bounded guest slot for `hub`, protecting active non-dismissed `Help` rows (`C2`).
     pub fn select_guest_slot(&self, hub: PeerId) -> u16 {
+        let (config, revoked) = self.lineage();
         select_hub_guest_slot_live(
             &self.committed,
-            &self.blocked_latch,
+            &unhubbed_peers(&config, &self.committed, &revoked),
+            &sidelined_peers(&config, &revoked),
             hub,
             self.config.max_guests_per_hub,
         )
@@ -222,7 +363,8 @@ impl OpsState {
     pub fn select_post_slot(&self, author: PeerId) -> (u8, u32, u32) {
         select_author_post_slot(
             &self.committed,
-            &self.blocked_latch,
+            &self.revoked_set(),
+            &self.sidelined_set(),
             author,
             self.config.max_post_slots,
         )
@@ -238,14 +380,19 @@ impl OpsState {
         atoms: &[OpsAtom],
     ) -> Result<SignedOpsTxV1, WireError> {
         let wire_atoms: Vec<OpsAtomWire> = atoms.iter().map(OpsAtomWire::from).collect();
-        SignedOpsTxV1::sign(
+        let tx = SignedOpsTxV1::sign(
             keypair,
             &self.config.channel_id,
             self.committed.local_inc,
             self.committed.local_seq.saturating_add(1),
             epoch_day,
             wire_atoms,
-        )
+        )?;
+        // `C23`: every node would refuse it, this one included. Use [`split_by_standing`].
+        if tx.standing().is_none() {
+            return Err(WireError::MixedStanding);
+        }
+        Ok(tx)
     }
 
     /// Allocate a bounded guest slot for `hub_keypair` (`C2`) and sign a `GuestCheckIn` tx.
@@ -269,16 +416,17 @@ impl OpsState {
     }
 
     /// Self-excluding next bulletin Lamport counter for `author`: one above the highest counter
-    /// held by any OTHER unblocked coordinator (`F-06`, `C8`, `C9`, `P1`).
+    /// held by any OTHER live coordinator (`F-06`, `C8`, `C9`, `P1`).
     ///
     /// Excluding `author` as well as `blocked_latch` is 100% order-independent because `author`'s
     /// new `(inc, seq + 1)` transaction overwrites `author`'s own register on every replica,
     /// eliminating contagious `u32::MAX` self-pinning after `BlockPeer(rogue)`.
     pub fn next_bulletin_lamport_for(&self, author: PeerId) -> Result<u32, WireError> {
+        let sidelined = self.sidelined_set();
         self.committed
             .bulletins
             .iter()
-            .filter(|(coord, _)| **coord != author && !self.blocked_latch.contains(coord))
+            .filter(|(coord, _)| **coord != author && !sidelined.contains(coord))
             .map(|(_, rec)| rec.lamport)
             .max()
             .unwrap_or(0)
@@ -407,13 +555,20 @@ pub fn select_hub_guest_slot(
     max_guests_per_hub: u16,
 ) -> u16 {
     let empty_blocked = BTreeSet::new();
-    select_hub_guest_slot_live(store, &empty_blocked, hub, max_guests_per_hub)
+    select_hub_guest_slot_live(
+        store,
+        &empty_blocked,
+        &empty_blocked,
+        hub,
+        max_guests_per_hub,
+    )
 }
 
 /// Block-aware variant of [`select_hub_guest_slot`] accounting for coordinator `dismissed_by` sets (`C2`, `C6`).
 pub fn select_hub_guest_slot_live(
     store: &CommittedOpsStore,
-    blocked: &BTreeSet<PeerId>,
+    revoked: &BTreeSet<PeerId>,
+    sidelined: &BTreeSet<PeerId>,
     hub: PeerId,
     max_guests_per_hub: u16,
 ) -> u16 {
@@ -434,7 +589,8 @@ pub fn select_hub_guest_slot_live(
 
     for slot in 0..cap {
         let rec = &store.roll_call[&SubjectKey::Guest { hub, slot }];
-        let is_help = rec.status == WelfareStatus::Help && !rec.is_dismissed_live(blocked);
+        let is_help =
+            rec.status == WelfareStatus::Help && !rec.is_dismissed_live(revoked, sidelined);
         let ver = (rec.inc, rec.seq);
         let better = if !is_help && best_is_help {
             true
@@ -452,22 +608,80 @@ pub fn select_hub_guest_slot_live(
     best_slot
 }
 
+/// Everyone whose coordinator marks do not count under `config` (the effective roster) and its
+/// `revoked` set: the revoked, and known peers without the coordinator role (`C6`, `C22`).
+pub fn sidelined_peers(config: &OpsConfig, revoked: &BTreeSet<PeerId>) -> BTreeSet<PeerId> {
+    let mut out = revoked.clone();
+    out.extend(
+        config
+            .members
+            .iter()
+            .chain(&config.hub_relays)
+            .filter(|p| !config.coordinators.contains(p)),
+    );
+    out
+}
+
+/// Everyone whose guest rows are residue under `config` (the effective roster) and its `revoked`
+/// set (`C2`, `C15`, `D15`): the revoked and, once lineage edges exist, every Hub holding a guest
+/// row that is not an effective Hub now. This is the Hub-role analog of [`sidelined_peers`]: a
+/// vouched Hub can lose the Hub role and stay a live member, and its guests then count only
+/// through a live coordinator's exact `Keep`, while slot-wide dismissals apply to them.
+fn unhubbed_peers(
+    config: &OpsConfig,
+    store: &CommittedOpsStore,
+    revoked: &BTreeSet<PeerId>,
+) -> BTreeSet<PeerId> {
+    let mut out = revoked.clone();
+    if !store.roster_vouches.is_empty() {
+        for subj in store.roll_call.keys() {
+            if let SubjectKey::Guest { hub, .. } = subj
+                && !config.hub_relays.contains(hub)
+            {
+                out.insert(*hub);
+            }
+        }
+    }
+    out
+}
+
+/// Split `atoms` into the groups that may each travel in one transaction signed by `signer`
+/// (`C23`): atoms that share a standing, in first-appearance order.
+pub fn split_by_standing(signer: &PeerId, atoms: &[OpsAtom]) -> Vec<Vec<OpsAtom>> {
+    let mut groups: Vec<(crate::wire::AtomStanding, Vec<OpsAtom>)> = Vec::new();
+    for atom in atoms {
+        let standing = OpsAtomWire::from(atom).standing(signer);
+        match groups.iter_mut().find(|(s, _)| *s == standing) {
+            Some((_, group)) => group.push(atom.clone()),
+            None => groups.push((standing, vec![atom.clone()])),
+        }
+    }
+    groups.into_iter().map(|(_, group)| group).collect()
+}
+
 /// Reuse priority for board slots (`C5`, `D8`):
 /// `Unused(0) < Closed(1) < Answered(2) < Open Offer(3) < Unconfirmed Standard Need(4)
 ///  < Unconfirmed Urgent Need(5) < Unconfirmed Emergency Need(6) < Confirmed Need(7)`.
-pub fn slot_reuse_priority(rec: &PostSlotRecord, blocked: &BTreeSet<PeerId>) -> u8 {
-    if !rec.has_open_body {
+///
+/// `revoked` filters members' answers, `sidelined` filters coordinator marks (`C22`).
+pub fn slot_reuse_priority(
+    rec: &PostSlotRecord,
+    author: &PeerId,
+    revoked: &BTreeSet<PeerId>,
+    sidelined: &BTreeSet<PeerId>,
+) -> u8 {
+    if !rec.has_open_body() {
         return 0;
     }
-    let is_closed = rec.author_closed || rec.coord_closers.iter().any(|c| !blocked.contains(c));
-    let is_answered = rec.responders.iter().any(|r| !blocked.contains(r));
+    let is_closed = rec.is_author_closed() || !rec.coord_closers_live(sidelined).is_empty();
+    let is_answered = !rec.responders_live(revoked).is_empty();
     if is_closed {
         1
     } else if is_answered {
         2
     } else if rec.post_kind == PostKind::Offer {
         3
-    } else if rec.is_confirmed_live(blocked) {
+    } else if rec.is_confirmed_live(author, sidelined) {
         7
     } else {
         match rec.urgency {
@@ -481,7 +695,8 @@ pub fn slot_reuse_priority(rec: &PostSlotRecord, blocked: &BTreeSet<PeerId>) -> 
 /// C5: Pick a post slot in `0..max_post_slots` for `author`, returning `(slot, next_slot_inc, next_slot_seq)`.
 pub fn select_author_post_slot(
     store: &CommittedOpsStore,
-    blocked: &BTreeSet<PeerId>,
+    revoked: &BTreeSet<PeerId>,
+    sidelined: &BTreeSet<PeerId>,
     author: PeerId,
     max_post_slots: u8,
 ) -> (u8, u32, u32) {
@@ -494,7 +709,7 @@ pub fn select_author_post_slot(
     for slot in 0..cap {
         let key = BoardKey { author, slot };
         let rec = store.board.get(&key).unwrap_or(&empty);
-        let prio = slot_reuse_priority(rec, blocked);
+        let prio = slot_reuse_priority(rec, &author, revoked, sidelined);
         let ver = (rec.slot_inc, rec.slot_seq);
         if prio < best_prio || (prio == best_prio && ver < best_ver) {
             chosen = slot;
@@ -525,6 +740,7 @@ pub fn select_author_post_slot(
 /// Resolve and authorize a single wire atom for `signer` (`P2`, `P4`, `C1`, `C2`).
 fn resolve_and_authorize_atom(
     config: &OpsConfig,
+    known_hubs: &BTreeSet<PeerId>,
     signer: PeerId,
     atom: &OpsAtomWire,
 ) -> Option<OpsAtom> {
@@ -648,20 +864,12 @@ fn resolve_and_authorize_atom(
                 filename: filename.clone(),
             })
         }
-        OpsAtomWire::ClearQuarantine {
-            action,
-            hub_prefix,
-            slot,
-        } => {
+        OpsAtomWire::DismissQuarantined { hub_prefix, slot } => {
             if !config.coordinators.contains(&signer) || *slot > MAX_WIRE_GUEST_SLOT {
                 return None;
             }
-            let hub = resolve_prefix8(&config.hub_relays, hub_prefix)?;
-            Some(OpsAtom::ClearQuarantine {
-                action: *action,
-                hub,
-                slot: *slot,
-            })
+            let hub = resolve_known_hub(&config.hub_relays, known_hubs, hub_prefix)?;
+            Some(OpsAtom::DismissQuarantined { hub, slot: *slot })
         }
         OpsAtomWire::SetBulletin { lamport, body } => {
             // C8: ONLY designated Coordinators can pin or clear the bulletin.
@@ -700,8 +908,8 @@ fn resolve_and_authorize_atom(
                 post_kind: *post_kind,
                 q_code: *q_code,
                 urgency: *urgency,
-                // Only designated coordinators may set `confirmed = true` on publish.
-                confirmed: *confirmed && config.coordinators.contains(&signer),
+                // Kept as signed; it counts only while the author is a live coordinator (`C22`).
+                confirmed: *confirmed,
                 geo: *geo,
                 place: place.clone(),
                 body: body.clone(),
@@ -776,7 +984,7 @@ fn resolve_and_authorize_atom(
             {
                 return None;
             }
-            let hub = resolve_prefix8(&config.hub_relays, hub_prefix)?;
+            let hub = resolve_known_hub(&config.hub_relays, known_hubs, hub_prefix)?;
             Some(OpsAtom::SetGuestDisposition {
                 action: *action,
                 hub,
@@ -793,6 +1001,7 @@ fn resolve_and_authorize_atom(
 /// `1..=4` atoms, and authorization of EVERY atom before mutating a single field.
 fn validate_and_resolve_tx(
     config: &OpsConfig,
+    known_hubs: &BTreeSet<PeerId>,
     blocked: &BTreeSet<PeerId>,
     tx: &SignedOpsTxV1,
 ) -> Option<(OpHash, Vec<OpsAtom>)> {
@@ -807,14 +1016,67 @@ fn validate_and_resolve_tx(
     {
         return None;
     }
+    // `C23`: every atom must wait on the same standing.
+    tx.standing()?;
     tx.verify(&config.channel_id).ok()?;
     let op_hash = tx.op_hash().ok()?;
 
     let mut resolved = Vec::with_capacity(tx.atoms.len());
     for atom in &tx.atoms {
-        resolved.push(resolve_and_authorize_atom(config, tx.signer, atom)?);
+        let auth = resolve_and_authorize_atom(config, known_hubs, tx.signer, atom)?;
+        resolved.push(auth);
     }
     Some((op_hash, resolved))
+}
+
+/// Body fields of a post in whole-atom tie-break order (`F-01`).
+fn post_body_rank(
+    rec: &PostSlotRecord,
+) -> (u8, u8, bool, QCode, &str, &str, &str, Option<GeoPoint>, u32) {
+    (
+        rec.post_kind.rank(),
+        rec.urgency.to_bits(),
+        rec.confirmed,
+        rec.q_code,
+        rec.body.as_str(),
+        rec.place.as_str(),
+        rec.contact.as_str(),
+        rec.geo,
+        rec.epoch_day,
+    )
+}
+
+/// Join an author's `OpenPost` body into its slot (`C5`, `F-01`, `C18`). Only this sets the
+/// slot's version; marks that were waiting for `incoming`'s version start to count, and marks
+/// for older versions are dropped.
+fn merge_open_post(store: &mut CommittedOpsStore, bkey: BoardKey, incoming: PostSlotRecord) {
+    let rec = store
+        .board
+        .entry(bkey)
+        .or_insert_with(PostSlotRecord::empty);
+    let replace_body = match incoming.version().cmp(&rec.version()) {
+        Ordering::Greater => true,
+        Ordering::Equal => post_body_rank(&incoming) > post_body_rank(rec),
+        Ordering::Less => false,
+    };
+    if replace_body {
+        *rec = PostSlotRecord {
+            responders: std::mem::take(&mut rec.responders),
+            author_closed: rec.author_closed,
+            coord_closers: std::mem::take(&mut rec.coord_closers),
+            assignments: std::mem::take(&mut rec.assignments),
+            ..incoming
+        };
+        rec.prune_stale_marks();
+    }
+}
+
+/// Raise `who`'s mark register to `version` if that is newer (`C18`).
+fn raise_mark<V: Ord + Copy>(marks: &mut BTreeMap<PeerId, V>, who: PeerId, version: V) {
+    let cur = marks.entry(who).or_insert(version);
+    if version > *cur {
+        *cur = version;
+    }
 }
 
 fn apply_atom(
@@ -829,55 +1091,34 @@ fn apply_atom(
             q_code,
             note,
         } => {
-            let subj = SubjectKey::Member(tx.signer);
-            let incoming = CheckInRecord {
-                inc: tx.inc,
-                seq: tx.seq,
-                has_body: true,
-                status: *status,
-                q_code: *q_code,
-                handle: String::new(),
-                note: note.clone(),
-                epoch_day: tx.epoch_day,
-                signer: tx.signer,
-                cleared_quarantine: false,
-                dismissed: false,
-                cleared_by: BTreeSet::new(),
-                dismissed_by: BTreeSet::new(),
-                ver_cleared_by: BTreeSet::new(),
-                ver_dismissed_by: BTreeSet::new(),
+            let rec = store
+                .roll_call
+                .entry(SubjectKey::Member(tx.signer))
+                .or_insert_with(|| CheckInRecord::empty_placeholder(tx.signer));
+            let replace_body = match (tx.inc, tx.seq).cmp(&rec.version()) {
+                Ordering::Greater => true,
+                // F-01: Whole-atom deterministic tuple tie-break (zero Franken-record field tearing).
+                Ordering::Equal => {
+                    (status.rank(), *q_code, note.as_str(), tx.epoch_day)
+                        > (
+                            rec.status.rank(),
+                            rec.q_code,
+                            rec.note.as_str(),
+                            rec.epoch_day,
+                        )
+                }
+                Ordering::Less => false,
             };
-            match store.roll_call.get(&subj) {
-                None => {
-                    store.roll_call.insert(subj, incoming);
-                }
-                Some(cur) => {
-                    if pair_gt_u64(incoming.inc, incoming.seq, cur.inc, cur.seq) {
-                        store.roll_call.insert(subj, incoming);
-                    } else if incoming.inc == cur.inc && incoming.seq == cur.seq {
-                        // F-01: Whole-atom deterministic tuple tie-break (zero Franken-record field tearing).
-                        let replace_body = !cur.has_body
-                            || (status.rank(), *q_code, note.as_str(), tx.epoch_day)
-                                > (
-                                    cur.status.rank(),
-                                    cur.q_code,
-                                    cur.note.as_str(),
-                                    cur.epoch_day,
-                                );
-                        if replace_body {
-                            let merged = CheckInRecord {
-                                cleared_quarantine: cur.cleared_quarantine,
-                                dismissed: cur.dismissed,
-                                cleared_by: cur.cleared_by.clone(),
-                                dismissed_by: cur.dismissed_by.clone(),
-                                ver_cleared_by: cur.ver_cleared_by.clone(),
-                                ver_dismissed_by: cur.ver_dismissed_by.clone(),
-                                ..incoming
-                            };
-                            store.roll_call.insert(subj, merged);
-                        }
-                    }
-                }
+            if replace_body {
+                rec.inc = tx.inc;
+                rec.seq = tx.seq;
+                rec.status = *status;
+                rec.q_code = *q_code;
+                rec.handle = String::new();
+                rec.note = note.clone();
+                rec.epoch_day = tx.epoch_day;
+                rec.signer = tx.signer;
+                rec.prune_stale_marks();
             }
         }
         OpsAtom::GuestCheckIn {
@@ -886,60 +1127,41 @@ fn apply_atom(
             handle,
             note,
         } => {
-            let subj = SubjectKey::Guest {
-                hub: tx.signer,
-                slot: *slot,
-            };
-            let mut incoming = CheckInRecord {
-                inc: tx.inc,
-                seq: tx.seq,
-                has_body: true,
-                status: *status,
-                q_code: crate::codebook::QCode::NONE,
-                handle: handle.clone(),
-                note: note.clone(),
-                epoch_day: tx.epoch_day,
-                signer: tx.signer,
-                cleared_quarantine: false,
-                dismissed: false,
-                cleared_by: BTreeSet::new(),
-                dismissed_by: BTreeSet::new(),
-                ver_cleared_by: BTreeSet::new(),
-                ver_dismissed_by: BTreeSet::new(),
-            };
-            match store.roll_call.get(&subj) {
-                None => {
-                    store.roll_call.insert(subj, incoming);
+            // P1 + C2 + C15: slot-wide `0x07` dismissals outlive slot reuse, and coordinator
+            // marks that arrived first wait in the placeholder for their version (`C18`).
+            let rec = store
+                .roll_call
+                .entry(SubjectKey::Guest {
+                    hub: tx.signer,
+                    slot: *slot,
+                })
+                .or_insert_with(|| CheckInRecord::empty_placeholder(tx.signer));
+            let replace_body = match (tx.inc, tx.seq).cmp(&rec.version()) {
+                // F-05: marks for the older occupant are pruned, so a new guest in
+                // `(hub, slot)` is never poisoned.
+                Ordering::Greater => true,
+                // F-01: Whole-atom tuple tie-break on body fields.
+                Ordering::Equal => {
+                    (status.rank(), handle.as_str(), note.as_str(), tx.epoch_day)
+                        > (
+                            rec.status.rank(),
+                            rec.handle.as_str(),
+                            rec.note.as_str(),
+                            rec.epoch_day,
+                        )
                 }
-                Some(cur) => {
-                    // P1 + C2 + C10: Preserve legacy slot-wide `0x07` `cleared_by` / `dismissed_by` sets.
-                    incoming.cleared_quarantine = cur.cleared_quarantine;
-                    incoming.dismissed = cur.dismissed;
-                    incoming.cleared_by = cur.cleared_by.clone();
-                    incoming.dismissed_by = cur.dismissed_by.clone();
-                    if pair_gt_u64(incoming.inc, incoming.seq, cur.inc, cur.seq) {
-                        // F-05: Strictly newer `(inc', seq') > (cur.inc, cur.seq)` resets
-                        // version-bound `ver_cleared_by` and `ver_dismissed_by` to empty so
-                        // future occupants of `(hub, slot)` are NEVER poisoned!
-                        store.roll_call.insert(subj, incoming);
-                    } else if incoming.inc == cur.inc && incoming.seq == cur.seq {
-                        // F-01 + F-05: Whole-atom tuple tie-break on body fields while joining
-                        // cleanly with any pre-staged `0x0C SetGuestDisposition` (`!cur.has_body`).
-                        incoming.ver_cleared_by = cur.ver_cleared_by.clone();
-                        incoming.ver_dismissed_by = cur.ver_dismissed_by.clone();
-                        let replace_body = !cur.has_body
-                            || (status.rank(), handle.as_str(), note.as_str(), tx.epoch_day)
-                                > (
-                                    cur.status.rank(),
-                                    cur.handle.as_str(),
-                                    cur.note.as_str(),
-                                    cur.epoch_day,
-                                );
-                        if replace_body {
-                            store.roll_call.insert(subj, incoming);
-                        }
-                    }
-                }
+                Ordering::Less => false,
+            };
+            if replace_body {
+                rec.inc = tx.inc;
+                rec.seq = tx.seq;
+                rec.status = *status;
+                rec.q_code = crate::codebook::QCode::NONE;
+                rec.handle = handle.clone();
+                rec.note = note.clone();
+                rec.epoch_day = tx.epoch_day;
+                rec.signer = tx.signer;
+                rec.prune_stale_marks();
             }
         }
         OpsAtom::OpenPost {
@@ -954,85 +1176,16 @@ fn apply_atom(
                 author: tx.signer,
                 slot: *slot,
             };
-            let cur = store
-                .board
-                .get(&bkey)
-                .cloned()
-                .unwrap_or_else(PostSlotRecord::empty);
-            if pair_lt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
-                return;
-            }
-            if pair_gt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
-                store.board.insert(
-                    bkey,
-                    PostSlotRecord {
-                        slot_inc: *slot_inc,
-                        slot_seq: *slot_seq,
-                        has_open_body: true,
-                        post_kind: *post_kind,
-                        q_code: *q_code,
-                        body: body.clone(),
-                        epoch_day: tx.epoch_day,
-                        responders: BTreeSet::new(),
-                        author_closed: false,
-                        coord_closers: BTreeSet::new(),
-                        urgency: Urgency::Standard,
-                        confirmed: false,
-                        place: String::new(),
-                        contact: String::new(),
-                        geo: None,
-                        assignments: BTreeMap::new(),
-                    },
-                );
-            } else {
-                // F-01: Equal `(slot_inc, slot_seq)` whole-atom body comparison while keeping
-                // monotonic `responders`, `author_closed`, `coord_closers`, and `assignments`.
-                let incoming_tuple = (
-                    post_kind.rank(),
-                    Urgency::Standard.to_bits(),
-                    false,
-                    *q_code,
-                    body.as_str(),
-                    "",
-                    "",
-                    None::<crate::types::GeoPoint>,
-                    tx.epoch_day,
-                );
-                let cur_tuple = (
-                    cur.post_kind.rank(),
-                    cur.urgency.to_bits(),
-                    cur.confirmed,
-                    cur.q_code,
-                    cur.body.as_str(),
-                    cur.place.as_str(),
-                    cur.contact.as_str(),
-                    cur.geo,
-                    cur.epoch_day,
-                );
-                if !cur.has_open_body || incoming_tuple > cur_tuple {
-                    store.board.insert(
-                        bkey,
-                        PostSlotRecord {
-                            slot_inc: cur.slot_inc,
-                            slot_seq: cur.slot_seq,
-                            has_open_body: true,
-                            post_kind: *post_kind,
-                            q_code: *q_code,
-                            body: body.clone(),
-                            epoch_day: tx.epoch_day,
-                            responders: cur.responders,
-                            author_closed: cur.author_closed,
-                            coord_closers: cur.coord_closers,
-                            urgency: Urgency::Standard,
-                            confirmed: false,
-                            place: String::new(),
-                            contact: String::new(),
-                            geo: None,
-                            assignments: cur.assignments,
-                        },
-                    );
-                }
-            }
+            let incoming = PostSlotRecord {
+                slot_inc: *slot_inc,
+                slot_seq: *slot_seq,
+                post_kind: *post_kind,
+                q_code: *q_code,
+                body: body.clone(),
+                epoch_day: tx.epoch_day,
+                ..PostSlotRecord::empty()
+            };
+            merge_open_post(store, bkey, incoming);
         }
         OpsAtom::MarkAnswered {
             target_author,
@@ -1040,35 +1193,18 @@ fn apply_atom(
             slot_inc,
             slot_seq,
         } => {
-            let bkey = BoardKey {
-                author: *target_author,
-                slot: *slot,
-            };
-            let cur = store
+            let rec = store
                 .board
-                .get(&bkey)
-                .cloned()
-                .unwrap_or_else(PostSlotRecord::empty);
-            if pair_lt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
+                .entry(BoardKey {
+                    author: *target_author,
+                    slot: *slot,
+                })
+                .or_insert_with(PostSlotRecord::empty);
+            let version = (*slot_inc, *slot_seq);
+            if version < rec.version() {
                 return;
             }
-            if pair_gt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
-                let mut responders = BTreeSet::new();
-                responders.insert(tx.signer);
-                store.board.insert(
-                    bkey,
-                    PostSlotRecord {
-                        slot_inc: *slot_inc,
-                        slot_seq: *slot_seq,
-                        responders,
-                        ..PostSlotRecord::empty()
-                    },
-                );
-            } else {
-                let mut next = cur;
-                next.responders.insert(tx.signer);
-                store.board.insert(bkey, next);
-            }
+            raise_mark(&mut rec.responders, tx.signer, version);
         }
         OpsAtom::ClosePost {
             target_author,
@@ -1076,41 +1212,21 @@ fn apply_atom(
             slot_inc,
             slot_seq,
         } => {
-            let bkey = BoardKey {
-                author: *target_author,
-                slot: *slot,
-            };
-            let cur = store
+            let rec = store
                 .board
-                .get(&bkey)
-                .cloned()
-                .unwrap_or_else(PostSlotRecord::empty);
-            let is_auth = tx.signer == *target_author;
-            if pair_lt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
+                .entry(BoardKey {
+                    author: *target_author,
+                    slot: *slot,
+                })
+                .or_insert_with(PostSlotRecord::empty);
+            let version = (*slot_inc, *slot_seq);
+            if version < rec.version() {
                 return;
             }
-            if pair_gt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
-                let mut coord_closers = BTreeSet::new();
-                if !is_auth {
-                    coord_closers.insert(tx.signer);
-                }
-                store.board.insert(
-                    bkey,
-                    PostSlotRecord {
-                        slot_inc: *slot_inc,
-                        slot_seq: *slot_seq,
-                        author_closed: is_auth,
-                        coord_closers,
-                        ..PostSlotRecord::empty()
-                    },
-                );
+            if tx.signer == *target_author {
+                rec.author_closed = rec.author_closed.max(Some(version));
             } else {
-                let mut next = cur;
-                next.author_closed = next.author_closed || is_auth;
-                if !is_auth {
-                    next.coord_closers.insert(tx.signer);
-                }
-                store.board.insert(bkey, next);
+                raise_mark(&mut rec.coord_closers, tx.signer, version);
             }
         }
         OpsAtom::PinBlob {
@@ -1174,26 +1290,19 @@ fn apply_atom(
                 }
             }
         }
-        OpsAtom::ClearQuarantine { action, hub, slot } => {
+        OpsAtom::DismissQuarantined { hub, slot } => {
             let subj = SubjectKey::Guest {
                 hub: *hub,
                 slot: *slot,
             };
-            // P1 + C2 + C6 + F-05: Pre-stage `(inc = 0, seq = 0)` sentinel when `ClearQuarantine`
-            // arrives ahead of `GuestCheckIn`, and record coordinator identity in `cleared_by`
-            // ONLY on `Keep` and `dismissed_by` ONLY on `Dismiss`.
-            let cur = store
+            // P1 + C2 + C6 + C15: pre-stage an `(inc = 0, seq = 0)` sentinel when this arrives
+            // ahead of `GuestCheckIn`.
+            store
                 .roll_call
                 .entry(subj)
-                .or_insert_with(|| CheckInRecord::empty_pre_clear(*hub));
-            match action {
-                ClearQuarantineAction::Keep => {
-                    cur.cleared_by.insert(tx.signer);
-                }
-                ClearQuarantineAction::Dismiss => {
-                    cur.dismissed_by.insert(tx.signer);
-                }
-            }
+                .or_insert_with(|| CheckInRecord::empty_placeholder(*hub))
+                .dismissed_by
+                .insert(tx.signer);
         }
         OpsAtom::SetBulletin { lamport, body } => {
             let incoming = BulletinRecord {
@@ -1236,86 +1345,21 @@ fn apply_atom(
                 author: tx.signer,
                 slot: *slot,
             };
-            let incoming_confirmed_eff = *confirmed && config.coordinators.contains(&tx.signer);
-            let cur = store
-                .board
-                .get(&bkey)
-                .cloned()
-                .unwrap_or_else(PostSlotRecord::empty);
-            if pair_lt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
-                return;
-            }
-            if pair_gt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
-                store.board.insert(
-                    bkey,
-                    PostSlotRecord {
-                        slot_inc: *slot_inc,
-                        slot_seq: *slot_seq,
-                        has_open_body: true,
-                        post_kind: *post_kind,
-                        q_code: *q_code,
-                        body: body.clone(),
-                        epoch_day: tx.epoch_day,
-                        responders: BTreeSet::new(),
-                        author_closed: false,
-                        coord_closers: BTreeSet::new(),
-                        urgency: *urgency,
-                        confirmed: incoming_confirmed_eff,
-                        place: place.clone(),
-                        contact: contact.clone(),
-                        geo: *geo,
-                        assignments: BTreeMap::new(),
-                    },
-                );
-            } else {
-                // F-01: Whole-atom tuple tie-break on body fields while preserving monotonic
-                // `responders`, `author_closed`, `coord_closers`, and `assignments`.
-                let incoming_tuple = (
-                    post_kind.rank(),
-                    urgency.to_bits(),
-                    incoming_confirmed_eff,
-                    *q_code,
-                    body.as_str(),
-                    place.as_str(),
-                    contact.as_str(),
-                    *geo,
-                    tx.epoch_day,
-                );
-                let cur_tuple = (
-                    cur.post_kind.rank(),
-                    cur.urgency.to_bits(),
-                    cur.confirmed,
-                    cur.q_code,
-                    cur.body.as_str(),
-                    cur.place.as_str(),
-                    cur.contact.as_str(),
-                    cur.geo,
-                    cur.epoch_day,
-                );
-                if !cur.has_open_body || incoming_tuple > cur_tuple {
-                    store.board.insert(
-                        bkey,
-                        PostSlotRecord {
-                            slot_inc: cur.slot_inc,
-                            slot_seq: cur.slot_seq,
-                            has_open_body: true,
-                            post_kind: *post_kind,
-                            q_code: *q_code,
-                            body: body.clone(),
-                            epoch_day: tx.epoch_day,
-                            responders: cur.responders,
-                            author_closed: cur.author_closed,
-                            coord_closers: cur.coord_closers,
-                            urgency: *urgency,
-                            confirmed: incoming_confirmed_eff,
-                            place: place.clone(),
-                            contact: contact.clone(),
-                            geo: *geo,
-                            assignments: cur.assignments,
-                        },
-                    );
-                }
-            }
+            let incoming = PostSlotRecord {
+                slot_inc: *slot_inc,
+                slot_seq: *slot_seq,
+                post_kind: *post_kind,
+                q_code: *q_code,
+                body: body.clone(),
+                epoch_day: tx.epoch_day,
+                urgency: *urgency,
+                confirmed: *confirmed,
+                place: place.clone(),
+                contact: contact.clone(),
+                geo: *geo,
+                ..PostSlotRecord::empty()
+            };
+            merge_open_post(store, bkey, incoming);
         }
         OpsAtom::AssignPost {
             target_author,
@@ -1327,19 +1371,19 @@ fn apply_atom(
             confirmed,
             unit,
         } => {
-            let bkey = BoardKey {
-                author: *target_author,
-                slot: *slot,
-            };
-            let cur = store
+            let rec = store
                 .board
-                .get(&bkey)
-                .cloned()
-                .unwrap_or_else(PostSlotRecord::empty);
-            if pair_lt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
+                .entry(BoardKey {
+                    author: *target_author,
+                    slot: *slot,
+                })
+                .or_insert_with(PostSlotRecord::empty);
+            if (*slot_inc, *slot_seq) < rec.version() {
                 return;
             }
             let incoming = PostAssignmentRecord {
+                slot_inc: *slot_inc,
+                slot_seq: *slot_seq,
                 inc: tx.inc,
                 seq: tx.seq,
                 lamport: *lamport,
@@ -1348,39 +1392,26 @@ fn apply_atom(
                 unit: unit.clone(),
                 epoch_day: tx.epoch_day,
             };
-            let mut next = if pair_gt_u32(*slot_inc, *slot_seq, cur.slot_inc, cur.slot_seq) {
-                PostSlotRecord {
-                    slot_inc: *slot_inc,
-                    slot_seq: *slot_seq,
-                    ..PostSlotRecord::empty()
-                }
-            } else {
-                cur
+            // C18: newest targeted post version first, then the coordinator's own `(inc, seq)`,
+            // then a whole-atom tie-break, so arrival order never matters (`P1`).
+            let rank = |a: &PostAssignmentRecord| {
+                (
+                    (a.slot_inc, a.slot_seq),
+                    (a.inc, a.seq),
+                    a.lamport,
+                    a.state.rank(),
+                    a.confirmed,
+                    a.unit.clone(),
+                    a.epoch_day,
+                )
             };
-            let replace = match next.assignments.get(&tx.signer) {
-                None => true,
-                Some(prev) if pair_gt_u64(incoming.inc, incoming.seq, prev.inc, prev.seq) => true,
-                Some(prev) if incoming.inc == prev.inc && incoming.seq == prev.seq => {
-                    (
-                        incoming.lamport,
-                        incoming.state.rank(),
-                        incoming.confirmed,
-                        &incoming.unit,
-                        incoming.epoch_day,
-                    ) > (
-                        prev.lamport,
-                        prev.state.rank(),
-                        prev.confirmed,
-                        &prev.unit,
-                        prev.epoch_day,
-                    )
-                }
-                Some(_) => false,
-            };
-            if replace {
-                next.assignments.insert(tx.signer, incoming);
+            if rec
+                .assignments
+                .get(&tx.signer)
+                .is_none_or(|prev| rank(&incoming) > rank(prev))
+            {
+                rec.assignments.insert(tx.signer, incoming);
             }
-            store.board.insert(bkey, next);
         }
         OpsAtom::TeamCheckIn {
             slot,
@@ -1452,47 +1483,25 @@ fn apply_atom(
             target_inc,
             target_seq,
         } => {
-            let subj = SubjectKey::Guest {
-                hub: *hub,
-                slot: *slot,
-            };
-            let cur = store
+            // C18: the mark never touches the row body. One for a version this node has not
+            // seen waits in the coordinator's register until that `GuestCheckIn` arrives (`P1`).
+            let rec = store
                 .roll_call
-                .entry(subj)
-                .or_insert_with(|| CheckInRecord::empty_pre_clear(*hub));
-            if cur.inc > 0 && pair_lt_u64(*target_inc, *target_seq, cur.inc, cur.seq) {
+                .entry(SubjectKey::Guest {
+                    hub: *hub,
+                    slot: *slot,
+                })
+                .or_insert_with(|| CheckInRecord::empty_placeholder(*hub));
+            let version = (*target_inc, *target_seq);
+            if version < rec.version() {
                 // Stale disposition targeting an already-superseded occupant of `(hub, slot)`.
                 return;
             }
-            if pair_gt_u64(*target_inc, *target_seq, cur.inc, cur.seq) {
-                // Pre-stage a non-rendering placeholder at `(target_inc, target_seq)` so
-                // out-of-order `[SetGuestDisposition, GuestCheckIn]` converges identically (`P1`).
-                *cur = CheckInRecord {
-                    inc: *target_inc,
-                    seq: *target_seq,
-                    has_body: false,
-                    status: WelfareStatus::Safe,
-                    q_code: crate::codebook::QCode::NONE,
-                    handle: String::new(),
-                    note: String::new(),
-                    epoch_day: 0,
-                    signer: *hub,
-                    cleared_quarantine: cur.cleared_quarantine,
-                    dismissed: cur.dismissed,
-                    cleared_by: cur.cleared_by.clone(),
-                    dismissed_by: cur.dismissed_by.clone(),
-                    ver_cleared_by: BTreeSet::new(),
-                    ver_dismissed_by: BTreeSet::new(),
-                };
-            }
-            match action {
-                ClearQuarantineAction::Keep => {
-                    cur.ver_cleared_by.insert(tx.signer);
-                }
-                ClearQuarantineAction::Dismiss => {
-                    cur.ver_dismissed_by.insert(tx.signer);
-                }
-            }
+            let marks = match action {
+                ClearQuarantineAction::Keep => &mut rec.ver_cleared_by,
+                ClearQuarantineAction::Dismiss => &mut rec.ver_dismissed_by,
+            };
+            raise_mark(marks, tx.signer, version);
         }
     }
 }
@@ -1525,11 +1534,21 @@ fn apply_validated_tx(
 /// and Blob Pins accounting for `blocked_latch` (`P3`, `C1`, `C2`, `C6`, `C7`).
 pub fn project_view(state: &OpsState) -> ProjectedView {
     let st = &state.committed;
-    let blk = &state.blocked_latch;
+    let (eff_cfg, revoked) = state.lineage();
+    let blk: &BTreeSet<PeerId> = &revoked;
+    // `C22`: coordinator marks count only while their signer is a live coordinator.
+    let sidelined = sidelined_peers(&eff_cfg, blk);
+    let out: &BTreeSet<PeerId> = &sidelined;
+    // Guest rows of a Hub without live Hub standing are residue (`C2`, `C15`, `D15`).
+    let unhubbed = unhubbed_peers(&eff_cfg, st, blk);
 
     let mut roll_call_view = BTreeMap::new();
     for (&subj, rec) in &st.roll_call {
-        if !rec.has_checkin() || rec.is_dismissed_live(blk) {
+        let residue_of = match subj {
+            SubjectKey::Member(_) => blk,
+            SubjectKey::Guest { .. } => &unhubbed,
+        };
+        if !rec.has_checkin() || rec.is_dismissed_live(residue_of, out) {
             continue;
         }
         let trust = match subj {
@@ -1541,7 +1560,7 @@ pub fn project_view(state: &OpsState) -> ProjectedView {
                 }
             }
             SubjectKey::Guest { hub, .. } => {
-                if blk.contains(&hub) && !rec.is_cleared_live(blk) {
+                if unhubbed.contains(&hub) && !rec.is_cleared_live(out) {
                     TrustBadge::Quarantined
                 } else {
                     TrustBadge::GuestViaHub
@@ -1576,23 +1595,14 @@ pub fn project_view(state: &OpsState) -> ProjectedView {
 
     let mut board_view = BTreeMap::new();
     for (&bkey, rec) in &st.board {
-        if !rec.has_open_body {
+        if !rec.has_open_body() {
             continue;
         }
-        // C6: Strip blocked peers from active Answered and third-party Coordinator Close sets!
-        let live_coords: BTreeSet<PeerId> = rec
-            .coord_closers
-            .iter()
-            .copied()
-            .filter(|c| !blk.contains(c))
-            .collect();
-        let live_resps: BTreeSet<PeerId> = rec
-            .responders
-            .iter()
-            .copied()
-            .filter(|r| !blk.contains(r))
-            .collect();
-        let is_closed = rec.author_closed || !live_coords.is_empty();
+        // C6 + C18 + C22: only marks for this exact post version count, from unblocked members
+        // and live coordinators.
+        let live_coords = rec.coord_closers_live(out);
+        let live_resps = rec.responders_live(blk);
+        let is_closed = rec.is_author_closed() || !live_coords.is_empty();
         let lifecycle = if is_closed {
             PostLifecycleView::Closed
         } else if !live_resps.is_empty() {
@@ -1608,13 +1618,13 @@ pub fn project_view(state: &OpsState) -> ProjectedView {
         let unanswered_need_top = rec.post_kind == PostKind::Need
             && lifecycle == PostLifecycleView::Open
             && trust == TrustBadge::Verified;
-        // Winning unblocked coordinator assignment (`0x0A AssignPost`), ordered by `(lamport, state.rank(), coord)`.
-        let winning_assignment = rec.winning_assignment_live(blk);
+        // Winning live coordinator assignment (`0x0A AssignPost`), ordered by `(lamport, state.rank(), coord)`.
+        let winning_assignment = rec.winning_assignment_live(out);
         let (task_state, assigned_unit, assignment_confirmed) = match winning_assignment {
             Some(a) => (a.state, a.unit.clone(), a.confirmed),
             None => (TaskState::Unassigned, String::new(), false),
         };
-        let confirmed = rec.confirmed || assignment_confirmed;
+        let confirmed = (rec.confirmed && !out.contains(&bkey.author)) || assignment_confirmed;
         board_view.insert(
             bkey,
             PostView {
@@ -1686,12 +1696,12 @@ pub fn project_view(state: &OpsState) -> ProjectedView {
             .then_with(|| a.blob_hash.cmp(&b.blob_hash))
     });
 
-    // C8 + C6: newest `(lamport, author)` register among unblocked coordinators wins; a winning
+    // C8 + C6 + C22: newest `(lamport, author)` register among live coordinators wins; a winning
     // empty body is a clear and shows nothing (it never falls back to an older bulletin).
     let bulletin = st
         .bulletins
         .iter()
-        .filter(|(author, _)| !blk.contains(author))
+        .filter(|(author, _)| !out.contains(author))
         .max_by(|(a1, r1), (a2, r2)| r1.lamport.cmp(&r2.lamport).then_with(|| a1.cmp(a2)))
         .filter(|(_, rec)| !rec.body.is_empty())
         .map(|(author, rec)| BulletinView {
@@ -1796,6 +1806,43 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
             (next, Vec::new())
         }
 
+        // D15 + D16 + P4: join a verified roster vouch into the grow-only lineage edge set and
+        // stage it for durable commit. Anchors (`config`) are never touched.
+        OpsEvent::ReceiveRosterVouch { vouch } => {
+            if state.staged.is_some() {
+                return (state.clone(), Vec::new());
+            }
+            let st = &state.committed;
+            let Ok(voucher) = verify_roster_vouch(
+                &state.config,
+                &st.roster_vouches,
+                &state.blocked_latch,
+                &vouch,
+            ) else {
+                return (state.clone(), Vec::new());
+            };
+            let edges = join_roster_vouch(&state.config, &st.roster_vouches, voucher, &vouch);
+            // C16: only the peer itself may announce its burn commitment over the air.
+            let burn_commits = join_self_burn_commit(&st.self_burn_commits, voucher, &vouch);
+            if edges.is_none() && burn_commits.is_none() {
+                return (state.clone(), Vec::new());
+            }
+            let mut next_store = state.committed.clone();
+            if let Some(edges) = edges {
+                next_store.roster_vouches = edges;
+            }
+            if let Some(burn_commits) = burn_commits {
+                next_store.self_burn_commits = burn_commits;
+            }
+            let mut next = state.clone();
+            next.staged = Some(StagedOpsDelta {
+                next_store,
+                signers_used: BTreeSet::new(),
+                commit_effects: Vec::new(),
+            });
+            (next, vec![OpsEffect::PersistOpsDelta])
+        }
+
         // P6 + C2 + C6 + F2: BlockPeer preempts immediately into `blocked_latch`, survives
         // `DiskCommitFail`, cancels any staged delta signed/carried by `peer`, and emits
         // `PersistOpsDelta` so the shell flushes `blocked_latch` durably before any power loss.
@@ -1808,7 +1855,12 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
                 next.staged = None;
             }
             if next.config.compact_op_log {
+                // `C20`: only `peer`'s own ops go. Peers whose lineage ran through `peer` keep
+                // theirs, unsent, in case someone else vouches for them.
                 next.committed.op_log.retain(|_, tx| tx.signer != peer);
+                if let Some(sd) = &mut next.staged {
+                    sd.next_store.op_log.retain(|_, tx| tx.signer != peer);
+                }
             }
             (next, vec![OpsEffect::PersistOpsDelta])
         }
@@ -1818,15 +1870,12 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
         // `DiskCommitFail`), stages `pq_burn_proofs` for island sync, and gates `BroadcastPqBurn`
         // strictly behind `PersistOpsDelta` -> `DiskCommitOk` (`P4`).
         OpsEvent::ReceivePqBurn { target, preimage } => {
-            let Some(expected) = state.config.pq_burn_commits.get(&target) else {
-                return (state.clone(), Vec::new());
-            };
             if state.blocked_latch.contains(&target)
                 && state.committed.pq_burn_proofs.contains_key(&target)
             {
                 return (state.clone(), Vec::new());
             }
-            if !verify_pq_burn_preimage(target.as_bytes(), &preimage, expected) {
+            if !state.burn_preimage_is_accepted(&target, &preimage) {
                 return (state.clone(), Vec::new());
             }
 
@@ -1838,6 +1887,7 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
                 next.staged = None;
             }
             let burn_frame = PqBurnRevocationV1::new(&state.config.channel_id, target, preimage);
+            // `C20`: only `target`'s own ops go; peers it vouched for keep theirs, unsent.
             if let Some(sd) = &mut next.staged {
                 sd.next_store.pq_burn_proofs.insert(target, preimage);
                 if next.config.compact_op_log {
@@ -1941,23 +1991,19 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
             {
                 return (state.clone(), Vec::new());
             }
+            let (eff_cfg, revoked) = state.lineage();
+            let known_hubs = known_hub_relays(&eff_cfg, &state.committed);
             let Some((op_hash, resolved_atoms)) =
-                validate_and_resolve_tx(&state.config, &state.blocked_latch, &tx)
+                validate_and_resolve_tx(&eff_cfg, &known_hubs, &revoked, &tx)
             else {
                 return (state.clone(), Vec::new());
             };
 
             let mut next_store = state.committed.clone();
             next_store.local_seq = expected_seq;
-            apply_validated_tx(
-                &state.config,
-                &mut next_store,
-                op_hash,
-                &tx,
-                &resolved_atoms,
-            );
+            apply_validated_tx(&eff_cfg, &mut next_store, op_hash, &tx, &resolved_atoms);
             if state.config.compact_op_log {
-                compact_op_log(&mut next_store, &state.blocked_latch, &state.config);
+                compact_op_log(&mut next_store, &state.blocked_latch, &revoked, &eff_cfg);
             }
 
             let mut signers_used = BTreeSet::new();
@@ -1977,18 +2023,20 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
             carrier_sig_valid,
             ops,
         } => {
+            let (eff_cfg, revoked) = state.lineage();
             if state.staged.is_some()
                 || !carrier_sig_valid
-                || !state.config.is_known_principal(&carrier)
-                || state.blocked_latch.contains(&carrier)
+                || !eff_cfg.is_known_principal(&carrier)
+                || revoked.contains(&carrier)
             {
                 return (state.clone(), Vec::new());
             }
 
+            let known_hubs = known_hub_relays(&eff_cfg, &state.committed);
             let mut valid_batch = Vec::new();
             for tx in ops {
                 if let Some((op_hash, atoms)) =
-                    validate_and_resolve_tx(&state.config, &state.blocked_latch, &tx)
+                    validate_and_resolve_tx(&eff_cfg, &known_hubs, &revoked, &tx)
                 {
                     valid_batch.push((op_hash, tx, atoms));
                 }
@@ -2004,12 +2052,12 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
 
             for (op_hash, tx, atoms) in valid_batch {
                 signers_used.insert(tx.signer);
-                if apply_validated_tx(&state.config, &mut next_store, op_hash, &tx, &atoms) {
+                if apply_validated_tx(&eff_cfg, &mut next_store, op_hash, &tx, &atoms) {
                     auto_bumped = true;
                 }
             }
             if state.config.compact_op_log {
-                compact_op_log(&mut next_store, &state.blocked_latch, &state.config);
+                compact_op_log(&mut next_store, &state.blocked_latch, &revoked, &eff_cfg);
             }
             // H-5: Do not stage a WAL commit / fsync when replaying stale or already-applied ops
             // produces an identical committed store.
@@ -2034,9 +2082,10 @@ pub fn step(state: &OpsState, event: OpsEvent) -> (OpsState, Vec<OpsEffect>) {
 
         // P7 + C4: Anti-entropy digest comparison & remote self-watermark auto-bump.
         OpsEvent::ReceiveSyncDigest { peer, digest } => {
+            let (eff_cfg, revoked) = state.lineage();
             if state.staged.is_some()
-                || !state.config.is_known_principal(&peer)
-                || state.blocked_latch.contains(&peer)
+                || !eff_cfg.is_known_principal(&peer)
+                || revoked.contains(&peer)
                 || digest.flock_tag != FlockTag::derive(&state.config.channel_id)
             {
                 return (state.clone(), Vec::new());
@@ -2153,10 +2202,9 @@ mod tests {
 
         // Unused guest slots chosen in order 0, then 1.
         assert_eq!(select_hub_guest_slot(&store, hub, 2), 0);
-        let mut r0 = CheckInRecord::empty_pre_clear(hub);
+        let mut r0 = CheckInRecord::empty_placeholder(hub);
         r0.inc = 1;
         r0.seq = 2;
-        r0.has_body = true;
         r0.status = WelfareStatus::Safe;
         store
             .roll_call
@@ -2164,10 +2212,9 @@ mod tests {
         assert_eq!(select_hub_guest_slot(&store, hub, 2), 1);
 
         // Two Safe guest slots: strictly lower (inc, seq) wins (slot 1 at (1, 1) < slot 0 at (1, 2)).
-        let mut r1 = CheckInRecord::empty_pre_clear(hub);
+        let mut r1 = CheckInRecord::empty_placeholder(hub);
         r1.inc = 1;
         r1.seq = 1;
-        r1.has_body = true;
         r1.status = WelfareStatus::Safe;
         store
             .roll_call
@@ -2193,35 +2240,44 @@ mod tests {
             .get_mut(&SubjectKey::Guest { hub, slot: 0 })
             .unwrap()
             .ver_dismissed_by
-            .insert(coord);
-        assert_eq!(select_hub_guest_slot_live(&store, &blocked, hub, 2), 0);
+            .insert(coord, (1, 2));
+        assert_eq!(
+            select_hub_guest_slot_live(&store, &blocked, &blocked, hub, 2),
+            0
+        );
 
         // Board slot reuse priority & version tie-breaking.
         let mut p0 = PostSlotRecord::empty();
-        p0.has_open_body = true;
         p0.slot_inc = 1;
         p0.slot_seq = 5;
         p0.post_kind = PostKind::Offer;
-        p0.coord_closers.insert(coord);
-        assert_eq!(slot_reuse_priority(&p0, &blocked), 1);
+        p0.coord_closers.insert(coord, (1, 6));
+        assert_eq!(
+            slot_reuse_priority(&p0, &author, &blocked, &blocked),
+            3,
+            "a close for an unseen version does not count"
+        );
+        p0.coord_closers.insert(coord, (1, 5));
+        assert_eq!(slot_reuse_priority(&p0, &author, &blocked, &blocked), 1);
         blocked.insert(coord);
-        assert_eq!(slot_reuse_priority(&p0, &blocked), 3);
-        p0.author_closed = true;
-        assert_eq!(slot_reuse_priority(&p0, &blocked), 1);
+        assert_eq!(slot_reuse_priority(&p0, &author, &blocked, &blocked), 3);
+        p0.author_closed = Some((1, 5));
+        assert_eq!(slot_reuse_priority(&p0, &author, &blocked, &blocked), 1);
 
         let mut p1 = p0.clone();
         p1.slot_seq = 2;
+        p1.author_closed = Some((1, 2));
         store.board.insert(BoardKey { author, slot: 0 }, p0);
         store.board.insert(BoardKey { author, slot: 1 }, p1);
         // Equal priority (1) picks lower (slot_inc, slot_seq) -> slot 1, incrementing seq to 3.
         assert_eq!(
-            select_author_post_slot(&store, &blocked, author, 2),
+            select_author_post_slot(&store, &blocked, &blocked, author, 2),
             (1, 1, 3)
         );
         // When store.local_inc > crec.slot_inc, next_seq resets to 1.
         store.local_inc = 3;
         assert_eq!(
-            select_author_post_slot(&store, &blocked, author, 2),
+            select_author_post_slot(&store, &blocked, &blocked, author, 2),
             (1, 3, 1)
         );
     }

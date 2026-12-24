@@ -24,8 +24,8 @@
 //!    duplicate storm!) via Trickle overhear cancellation, AND `4` Lanterns hearing `1` citizen
 //!    `ch0` broadcast render/count `1` `HELP` tile + `1` `NEED` post (`MeshCoreBridgeMode::SyncOnly`
 //!    also verified).
-//! 7. **B7 Hardened (`100/100` Seeds Spine 5 `P1` Out-of-Order `ClearQuarantine` + Coord Revoke):**
-//!    `[ClearQuarantine, GuestCheckIn]` and `[GuestCheckIn, ClearQuarantine]` converge identically,
+//! 7. **B7 Hardened (`100/100` Seeds Spine 5 `P1` Out-of-Order Guest Disposition + Coord Revoke):**
+//!    `[Disposition, GuestCheckIn]` and `[GuestCheckIn, Disposition]` converge identically,
 //!    single-pass `.bfferry` bundles preserve `Dismiss`/`Keep`, and `BlockPeer(coord)` revokes rogue clears.
 //! 8. **B8 Hardened (Spine 5 `P5` Canonical `compact_op_log` Dedup + Per-Member `top_K` `blob_pins`):**
 //!    `100` repeated re-pins / `MarkAnswered` / `ClosePost` compact to `1` tx per fact, and `200`
@@ -1070,7 +1070,7 @@ async fn dst_b5_b6_hardened_trickle_suppression_and_echo_dedup() {
 }
 
 // ============================================================================
-// 6. B7 Hardened: 100/100 Seeds Spine 5 `P1` Out-of-Order `ClearQuarantine` + Coord Revoke
+// 6. B7 Hardened: 100/100 Seeds Spine 5 `P1` Out-of-Order Guest Disposition + Coord Revoke
 // ============================================================================
 
 #[test]
@@ -1105,24 +1105,25 @@ fn dst_b7_hardened_clear_quarantine_commutes_in_all_orders_and_strips_blocked_co
                 "flood".to_string(),
             )
             .unwrap();
-        let action = if seed % 2 == 0 {
-            ClearQuarantineAction::Dismiss
+        let atom = if seed % 2 == 0 {
+            OpsAtom::DismissQuarantined {
+                hub: hub_id,
+                slot: 0,
+            }
         } else {
-            ClearQuarantineAction::Keep
+            OpsAtom::SetGuestDisposition {
+                action: ClearQuarantineAction::Keep,
+                hub: hub_id,
+                slot: 0,
+                target_inc: tx_guest.inc,
+                target_seq: tx_guest.seq,
+            }
         };
         let tx_clear = node_a
-            .build_local_tx(
-                &coord_kp,
-                EPOCH_DAY,
-                &[OpsAtom::ClearQuarantine {
-                    action,
-                    hub: hub_id,
-                    slot: 0,
-                }],
-            )
+            .build_local_tx(&coord_kp, EPOCH_DAY, &[atom])
             .unwrap();
 
-        // Node A: `[GuestCheckIn, ClearQuarantine]`, Node B: `[ClearQuarantine, GuestCheckIn]`.
+        // Node A: `[GuestCheckIn, Disposition]`, Node B: `[Disposition, GuestCheckIn]`.
         node_a = commit_batch(node_a, coord_id, vec![tx_guest.clone()]);
         node_a = commit_batch(node_a, coord_id, vec![tx_clear.clone()]);
         let (node_a, _) = step(&node_a, OpsEvent::BlockPeer { peer: hub_id });
@@ -1209,33 +1210,38 @@ fn dst_b8_hardened_compact_op_log_dedup_and_bounded_blob_pins_converge() {
     st = commit_batch(st, ana, vec![tx_open]);
 
     let same_hash = BlobHash::from_label("lantern-pack-v1");
+    let pin_and_answer = [
+        OpsAtom::PinBlob {
+            blob_hash: same_hash,
+            size: 1024,
+            kind: 1,
+            filename: "lantern-pack.json".to_string(),
+        },
+        OpsAtom::MarkAnswered {
+            target_author: ana,
+            slot: 0,
+            slot_inc: 1,
+            slot_seq: 1,
+        },
+    ];
+    // A pin and an answer wait on different peers, so they cannot share a signature (`C21`).
+    assert!(
+        st.build_local_tx(&bo_kp, EPOCH_DAY, &pin_and_answer)
+            .is_err()
+    );
     for _ in 0..100 {
-        let tx = st
-            .build_local_tx(
-                &bo_kp,
-                EPOCH_DAY,
-                &[
-                    OpsAtom::PinBlob {
-                        blob_hash: same_hash,
-                        size: 1024,
-                        kind: 1,
-                        filename: "lantern-pack.json".to_string(),
-                    },
-                    OpsAtom::MarkAnswered {
-                        target_author: ana,
-                        slot: 0,
-                        slot_inc: 1,
-                        slot_seq: 1,
-                    },
-                ],
-            )
-            .unwrap();
-        let (s1, _) = step(&st, OpsEvent::LocalPublishTx { tx });
-        st = step(&s1, OpsEvent::DiskCommitOk).0;
+        for atom in &pin_and_answer {
+            let tx = st
+                .build_local_tx(&bo_kp, EPOCH_DAY, std::slice::from_ref(atom))
+                .unwrap();
+            let (s1, _) = step(&st, OpsEvent::LocalPublishTx { tx });
+            st = step(&s1, OpsEvent::DiskCommitOk).0;
+        }
     }
 
-    // 100 duplicate re-pins / re-answers compacted cleanly to 2 total txs (Ana's OpenPost + Bo's latest)!
-    assert_eq!(st.committed.op_log.len(), 2);
+    // 100 duplicate re-pins and re-answers compact to 3 txs: Ana's OpenPost, Bo's latest pin and
+    // Bo's latest answer.
+    assert_eq!(st.committed.op_log.len(), 3);
 
     // Ana pins 60 distinct hashes -> strictly bounded to `max_blobs_per_member = 4`, AND order-independent!
     let mut ana_pin_txs = Vec::new();
@@ -1268,9 +1274,10 @@ fn dst_b8_hardened_compact_op_log_dedup_and_bounded_blob_pins_converge() {
         st_rev = commit_batch(st_rev, ana, vec![tx.clone()]);
     }
 
-    // 1 bo pin + 4 top-K ana pins = 5 total blob_pins, 6 total op_log entries, 100% identical forward vs reverse!
+    // 1 bo pin + 4 top-K ana pins = 5 total blob_pins, 7 total op_log entries (those five, Ana's
+    // post and Bo's answer), 100% identical forward vs reverse!
     assert_eq!(st_fwd.committed.blob_pins.len(), 5);
-    assert_eq!(st_fwd.committed.op_log.len(), 6);
+    assert_eq!(st_fwd.committed.op_log.len(), 7);
     assert_eq!(project_view(&st_fwd), project_view(&st_rev));
     assert_eq!(
         compute_sync_digest(&st_fwd, 99).bucket_digests,
@@ -1432,7 +1439,7 @@ fn wp2_2_hub_beacon_mutual_one_tap_link_adopt_and_merge_and_raw_hex_guard() {
         v.ensure_channel("emergency", rng).unwrap();
         let path = tmp.join(vfile);
         let sk = derive_lantern_keyfile_session_key(&raw_key, rng);
-        save_lantern_vault_with_session_key(&path, &sk, &v, rng).unwrap();
+        save_lantern_vault_with_session_key(&path, &sk, &mut v, rng).unwrap();
         let rt = v.load_ops_runtime("emergency", EPOCH_DAY).unwrap();
         let names = v.build_petname_map();
         let cfg = HubConfig::new("127.0.0.1:0".into(), None, rng);

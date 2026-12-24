@@ -4,7 +4,7 @@
 //! Strictly decoupled from transport and storage shells so standalone `lantern` and host
 //! integrations share identical `P4` WAL durability and Spine 5 (`lantern-ops`) execution.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lantern_crypto::MaskKeypair;
 use lantern_ops::{
@@ -36,6 +36,9 @@ pub enum OpsRuntimeError {
     Operation(String),
     #[error("persistence error: {0}")]
     Persistence(String),
+    /// A restored Hub may not create entries until it has caught up (`C4`, `H5`).
+    #[error("this Hub was restored from a backup and is still catching up with its neighbours")]
+    CatchingUp,
 }
 
 /// Persistence adapter injected into `HubServerState` to enforce `P4` WAL durability across
@@ -50,6 +53,16 @@ pub trait OpsPersistence: Send {
 
     /// Persist the committed runtime state after `DiskCommitOk`.
     fn sync_runtime(&mut self, runtime: &OpsRuntime) -> Result<(), OpsRuntimeError>;
+
+    /// Whether this Hub was restored from a backup and hasn't caught up yet (`C4`, `H5`).
+    fn is_catching_up(&self, _flock_id_hex: &str) -> bool {
+        false
+    }
+
+    /// Durably record that a restored Hub has caught up, or that staff chose to open anyway.
+    fn finish_catch_up(&mut self, _flock_id_hex: &str) -> Result<(), OpsRuntimeError> {
+        Ok(())
+    }
 
     /// Load encrypted guest-row and post-closer ownership tables from the vault (`D10` / WP-1.4).
     fn load_ownership(&self, _flock_id_hex: &str) -> Result<(String, String), OpsRuntimeError> {
@@ -95,6 +108,12 @@ pub trait OpsPersistence: Send {
     }
 }
 
+/// A revocation whose durable write just succeeded or failed (`C17`).
+enum BlockWrite {
+    Block { peer: PeerId, newly_latched: bool },
+    Burn { target: PeerId, preimage: [u8; 32] },
+}
+
 /// Transport-agnostic Lantern Ops runtime wrapping pure `lantern_ops::step` with strict
 /// `P4` WAL durability (`PersistOpsDelta` -> `DiskCommitOk`/`DiskCommitFail`).
 pub struct OpsRuntime {
@@ -107,6 +126,11 @@ pub struct OpsRuntime {
     /// Verified `0x25 PqBurnRevocationV1` frames released after WAL commit (`D14`, `P4`) ready
     /// for RF/UDP fanout via [`Self::drain_outbound_pq_burns`].
     pub outbound_pq_burns: Vec<PqBurnRevocationV1>,
+    /// Peers whose block is active in memory but whose write failed (`C17`).
+    unsaved_blocks: BTreeSet<PeerId>,
+    /// Verified burns that are active in memory but whose write failed (`C17`). The preimage is
+    /// kept so a retry can save the proof and release the `0x25` broadcast.
+    unsaved_burns: BTreeMap<PeerId, [u8; 32]>,
     /// Test hook: when `true`, the next `PersistOpsDelta` fails and feeds `DiskCommitFail` (`P4`).
     pub inject_disk_fail_next: bool,
 }
@@ -127,6 +151,8 @@ impl OpsRuntime {
             half_reassembler: OpsHalfReassembler::default(),
             alarms: Vec::new(),
             outbound_pq_burns: Vec::new(),
+            unsaved_blocks: BTreeSet::new(),
+            unsaved_burns: BTreeMap::new(),
             inject_disk_fail_next: false,
         }
     }
@@ -134,6 +160,46 @@ impl OpsRuntime {
     /// Drain any WAL-committed `0x25 PqBurnRevocationV1` frames queued for RF/UDP fanout (`D14`).
     pub fn drain_outbound_pq_burns(&mut self) -> Vec<PqBurnRevocationV1> {
         std::mem::take(&mut self.outbound_pq_burns)
+    }
+
+    /// Peers blocked in memory only: a restart forgets them until a retry succeeds (`C17`).
+    pub fn unsaved_blocks(&self) -> &BTreeSet<PeerId> {
+        &self.unsaved_blocks
+    }
+
+    /// Burns active in memory only, with their preimages. Not saved and not broadcast (`C17`).
+    pub fn unsaved_burns(&self) -> &BTreeMap<PeerId, [u8; 32]> {
+        &self.unsaved_burns
+    }
+
+    /// Track whether the block made by `cut` reached the disk (`C17`). Only block events clear an
+    /// entry: other events may run with a no-op `persist_fn` inside a larger transaction.
+    fn record_block_write(&mut self, cut: BlockWrite, saved: bool) {
+        match (cut, saved) {
+            (BlockWrite::Block { peer, .. }, true) => {
+                self.unsaved_blocks.remove(&peer);
+            }
+            (BlockWrite::Burn { target, .. }, true) => {
+                self.unsaved_blocks.remove(&target);
+                self.unsaved_burns.remove(&target);
+            }
+            // Re-blocking a peer whose block is already on disk leaves nothing unsaved.
+            (
+                BlockWrite::Block {
+                    peer,
+                    newly_latched,
+                },
+                false,
+            ) => {
+                if newly_latched && !self.unsaved_burns.contains_key(&peer) {
+                    self.unsaved_blocks.insert(peer);
+                }
+            }
+            (BlockWrite::Burn { target, preimage }, false) => {
+                self.unsaved_blocks.remove(&target);
+                self.unsaved_burns.insert(target, preimage);
+            }
+        }
     }
 
     /// Drive one [`OpsEvent`] through `lantern_ops::step` enforcing the strict `P4` WAL
@@ -147,6 +213,17 @@ impl OpsRuntime {
     where
         F: FnMut(&OpsState) -> Result<(), OpsRuntimeError>,
     {
+        let cut = match &event {
+            OpsEvent::BlockPeer { peer } => Some(BlockWrite::Block {
+                peer: *peer,
+                newly_latched: !self.state.blocked_latch.contains(peer),
+            }),
+            OpsEvent::ReceivePqBurn { target, preimage } => Some(BlockWrite::Burn {
+                target: *target,
+                preimage: *preimage,
+            }),
+            _ => None,
+        };
         let (next, effects) = step(&self.state, event);
         self.state = next;
 
@@ -174,6 +251,9 @@ impl OpsRuntime {
             } else {
                 persist_fn(&self.state).err()
             };
+            if let Some(cut) = cut {
+                self.record_block_write(cut, persist_err.is_none());
+            }
 
             if self.state.staged.is_some() {
                 let commit_ev = if persist_err.is_none() {

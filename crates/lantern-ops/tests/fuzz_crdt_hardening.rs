@@ -607,7 +607,12 @@ fn ingest_and_compact(node: &mut OpsState, carrier: PeerId, ops: Vec<SignedOpsTx
     };
     // Explicitly invoke `compact_op_log` after EVERY step (even no-op duplicate steps) to
     // stress idempotence and verify zero winning equivocation facts are ever pruned.
-    compact_op_log(&mut node.committed, &node.blocked_latch, &node.config);
+    compact_op_log(
+        &mut node.committed,
+        &node.blocked_latch,
+        &node.blocked_latch,
+        &node.config,
+    );
 }
 
 fn apply_block_and_compact(node: &mut OpsState, peer: PeerId) {
@@ -618,7 +623,12 @@ fn apply_block_and_compact(node: &mut OpsState, peer: PeerId) {
         (s1, Vec::new())
     };
     *node = s2;
-    compact_op_log(&mut node.committed, &node.blocked_latch, &node.config);
+    compact_op_log(
+        &mut node.committed,
+        &node.blocked_latch,
+        &node.blocked_latch,
+        &node.config,
+    );
 }
 
 fn sync_via_digests_to_quiescence(src: &mut OpsState, dst: &mut OpsState, rng: &mut ChaCha8Rng) {
@@ -1007,8 +1017,7 @@ fn build_seed_wire_corpus(rng: &mut ChaCha8Rng, mac_key: &[u8; 32]) -> Vec<Vec<u
             kind: 1,
             filename: "pine-ridge.pmtiles".into(),
         }],
-        vec![OpsAtomWire::ClearQuarantine {
-            action: ClearQuarantineAction::Keep,
+        vec![OpsAtomWire::DismissQuarantined {
             hub_prefix: pk_b.prefix8(),
             slot: 0,
         }],
@@ -1769,14 +1778,13 @@ fn fuzz_f10_u32_max_slot_seq_not_born_closed_and_inc_u32_max_rejected() {
             PostSlotRecord {
                 slot_inc: 1,
                 slot_seq: u32::MAX,
-                has_open_body: true,
                 post_kind: PostKind::Need,
                 q_code: QCode::Pwr,
                 body: "retired-at-u32-max".into(),
                 epoch_day: BASE_EPOCH_DAY,
-                responders: BTreeSet::new(),
-                author_closed: true,
-                coord_closers: BTreeSet::new(),
+                responders: BTreeMap::new(),
+                author_closed: Some((1, u32::MAX)),
+                coord_closers: BTreeMap::new(),
                 urgency: Urgency::Standard,
                 confirmed: false,
                 place: String::new(),
@@ -1790,6 +1798,7 @@ fn fuzz_f10_u32_max_slot_seq_not_born_closed_and_inc_u32_max_rejected() {
     let (chosen_slot, next_inc, next_seq) = select_author_post_slot(
         &state.committed,
         &state.blocked_latch,
+        &state.sidelined_set(),
         author,
         state.config.max_post_slots,
     );
@@ -1911,11 +1920,82 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn try_skip_raw_string(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && is_ident_byte(bytes[i - 1]) {
+        return None;
+    }
+    let mut j = if bytes[i] == b'r' {
+        i + 1
+    } else if i + 1 < bytes.len() && matches!(bytes[i], b'b' | b'c') && bytes[i + 1] == b'r' {
+        i + 2
+    } else {
+        return None;
+    };
+    let mut hashes = 0usize;
+    while j < bytes.len() && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j < bytes.len() && bytes[j] == b'"' {
+        Some((j + 1, hashes))
+    } else {
+        None
+    }
+}
+
+fn try_skip_quoted_string_open(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes[i] == b'"' {
+        return Some(i + 1);
+    }
+    if matches!(bytes[i], b'b' | b'c')
+        && (i == 0 || !is_ident_byte(bytes[i - 1]))
+        && i + 1 < bytes.len()
+        && bytes[i + 1] == b'"'
+    {
+        return Some(i + 2);
+    }
+    None
+}
+
+fn try_skip_char_literal(src: &str, i: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if i > 0 && is_ident_byte(bytes[i - 1]) {
+        return None;
+    }
+    let q = if bytes[i] == b'\'' {
+        i
+    } else if bytes[i] == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+        i + 1
+    } else {
+        return None;
+    };
+    if q + 2 >= bytes.len() {
+        return None;
+    }
+    if bytes[q + 1] == b'\\' {
+        let mut k = q + 3;
+        while k < bytes.len() && bytes[k] != b'\n' && bytes[k] != b'\'' && k <= q + 12 {
+            k += 1;
+        }
+        return (k < bytes.len() && bytes[k] == b'\'').then_some(k + 1);
+    }
+    let ch = src[q + 1..].chars().next()?;
+    if matches!(ch, '\'' | '\\' | '\n' | '\r') {
+        return None;
+    }
+    let end_q = q + 1 + ch.len_utf8();
+    (end_q < bytes.len() && bytes[end_q] == b'\'').then_some(end_q + 1)
+}
+
 /// Strip Rust line comments (`//`), nested block comments (`/* ... */`), raw strings (`r#"..."#`),
-/// normal strings (`"..."`), and char literals, returning only active Rust source characters
-/// (preserving newlines for accurate `file:line` diagnostics). Also strips `#[cfg(test)] mod tests { ... }`
-/// at the tail of pure-core modules when `strip_cfg_test_tail == true` so unit tests using
-/// deterministic `ChaCha20Rng` don't mask or confuse production code tokens.
+/// normal/byte/C strings (`"..."`, `b"..."`, `c"..."`), and char/byte-char literals (`'c'`, `b'c'`,
+/// `'\"'`, `'\''`), returning only active Rust source characters (preserving every newline for
+/// accurate `file:line` diagnostics, while leaving lifetimes `'a` / `'static` intact). Also strips
+/// `#[cfg(test)] mod tests { ... }` at the tail of modules when `strip_cfg_test_tail == true`.
 fn strip_comments_and_literals(src: &str, strip_cfg_test_tail: bool) -> String {
     let effective_src = if strip_cfg_test_tail && let Some(idx) = src.find("\n#[cfg(test)]") {
         &src[..idx]
@@ -1957,44 +2037,39 @@ fn strip_comments_and_literals(src: &str, strip_cfg_test_tail: bool) -> String {
             out.push(' ');
             continue;
         }
-        // Raw string literal `r#"..."#` / `br#"..."#`
-        let raw_start = if bytes[i] == b'r' {
-            Some(i + 1)
-        } else if i + 1 < bytes.len() && bytes[i] == b'b' && bytes[i + 1] == b'r' {
-            Some(i + 2)
-        } else {
-            None
-        };
-        if let Some(mut j) = raw_start {
-            let mut hashes = 0usize;
-            while j < bytes.len() && bytes[j] == b'#' {
-                hashes += 1;
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'"' && (hashes > 0 || bytes[i] == b'r') {
-                i = j + 1;
-                'raw_end: while i < bytes.len() {
-                    if bytes[i] == b'\n' {
-                        out.push('\n');
-                    }
-                    if bytes[i] == b'"'
-                        && i + hashes < bytes.len()
-                        && bytes[i + 1..=i + hashes].iter().all(|&b| b == b'#')
-                    {
-                        i += 1 + hashes;
-                        break 'raw_end;
-                    }
-                    i += 1;
+        // Raw string literal `r#"..."#` / `br#"..."#` / `cr#"..."#`
+        if let Some((body_start, hashes)) = try_skip_raw_string(bytes, i) {
+            i = body_start;
+            'raw_end: while i < bytes.len() {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
                 }
-                out.push(' ');
-                continue;
+                if bytes[i] == b'"'
+                    && i + hashes < bytes.len()
+                    && bytes[i + 1..=i + hashes].iter().all(|&b| b == b'#')
+                {
+                    i += 1 + hashes;
+                    break 'raw_end;
+                }
+                i += 1;
             }
+            out.push(' ');
+            continue;
         }
-        // Normal string literal `"..."`
-        if bytes[i] == b'"' {
-            i += 1;
+        // Char or byte-char literal (`'x'`, `'\"'`, `'\''`, `b'"'`, etc.)
+        if let Some(next_i) = try_skip_char_literal(effective_src, i) {
+            i = next_i;
+            out.push(' ');
+            continue;
+        }
+        // Normal / byte / C string literal (`"..."`, `b"..."`, `c"..."`)
+        if let Some(body_start) = try_skip_quoted_string_open(bytes, i) {
+            i = body_start;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                        out.push('\n');
+                    }
                     i += 2;
                     continue;
                 }
@@ -2223,6 +2298,673 @@ fn audit_lean_architecture_and_pure_deterministic_core_invariants() {
 }
 
 // =============================================================================
+// 3b. Shell WAL (`P4`) & Atomic-`0600` Write Boundary Audit (`crates/lantern/src/`)
+// =============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokKind<'a> {
+    Ident(&'a str),
+    ColonColon,
+    Dot,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Semi,
+    Star,
+    Hash,
+    Other,
+}
+
+type LexToken<'a> = (usize, TokKind<'a>);
+
+fn lex_rust_tokens(cleaned: &str) -> Vec<LexToken<'_>> {
+    let bytes = cleaned.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut line = 1usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Skip lifetime / loop label `'a`, `'static`, `'raw_end` (char literals already stripped).
+        if b == b'\''
+            && i + 1 < bytes.len()
+            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+        {
+            i += 2;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        // Raw identifier `r#ident` -> normalize to `Ident("ident")` so `r#step` cannot evade.
+        if b == b'r'
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b'#'
+            && (bytes[i + 2].is_ascii_alphabetic() || bytes[i + 2] == b'_')
+        {
+            let start = i + 2;
+            i = start + 1;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            out.push((line, TokKind::Ident(&cleaned[start..i])));
+            continue;
+        }
+        if is_ident_byte(b) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            out.push((line, TokKind::Ident(&cleaned[start..i])));
+            continue;
+        }
+        if b == b':' && i + 1 < bytes.len() && bytes[i + 1] == b':' {
+            out.push((line, TokKind::ColonColon));
+            i += 2;
+            continue;
+        }
+        let kind = match b {
+            b'.' => TokKind::Dot,
+            b'(' => TokKind::LParen,
+            b')' => TokKind::RParen,
+            b'[' => TokKind::LBracket,
+            b']' => TokKind::RBracket,
+            b'{' => TokKind::LBrace,
+            b'}' => TokKind::RBrace,
+            b';' => TokKind::Semi,
+            b'*' => TokKind::Star,
+            b'#' => TokKind::Hash,
+            _ => TokKind::Other,
+        };
+        out.push((line, kind));
+        i += 1;
+    }
+    out
+}
+
+fn is_cfg_test_attr(tokens: &[LexToken<'_>], idx: usize) -> bool {
+    matches!(
+        tokens.get(idx..idx + 7),
+        Some([
+            (_, TokKind::Hash),
+            (_, TokKind::LBracket),
+            (_, TokKind::Ident("cfg")),
+            (_, TokKind::LParen),
+            (_, TokKind::Ident("test")),
+            (_, TokKind::RParen),
+            (_, TokKind::RBracket),
+        ])
+    )
+}
+
+/// Remove every `#[cfg(test)]`-attributed module or item (by balanced braces / semicolon) while
+/// retaining any production items that might follow it and preserving original line numbers.
+fn strip_cfg_test_tokens<'a>(raw: &[LexToken<'a>]) -> Vec<LexToken<'a>> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if !is_cfg_test_attr(raw, i) {
+            out.push(raw[i]);
+            i += 1;
+            continue;
+        }
+        i += 7;
+        while i + 1 < raw.len() && raw[i].1 == TokKind::Hash && raw[i + 1].1 == TokKind::LBracket {
+            i += 2;
+            let mut b_dep = 1usize;
+            while i < raw.len() && b_dep > 0 {
+                match raw[i].1 {
+                    TokKind::LBracket => b_dep += 1,
+                    TokKind::RBracket => b_dep -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        let mut p_dep = 0usize;
+        let mut b_dep = 0usize;
+        while i < raw.len() {
+            match raw[i].1 {
+                TokKind::LParen => p_dep += 1,
+                TokKind::RParen => p_dep = p_dep.saturating_sub(1),
+                TokKind::LBracket => b_dep += 1,
+                TokKind::RBracket => b_dep = b_dep.saturating_sub(1),
+                TokKind::Semi if p_dep == 0 && b_dep == 0 => {
+                    i += 1;
+                    break;
+                }
+                TokKind::LBrace if p_dep == 0 && b_dep == 0 => {
+                    i += 1;
+                    let mut brace_dep = 1usize;
+                    while i < raw.len() && brace_dep > 0 {
+                        match raw[i].1 {
+                            TokKind::LBrace => brace_dep += 1,
+                            TokKind::RBrace => brace_dep -= 1,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+fn slice_has_ident(slice: &[LexToken<'_>], target: &str) -> bool {
+    slice.iter().any(|(_, k)| *k == TokKind::Ident(target))
+}
+
+fn audit_shell_use_stmt(
+    file_name: &str,
+    line: usize,
+    slice: &[LexToken<'_>],
+) -> Result<(), String> {
+    if slice_has_ident(slice, "lantern_ops") && slice.iter().any(|(_, k)| *k == TokKind::Star) {
+        return Err(format!(
+            "{file_name}:{line}: wildcard glob import from `lantern_ops` is forbidden"
+        ));
+    }
+    if slice_has_ident(slice, "step") {
+        if !matches!(file_name, "ops_runtime.rs" | "lantern_vault.rs") {
+            return Err(format!(
+                "{file_name}:{line}: importing `step` is forbidden outside `ops_runtime.rs` and `lantern_vault.rs`"
+            ));
+        }
+        for (idx, (_, kind)) in slice.iter().enumerate() {
+            if *kind == TokKind::Ident("step")
+                && matches!(slice.get(idx + 1), Some((_, TokKind::Ident("as"))))
+            {
+                return Err(format!(
+                    "{file_name}:{line}: aliasing `step` via `as` is forbidden"
+                ));
+            }
+        }
+    }
+    for wal_variant in [
+        "BroadcastOpsFrame",
+        "BroadcastPqBurn",
+        "SendRepairBatch",
+        "PersistOpsDelta",
+        "DiskCommitOk",
+        "DiskCommitFail",
+    ] {
+        if slice_has_ident(slice, wal_variant) {
+            return Err(format!(
+                "{file_name}:{line}: direct import of `{wal_variant}` is forbidden"
+            ));
+        }
+    }
+    if slice_has_ident(slice, "fs")
+        && (slice.iter().any(|(_, k)| *k == TokKind::Star) || slice_has_ident(slice, "write"))
+    {
+        return Err(format!(
+            "{file_name}:{line}: importing `fs::write` or `fs::*` is forbidden (`AGENTS.md`: use `write_atomic_0600`)"
+        ));
+    }
+    if slice_has_ident(slice, "File")
+        && (slice_has_ident(slice, "create") || slice_has_ident(slice, "create_new"))
+    {
+        return Err(format!(
+            "{file_name}:{line}: importing `File::create*` is forbidden (`AGENTS.md`: use `write_atomic_0600`)"
+        ));
+    }
+    if slice_has_ident(slice, "OpenOptions") {
+        if file_name != "vault_container.rs" {
+            return Err(format!(
+                "{file_name}:{line}: importing `OpenOptions` is forbidden outside `vault_container.rs`"
+            ));
+        }
+        for (idx, (_, kind)) in slice.iter().enumerate() {
+            if *kind == TokKind::Ident("OpenOptions")
+                && matches!(slice.get(idx + 1), Some((_, TokKind::Ident("as"))))
+            {
+                return Err(format!(
+                    "{file_name}:{line}: aliasing `OpenOptions` via `as` is forbidden"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ShellAuditSummary {
+    step_calls_in_drive_event: usize,
+    step_calls_in_load_runtime: usize,
+    broadcast_effect_sites: usize,
+    pack_manifest_fs_writes: usize,
+    atomic_0600_calls: BTreeMap<String, usize>,
+    atomic_0600_callers: BTreeSet<(String, String)>,
+    write_atomic_0600_idents: BTreeSet<String>,
+    write_private_file_idents: BTreeSet<String>,
+    pack_manifest_idents: BTreeSet<String>,
+}
+
+fn audit_shell_source_file(
+    file_name: &str,
+    raw_src: &str,
+    summary: &mut ShellAuditSummary,
+) -> Result<(), String> {
+    let cleaned = strip_comments_and_literals(raw_src, false);
+    let all_tokens = lex_rust_tokens(&cleaned);
+    let tokens = strip_cfg_test_tokens(&all_tokens);
+
+    // 1. Mark and audit every `use ...;` item so module-level imports are checked explicitly.
+    let mut is_use_tok = vec![false; tokens.len()];
+    let mut u = 0usize;
+    while u < tokens.len() {
+        let prev = if u > 0 { Some(tokens[u - 1].1) } else { None };
+        if tokens[u].1 == TokKind::Ident("use")
+            && !matches!(prev, Some(TokKind::ColonColon | TokKind::Dot))
+        {
+            let start = u;
+            let start_line = tokens[start].0;
+            let mut use_braces = 0usize;
+            while u < tokens.len() {
+                is_use_tok[u] = true;
+                match tokens[u].1 {
+                    TokKind::LBrace => use_braces += 1,
+                    TokKind::RBrace => use_braces = use_braces.saturating_sub(1),
+                    TokKind::Semi if use_braces == 0 => {
+                        let stmt = &tokens[start..=u];
+                        audit_shell_use_stmt(file_name, start_line, stmt)?;
+                        u += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                u += 1;
+            }
+            continue;
+        }
+        u += 1;
+    }
+
+    // 2. Walk executable / item tokens while tracking the enclosing `fn <name>` body.
+    let mut brace_depth = 0usize;
+    let mut fn_stack: Vec<(usize, &str)> = Vec::new();
+    let mut pending_fn: Option<(&str, usize, usize)> = None;
+
+    for (i, &(tok_line, tok_kind)) in tokens.iter().enumerate() {
+        if pending_fn.is_none()
+            && tok_kind == TokKind::Ident("fn")
+            && let Some(&(_, TokKind::Ident(fn_name))) = tokens.get(i + 1)
+        {
+            pending_fn = Some((fn_name, 0, 0));
+        }
+
+        let mut opened_fn_body = false;
+        if let Some((fn_name, mut p_dep, mut b_dep)) = pending_fn {
+            let mut still_pending = true;
+            match tok_kind {
+                TokKind::LParen => p_dep += 1,
+                TokKind::RParen => p_dep = p_dep.saturating_sub(1),
+                TokKind::LBracket => b_dep += 1,
+                TokKind::RBracket => b_dep = b_dep.saturating_sub(1),
+                TokKind::Semi if p_dep == 0 && b_dep == 0 => still_pending = false,
+                TokKind::LBrace if p_dep == 0 && b_dep == 0 => {
+                    brace_depth += 1;
+                    fn_stack.push((brace_depth, fn_name));
+                    still_pending = false;
+                    opened_fn_body = true;
+                }
+                _ => {}
+            }
+            pending_fn = still_pending.then_some((fn_name, p_dep, b_dep));
+        }
+
+        if !opened_fn_body {
+            match tok_kind {
+                TokKind::LBrace => brace_depth += 1,
+                TokKind::RBrace => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    while fn_stack.last().is_some_and(|(d, _)| brace_depth < *d) {
+                        fn_stack.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if is_use_tok[i] {
+            continue;
+        }
+
+        let cur_fn = fn_stack.last().map(|(_, name)| *name);
+        let prev_kind = if i > 0 { Some(tokens[i - 1].1) } else { None };
+        let next_kind = tokens.get(i + 1).map(|t| t.1);
+
+        if let TokKind::Ident(id) = tok_kind {
+            match (file_name, cur_fn) {
+                ("vault_container.rs", Some("write_atomic_0600")) => {
+                    summary.write_atomic_0600_idents.insert(id.to_string());
+                }
+                ("ops_hub.rs", Some("write_private_file_atomically")) => {
+                    summary.write_private_file_idents.insert(id.to_string());
+                }
+                ("pack.rs", Some("build_pack_manifest_from_dir")) => {
+                    summary.pack_manifest_idents.insert(id.to_string());
+                }
+                _ => {}
+            }
+
+            // (a.1) `lantern_ops::step` call / path-reference boundary (`P4` WAL gate).
+            let is_qualified_step = id == "step" && prev_kind == Some(TokKind::ColonColon);
+            let is_unqualified_step_call = id == "step"
+                && next_kind == Some(TokKind::LParen)
+                && !matches!(prev_kind, Some(TokKind::Dot | TokKind::Ident("fn")));
+            let is_scoped_step_value = id == "step"
+                && matches!(file_name, "ops_runtime.rs" | "lantern_vault.rs")
+                && !matches!(prev_kind, Some(TokKind::Dot | TokKind::Ident("fn")));
+
+            if is_qualified_step || is_unqualified_step_call || is_scoped_step_value {
+                match (file_name, cur_fn) {
+                    ("ops_runtime.rs", Some("drive_event_with_persist")) => {
+                        summary.step_calls_in_drive_event += 1;
+                    }
+                    // Legitimate cold-load constructor site: advances advisory `C7` UTC-day floor
+                    // (`ConfirmEpochJump` / `AdvanceEpoch` + `DiskCommitOk`) in memory before
+                    // returning `OpsRuntime`; verified below to never touch broadcast effects.
+                    ("lantern_vault.rs", Some("load_ops_runtime")) => {
+                        summary.step_calls_in_load_runtime += 1;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{file_name}:{tok_line}: unauthorized `lantern_ops::step` in fn {cur_fn:?} (`P4`: all state transitions must pass through `OpsRuntime::drive_event_with_persist`)"
+                        ));
+                    }
+                }
+            }
+
+            // (a.2) Broadcast & WAL-gate effect/event confinement (`P4`).
+            if matches!(
+                id,
+                "BroadcastOpsFrame"
+                    | "BroadcastPqBurn"
+                    | "SendRepairBatch"
+                    | "PersistOpsDelta"
+                    | "DiskCommitFail"
+            ) {
+                if (file_name, cur_fn) != ("ops_runtime.rs", Some("drive_event_with_persist")) {
+                    return Err(format!(
+                        "{file_name}:{tok_line}: `{id}` matched/emitted outside `OpsRuntime::drive_event_with_persist` (in fn {cur_fn:?})"
+                    ));
+                }
+                if matches!(
+                    id,
+                    "BroadcastOpsFrame" | "BroadcastPqBurn" | "SendRepairBatch"
+                ) {
+                    summary.broadcast_effect_sites += 1;
+                }
+            }
+            if id == "DiskCommitOk"
+                && !matches!(
+                    (file_name, cur_fn),
+                    ("ops_runtime.rs", Some("drive_event_with_persist"))
+                        | ("lantern_vault.rs", Some("load_ops_runtime"))
+                )
+            {
+                return Err(format!(
+                    "{file_name}:{tok_line}: `DiskCommitOk` constructed outside `drive_event_with_persist` / `load_ops_runtime` (in fn {cur_fn:?})"
+                ));
+            }
+
+            // (b.1) Track `write_atomic_0600(...)` call sites (`AGENTS.md`).
+            if id == "write_atomic_0600"
+                && next_kind == Some(TokKind::LParen)
+                && prev_kind != Some(TokKind::Ident("fn"))
+            {
+                *summary
+                    .atomic_0600_calls
+                    .entry(file_name.to_string())
+                    .or_insert(0) += 1;
+                if let Some(f) = cur_fn {
+                    summary
+                        .atomic_0600_callers
+                        .insert((file_name.to_string(), f.to_string()));
+                }
+            }
+
+            // (b.2) Forbid `File::create` / `File::create_new` across all shell production code.
+            if id == "File"
+                && next_kind == Some(TokKind::ColonColon)
+                && matches!(
+                    tokens.get(i + 2),
+                    Some((_, TokKind::Ident("create" | "create_new")))
+                )
+            {
+                return Err(format!(
+                    "{file_name}:{tok_line}: raw `File::create*` in fn {cur_fn:?} violates `AGENTS.md` atomic `0600` write discipline"
+                ));
+            }
+
+            // (b.3) Forbid `fs::write` (incl. `std::fs::write`, `tokio::fs::write`) everywhere
+            // except public offline info-pack catalog generation (`lantern-pack.json`).
+            if id == "fs"
+                && next_kind == Some(TokKind::ColonColon)
+                && matches!(tokens.get(i + 2), Some((_, TokKind::Ident("write"))))
+            {
+                if (file_name, cur_fn) == ("pack.rs", Some("build_pack_manifest_from_dir")) {
+                    summary.pack_manifest_fs_writes += 1;
+                } else {
+                    return Err(format!(
+                        "{file_name}:{tok_line}: raw `fs::write` in fn {cur_fn:?} violates `AGENTS.md` (`write_atomic_0600` required for vault, sidecar, and printed-secret writes)"
+                    ));
+                }
+            }
+
+            // (b.4) Constrain `OpenOptions` strictly to `0600` atomic/flock helpers.
+            if id == "OpenOptions"
+                && !matches!(
+                    (file_name, cur_fn),
+                    ("vault_container.rs", Some("write_atomic_0600"))
+                        | ("vault_container.rs", Some("try_acquire"))
+                        | ("ops_hub.rs", Some("write_private_file_atomically"))
+                )
+            {
+                return Err(format!(
+                    "{file_name}:{tok_line}: unauthorized `OpenOptions` in fn {cur_fn:?} (`AGENTS.md`: route writes through `write_atomic_0600`)"
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn audit_shell_wal_and_send_boundary_contracts() {
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let shell_src = workspace_root.join("crates/lantern/src");
+
+    let mut rs_files = Vec::new();
+    collect_rs_files(&shell_src, &mut rs_files);
+    assert!(
+        rs_files.len() >= 11,
+        "expected >= 11 source files in crates/lantern/src, found {}",
+        rs_files.len()
+    );
+
+    let mut summary = ShellAuditSummary::default();
+    for file in &rs_files {
+        let file_name = file
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("UTF-8 Rust filename");
+        let raw = fs::read_to_string(file)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", file.display()));
+        if let Err(violation) = audit_shell_source_file(file_name, &raw, &mut summary) {
+            panic!("Shell WAL / atomic-0600 boundary violation (`P4` / `AGENTS.md`): {violation}");
+        }
+    }
+
+    // Non-vacuity assertions on `P4` WAL gate (`OpsRuntime::drive_event_with_persist`) and cold load.
+    assert_eq!(
+        summary.step_calls_in_drive_event, 2,
+        "OpsRuntime::drive_event_with_persist must own the 2 live `lantern_ops::step` transitions (stage + DiskCommitOk/Fail)"
+    );
+    assert_eq!(
+        summary.step_calls_in_load_runtime, 2,
+        "LanternVault::load_ops_runtime must contain only the 2 cold-load advisory epoch-floor `step` calls"
+    );
+    assert_eq!(
+        summary.broadcast_effect_sites, 6,
+        "OpsRuntime::drive_event_with_persist must exhaustively match BroadcastOpsFrame, BroadcastPqBurn, and SendRepairBatch pre- and post-WAL"
+    );
+
+    // Non-vacuity assertions on `write_atomic_0600` (`LNVT1` vault, `.key`, `.desk`, `.pass`,
+    // `.last-save`, `.bfferry`, `KIT-CARD.txt`, and `BURN-CODES.txt`).
+    assert_eq!(
+        summary.pack_manifest_fs_writes, 1,
+        "only `pack.rs::build_pack_manifest_from_dir` may call `fs::write` (for public `lantern-pack.json`)"
+    );
+    assert!(
+        summary
+            .pack_manifest_idents
+            .contains("PACK_MANIFEST_FILENAME"),
+        "`build_pack_manifest_from_dir` must target `PACK_MANIFEST_FILENAME`"
+    );
+    for required_guard in [
+        "create_new",
+        "0o600",
+        "write_all",
+        "sync_all",
+        "rename",
+        "sync_parent_dir",
+    ] {
+        assert!(
+            summary.write_atomic_0600_idents.contains(required_guard),
+            "`vault_container.rs::write_atomic_0600` must enforce `{required_guard}`"
+        );
+        assert!(
+            summary.write_private_file_idents.contains(required_guard),
+            "`ops_hub.rs::write_private_file_atomically` must enforce `{required_guard}`"
+        );
+    }
+    for (file_name, fn_name) in [
+        ("vault_container.rs", "seal_and_write_vault_bytes"),
+        ("lantern_vault.rs", "generate_fleet_kits"),
+        ("lantern_vault.rs", "save_lantern_vault_with_session_key"),
+        ("main.rs", "resolve_vault_credential"),
+        ("main.rs", "resolve_desk_pin"),
+        ("main.rs", "main"),
+    ] {
+        assert!(
+            summary
+                .atomic_0600_callers
+                .contains(&(file_name.to_string(), fn_name.to_string())),
+            "expected `{file_name}::{fn_name}` to write secrets/vaults via `write_atomic_0600`"
+        );
+    }
+    assert!(
+        summary
+            .atomic_0600_calls
+            .get("lantern_vault.rs")
+            .copied()
+            .unwrap_or(0)
+            >= 5,
+        "`lantern_vault.rs` must route `.key`, `.desk`, `KIT-CARD.txt`, `BURN-CODES.txt`, and `.last-save` through `write_atomic_0600`"
+    );
+    assert!(
+        summary
+            .atomic_0600_calls
+            .get("main.rs")
+            .copied()
+            .unwrap_or(0)
+            >= 4,
+        "`main.rs` must route passphrase, `.key`, `.desk`, and `--export-ferry` writes through `write_atomic_0600`"
+    );
+
+    // Scanner self-checks: verify synthetic bypasses fail closed while benign patterns pass.
+    let benign_snippet = r#"
+        fn escape_and_math(ch: char, i: usize) -> f64 {
+            let _q = match ch { '"' => "&quot;", '\'' => "&#39;", _ => "lantern_ops::step(" };
+            let step = 45.0f64;
+            (i as f64) * step - step / 2.0
+        }
+        #[cfg(test)]
+        mod tests {
+            fn allowed_in_unit_tests(s: &lantern_ops::OpsState, e: lantern_ops::OpsEvent) {
+                let _ = lantern_ops::step(s, e);
+                std::fs::write("/tmp/pine-ridge-test", b"ok").unwrap();
+            }
+        }
+    "#;
+    let mut benign_sum = ShellAuditSummary::default();
+    assert!(
+        audit_shell_source_file("ops_hub.rs", benign_snippet, &mut benign_sum).is_ok(),
+        "benign local `step` float variable, `\"` char literal, and `#[cfg(test)]` block must pass"
+    );
+
+    for (bad_file, bad_src, desc) in [
+        (
+            "ops_hub.rs",
+            "fn bypass(s: &OpsState, e: OpsEvent) { let _ = lantern_ops::step(s, e); }",
+            "direct lantern_ops::step call in ops_hub.rs",
+        ),
+        (
+            "ops_hub.rs",
+            "use lantern_ops::{OpsState, step};\nfn bypass(s: &OpsState, e: OpsEvent) { let _ = step(s, e); }",
+            "imported step call in ops_hub.rs",
+        ),
+        (
+            "ops_runtime.rs",
+            "use lantern_ops::step as raw_step;",
+            "aliased step import",
+        ),
+        (
+            "radio_transport.rs",
+            "use lantern_ops::*;",
+            "wildcard lantern_ops glob import",
+        ),
+        (
+            "ops_hub.rs",
+            "fn leak(e: OpsEffect) { if let OpsEffect::BroadcastOpsFrame(_) = e {} }",
+            "BroadcastOpsFrame matched outside drive_event_with_persist",
+        ),
+        (
+            "lantern_vault.rs",
+            "fn bad_card(p: &std::path::Path) { let _ = std::fs::write(p, b\"KIT-CARD.txt\"); }",
+            "std::fs::write bypassing write_atomic_0600",
+        ),
+        (
+            "main.rs",
+            "fn bad_burn(p: &std::path::Path) { let _ = std::fs::File::create(p); }",
+            "File::create bypassing write_atomic_0600",
+        ),
+    ] {
+        let mut bad_sum = ShellAuditSummary::default();
+        assert!(
+            audit_shell_source_file(bad_file, bad_src, &mut bad_sum).is_err(),
+            "scanner self-check failed to catch {desc}"
+        );
+    }
+}
+
+// =============================================================================
 // 4. Stage 2 — F-05: 300-Seed `0x0C SetGuestDisposition` Out-of-Order, Slot
 //    Rotation, Active-Hub Dismissal, `0x07` Fix, & Coordinator `BlockPeer` Fuzzer
 // =============================================================================
@@ -2373,7 +3115,7 @@ fn fuzz_f05_300_seeds_guest_disposition_0x0c_ooo_slot_rotations_active_hub_and_b
         ));
 
         // 4. Quarantined `hub2` (blocked via `BlockPeer(hub2)`):
-        //    - Slot 0 at (1, 1) ("QuarGuest0"): rogue `eve` sends legacy `0x07 ClearQuarantine(Dismiss)` AND `0x0C Keep(1, 1)`.
+        //    - Slot 0 at (1, 1) ("QuarGuest0"): rogue `eve` sends slot-wide `0x07 DismissQuarantined` AND `0x0C Keep(1, 1)`.
         //      Verify `0x07 Dismiss` did NOT leak into `cleared_by`, and after `BlockPeer(eve)` + `BlockPeer(hub2)`,
         //      "QuarGuest0" is `TrustBadge::Quarantined` (neither dismissed nor cleared!).
         //    - Slot 1 at (1, 2) ("ClearedGuest1"): honest `dana` sends `0x0C Keep(1, 2)` (arriving OOO before/after `GuestCheckIn`) ->
@@ -2394,8 +3136,7 @@ fn fuzz_f05_300_seeds_guest_disposition_0x0c_ooo_slot_rotations_active_hub_and_b
             1,
             2,
             vec![
-                OpsAtomWire::ClearQuarantine {
-                    action: ClearQuarantineAction::Dismiss,
+                OpsAtomWire::DismissQuarantined {
                     hub_prefix: hub2.prefix8(),
                     slot: 0,
                 },
@@ -2432,7 +3173,7 @@ fn fuzz_f05_300_seeds_guest_disposition_0x0c_ooo_slot_rotations_active_hub_and_b
             }],
         ));
 
-        // Also explicitly verify `0x07 ClearQuarantine(Dismiss)` by an HONEST coordinator does NOT insert into `cleared_by`:
+        // Also explicitly verify `0x07 DismissQuarantined` by an HONEST coordinator never counts as a Keep:
         if seed == 0 {
             let mut probe = make_node(bo);
             let h2_g = sign(
@@ -2450,8 +3191,7 @@ fn fuzz_f05_300_seeds_guest_disposition_0x0c_ooo_slot_rotations_active_hub_and_b
                 &bo_kp,
                 1,
                 9,
-                vec![OpsAtomWire::ClearQuarantine {
-                    action: ClearQuarantineAction::Dismiss,
+                vec![OpsAtomWire::DismissQuarantined {
                     hub_prefix: hub2.prefix8(),
                     slot: 3,
                 }],
@@ -2459,8 +3199,8 @@ fn fuzz_f05_300_seeds_guest_disposition_0x0c_ooo_slot_rotations_active_hub_and_b
             ingest_and_compact(&mut probe, bo, vec![h2_g, bo_dis_v1]);
             let rec = &probe.committed.roll_call[&SubjectKey::Guest { hub: hub2, slot: 3 }];
             assert!(
-                !rec.cleared_by.contains(&bo),
-                "F-05 regression: 0x07 ClearQuarantine(Dismiss) must NOT insert signer into cleared_by"
+                rec.ver_cleared_by.is_empty(),
+                "C15: a slot-wide dismissal must never lift quarantine"
             );
             assert!(rec.dismissed_by.contains(&bo));
         }
@@ -2576,6 +3316,18 @@ fn fuzz_f05_300_seeds_guest_disposition_0x0c_ooo_slot_rotations_active_hub_and_b
 //    Recovery After Rogue `u32::MAX - 1` Inflation + Honest Counter + `BlockPeer`
 // =============================================================================
 
+/// One transaction per atom, with consecutive sequence numbers from `first_seq`. Atoms that
+/// wait on different roles or peers cannot share a signature (`C21`).
+fn sign_each(kp: &MaskKeypair, first_seq: u64, atoms: Vec<OpsAtomWire>) -> Vec<SignedOpsTxV1> {
+    atoms
+        .into_iter()
+        .zip(first_seq..)
+        .map(|(atom, seq)| {
+            SignedOpsTxV1::sign(kp, &FUZZ_CHANNEL_ID, 1, seq, BASE_EPOCH_DAY, vec![atom]).unwrap()
+        })
+        .collect()
+}
+
 #[test]
 fn fuzz_f06_200_seeds_self_excluding_bulletin_and_assign_lamport_recovery_permutations() {
     const SEEDS: u64 = 200;
@@ -2638,12 +3390,9 @@ fn fuzz_f06_200_seeds_self_excluding_bulletin_and_assign_lamport_recovery_permut
             }],
         )
         .unwrap();
-        let tx_dana_init = SignedOpsTxV1::sign(
+        let tx_dana_init = sign_each(
             &dana_kp,
-            &FUZZ_CHANNEL_ID,
             1,
-            1,
-            BASE_EPOCH_DAY,
             vec![
                 OpsAtomWire::SetBulletin {
                     lamport: dana_base_lamport,
@@ -2660,16 +3409,12 @@ fn fuzz_f06_200_seeds_self_excluding_bulletin_and_assign_lamport_recovery_permut
                     unit: "Dana-1".into(),
                 },
             ],
-        )
-        .unwrap();
+        );
 
         // 2. Rogue coordinator `eve` jumps straight to `u32::MAX - 1` on both Bulletin & AssignPost!
-        let tx_eve_rogue = SignedOpsTxV1::sign(
+        let tx_eve_rogue = sign_each(
             &eve_kp,
-            &FUZZ_CHANNEL_ID,
             1,
-            1,
-            BASE_EPOCH_DAY,
             vec![
                 OpsAtomWire::SetBulletin {
                     lamport: u32::MAX - 1,
@@ -2686,17 +3431,17 @@ fn fuzz_f06_200_seeds_self_excluding_bulletin_and_assign_lamport_recovery_permut
                     unit: "RogueHold".into(),
                 },
             ],
-        )
-        .unwrap();
+        );
 
         ingest_and_compact(
             &mut st_bo,
             ana,
-            vec![
-                tx_ana_open.clone(),
+            [
+                vec![tx_ana_open.clone()],
                 tx_dana_init.clone(),
                 tx_eve_rogue.clone(),
-            ],
+            ]
+            .concat(),
         );
 
         // 3. Honest coordinator `bo` counters `eve` BEFORE `eve` is blocked -> signs `u32::MAX`!
@@ -2706,35 +3451,31 @@ fn fuzz_f06_200_seeds_self_excluding_bulletin_and_assign_lamport_recovery_permut
             st_bo.committed.board[&bkey].next_assign_lamport_for(bo, &st_bo.blocked_latch),
             Ok(u32::MAX)
         );
-        let tx_bo_counter = st_bo
-            .build_local_tx(
-                &bo_kp,
-                BASE_EPOCH_DAY,
-                &[
-                    OpsAtom::SetBulletin {
-                        lamport: u32::MAX,
-                        body: "IGNORE FAKE NOTICE — STAY AT PINE RIDGE".into(),
-                    },
-                    OpsAtom::AssignPost {
-                        target_author: ana,
-                        slot: 0,
-                        slot_inc: 1,
-                        slot_seq: 1,
-                        lamport: u32::MAX,
-                        state: TaskState::Assigned,
-                        confirmed: true,
-                        unit: "Bo-Override".into(),
-                    },
-                ],
-            )
-            .unwrap();
-        let (s1, _) = step(
-            &st_bo,
-            OpsEvent::LocalPublishTx {
-                tx: tx_bo_counter.clone(),
+        // A bulletin and an assignment wait on different peers: one transaction each (`C21`).
+        let mut tx_bo_counter = Vec::new();
+        for atom in [
+            OpsAtom::SetBulletin {
+                lamport: u32::MAX,
+                body: "IGNORE FAKE NOTICE — STAY AT PINE RIDGE".into(),
             },
-        );
-        st_bo = step(&s1, OpsEvent::DiskCommitOk).0;
+            OpsAtom::AssignPost {
+                target_author: ana,
+                slot: 0,
+                slot_inc: 1,
+                slot_seq: 1,
+                lamport: u32::MAX,
+                state: TaskState::Assigned,
+                confirmed: true,
+                unit: "Bo-Override".into(),
+            },
+        ] {
+            let tx = st_bo
+                .build_local_tx(&bo_kp, BASE_EPOCH_DAY, &[atom])
+                .unwrap();
+            let (s1, _) = step(&st_bo, OpsEvent::LocalPublishTx { tx: tx.clone() });
+            st_bo = step(&s1, OpsEvent::DiskCommitOk).0;
+            tx_bo_counter.push(tx);
+        }
 
         // 4. Now `eve` is identified and blocked!
         //    Because `bo` holds `u32::MAX`, `dana` cannot outbid `u32::MAX` UNTIL `bo` self-heals,
@@ -2752,35 +3493,31 @@ fn fuzz_f06_200_seeds_self_excluding_bulletin_and_assign_lamport_recovery_permut
             .expect("F-06: self-excluding next_assign_lamport_for must NOT self-pin at u32::MAX");
         assert_eq!(healed_assign_lamport, dana_base_lamport + 1);
 
-        let tx_bo_heal = st_bo
-            .build_local_tx(
-                &bo_kp,
-                BASE_EPOCH_DAY,
-                &[
-                    OpsAtom::SetBulletin {
-                        lamport: healed_bo_lamport,
-                        body: format!("Pine Ridge normal ops restored #{seed}"),
-                    },
-                    OpsAtom::AssignPost {
-                        target_author: ana,
-                        slot: 0,
-                        slot_inc: 1,
-                        slot_seq: 1,
-                        lamport: healed_assign_lamport,
-                        state: TaskState::Matched,
-                        confirmed: true,
-                        unit: "Fuel-Truck-1".into(),
-                    },
-                ],
-            )
-            .unwrap();
-        let (s2, _) = step(
-            &st_bo,
-            OpsEvent::LocalPublishTx {
-                tx: tx_bo_heal.clone(),
+        // A bulletin and an assignment wait on different peers: one transaction each (`C21`).
+        let mut tx_bo_heal = Vec::new();
+        for atom in [
+            OpsAtom::SetBulletin {
+                lamport: healed_bo_lamport,
+                body: format!("Pine Ridge normal ops restored #{seed}"),
             },
-        );
-        st_bo = step(&s2, OpsEvent::DiskCommitOk).0;
+            OpsAtom::AssignPost {
+                target_author: ana,
+                slot: 0,
+                slot_inc: 1,
+                slot_seq: 1,
+                lamport: healed_assign_lamport,
+                state: TaskState::Matched,
+                confirmed: true,
+                unit: "Fuel-Truck-1".into(),
+            },
+        ] {
+            let tx = st_bo
+                .build_local_tx(&bo_kp, BASE_EPOCH_DAY, &[atom])
+                .unwrap();
+            let (s2, _) = step(&st_bo, OpsEvent::LocalPublishTx { tx: tx.clone() });
+            st_bo = step(&s2, OpsEvent::DiskCommitOk).0;
+            tx_bo_heal.push(tx);
+        }
 
         // 5. Now `dana` is ALSO un-wedged and can publish a subsequent update at `healed + 1`!
         assert_eq!(
@@ -2791,12 +3528,9 @@ fn fuzz_f06_200_seeds_self_excluding_bulletin_and_assign_lamport_recovery_permut
             st_bo.committed.board[&bkey].next_assign_lamport_for(dana, &st_bo.blocked_latch),
             Ok(healed_assign_lamport + 1)
         );
-        let tx_dana_next = SignedOpsTxV1::sign(
+        let tx_dana_next = sign_each(
             &dana_kp,
-            &FUZZ_CHANNEL_ID,
-            1,
-            2,
-            BASE_EPOCH_DAY,
+            3,
             vec![
                 OpsAtomWire::SetBulletin {
                     lamport: healed_bo_lamport + 1,
@@ -2813,20 +3547,20 @@ fn fuzz_f06_200_seeds_self_excluding_bulletin_and_assign_lamport_recovery_permut
                     unit: "Fuel-Delivered".into(),
                 },
             ],
-        )
-        .unwrap();
-        ingest_and_compact(&mut st_bo, dana, vec![tx_dana_next.clone()]);
+        );
+        ingest_and_compact(&mut st_bo, dana, tx_dana_next.clone());
 
         // 6. Replay all txs + `BlockPeer(eve)` in random permutation with interleaved compaction
         //    and sync to a cold late-joining replica!
-        let mut all_ops = vec![
-            tx_ana_open,
+        let mut all_ops = [
+            vec![tx_ana_open],
             tx_dana_init,
             tx_eve_rogue,
             tx_bo_counter,
             tx_bo_heal,
             tx_dana_next,
-        ];
+        ]
+        .concat();
         all_ops.shuffle(&mut rng);
 
         let mut replica = make_node(ana);

@@ -969,6 +969,9 @@ fn match_groups_only_pair_open_verified_tagged_posts() {
         coordinator_name: None,
         remote_peers: &[],
         discovered_hubs: &[],
+        unsaved_blocks: &[],
+        unsaved_burns: &[],
+        catching_up: false,
         board_addr: None,
     };
     let page = render_matches_html(&ctx, &view);
@@ -2300,7 +2303,7 @@ async fn hub_ingest_signed_tx_and_outbound_tx_sink_deduplicate_replays() {
     vault.ensure_channel("emergency", &mut rng).unwrap();
     vault.allow_peer("emergency", &peer_id.to_hex()).unwrap();
     let sk = derive_lantern_session_key_for_test("sink-pass", &mut rng).unwrap();
-    save_lantern_vault_with_session_key(&vault_path, &sk, &vault, &mut rng).unwrap();
+    save_lantern_vault_with_session_key(&vault_path, &sk, &mut vault, &mut rng).unwrap();
 
     let rt = vault.load_ops_runtime("emergency", 20_500).unwrap();
     let cid = rt.state.config.channel_id;
@@ -2871,7 +2874,7 @@ async fn wp1_3_desk_bulletin_blob_rescan_resolve_guest_and_durable_block_peer() 
 
     // 3. Guest HELP check-in -> Desk resolves Mark Safe via POST /desk/resolve-guest.
     checkin_as(&fix, None, "Pat", "help").await;
-    let (hub_hex, slot) = {
+    let (hub_hex, slot, inc, seq) = {
         let g = fix.state.lock().unwrap();
         let row = g
             .runtime
@@ -2881,14 +2884,14 @@ async fn wp1_3_desk_bulletin_blob_rescan_resolve_guest_and_durable_block_peer() 
             .find(|r| r.handle == "Pat")
             .unwrap();
         match row.subject {
-            SubjectKey::Guest { hub, slot } => (hub.to_hex(), slot),
+            SubjectKey::Guest { hub, slot } => (hub.to_hex(), slot, row.inc, row.seq),
             _ => panic!("expected guest"),
         }
     };
     let (st, _) = post_as(
         &fix,
         "/desk/resolve-guest",
-        &format!("csrf={desk_csrf}&hub={hub_hex}&slot={slot}&action=safe&redirect=/roll"),
+        &format!("csrf={desk_csrf}&hub={hub_hex}&slot={slot}&inc={inc}&seq={seq}&action=safe&redirect=/roll"),
         Some(&desk_cookie),
     )
     .await;
@@ -2902,6 +2905,7 @@ async fn wp1_3_desk_bulletin_blob_rescan_resolve_guest_and_durable_block_peer() 
     //    (quarantining its row), then Desk dismisses the quarantined row via POST /desk/resolve-guest!
     {
         let mut g = fix.state.lock().unwrap();
+        g.runtime.state.config.hub_relays.insert(fix.pinner_id);
         let ch_id = g.runtime.state.config.channel_id;
         let guest_tx = lantern_ops::SignedOpsTxV1::sign(
             &fix.pinner_kp,
@@ -2928,6 +2932,7 @@ async fn wp1_3_desk_bulletin_blob_rescan_resolve_guest_and_durable_block_peer() 
             )
             .unwrap();
     }
+    assert!(roll_rows(&fix).iter().any(|r| r.0 == "RogueGuest"));
     let remote_hex = fix.pinner_id.to_hex();
     let (st, hdrs) = post_as(
         &fix,
@@ -2950,7 +2955,7 @@ async fn wp1_3_desk_bulletin_blob_rescan_resolve_guest_and_durable_block_peer() 
     let (st, _) = post_as(
         &fix,
         "/desk/resolve-guest",
-        &format!("csrf={desk_csrf}&hub={remote_hex}&slot=0&action=dismiss&redirect=/"),
+        &format!("csrf={desk_csrf}&hub={remote_hex}&slot=0&inc=1&seq=1&action=dismiss&redirect=/"),
         Some(&desk_cookie),
     )
     .await;
@@ -3600,10 +3605,10 @@ async fn stage1_f03_strict_pq_mac_no_downgrade_burn_preservation_and_1tap_promot
         .unwrap()
         .try_into()
         .unwrap();
-    assert!(
-        pine.trigger_local_pq_burn(stolen_id, stolen_preimage, now)
-            .unwrap()
-    );
+    assert!(matches!(
+        pine.trigger_local_pq_burn(stolen_id, stolen_preimage, now),
+        lantern::ops_hub::PqBurnOutcome::Applied(_)
+    ));
     assert!(pine.runtime.state.blocked_latch.contains(&stolen_id));
     assert_eq!(
         pine.runtime
@@ -3688,7 +3693,7 @@ async fn stage1_f03_strict_pq_mac_no_downgrade_burn_preservation_and_1tap_promot
         let mut v = LanternVault::initialize(name, &mut r);
         v.ensure_channel("pine-ridge", &mut r).unwrap();
         let sk = derive_lantern_session_key_for_test("pass-pine-ridge", &mut r).unwrap();
-        save_lantern_vault_with_session_key(&p, &sk, &v, &mut r).unwrap();
+        save_lantern_vault_with_session_key(&p, &sk, &mut v, &mut r).unwrap();
         let rt = v.load_ops_runtime("pine-ridge", 20_600).unwrap();
         assert_eq!(
             rt.state.config.channel_auth_mode,
@@ -4278,10 +4283,10 @@ fn stage1_f07_trickle_repairs_triage_priority_salted_rank_and_bounds() {
         .unwrap()
         .try_into()
         .unwrap();
-    assert!(
-        pine.trigger_local_pq_burn(stolen_id, stolen_pre, now)
-            .unwrap()
-    );
+    assert!(matches!(
+        pine.trigger_local_pq_burn(stolen_id, stolen_pre, now),
+        lantern::ops_hub::PqBurnOutcome::Applied(_)
+    ));
     let _ = pine.drain_rf_control_frames();
 
     // Seed 96 low-priority Tier 5 Safe check-ins (~12 per bucket, so every bucket has > 4 ops!).
@@ -4541,7 +4546,9 @@ async fn stage2_f05_f06_desk_set_guest_disposition_active_hub_slot_reuse_and_ass
     let (st_dis, _) = post_as(
         &fix,
         "/desk/resolve-guest",
-        &format!("csrf={desk_csrf}&hub={remote_hex}&slot=0&action=dismiss&redirect=/roll"),
+        &format!(
+            "csrf={desk_csrf}&hub={remote_hex}&slot=0&inc=1&seq=1&action=dismiss&redirect=/roll"
+        ),
         Some(&desk_cookie),
     )
     .await;
@@ -4866,8 +4873,10 @@ fn stage2_f04_transitive_4hub_one_tap_link_and_roster_vouch_convergence() {
             h.runtime.state.config.channel_auth_mode,
             ChannelAuthMode::StrictPqMac
         );
+        // D15: transitively vouched Hubs live in the effective roster, not the Desk anchors.
         assert_eq!(
-            h.runtime.state.config.members, expected_members,
+            h.runtime.state.effective_roster().members,
+            expected_members,
             "Hub {idx} failed transitive 0x28 RosterVouchV1 convergence"
         );
         assert_eq!(
@@ -5241,4 +5250,106 @@ async fn stage2_guest_batching_adopt_and_merge_packs_4_guests_per_tx_and_preserv
         "browser cookie ownership must survive 4-atom batched Adopt & Merge"
     );
     assert!(rows_after.contains(&("Fam07".to_string(), WelfareStatus::Help)));
+}
+
+/// The fields a browser would submit for the `action` button on the only guest row of `html`.
+fn guest_form(html: &str, action: &str) -> String {
+    let form = html
+        .split("<form ")
+        .find(|f| {
+            f.contains("action=/desk/resolve-guest") && f.contains(&format!("value={action}>"))
+        })
+        .expect("guest action form");
+    let form = &form[..form.find("</form>").unwrap()];
+    form.split("<input type=hidden name=")
+        .skip(1)
+        .map(|i| {
+            let (name, rest) = i.split_once(" value=").unwrap();
+            let value = rest[..rest.find('>').unwrap()].trim_matches('"');
+            format!("{name}={value}")
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// `C15`: a Desk action applies only to the exact entry staff were looking at. While a page is
+/// open, the guest's slot can be reused for someone else.
+#[tokio::test]
+async fn c15_stale_desk_page_never_acts_on_a_different_guest() {
+    let pin = lantern::hub_access::DeskPin::parse("2345-6789").unwrap();
+    let fix = spawn_test_hub("c15stale", 100.0).await;
+    fix.state.lock().unwrap().desk = lantern::hub_access::DeskAccess::new(Some(pin.clone()));
+    let (st, hdrs) = post_as(
+        &fix,
+        "/desk/login",
+        &format!("csrf={}&pin={}", fix.csrf, pin.display()),
+        None,
+    )
+    .await;
+    assert_eq!(st, 303);
+    let desk = set_cookie_value(&hdrs, "bf_desk").expect("desk session");
+
+    let self_id = fix.state.lock().unwrap().runtime.state.config.self_id;
+    let put_guest = |handle: &str| {
+        let mut g = fix.state.lock().unwrap();
+        let tx = g
+            .runtime
+            .state
+            .build_local_tx(
+                &g.runtime.local_kp,
+                20_500,
+                &[OpsAtom::GuestCheckIn {
+                    slot: 0,
+                    status: WelfareStatus::Help,
+                    handle: handle.into(),
+                    note: "needs insulin".into(),
+                }],
+            )
+            .unwrap();
+        g.runtime
+            .drive_event_with_persist(OpsEvent::LocalPublishTx { tx }, |_| Ok(()))
+            .unwrap();
+        assert!(
+            g.runtime
+                .state
+                .committed
+                .roll_call
+                .contains_key(&SubjectKey::Guest {
+                    hub: self_id,
+                    slot: 0
+                })
+        );
+    };
+    let help = |who: &str| (who.to_string(), WelfareStatus::Help);
+
+    put_guest("Rosa");
+    let (_, _, page) = get_as(&fix, "/roll", Some(&desk)).await;
+    put_guest("Sam");
+    for action in ["safe", "dismiss"] {
+        let (st, _) = post_as(
+            &fix,
+            "/desk/resolve-guest",
+            &guest_form(&page, action),
+            Some(&desk),
+        )
+        .await;
+        assert_eq!(
+            roll_rows(&fix),
+            vec![help("Sam")],
+            "'{action}' on Rosa's old entry must not touch Sam"
+        );
+        assert_eq!(st, 409, "staff must be told the entry changed");
+    }
+
+    // On a fresh page the same buttons work.
+    let (_, _, page) = get_as(&fix, "/roll", Some(&desk)).await;
+    let (st, _) = post_as(
+        &fix,
+        "/desk/resolve-guest",
+        &guest_form(&page, "dismiss"),
+        Some(&desk),
+    )
+    .await;
+    assert_eq!(st, 303);
+    assert!(roll_rows(&fix).is_empty());
 }

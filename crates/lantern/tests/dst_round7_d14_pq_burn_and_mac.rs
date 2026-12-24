@@ -350,12 +350,12 @@ fn dst_r7_s2_single_frame_pq_burn_contains_stolen_hub_across_meshcore_meshtastic
     );
 
     // Theft discovered! Director triggers PQ Burn on Pine Ridge using offline BURN-CODES.txt preimage.
-    assert!(
+    assert!(matches!(
         hubs[0]
             .state
-            .trigger_local_pq_burn(stolen_id, stolen_preimage, now)
-            .unwrap()
-    );
+            .trigger_local_pq_burn(stolen_id, stolen_preimage, now),
+        lantern::ops_hub::PqBurnOutcome::Applied(_)
+    ));
     assert!(
         hubs[0]
             .state
@@ -664,7 +664,11 @@ fn dst_r7_s4_pq_burn_wal_crash_and_write_once_commitment_hardening() {
     // immediately AND emits ZERO RF/UDP BroadcastPqBurn frames!
     hubs[0].state.runtime.inject_disk_fail_next = true;
     let burn_err = hubs[0].state.trigger_local_pq_burn(target, preimage, now);
-    assert!(burn_err.is_err(), "injected WAL failure must surface error");
+    assert_eq!(
+        burn_err,
+        lantern::ops_hub::PqBurnOutcome::NotSavedYet,
+        "C17: an unsaved burn is active, never reported as failed"
+    );
     assert!(
         hubs[0].state.runtime.state.blocked_latch.contains(&target),
         "P6: blocked_latch must survive DiskCommitFail"
@@ -679,12 +683,10 @@ fn dst_r7_s4_pq_burn_wal_crash_and_write_once_commitment_hardening() {
     );
 
     // 4. Once disk recovers, re-applying ReceivePqBurn commits pq_burn_proofs & releases 87B 0x26(0x25).
-    assert!(
-        hubs[0]
-            .state
-            .trigger_local_pq_burn(target, preimage, now)
-            .unwrap()
-    );
+    assert!(matches!(
+        hubs[0].state.trigger_local_pq_burn(target, preimage, now),
+        lantern::ops_hub::PqBurnOutcome::Applied(_)
+    ));
     assert_eq!(hubs[0].state.drain_rf_control_frames().len(), 1);
     assert_eq!(
         hubs[0]

@@ -318,10 +318,10 @@ fn dst_r8_s1_multihop_meshcore_repeater_out_path_toa_pacing_and_triage_priority_
     //   - Tier 1: 1 Official `SetBulletin` ("Boil-water notice in Pine Ridge")
     {
         let mut g = pine_hub.lock().unwrap();
-        assert!(
-            g.trigger_local_pq_burn(hilltop_id, hilltop_preimage, now0)
-                .unwrap()
-        );
+        assert!(matches!(
+            g.trigger_local_pq_burn(hilltop_id, hilltop_preimage, now0),
+            lantern::ops_hub::PqBurnOutcome::Applied(_)
+        ));
         let _ = g.drain_rf_control_frames_for(slot_pine);
 
         let batched_guests: Vec<(u16, WelfareStatus, String, String)> = (0..200u16)
@@ -386,37 +386,39 @@ fn dst_r8_s1_multihop_meshcore_repeater_out_path_toa_pacing_and_triage_priority_
                 |_| Ok(()),
             )
             .unwrap();
-        g.runtime
-            .publish_local_atoms(
-                EPOCH_DAY,
-                &[
-                    OpsAtom::OpenPostV2 {
-                        slot: 0,
-                        slot_inc: 1,
-                        slot_seq: 1,
-                        post_kind: PostKind::Need,
-                        q_code: QCode::Med,
-                        urgency: Urgency::Emergency,
-                        confirmed: true,
-                        geo: GeoPoint::new(49_51234, -117_29456),
-                        place: "Pine Ridge Clinic".into(),
-                        body: "Emergency pediatric oxygen & nebulizer needed".into(),
-                        contact: "Dr. Lin".into(),
-                    },
-                    OpsAtom::AssignPost {
-                        target_author: pine_id,
-                        slot: 0,
-                        slot_inc: 1,
-                        slot_seq: 1,
-                        lamport: 1,
-                        state: TaskState::Assigned,
-                        confirmed: true,
-                        unit: "Medic-1".into(),
-                    },
-                ],
-                |_| Ok(()),
-            )
-            .unwrap();
+        // A post and its assignment wait on different roles: one transaction each.
+        for group in lantern_ops::split_by_standing(
+            &pine_id,
+            &[
+                OpsAtom::OpenPostV2 {
+                    slot: 0,
+                    slot_inc: 1,
+                    slot_seq: 1,
+                    post_kind: PostKind::Need,
+                    q_code: QCode::Med,
+                    urgency: Urgency::Emergency,
+                    confirmed: true,
+                    geo: GeoPoint::new(49_51234, -117_29456),
+                    place: "Pine Ridge Clinic".into(),
+                    body: "Emergency pediatric oxygen & nebulizer needed".into(),
+                    contact: "Dr. Lin".into(),
+                },
+                OpsAtom::AssignPost {
+                    target_author: pine_id,
+                    slot: 0,
+                    slot_inc: 1,
+                    slot_seq: 1,
+                    lamport: 1,
+                    state: TaskState::Assigned,
+                    confirmed: true,
+                    unit: "Medic-1".into(),
+                },
+            ],
+        ) {
+            g.runtime
+                .publish_local_atoms(EPOCH_DAY, &group, |_| Ok(()))
+                .unwrap();
+        }
         for (slot, handle) in [(212u16, "Elena SOS"), (213u16, "Marcus SOS")] {
             g.runtime
                 .publish_local_atoms(
@@ -862,7 +864,7 @@ async fn dst_r8_s2_transitive_4hub_1tap_strict_pq_mac_lnti_v3_and_live_http_desk
 
         let passphrase = format!("pine-ridge-test-pass-{idx}");
         let sk = derive_lantern_session_key_for_test(&passphrase, &mut rng).unwrap();
-        save_lantern_vault_with_session_key(&vpath, &sk, &vault, &mut rng).unwrap();
+        save_lantern_vault_with_session_key(&vpath, &sk, &mut vault, &mut rng).unwrap();
 
         let petnames = vault.build_petname_map();
         let mut cfg = HubConfig::new("127.0.0.1:0".into(), None, &mut rng);
@@ -1102,8 +1104,10 @@ async fn dst_r8_s2_transitive_4hub_1tap_strict_pq_mac_lnti_v3_and_live_http_desk
             ChannelAuthMode::StrictPqMac,
             "F-03: Hall {idx} must preserve/promote StrictPqMac without downgrade"
         );
+        // D15: transitively vouched Halls live in the effective roster, not the Desk anchors.
         assert_eq!(
-            g.runtime.state.config.members, expected_members,
+            g.runtime.state.effective_roster().members,
+            expected_members,
             "F-04: Hall {idx} failed transitive 4-Hub 0x28 RosterVouchV1 convergence"
         );
         // F-03 + F-04: `Pine West`'s `pq_burn_commit` MUST have propagated transitively via `0x28` to `Pine North`!
@@ -1188,7 +1192,7 @@ async fn dst_r8_s2_transitive_4hub_1tap_strict_pq_mac_lnti_v3_and_live_http_desk
     let desk_csrf = extract_csrf(&desk_html);
 
     // Active-Hub `0x0C` dismissal of `H2Fam00` on `Pine East` (Hall 2) + slot reuse check (`F-05`):
-    let east_slot0 = {
+    let (east_slot0, east_inc, east_seq) = {
         let g = halls[0].state.lock().unwrap();
         let row = g
             .runtime
@@ -1200,7 +1204,7 @@ async fn dst_r8_s2_transitive_4hub_1tap_strict_pq_mac_lnti_v3_and_live_http_desk
         match row.subject {
             SubjectKey::Guest { hub, slot } => {
                 assert_eq!(hub, id2);
-                slot
+                (slot, row.inc, row.seq)
             }
             _ => panic!("expected guest"),
         }
@@ -1209,7 +1213,7 @@ async fn dst_r8_s2_transitive_4hub_1tap_strict_pq_mac_lnti_v3_and_live_http_desk
         &halls[0].state,
         "/desk/resolve-guest",
         &format!(
-            "csrf={desk_csrf}&hub={}&slot={east_slot0}&action=dismiss&redirect=/roll",
+            "csrf={desk_csrf}&hub={}&slot={east_slot0}&inc={east_inc}&seq={east_seq}&action=dismiss&redirect=/roll",
             id2.to_hex()
         ),
         Some(&desk_cookie),
@@ -1699,10 +1703,10 @@ fn dst_r8_s4_airgapped_qr_fountain_lossy_recovery_and_25k_driver_shell_byte_fuzz
     //    of `Hilltop`, export `.lantern-sync` ferry bytes, stream through `FountainEncoder` (`<= 256B`
     //    QR droplets) starting mid-carousel (`seed = 77`) under **35% random droplet loss**, decode via
     //    `FountainDecoder`, and import into air-gapped `Mountain Annex`!
-    assert!(
-        pine.trigger_local_pq_burn(hilltop_id, hilltop_pre, now)
-            .unwrap()
-    );
+    assert!(matches!(
+        pine.trigger_local_pq_burn(hilltop_id, hilltop_pre, now),
+        lantern::ops_hub::PqBurnOutcome::Applied(_)
+    ));
     for i in 0..60usize {
         pine.runtime
             .publish_guest_checkin(

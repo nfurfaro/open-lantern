@@ -1,6 +1,6 @@
 //! Core domain types, identifiers, CRDT records, views, events, and effects for `lantern-ops`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use lantern_crypto::{CryptoError, MaskId, MaskPublicKey, derive_key};
@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::codebook::QCode;
-use crate::wire::{PqBurnRevocationV1, SignedOpsTxV1, SyncDigestV1, WireError};
+use crate::wire::{PqBurnRevocationV1, RosterVouchV1, SignedOpsTxV1, SyncDigestV1, WireError};
 
 /// Domain-separation context for `FlockTag([u8; 4])`.
 pub const DOMAIN_V2_OPS_FLOCK: &str = "blackfeather-v2-ops-flock";
@@ -160,7 +160,7 @@ impl PeerId {
     }
 
     /// 8-byte compact wire prefix (`self.0[0..8]`) carried in `MarkAnswered`, `ClosePost`,
-    /// and `ClearQuarantine` atoms.
+    /// and `DismissQuarantined` atoms.
     pub const fn prefix8(&self) -> [u8; 8] {
         [
             self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5], self.0[6], self.0[7],
@@ -454,7 +454,7 @@ impl PostKind {
     }
 }
 
-/// Coordinator quarantine resolution action (`0x07 ClearQuarantine`).
+/// What a version-bound `0x0C SetGuestDisposition` does to the guest row it names (`C15`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClearQuarantineAction {
@@ -521,93 +521,107 @@ pub struct BoardKey {
     pub slot: u8,
 }
 
-const fn default_has_body_true() -> bool {
-    true
-}
+/// Version `(inc, seq)` of a Roll Call row body.
+pub type RowVersion = (u32, u64);
+
+/// Version `(slot_inc, slot_seq)` of a board post body.
+pub type PostVersion = (u32, u32);
 
 /// Committed Roll Call register record (`ops_spine.qnt` `CheckInRecord`).
 ///
-/// An `inc == 0` record represents a pre-staged quarantine review (`ClearQuarantine` arriving
-/// out-of-order ahead of `GuestCheckIn` per `P1`), and a `has_body == false` (`inc >= 1`) record
-/// represents a version-bound pre-staged `0x0C SetGuestDisposition` placeholder; `has_checkin()`
-/// becomes `true` once any valid `inc >= 1` check-in body arrives and joins commutatively.
+/// `(inc, seq)` is the version of the newest check-in body, and only a check-in sets it (`C18`).
+/// An `inc == 0` record holds coordinator marks that arrived ahead of any `GuestCheckIn` (`P1`);
+/// `has_checkin()` becomes `true` once a check-in body arrives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckInRecord {
     pub inc: u32,
     pub seq: u64,
-    #[serde(default = "default_has_body_true")]
-    pub has_body: bool,
     pub status: WelfareStatus,
     pub q_code: QCode,
     pub handle: String,
     pub note: String,
     pub epoch_day: u32,
     pub signer: PeerId,
-    #[serde(default)]
-    pub cleared_quarantine: bool,
-    #[serde(default)]
-    pub dismissed: bool,
-    /// Unblocked-filterable set of coordinators who cleared quarantine on this guest slot (`C2`, `C6`, `P1`).
-    #[serde(default)]
-    pub cleared_by: BTreeSet<PeerId>,
-    /// Unblocked-filterable set of coordinators who dismissed this guest slot (`C2`, `C6`, `P1`).
-    #[serde(default)]
+    /// Coordinators who dismissed this whole guest slot. Counts only while its Hub is revoked
+    /// (`C15`), and only for coordinators who are not (`C6`).
     pub dismissed_by: BTreeSet<PeerId>,
-    /// Version-bound (`(inc, seq)`) set of coordinators who kept/cleared quarantine via `0x0C SetGuestDisposition`.
-    #[serde(default)]
-    pub ver_cleared_by: BTreeSet<PeerId>,
-    /// Version-bound (`(inc, seq)`) set of coordinators who dismissed this exact guest version via `0x0C SetGuestDisposition`.
-    #[serde(default)]
-    pub ver_dismissed_by: BTreeSet<PeerId>,
+    /// Newest row version each coordinator kept via `0x0C SetGuestDisposition`. A mark counts
+    /// only while it equals this row's `(inc, seq)`; a newer one waits for that version (`C18`).
+    pub ver_cleared_by: BTreeMap<PeerId, RowVersion>,
+    /// Newest row version each coordinator dismissed via `0x0C SetGuestDisposition` (`C18`).
+    pub ver_dismissed_by: BTreeMap<PeerId, RowVersion>,
 }
 
 impl CheckInRecord {
-    /// Pre-staged sentinel created when `ClearQuarantine` arrives before any `GuestCheckIn` (`inc == 0`).
-    pub fn empty_pre_clear(hub: PeerId) -> Self {
+    /// Placeholder for a disposition that arrives before any `GuestCheckIn` (`inc == 0`).
+    pub fn empty_placeholder(hub: PeerId) -> Self {
         Self {
             inc: 0,
             seq: 0,
-            has_body: false,
             status: WelfareStatus::Safe,
             q_code: QCode::NONE,
             handle: String::new(),
             note: String::new(),
             epoch_day: 0,
             signer: hub,
-            cleared_quarantine: false,
-            dismissed: false,
-            cleared_by: BTreeSet::new(),
             dismissed_by: BTreeSet::new(),
-            ver_cleared_by: BTreeSet::new(),
-            ver_dismissed_by: BTreeSet::new(),
+            ver_cleared_by: BTreeMap::new(),
+            ver_dismissed_by: BTreeMap::new(),
         }
     }
 
     /// True once at least one valid `MemberCheckIn` / `GuestCheckIn` (`inc >= 1`) body has populated this row.
     #[inline]
     pub const fn has_checkin(&self) -> bool {
-        self.inc > 0 && self.has_body
+        self.inc > 0
     }
 
-    /// True if an unblocked coordinator (or legacy snapshot flag) cleared quarantine on this row.
-    pub fn is_cleared_live(&self, blocked: &BTreeSet<PeerId>) -> bool {
-        self.cleared_quarantine
-            || self.cleared_by.iter().any(|c| !blocked.contains(c))
-            || self.ver_cleared_by.iter().any(|c| !blocked.contains(c))
+    /// Version of the newest check-in body, `(0, 0)` before any arrives.
+    #[inline]
+    pub const fn version(&self) -> RowVersion {
+        (self.inc, self.seq)
     }
 
-    /// True if an unblocked coordinator dismissed this row:
-    /// - Legacy `0x07 ClearQuarantine(Dismiss)` (`dismissed` / `dismissed_by`) applies only when
-    ///   `self.signer` is quarantined (`blocked.contains(&self.signer)`), so unversioned slot-wide
+    /// Drop coordinator marks for versions older than this row's (`C18`, `P5`).
+    pub fn prune_stale_marks(&mut self) {
+        let version = self.version();
+        self.ver_cleared_by.retain(|_, v| *v >= version);
+        self.ver_dismissed_by.retain(|_, v| *v >= version);
+    }
+
+    /// True if a live coordinator kept this exact row version (`C15`, `F4`). Nothing slot-wide
+    /// can lift quarantine: the slot may have been reused since. `sidelined` is everyone who is
+    /// not a live coordinator right now ([`crate::OpsState::sidelined_set`]).
+    pub fn is_cleared_live(&self, sidelined: &BTreeSet<PeerId>) -> bool {
+        let version = self.version();
+        self.ver_cleared_by
+            .iter()
+            .any(|(c, v)| *v == version && !sidelined.contains(c))
+    }
+
+    /// True if a live coordinator dismissed this row:
+    /// - Slot-wide `0x07 DismissQuarantined` (`dismissed_by`) applies only when
+    ///   `self.signer` is quarantined (`revoked.contains(&self.signer)`), so unversioned slot-wide
     ///   marks never poison reusable slots on an active Hub.
     /// - Version-bound `0x0C SetGuestDisposition(Dismiss)` (`ver_dismissed_by`) applies on BOTH
-    ///   active and quarantined Hubs for the exact `(inc, seq)` occupant, reversing immediately if
-    ///   the dismissing coordinator is blocked (`C6`) and resetting when `(inc', seq') > (inc, seq)`.
-    pub fn is_dismissed_live(&self, blocked: &BTreeSet<PeerId>) -> bool {
-        let legacy_quarantine_dismissed = blocked.contains(&self.signer)
-            && (self.dismissed || self.dismissed_by.iter().any(|c| !blocked.contains(c)));
-        let version_dismissed = self.ver_dismissed_by.iter().any(|c| !blocked.contains(c));
-        legacy_quarantine_dismissed || version_dismissed
+    ///   active and quarantined Hubs for the exact `(inc, seq)` occupant, and resets when
+    ///   `(inc', seq') > (inc, seq)`.
+    ///
+    /// Either kind stops counting while its coordinator is in `sidelined`: blocked, without
+    /// lineage, or no longer a coordinator (`C6`).
+    pub fn is_dismissed_live(
+        &self,
+        revoked: &BTreeSet<PeerId>,
+        sidelined: &BTreeSet<PeerId>,
+    ) -> bool {
+        let slot_dismissed = revoked.contains(&self.signer)
+            && self.dismissed_by.iter().any(|c| !sidelined.contains(c));
+        let version = self.version();
+        let version_dismissed = self
+            .ver_dismissed_by
+            .iter()
+            .any(|(c, v)| *v == version && !sidelined.contains(c));
+        slot_dismissed || version_dismissed
     }
 }
 
@@ -736,6 +750,9 @@ impl GeoPoint {
 /// Per-coordinator assignment register on a board post (`0x0A AssignPost`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostAssignmentRecord {
+    /// Post version this assignment targets; it counts only on that version (`C18`).
+    pub slot_inc: u32,
+    pub slot_seq: u32,
     pub inc: u32,
     pub seq: u64,
     pub lamport: u32,
@@ -817,14 +834,17 @@ pub const fn team_overdue_minutes(
 pub struct PostSlotRecord {
     pub slot_inc: u32,
     pub slot_seq: u32,
-    pub has_open_body: bool,
     pub post_kind: PostKind,
     pub q_code: QCode,
     pub body: String,
     pub epoch_day: u32,
-    pub responders: BTreeSet<PeerId>,
-    pub author_closed: bool,
-    pub coord_closers: BTreeSet<PeerId>,
+    /// Newest post version each member marked answered. A mark counts only while it equals
+    /// this record's `(slot_inc, slot_seq)`; a newer one waits for that version (`C18`).
+    pub responders: BTreeMap<PeerId, PostVersion>,
+    /// Newest post version the author closed (`C18`).
+    pub author_closed: Option<PostVersion>,
+    /// Newest post version each coordinator closed (`C18`).
+    pub coord_closers: BTreeMap<PeerId, PostVersion>,
     /// Urgency tier (`0x09 OpenPostV2`; defaults to `Standard` for legacy `0x03` posts).
     #[serde(default)]
     pub urgency: Urgency,
@@ -841,41 +861,99 @@ pub struct PostSlotRecord {
     #[serde(default)]
     pub geo: Option<GeoPoint>,
     /// Per-coordinator task assignment registers (`0x0A AssignPost`), block-filterable (`C6`).
+    /// Each holds the coordinator's assignment for the newest post version they targeted (`C18`).
     #[serde(default)]
-    pub assignments: std::collections::BTreeMap<PeerId, PostAssignmentRecord>,
+    pub assignments: BTreeMap<PeerId, PostAssignmentRecord>,
 }
 
 impl PostSlotRecord {
-    /// Empty unused slot sentinel (`slot_inc = 0, slot_seq = 0, has_open_body = false`).
+    /// Empty unused slot sentinel (`slot_inc = 0, slot_seq = 0`): no post body yet.
     pub fn empty() -> Self {
         Self {
             slot_inc: 0,
             slot_seq: 0,
-            has_open_body: false,
             post_kind: PostKind::Offer,
             q_code: QCode::NONE,
             body: String::new(),
             epoch_day: 0,
-            responders: BTreeSet::new(),
-            author_closed: false,
-            coord_closers: BTreeSet::new(),
+            responders: BTreeMap::new(),
+            author_closed: None,
+            coord_closers: BTreeMap::new(),
             urgency: Urgency::Standard,
             confirmed: false,
             place: String::new(),
             contact: String::new(),
             geo: None,
-            assignments: std::collections::BTreeMap::new(),
+            assignments: BTreeMap::new(),
         }
     }
 
-    /// Winning unblocked coordinator assignment (`0x0A AssignPost`), ordered by `(lamport, state.rank(), coord)`.
+    /// Version of the newest post body, `(0, 0)` before any `OpenPost` arrives. Only the author's
+    /// `OpenPost` sets it (`C18`).
+    #[inline]
+    pub const fn version(&self) -> PostVersion {
+        (self.slot_inc, self.slot_seq)
+    }
+
+    /// True once an `OpenPost` body has populated this slot.
+    #[inline]
+    pub const fn has_open_body(&self) -> bool {
+        self.slot_inc > 0
+    }
+
+    /// Unblocked members whose answer is for this exact post version (`C6`, `C18`).
+    pub fn responders_live(&self, blocked: &BTreeSet<PeerId>) -> BTreeSet<PeerId> {
+        let version = self.version();
+        self.responders
+            .iter()
+            .filter(|(r, v)| **v == version && !blocked.contains(r))
+            .map(|(r, _)| *r)
+            .collect()
+    }
+
+    /// True if the author closed this exact post version (`C18`).
+    pub fn is_author_closed(&self) -> bool {
+        self.author_closed == Some(self.version())
+    }
+
+    /// Live coordinators whose close is for this exact post version (`C6`, `C18`). `sidelined`
+    /// is everyone who is not a live coordinator right now.
+    pub fn coord_closers_live(&self, sidelined: &BTreeSet<PeerId>) -> BTreeSet<PeerId> {
+        let version = self.version();
+        self.coord_closers
+            .iter()
+            .filter(|(c, v)| **v == version && !sidelined.contains(c))
+            .map(|(c, _)| *c)
+            .collect()
+    }
+
+    /// Live coordinators' assignments that target this exact post version (`C6`, `C18`).
+    fn assignments_live<'a, 'b>(
+        &'a self,
+        sidelined: &'b BTreeSet<PeerId>,
+    ) -> impl Iterator<Item = (&'a PeerId, &'a PostAssignmentRecord)> + use<'a, 'b> {
+        let version = self.version();
+        self.assignments.iter().filter(move |(coord, a)| {
+            (a.slot_inc, a.slot_seq) == version && !sidelined.contains(coord)
+        })
+    }
+
+    /// Drop marks and assignments for versions older than this post's (`C18`, `P5`).
+    pub fn prune_stale_marks(&mut self) {
+        let version = self.version();
+        self.responders.retain(|_, v| *v >= version);
+        self.coord_closers.retain(|_, v| *v >= version);
+        self.author_closed = self.author_closed.filter(|v| *v >= version);
+        self.assignments
+            .retain(|_, a| (a.slot_inc, a.slot_seq) >= version);
+    }
+
+    /// Winning live coordinator assignment (`0x0A AssignPost`), ordered by `(lamport, state.rank(), coord)`.
     pub fn winning_assignment_live(
         &self,
-        blocked: &BTreeSet<PeerId>,
+        sidelined: &BTreeSet<PeerId>,
     ) -> Option<&PostAssignmentRecord> {
-        self.assignments
-            .iter()
-            .filter(|(coord, _)| !blocked.contains(coord))
+        self.assignments_live(sidelined)
             .max_by(|(c1, a1), (c2, a2)| {
                 a1.lamport
                     .cmp(&a2.lamport)
@@ -885,11 +963,13 @@ impl PostSlotRecord {
             .map(|(_, a)| a)
     }
 
-    /// True if confirmed at open or by the winning unblocked coordinator assignment (`C6`).
-    pub fn is_confirmed_live(&self, blocked: &BTreeSet<PeerId>) -> bool {
-        self.confirmed
+    /// True if `author` confirmed the post at open and is a live coordinator, or the winning
+    /// live coordinator assignment confirms it (`C6`). `confirmed` holds what the author signed;
+    /// it counts only while the author is a coordinator.
+    pub fn is_confirmed_live(&self, author: &PeerId, sidelined: &BTreeSet<PeerId>) -> bool {
+        (self.confirmed && !sidelined.contains(author))
             || self
-                .winning_assignment_live(blocked)
+                .winning_assignment_live(sidelined)
                 .is_some_and(|a| a.confirmed)
     }
 
@@ -902,11 +982,10 @@ impl PostSlotRecord {
     pub fn next_assign_lamport_for(
         &self,
         author: PeerId,
-        blocked: &BTreeSet<PeerId>,
+        sidelined: &BTreeSet<PeerId>,
     ) -> Result<u32, WireError> {
-        self.assignments
-            .iter()
-            .filter(|(coord, _)| **coord != author && !blocked.contains(coord))
+        self.assignments_live(sidelined)
+            .filter(|(coord, _)| **coord != author)
             .map(|(_, a)| a.lamport)
             .max()
             .unwrap_or(0)
@@ -1084,11 +1163,9 @@ pub enum OpsAtom {
         kind: u8,
         filename: String,
     },
-    ClearQuarantine {
-        action: ClearQuarantineAction,
-        hub: PeerId,
-        slot: u16,
-    },
+    /// Coordinator hides every row of one guest slot while its Hub is revoked (`0x07`, `C15`).
+    /// There is no slot-wide Keep: only [`OpsAtom::SetGuestDisposition`] can lift quarantine.
+    DismissQuarantined { hub: PeerId, slot: u16 },
     /// Coordinator-only pinned bulletin (`C8`). `lamport >= 1`; empty `body` clears the pin.
     SetBulletin { lamport: u32, body: String },
     /// Extended Need/Offer post (`0x09`) with urgency, confirmed flag, plain landmark, optional contact, and optional geo pin.
@@ -1174,7 +1251,12 @@ pub enum OpsEvent {
         hub_relays: BTreeSet<PeerId>,
     },
     /// Register a public 32-byte PQ burn commitment for `peer` (write-once per `PeerId`, `D14`).
+    /// The shell may raise this only for a Desk source or a commitment signed by `peer` itself (`C16`).
     RegisterPqBurnCommit { peer: PeerId, commit: [u8; 32] },
+    /// Join an inbound `0x28 RosterVouchV1` into the grow-only lineage edge set (`D15`, `D16`).
+    /// Verified in-core against the live effective coordinators; staged through
+    /// `PersistOpsDelta` (`P4`). Never mutates the configured anchors.
+    ReceiveRosterVouch { vouch: RosterVouchV1 },
     /// Bump local incarnation `+ 1` and reset `local_seq = 0` on backup restore (`C4`).
     RecoverIncarnation,
     /// Immediately latch `peer` into `blocked_latch`, surviving `DiskCommitFail` (`P6`, `C2`, `C6`).
@@ -1233,51 +1315,62 @@ mod tests {
         let coord_live = peer(0x20);
         let coord_blocked = peer(0x30);
 
-        let mut rec = CheckInRecord::empty_pre_clear(hub);
-        rec.cleared_by.insert(coord_live);
-        assert!(!rec.has_checkin());
-        rec.has_body = true;
+        let mut rec = CheckInRecord::empty_placeholder(hub);
+        rec.ver_cleared_by.insert(coord_live, (1, 1));
+        assert!(!rec.has_checkin(), "a waiting mark is not a check-in");
+        let mut blocked = BTreeSet::new();
         assert!(
-            !rec.has_checkin(),
-            "inc == 0 sentinel must not count as checkin"
+            !rec.is_cleared_live(&blocked),
+            "a mark for an unseen version does not count yet"
         );
         rec.inc = 1;
+        rec.seq = 1;
         assert!(rec.has_checkin());
 
-        let mut blocked = BTreeSet::new();
         assert!(rec.is_cleared_live(&blocked));
         blocked.insert(coord_live);
         assert!(!rec.is_cleared_live(&blocked));
 
-        rec.cleared_quarantine = true;
-        assert!(rec.is_cleared_live(&blocked));
-        rec.cleared_quarantine = false;
-        rec.ver_cleared_by.insert(coord_blocked);
+        rec.ver_cleared_by.insert(coord_blocked, (1, 1));
         blocked.insert(coord_blocked);
         assert!(!rec.is_cleared_live(&blocked));
         let coord_live2 = peer(0x21);
-        rec.ver_cleared_by.insert(coord_live2);
+        rec.ver_cleared_by.insert(coord_live2, (1, 2));
+        assert!(
+            !rec.is_cleared_live(&blocked),
+            "a mark for a newer version does not count on this one"
+        );
+        rec.ver_cleared_by.insert(coord_live2, (1, 1));
         assert!(rec.is_cleared_live(&blocked));
 
-        // Legacy slot-wide dismissal only applies when hub signer itself is blocked.
-        rec.dismissed = true;
-        assert!(!rec.is_dismissed_live(&blocked));
-        blocked.insert(hub);
-        assert!(rec.is_dismissed_live(&blocked));
-
-        rec.dismissed = false;
-        rec.dismissed_by.insert(coord_blocked);
-        assert!(!rec.is_dismissed_live(&blocked));
+        // Slot-wide dismissal only applies when hub signer itself is blocked.
         rec.dismissed_by.insert(coord_live2);
-        assert!(rec.is_dismissed_live(&blocked));
+        assert!(!rec.is_dismissed_live(&blocked, &blocked));
+        blocked.insert(hub);
+        assert!(rec.is_dismissed_live(&blocked, &blocked));
+
+        rec.dismissed_by = BTreeSet::from([coord_blocked]);
+        assert!(!rec.is_dismissed_live(&blocked, &blocked));
+        rec.dismissed_by.insert(coord_live2);
+        assert!(rec.is_dismissed_live(&blocked, &blocked));
 
         // Version-bound dismissal applies even when hub is unblocked, unless coordinator is blocked.
         blocked.remove(&hub);
-        assert!(!rec.is_dismissed_live(&blocked));
-        rec.ver_dismissed_by.insert(coord_blocked);
-        assert!(!rec.is_dismissed_live(&blocked));
-        rec.ver_dismissed_by.insert(coord_live2);
-        assert!(rec.is_dismissed_live(&blocked));
+        assert!(!rec.is_dismissed_live(&blocked, &blocked));
+        rec.ver_dismissed_by.insert(coord_blocked, (1, 1));
+        assert!(!rec.is_dismissed_live(&blocked, &blocked));
+        rec.ver_dismissed_by.insert(coord_live2, (2, 1));
+        assert!(!rec.is_dismissed_live(&blocked, &blocked));
+        rec.ver_dismissed_by.insert(coord_live2, (1, 1));
+        assert!(rec.is_dismissed_live(&blocked, &blocked));
+
+        // A newer occupant drops marks for the older one and keeps those still waiting.
+        rec.ver_cleared_by.insert(coord_live2, (1, 2));
+        rec.seq = 2;
+        rec.prune_stale_marks();
+        assert_eq!(rec.ver_cleared_by, BTreeMap::from([(coord_live2, (1, 2))]));
+        assert!(rec.ver_dismissed_by.is_empty());
+        assert!(rec.is_cleared_live(&blocked));
     }
 
     #[test]

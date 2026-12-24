@@ -35,21 +35,31 @@ cargo clippy --offline --workspace --all-targets -- -D warnings
 cargo build --offline -p lantern
 ```
 
-### Formal Specification (Quint Spine 5)
+### Formal Specification (Quint Spine 5 & Spine 6)
 
-Verify `docs/spec/ops_spine.qnt` with `quint`:
+Verify `docs/spec/ops_spine.qnt` (Spine 5) and `docs/spec/transport_spine.qnt` (Spine 6) with `quint`:
 
 ```sh
 quint typecheck docs/spec/ops_spine.qnt
-quint run --backend=typescript docs/spec/ops_spine.qnt --invariant=inv --max-samples=1000 --max-steps=45 --seed=0x42
+quint run --backend=typescript docs/spec/ops_spine.qnt --invariant=inv --max-samples=2000 --max-steps=45 --seed=0x42
+bash scripts/harvest-quint-traces.sh --check   # committed wit_* ITF corpus is reproducible
 bash docs/spec/mutate_ops.sh
+bash scripts/negative-controls.sh
+
+quint typecheck docs/spec/transport_spine.qnt
+quint run --backend=typescript docs/spec/transport_spine.qnt --invariant=inv --max-samples=2000 --max-steps=40 --seed=0x42
+bash scripts/harvest-transport-traces.sh --check
+bash docs/spec/mutate_transport.sh
 ```
+
+Any change to `ops_spine.qnt` that alters `step` or the state shape changes the seeded traces: rerun `bash scripts/harvest-quint-traces.sh` (raise a witness's seed/budget in `docs/spec/traces/witnesses.tsv` if it reports `[UNREACHED]`) and commit the regenerated `docs/spec/traces/*.itf.json`. For extra Rust conformance, replay fresh seeds with `bash scripts/quint-random-itf.sh /tmp/itf 0x100 25 && BF_SPINE5_ITF_DIR=/tmp/itf cargo test -p lantern-ops --test ops_spine_itf`. The scripts run the pinned Quint `0.35.0` through `npx` (set `QUINT_BIN` to use an installed binary).
 
 ## Key Docs
 
-- [docs/spec/ops_ledger.md](docs/spec/ops_ledger.md) — Spine 5 properties (`P1`–`P7`), constraints (`C1`–`C11`), and decisions (`D1`–`D6`)
-- [docs/spec/ledger.md](docs/spec/ledger.md) — Project-wide decisions `D7`–`D14` (deployment, security, wire evolution, radio transport, PQ hardening)
+- [docs/spec/ops_ledger.md](docs/spec/ops_ledger.md) — Spine 5 (`e6`) properties (`P1`–`P7`), constraints (`C1`–`C23`), freedoms (`F1`–`F5`), host contracts (`H1`–`H5`), and decisions (`D1`–`D6`)
+- [docs/spec/ledger.md](docs/spec/ledger.md) — Project-wide decisions `D7`–`D16` (deployment, security, wire evolution, radio transport, PQ hardening, lineage-bound roster)
 - [docs/designs/PQ_BURN_AND_CHANNEL_MAC.md](docs/designs/PQ_BURN_AND_CHANNEL_MAC.md) — `D14` design: PQ burn commitment and `StrictPqMac` channel MAC
-- [docs/spec/ops_spine.qnt](docs/spec/ops_spine.qnt) — Executable Quint model for `lantern-ops`
+- [docs/spec/ops_spine.qnt](docs/spec/ops_spine.qnt) — Executable Quint model for `lantern-ops` (12/12 `OpsAtomWire` tags)
+- [docs/spec/transport_spine.qnt](docs/spec/transport_spine.qnt) — Executable Quint model for Spine 6 stateful transport (`0x26`, `0x22`, `0x27`, `0x29`)
 - [docs/guides/HUB_DESK_SIGN_IN.md](docs/guides/HUB_DESK_SIGN_IN.md) — Shelter staff desk mode and PIN handling
 - [SECURITY.md](SECURITY.md) — Security model, threat boundaries, and known plain-HTTP deployment notes

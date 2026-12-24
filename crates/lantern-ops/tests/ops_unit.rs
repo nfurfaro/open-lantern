@@ -254,7 +254,7 @@ fn signed_ops_tx_all_atom_variants_roundtrip_and_240b_cap() {
         Err(WireError::InvalidSignature)
     );
 
-    // Remaining atom types: GuestCheckIn, MarkAnswered, ClosePost, PinBlob, ClearQuarantine
+    // Remaining atom types: GuestCheckIn, MarkAnswered, ClosePost, PinBlob, DismissQuarantined
     let tx2 = sign_tx(
         &r.hub1_kp,
         1,
@@ -295,8 +295,7 @@ fn signed_ops_tx_all_atom_variants_roundtrip_and_240b_cap() {
                 kind: 1,
                 filename: "region.pmtiles".into(),
             },
-            OpsAtom::ClearQuarantine {
-                action: ClearQuarantineAction::Dismiss,
+            OpsAtom::DismissQuarantined {
                 hub: r.hub1,
                 slot: 3,
             },
@@ -906,13 +905,14 @@ fn c2_hub_guest_cap_protects_help_and_quarantines_on_block() {
             &r.dana_kp,
             100,
             &[
-                OpsAtom::ClearQuarantine {
+                OpsAtom::SetGuestDisposition {
                     action: ClearQuarantineAction::Keep,
                     hub: r.hub1,
                     slot: 0,
+                    target_inc: 1,
+                    target_seq: 1,
                 },
-                OpsAtom::ClearQuarantine {
-                    action: ClearQuarantineAction::Dismiss,
+                OpsAtom::DismissQuarantined {
                     hub: r.hub1,
                     slot: 1,
                 },
@@ -954,13 +954,20 @@ fn c1_c5_c6_board_lifecycle_slot_reuse_anti_zombie_and_vouch_strip() {
         1,
         1,
         100,
+        &[OpsAtom::MarkAnswered {
+            target_author: r.ana,
+            slot: 0,
+            slot_inc: 1,
+            slot_seq: 1,
+        }],
+    );
+    // The pins go in a transaction of their own: they mark nobody's entry (`C21`).
+    let bo_pins = sign_tx(
+        &r.bo_kp,
+        1,
+        2,
+        100,
         &[
-            OpsAtom::MarkAnswered {
-                target_author: r.ana,
-                slot: 0,
-                slot_inc: 1,
-                slot_seq: 1,
-            },
             OpsAtom::PinBlob {
                 blob_hash: blob1,
                 size: 1000,
@@ -1023,6 +1030,7 @@ fn c1_c5_c6_board_lifecycle_slot_reuse_anti_zombie_and_vouch_strip() {
             carrier_sig_valid: true,
             ops: vec![
                 bo_ans,
+                bo_pins,
                 dana_cosign_blob2,
                 ana_open_need.clone(),
                 ana_open_offer,
@@ -1506,8 +1514,7 @@ fn tx_half_0x22_out_of_order_reassembly_tamper_rejection_and_pre_hardening_snaps
         Err(WireError::InvalidHalfIndex(2))
     );
 
-    // Pre-hardening `CheckInRecord` & `BlobPinRecord` JSON (without `cleared_by`, `dismissed_by`,
-    // or `pinner_entries`) deserializes cleanly via `#[serde(default)]`!
+    // Pre-hardening `BlobPinRecord` JSON (without `pinner_entries`) deserializes cleanly via `#[serde(default)]`!
     let st = OpsState::new(bulletin_config(&r, r.ana), 100);
     let tx = st
         .build_local_tx(
@@ -1530,11 +1537,6 @@ fn tx_half_0x22_out_of_order_reassembly_tamper_rejection_and_pre_hardening_snaps
         .unwrap();
     let (st, _) = commit_event(&st, OpsEvent::LocalPublishTx { tx });
     let mut json = serde_json::to_value(&st.committed).unwrap();
-    for pair in json["roll_call"].as_array_mut().unwrap() {
-        let v = pair[1].as_object_mut().unwrap();
-        v.remove("cleared_by");
-        v.remove("dismissed_by");
-    }
     for (_, v) in json["blob_pins"].as_object_mut().unwrap().iter_mut() {
         v.as_object_mut().unwrap().remove("pinner_entries");
     }
@@ -2041,19 +2043,18 @@ fn wp2_1_u16_guest_slot_1024_roundtrip_and_172b_single_frame_fit() {
     assert_eq!(dec, tx);
     dec.verify(&TEST_CHANNEL_ID).expect("sig valid");
 
-    // ClearQuarantine with u16 slot roundtrips and rejects > MAX_WIRE_GUEST_SLOT.
+    // DismissQuarantined with u16 slot roundtrips and rejects > MAX_WIRE_GUEST_SLOT.
     let cq = sign_tx(
         &r.dana_kp,
         1,
         1,
         200,
-        &[OpsAtom::ClearQuarantine {
-            action: ClearQuarantineAction::Keep,
+        &[OpsAtom::DismissQuarantined {
             hub: r.hub1,
             slot: 1023,
         }],
     );
-    let cq_raw = cq.encode().expect("encode u16 ClearQuarantine");
+    let cq_raw = cq.encode().expect("encode u16 DismissQuarantined");
     assert_eq!(SignedOpsTxV1::decode(&cq_raw).unwrap(), cq);
 
     let bad = OpsAtomWire::GuestCheckIn {

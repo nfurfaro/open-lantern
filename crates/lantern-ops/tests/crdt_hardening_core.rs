@@ -1,6 +1,6 @@
 //! TDD unit & property test suite for `lantern-ops` CRDT hardening roadmap:
 //! - F-01: Whole-atom equivocation tie-breaking + `compact_op_log` post-compaction convergence
-//! - F-05: `0x07 ClearQuarantine` fix + `0x0C SetGuestDisposition` version-bound guest disposition
+//! - F-05: slot-wide `0x07 DismissQuarantined` + `0x0C SetGuestDisposition` version-bound guest disposition
 //! - F-06: Self-excluding `next_bulletin_lamport_for` & `next_assign_lamport_for` recovery
 //! - F-10: `u32::MAX` board/incarnation bounds, `OpsHalfReassembler` prefix hardening, `MAX_FERRY_TX_COUNT = 65_535`
 //! - Phase 2 & 3: `0x27 SyncSubDigestV1`, `0x28 RosterVouchV1`, 4-atom guest batching, and `fountain` LT codec
@@ -489,7 +489,7 @@ fn f01_whole_atom_equivocation_no_franken_record_and_compact_op_log_convergence(
     assert_eq!(post_rec.geo, None);
     assert_eq!(post_rec.epoch_day, 100);
     assert!(
-        post_rec.responders.contains(&r.ana),
+        post_rec.responders.contains_key(&r.ana),
         "responders set must stay unioned"
     );
 
@@ -543,7 +543,7 @@ fn f01_whole_atom_equivocation_no_franken_record_and_compact_op_log_convergence(
 }
 
 #[test]
-fn f05_clear_quarantine_dismiss_does_not_insert_cleared_by() {
+fn c15_slot_wide_dismiss_never_counts_as_a_keep() {
     let r = PineRidgeRoster::new();
     let mut st = OpsState::new(r.config(r.ana), 100);
     let guest_tx = sign_tx(
@@ -563,8 +563,7 @@ fn f05_clear_quarantine_dismiss_does_not_insert_cleared_by() {
         1,
         1,
         100,
-        &[OpsAtom::ClearQuarantine {
-            action: ClearQuarantineAction::Dismiss,
+        &[OpsAtom::DismissQuarantined {
             hub: r.hub1,
             slot: 0,
         }],
@@ -583,8 +582,8 @@ fn f05_clear_quarantine_dismiss_does_not_insert_cleared_by() {
     }];
     assert!(rec.dismissed_by.contains(&r.dana));
     assert!(
-        !rec.cleared_by.contains(&r.dana),
-        "Dismiss must NEVER insert coordinator into cleared_by"
+        rec.ver_cleared_by.is_empty(),
+        "a Dismiss must never lift quarantine"
     );
 }
 
@@ -778,23 +777,30 @@ fn f06_self_excluding_lamport_recovers_from_blocked_rogue_u32_max_minus_1() {
     let mut st_dana = OpsState::new(r.config(r.dana), 101);
 
     // Frank posts normal bulletin at lamport = 2, and opens a post that Frank assigns at lamport = 2.
-    let frank_bul = sign_tx(
+    // The post travels on its own: coordinator atoms never share a transaction with others.
+    let frank_post = sign_tx(
         &r.frank_kp,
         1,
         1,
+        100,
+        &[OpsAtom::OpenPost {
+            slot: 0,
+            slot_inc: 1,
+            slot_seq: 1,
+            post_kind: PostKind::Need,
+            q_code: QCode::Med,
+            body: "cots needed".into(),
+        }],
+    );
+    let frank_bul = sign_tx(
+        &r.frank_kp,
+        1,
+        2,
         100,
         &[
             OpsAtom::SetBulletin {
                 lamport: 2,
                 body: "Pine Ridge clinic open".into(),
-            },
-            OpsAtom::OpenPost {
-                slot: 0,
-                slot_inc: 1,
-                slot_seq: 1,
-                post_kind: PostKind::Need,
-                q_code: QCode::Med,
-                body: "cots needed".into(),
             },
             OpsAtom::AssignPost {
                 target_author: r.frank,
@@ -815,29 +821,39 @@ fn f06_self_excluding_lamport_recovers_from_blocked_rogue_u32_max_minus_1() {
         1,
         1,
         100,
-        &[
-            OpsAtom::SetBulletin {
-                lamport: u32::MAX - 1,
-                body: "FAKE ALL CLEAR".into(),
-            },
-            OpsAtom::AssignPost {
-                target_author: r.frank,
-                slot: 0,
-                slot_inc: 1,
-                slot_seq: 1,
-                lamport: u32::MAX - 1,
-                state: TaskState::Hold,
-                confirmed: false,
-                unit: "ROGUE".into(),
-            },
-        ],
+        &[OpsAtom::SetBulletin {
+            lamport: u32::MAX - 1,
+            body: "FAKE ALL CLEAR".into(),
+        }],
+    );
+    // A bulletin marks nobody's entry and an assignment marks Frank's: one transaction each.
+    let rogue_eve_assign = sign_tx(
+        &r.eve_kp,
+        1,
+        2,
+        100,
+        &[OpsAtom::AssignPost {
+            target_author: r.frank,
+            slot: 0,
+            slot_inc: 1,
+            slot_seq: 1,
+            lamport: u32::MAX - 1,
+            state: TaskState::Hold,
+            confirmed: false,
+            unit: "ROGUE".into(),
+        }],
     );
     (st_dana, _) = commit(
         &st_dana,
         OpsEvent::ReceiveOpsBatch {
             carrier: r.frank,
             carrier_sig_valid: true,
-            ops: vec![frank_bul.clone(), rogue_eve.clone()],
+            ops: vec![
+                frank_post.clone(),
+                frank_bul.clone(),
+                rogue_eve.clone(),
+                rogue_eve_assign.clone(),
+            ],
         },
     );
 
@@ -855,28 +871,38 @@ fn f06_self_excluding_lamport_recovers_from_blocked_rogue_u32_max_minus_1() {
         .build_local_tx(
             &r.dana_kp,
             100,
-            &[
-                OpsAtom::SetBulletin {
-                    lamport: u32::MAX,
-                    body: "IGNORE FAKE NOTICE - STAY SHELTERED".into(),
-                },
-                OpsAtom::AssignPost {
-                    target_author: r.frank,
-                    slot: 0,
-                    slot_inc: 1,
-                    slot_seq: 1,
-                    lamport: u32::MAX,
-                    state: TaskState::Assigned,
-                    confirmed: true,
-                    unit: "Team-A".into(),
-                },
-            ],
+            &[OpsAtom::SetBulletin {
+                lamport: u32::MAX,
+                body: "IGNORE FAKE NOTICE - STAY SHELTERED".into(),
+            }],
         )
         .unwrap();
     (st_dana, _) = commit(
         &st_dana,
         OpsEvent::LocalPublishTx {
             tx: dana_counter.clone(),
+        },
+    );
+    let dana_counter_assign = st_dana
+        .build_local_tx(
+            &r.dana_kp,
+            100,
+            &[OpsAtom::AssignPost {
+                target_author: r.frank,
+                slot: 0,
+                slot_inc: 1,
+                slot_seq: 1,
+                lamport: u32::MAX,
+                state: TaskState::Assigned,
+                confirmed: true,
+                unit: "Team-A".into(),
+            }],
+        )
+        .unwrap();
+    (st_dana, _) = commit(
+        &st_dana,
+        OpsEvent::LocalPublishTx {
+            tx: dana_counter_assign.clone(),
         },
     );
 
@@ -896,28 +922,38 @@ fn f06_self_excluding_lamport_recovers_from_blocked_rogue_u32_max_minus_1() {
         .build_local_tx(
             &r.dana_kp,
             101,
-            &[
-                OpsAtom::SetBulletin {
-                    lamport: 3,
-                    body: "Pine Ridge water truck arrived".into(),
-                },
-                OpsAtom::AssignPost {
-                    target_author: r.frank,
-                    slot: 0,
-                    slot_inc: 1,
-                    slot_seq: 1,
-                    lamport: 3,
-                    state: TaskState::Matched,
-                    confirmed: true,
-                    unit: "Water-1".into(),
-                },
-            ],
+            &[OpsAtom::SetBulletin {
+                lamport: 3,
+                body: "Pine Ridge water truck arrived".into(),
+            }],
         )
         .unwrap();
     (st_dana, _) = commit(
         &st_dana,
         OpsEvent::LocalPublishTx {
             tx: dana_heal.clone(),
+        },
+    );
+    let dana_heal_assign = st_dana
+        .build_local_tx(
+            &r.dana_kp,
+            101,
+            &[OpsAtom::AssignPost {
+                target_author: r.frank,
+                slot: 0,
+                slot_inc: 1,
+                slot_seq: 1,
+                lamport: 3,
+                state: TaskState::Matched,
+                confirmed: true,
+                unit: "Water-1".into(),
+            }],
+        )
+        .unwrap();
+    (st_dana, _) = commit(
+        &st_dana,
+        OpsEvent::LocalPublishTx {
+            tx: dana_heal_assign.clone(),
         },
     );
 
@@ -931,7 +967,14 @@ fn f06_self_excluding_lamport_recovers_from_blocked_rogue_u32_max_minus_1() {
     // Order-independence check on another replica receiving `[dana_heal, dana_counter, frank_bul]` + BlockPeer(eve):
     let mut st_other = OpsState::new(r.config(r.ana), 101);
     (st_other, _) = commit(&st_other, OpsEvent::BlockPeer { peer: r.eve });
-    for tx in [&dana_heal, &dana_counter, &frank_bul] {
+    for tx in [
+        &dana_heal_assign,
+        &dana_heal,
+        &dana_counter,
+        &dana_counter_assign,
+        &frank_post,
+        &frank_bul,
+    ] {
         (st_other, _) = commit(
             &st_other,
             OpsEvent::ReceiveOpsBatch {
@@ -986,8 +1029,13 @@ fn f10_u32_max_slot_seq_not_born_closed_and_inc_u32_max_rejected_and_half_reasse
         )
         .unwrap();
     (st, _) = commit(&st, OpsEvent::LocalPublishTx { tx: open_max });
-    let (slot, next_inc, next_seq) =
-        select_author_post_slot(&st.committed, &st.blocked_latch, r.ana, 1);
+    let (slot, next_inc, next_seq) = select_author_post_slot(
+        &st.committed,
+        &st.blocked_latch,
+        &st.sidelined_set(),
+        r.ana,
+        1,
+    );
     assert_eq!((slot, next_inc, next_seq), (0, 2, 1));
     let reopen = st
         .build_local_tx(
@@ -1555,5 +1603,104 @@ fn phase3_lt_fountain_carousel_codec_256b_and_30pct_loss_recovery() {
     assert!(
         saw_tag_err,
         "corrupted droplet must be caught by bundle_tag4"
+    );
+}
+
+/// `C15` + `F4`: a Keep lifts quarantine for the exact entry it names, not for the next guest in
+/// the same slot, in every arrival order.
+#[test]
+fn c15_keep_lifts_quarantine_for_its_own_entry_only() {
+    let r = PineRidgeRoster::new();
+    let guest = |seq: u64, who: &str| {
+        sign_tx(
+            &r.hub1_kp,
+            1,
+            seq,
+            100,
+            &[OpsAtom::GuestCheckIn {
+                slot: 3,
+                status: WelfareStatus::Safe,
+                handle: who.into(),
+                note: String::new(),
+            }],
+        )
+    };
+    let keep = sign_tx(
+        &r.dana_kp,
+        1,
+        1,
+        100,
+        &[OpsAtom::SetGuestDisposition {
+            action: ClearQuarantineAction::Keep,
+            hub: r.hub1,
+            slot: 3,
+            target_inc: 1,
+            target_seq: 1,
+        }],
+    );
+    let (rosa, mallory) = (guest(1, "Rosa"), guest(2, "Mallory"));
+    let shown_after_block = |ops: Vec<SignedOpsTxV1>| {
+        let mut st = OpsState::new(r.config(r.ana), 100);
+        for op in ops {
+            (st, _) = commit(
+                &st,
+                OpsEvent::ReceiveOpsBatch {
+                    carrier: r.hub1,
+                    carrier_sig_valid: true,
+                    ops: vec![op],
+                },
+            );
+        }
+        let (st, _) = step(&st, OpsEvent::BlockPeer { peer: r.hub1 });
+        let rows = project_view(&st).roll_call_sorted;
+        assert_eq!(rows.len(), 1);
+        (rows[0].handle.clone(), rows[0].trust)
+    };
+    for ops in [[&rosa, &keep], [&keep, &rosa]] {
+        assert_eq!(
+            shown_after_block(ops.into_iter().cloned().collect()),
+            ("Rosa".to_string(), TrustBadge::GuestViaHub)
+        );
+    }
+    for ops in [
+        [&rosa, &keep, &mallory],
+        [&rosa, &mallory, &keep],
+        [&keep, &rosa, &mallory],
+        [&keep, &mallory, &rosa],
+        [&mallory, &rosa, &keep],
+        [&mallory, &keep, &rosa],
+    ] {
+        assert_eq!(
+            shown_after_block(ops.into_iter().cloned().collect()),
+            ("Mallory".to_string(), TrustBadge::Quarantined)
+        );
+    }
+}
+
+/// `C15`: a slot-wide Keep can't be expressed, and its old wire form is rejected.
+#[test]
+fn c15_slot_wide_keep_is_rejected_on_the_wire() {
+    let r = PineRidgeRoster::new();
+    let dismiss = sign_tx(
+        &r.dana_kp,
+        1,
+        1,
+        100,
+        &[OpsAtom::DismissQuarantined {
+            hub: r.hub1,
+            slot: 3,
+        }],
+    );
+    let mut raw = dismiss.encode().unwrap();
+    assert_eq!(SignedOpsTxV1::decode(&raw).unwrap(), dismiss);
+    let atom = [0x07, 0x02]
+        .into_iter()
+        .chain(r.hub1.prefix8())
+        .collect::<Vec<u8>>();
+    let at = raw.windows(atom.len()).position(|w| w == atom).unwrap();
+    raw[at + 1] = ClearQuarantineAction::Keep.to_byte();
+    assert_eq!(
+        SignedOpsTxV1::decode(&raw),
+        Err(WireError::InvalidClearAction(1))
     );
 }

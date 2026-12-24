@@ -285,7 +285,7 @@ fn dst_r2_s1_shared_single_radio_neighbor_walkups() {
     let mut vault = LanternVault::initialize("ValleyHub", &mut rng);
     vault.ensure_channel("valley", &mut rng).unwrap();
     let vpath = dir.join("lantern.enc");
-    save_lantern_vault_with_session_key(&vpath, &sk, &vault, &mut rng).unwrap();
+    save_lantern_vault_with_session_key(&vpath, &sk, &mut vault, &mut rng).unwrap();
 
     let t0 = Instant::now();
     {
@@ -464,7 +464,7 @@ fn dst_r2_s2_repeater_echo_duplicate_aid_posts_on_same_hub() {
     let mut vault = LanternVault::initialize("RidgeHub", &mut rng);
     vault.ensure_channel("ridge", &mut rng).unwrap();
     let vpath = dir.join("lantern.enc");
-    save_lantern_vault_with_session_key(&vpath, &sk, &vault, &mut rng).unwrap();
+    save_lantern_vault_with_session_key(&vpath, &sk, &mut vault, &mut rng).unwrap();
 
     let (hub, _, _) = boot_hub_from_disk(&vpath, pass, "ridge", DAY_ACTIVE, None, &mut rng);
     let t0 = Instant::now();
@@ -568,8 +568,8 @@ async fn dst_r2_s3_hub_battery_death_crash_points_and_c4_restore() {
 
     let vpath_a = dir.join("hub_a.enc");
     let vpath_b = dir.join("hub_b.enc");
-    save_lantern_vault_with_session_key(&vpath_a, &sk_a, &vault_a, &mut rng).unwrap();
-    save_lantern_vault_with_session_key(&vpath_b, &sk_b, &vault_b, &mut rng).unwrap();
+    save_lantern_vault_with_session_key(&vpath_a, &sk_a, &mut vault_a, &mut rng).unwrap();
+    save_lantern_vault_with_session_key(&vpath_b, &sk_b, &mut vault_b, &mut rng).unwrap();
 
     // 1. Boot Hub A, write 1 check-in + 1 post -> verify single-fsync per commit (0 redundant sync_writes).
     let (hub_a, pending_w, sync_w) =
@@ -751,7 +751,7 @@ async fn dst_r2_s4_dead_rtc_raspberry_pi_reboot_clock_regress() {
     let mut vault = LanternVault::initialize("PiShelter", &mut rng);
     vault.ensure_channel("camp", &mut rng).unwrap();
     let vpath = dir.join("pi.enc");
-    save_lantern_vault_with_session_key(&vpath, &sk, &vault, &mut rng).unwrap();
+    save_lantern_vault_with_session_key(&vpath, &sk, &mut vault, &mut rng).unwrap();
 
     // Boot 1: Pi has known date DAY_ACTIVE (20,790), writes an initial check-in, then battery dies.
     {
@@ -845,7 +845,7 @@ async fn dst_r2_s5_phone_browser_csrf_across_battery_swap() {
     let mut vault = LanternVault::initialize("GymHub", &mut rng);
     vault.ensure_channel("gym", &mut rng).unwrap();
     let vpath = dir.join("gym.enc");
-    save_lantern_vault_with_session_key(&vpath, &sk, &vault, &mut rng).unwrap();
+    save_lantern_vault_with_session_key(&vpath, &sk, &mut vault, &mut rng).unwrap();
 
     let csrf_before_swap = {
         let (hub1, _, _) = boot_hub_from_disk(&vpath, pass, "gym", DAY_ACTIVE, None, &mut rng);
@@ -954,7 +954,7 @@ fn dst_r2_s6_usb_radio_hot_unplug_and_auto_reconnect_state_machine() {
     let mut vault = LanternVault::initialize("RadioHub", &mut rng);
     vault.ensure_channel("radio", &mut rng).unwrap();
     let vpath = dir.join("radio.enc");
-    save_lantern_vault_with_session_key(&vpath, &sk, &vault, &mut rng).unwrap();
+    save_lantern_vault_with_session_key(&vpath, &sk, &mut vault, &mut rng).unwrap();
 
     let (hub, _, _) = boot_hub_from_disk(&vpath, pass, "radio", DAY_ACTIVE, None, &mut rng);
     let self_id = hub.lock().unwrap().runtime.state.config.self_id;
@@ -1099,8 +1099,8 @@ async fn dst_r2_s7_usb_ferry_sneakernet_live_desk_http_and_vault_lock() {
 
     let vpath_a = dir.join("creek.enc");
     let vpath_b = dir.join("summit.enc");
-    save_lantern_vault_with_session_key(&vpath_a, &sk_a, &vault_a, &mut rng).unwrap();
-    save_lantern_vault_with_session_key(&vpath_b, &sk_b, &vault_b, &mut rng).unwrap();
+    save_lantern_vault_with_session_key(&vpath_a, &sk_a, &mut vault_a, &mut rng).unwrap();
+    save_lantern_vault_with_session_key(&vpath_b, &sk_b, &mut vault_b, &mut rng).unwrap();
 
     // 1. Verify `VaultFileLock` blocks concurrent offline CLI mutation while a Hub holds `.lock`:
     {
@@ -1387,7 +1387,7 @@ async fn dst_r2_s8_guest_slot_saturation_help_protection() {
     let mut vault = LanternVault::initialize("SurgeHub", &mut rng);
     vault.ensure_channel("surge", &mut rng).unwrap();
     let vpath = dir.join("surge.enc");
-    save_lantern_vault_with_session_key(&vpath, &sk, &vault, &mut rng).unwrap();
+    save_lantern_vault_with_session_key(&vpath, &sk, &mut vault, &mut rng).unwrap();
 
     let (hub, _, _) = boot_hub_from_disk(&vpath, pass, "surge", DAY_ACTIVE, None, &mut rng);
     hub.lock().unwrap().runtime.state.config.max_guests_per_hub = 32;
@@ -1447,7 +1447,7 @@ fn hybrid_lantern_hashtag_channel_auto_provisions_and_beacons_on_public() {
     let mut vault = LanternVault::initialize("PineRidgeHub", &mut rng);
     vault.ensure_channel("pine-ridge-demo", &mut rng).unwrap();
     let vpath = dir.join("pine.enc");
-    save_lantern_vault_with_session_key(&vpath, &sk, &vault, &mut rng).unwrap();
+    save_lantern_vault_with_session_key(&vpath, &sk, &mut vault, &mut rng).unwrap();
     let (hub, _, _) =
         boot_hub_from_disk(&vpath, pass, "pine-ridge-demo", DAY_ACTIVE, None, &mut rng);
     let self_id = hub.lock().unwrap().runtime.state.config.self_id;

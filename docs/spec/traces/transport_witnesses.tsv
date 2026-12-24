@@ -1,0 +1,15 @@
+# Spine 6 transport witness ITF corpus manifest for scripts/harvest-transport-traces.sh (tab-separated).
+# witness	seed	max_samples	max_steps
+wit_a_strict_drops_forger	0x42	2000	40
+wit_b_ooo_reassembly	0x42	5000	40
+wit_b_forged_then_clean	0x42	20000	40
+wit_b_poison_evicted	0x42	5000	40
+wit_b_blocked_signer_dropped	0x42	10000	40
+wit_b_bounded_eviction	0x42	2000	40
+wit_c_two_stage_drilldown	0x42	10000	40
+wit_c_blocked_signer_withheld	0x42	20000	40
+wit_c_large_op_split	0x42	5000	40
+wit_d_cookie_handshake_then_sync	0x42	20000	40
+wit_d_bad_cookie_rejected	0x42	5000	40
+wit_gap_challenge_reflection	0x42	2000	40
+wit_gap_beacon_replay_insert	0x42	2000	40

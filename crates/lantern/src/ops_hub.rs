@@ -37,11 +37,12 @@ use lantern_ops::{
     MAX_POST_CONTACT_LEN, MAX_POST_PLACE_LEN, MAX_TEAM_CALLSIGN_LEN, MAX_TEAM_SECTOR_LEN,
     OPS_TAG_PQ_AUTH_V1, OpHash, OpsAtom, OpsAtomWire, OpsConfig, OpsEvent, OpsHalfReassembler,
     OpsState, OpsWireFrame, PeerId, PostKind, PostLifecycleView, PostView, PqBurnRevocationV1,
-    ProjectedView, QCode, RosterVouchV1, SignedOpsTxV1, SubjectKey, TaskState, TeamKey, TeamView,
-    TrustBadge, Urgency, WelfareStatus, bucket_index, compute_repair_ops, compute_repair_pq_burns,
-    compute_sub_bucket_repair_ops, compute_sub_bucket_repair_pq_burns, compute_sync_digest,
-    compute_sync_sub_digest, decode_wire_frame_with_auth, deterministic_link_winner_with_peers,
-    encode_tx_for_mtu_pq, hub_sas_words, open_pq_auth_frame, seal_pq_auth_frame,
+    ProjectedView, QCode, RosterVouchV1, SignedOpsTxV1, SubjectKey, SyncDigestV1, TaskState,
+    TeamKey, TeamView, TrustBadge, Urgency, WelfareStatus, bucket_index, compute_repair_ops,
+    compute_repair_pq_burns, compute_sub_bucket_repair_ops, compute_sub_bucket_repair_pq_burns,
+    compute_sync_digest, compute_sync_sub_digest, decode_wire_frame_with_auth,
+    deterministic_link_winner_with_peers, encode_tx_for_mtu_pq, hub_sas_words, open_pq_auth_frame,
+    seal_pq_auth_frame,
 };
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -357,12 +358,13 @@ pub enum LinkOutcome {
 /// Outcome of processing an inbound `0x28 RosterVouchV1` endorsement (`F-04`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RosterVouchOutcome {
-    /// Endorsement verified against an unblocked coordinator, newly updated local `OpsConfig`,
-    /// persisted to vault, and produced a `0x26`-wrapped (or bare) `0x28` frame for relay.
+    /// Verified against a live effective coordinator and newly joined into the WAL-committed
+    /// lineage edge set (`D15`, `D16`); carries the ORIGINAL signed vouch (`0x26`-wrapped or
+    /// bare) for byte-for-byte relay.
     NewlyApplied(Vec<u8>),
-    /// Endorsement verified against an unblocked coordinator, and `peer_pk` was already authorized.
+    /// Verified, and this exact `(voucher, peer)` edge was already stored.
     AlreadyKnownVerified,
-    /// Endorsement failed channel `flock_tag`, blocked-latch, or coordinator signature check.
+    /// Failed channel `flock_tag`, blocked-latch, or live-coordinator signature check.
     Rejected,
 }
 
@@ -384,6 +386,8 @@ pub struct HubServerState {
     pub config: HubConfig,
     pub observed_epoch: u32,
     pub persistence: Option<Box<dyn OpsPersistence>>,
+    /// Restored from a backup and not caught up yet: no new local entries (`C4`, `H5`).
+    catching_up: bool,
     /// Optional carrier sink invoked whenever a local or network [`SignedOpsTxV1`] newly commits.
     pub outbound_tx_sink: Option<OutboundTxSink>,
     /// Radio + mesh activity shown as header chips.
@@ -476,7 +480,6 @@ pub struct HubServerState {
     rf_trickle_windows_ms: BTreeMap<usize, (u64, u64)>,
     /// Verified or locally signed `0x28 RosterVouchV1` endorsements cached for active channel
     /// peers so 3+ Hub ad-hoc 1-tap links converge transitively (`F-04`).
-    known_roster_vouches: BTreeMap<PeerId, RosterVouchV1>,
     /// Set `true` when peers join dynamically via 1-tap `Link & Sync`, `lantern1:` invite, or
     /// `0x28 RosterVouchV1` so transitive vouch re-announcements stay silent on static fleets.
     has_dynamic_roster_vouches: bool,
@@ -656,12 +659,16 @@ impl HubServerState {
                 runtime.local_kp.public_key().as_bytes(),
             ],
         );
+        let catching_up = persistence
+            .as_ref()
+            .is_some_and(|p| p.is_catching_up(&runtime.flock_id_hex));
         Self {
             runtime,
             petnames,
             config,
             observed_epoch,
             persistence,
+            catching_up,
             outbound_tx_sink: None,
             link: HubLinkTracker::new(RadioLink::NotConfigured),
             desk,
@@ -701,10 +708,58 @@ impl HubServerState {
             udp_cookie_secret,
             sent_sub_digests: VecDeque::new(),
             rf_trickle_windows_ms: BTreeMap::new(),
-            known_roster_vouches: BTreeMap::new(),
             has_dynamic_roster_vouches: false,
             last_roster_vouch_announce: None,
             sub_digest_awaiting_reply: [false; 8],
+        }
+    }
+
+    /// Whether this Hub was restored from a backup and still holds new local entries (`C4`, `H5`).
+    pub fn is_catching_up(&self) -> bool {
+        self.catching_up
+    }
+
+    /// Let a restored Hub create entries again, because it caught up or because staff chose to
+    /// open it anyway. If the write fails the Hub keeps holding.
+    pub fn finish_catch_up(&mut self) -> Result<(), OpsRuntimeError> {
+        if !self.catching_up {
+            return Ok(());
+        }
+        let fid = self.runtime.flock_id_hex.clone();
+        if let Some(ref mut p) = self.persistence {
+            p.finish_catch_up(&fid)?;
+        }
+        self.catching_up = false;
+        // Files weren't pinned at startup, because a pin is a local entry too.
+        if let Some(dir) = self.config.blob_dir.clone()
+            && let Err(e) = sync_blob_dir_pins(self, &dir)
+        {
+            eprintln!(
+                "lantern: warning: could not scan --blob-dir {}: {e}",
+                dir.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// End catching up when a neighbour's digest matches `local`, this Hub's digest under the same
+    /// salt: that neighbour holds nothing this Hub lacks (up to a digest collision).
+    ///
+    /// Two matches prove nothing and are ignored: an empty neighbour, and a digest with this Hub's
+    /// own position, which is most likely its own radio echo.
+    fn note_neighbour_digest(&mut self, digest: &SyncDigestV1, local: &SyncDigestV1) {
+        if !self.catching_up
+            || digest.flock_tag != local.flock_tag
+            || digest.bucket_digests != local.bucket_digests
+            || digest.bucket_digests == [0; 8]
+            || (digest.sender_inc, digest.sender_seq_lo24)
+                == (local.sender_inc, local.sender_seq_lo24)
+        {
+            return;
+        }
+        match self.finish_catch_up() {
+            Ok(()) => eprintln!("lantern: caught up with a neighbour; taking new entries again"),
+            Err(e) => eprintln!("lantern: caught up, but couldn't save that; still holding: {e}"),
         }
     }
 
@@ -1208,8 +1263,17 @@ impl HubServerState {
                 if let Some(ref key) = origin_key {
                     self.record_radio_handle_origin(&handle, key);
                 }
-                let accepted =
-                    ingest_stock_radio_ops_text_with_origin(self, &handle, origin, &text, now)?;
+                let result =
+                    ingest_stock_radio_ops_text_with_origin(self, &handle, origin, &text, now);
+                if matches!(result, Err(OpsRuntimeError::CatchingUp))
+                    && !monotonic_only_on_help
+                    && let Some(key) = origin_key
+                {
+                    let hall = self.local_petname();
+                    let reply = format!("NOT LOGGED: {hall} is restarting. Send again later");
+                    return Ok((outbound_raw, Some((key, reply))));
+                }
+                let accepted = result?;
                 if accepted
                     && !monotonic_only_on_help
                     && let Some(key) = origin_key
@@ -1272,6 +1336,7 @@ impl HubServerState {
                         OpsWireFrame::SyncDigest(digest) => {
                             let local_digest =
                                 compute_sync_digest(&self.runtime.state, digest.salt_nonce);
+                            self.note_neighbour_digest(&digest, &local_digest);
                             if digest.flock_tag == local_digest.flock_tag {
                                 for burn in compute_repair_pq_burns(&self.runtime.state, &digest) {
                                     outbound_raw.push(self.wrap_wire_frame(burn.encode().to_vec()));
@@ -1427,7 +1492,11 @@ impl HubServerState {
                         }
                         OpsWireFrame::SignedTx(tx) => {
                             let unknown_pq_peer = pq_auth
-                                && !self.runtime.state.config.is_known_principal(&tx.signer)
+                                && !self
+                                    .runtime
+                                    .state
+                                    .effective_roster()
+                                    .is_live_principal(&tx.signer)
                                 && !self.runtime.state.blocked_latch.contains(&tx.signer);
                             self.record_overheard_rf_tx_for(transport_id, &tx, now);
                             let bridge_copy = tx.clone();
@@ -1443,11 +1512,10 @@ impl HubServerState {
                             }
                         }
                         OpsWireFrame::TxHalf(half) => {
-                            let cfg = &self.runtime.state.config;
-                            let blk = &self.runtime.state.blocked_latch;
-                            let res = self.half_reassembler.push_half_authorized(half, |p| {
-                                cfg.is_known_principal(p) && !blk.contains(p)
-                            });
+                            let eff = self.runtime.state.effective_roster();
+                            let res = self
+                                .half_reassembler
+                                .push_half_authorized(half, |p| eff.is_live_principal(p));
                             if let Ok(Some(tx)) = res {
                                 self.record_overheard_rf_tx_for(transport_id, &tx, now);
                                 let bridge_copy = tx.clone();
@@ -1482,7 +1550,8 @@ impl HubServerState {
                             }
                         }
                         OpsWireFrame::PqBurn(burn) => {
-                            if let Some(wrapped) = self.ingest_pq_burn(burn, now)? {
+                            if let PqBurnOutcome::Applied(wrapped) = self.ingest_pq_burn(burn, now)
+                            {
                                 self.push_rf_control_for_other_transports(
                                     transport_id,
                                     wrapped.clone(),
@@ -1660,11 +1729,11 @@ impl HubServerState {
     /// inviting the newcomer to adopt and merge into the active mesh.
     fn is_established_multi_hub_mesh(&self, excluding_peer: PeerId) -> bool {
         let self_id = self.runtime.state.config.self_id;
-        let blk = &self.runtime.state.blocked_latch;
-        self.runtime.state.config.members.iter().any(|&p| {
+        let eff = self.runtime.state.effective_roster();
+        eff.members.iter().any(|&p| {
             p != self_id
                 && p != excluding_peer
-                && !blk.contains(&p)
+                && !eff.revoked.contains(&p)
                 && !self.pending_link_approvals.contains_key(&p)
         })
     }
@@ -1687,7 +1756,12 @@ impl HubServerState {
         }
         self.prune_link_tables(now);
 
-        if self.runtime.state.config.members.contains(&beacon.hub_pk) {
+        if self
+            .runtime
+            .state
+            .effective_roster()
+            .is_live_principal(&beacon.hub_pk)
+        {
             let clean = truncate_petname(&beacon.petname);
             if !clean.is_empty()
                 && self.petnames.get(&beacon.hub_pk).map(String::as_str) != Some(&clean)
@@ -1945,7 +2019,12 @@ impl HubServerState {
         };
         if self.is_established_multi_hub_mesh(sender_pk)
             || (new_cid == self.runtime.state.config.channel_id
-                && self.runtime.state.config.members.contains(&sender_pk))
+                && self
+                    .runtime
+                    .state
+                    .effective_roster()
+                    .members
+                    .contains(&sender_pk))
         {
             return Ok(Vec::new());
         }
@@ -2052,10 +2131,16 @@ impl HubServerState {
         promote_strict_pq: bool,
         incoming_pq_commits: &BTreeMap<PeerId, [u8; 32]>,
     ) -> Result<(), OpsRuntimeError> {
+        // Adopting re-signs this Hub's own entries, which a restored Hub may not do yet (`C4`).
+        if self.catching_up {
+            return Err(OpsRuntimeError::CatchingUp);
+        }
         let old_fid = self.runtime.flock_id_hex.clone();
         let old_cfg = self.runtime.state.config.clone();
         let old_blk = self.runtime.state.blocked_latch.clone();
+        let old_sidelined = self.runtime.state.sidelined_set();
         let old_pq_proofs = self.runtime.state.committed.pq_burn_proofs.clone();
+        let old_self_burn_commits = self.runtime.state.committed.self_burn_commits.clone();
         let self_id = old_cfg.self_id;
 
         let mut local_guests: Vec<(u16, WelfareStatus, String, String, u32, Option<GuestOrigin>)> =
@@ -2064,7 +2149,7 @@ impl HubServerState {
             if let SubjectKey::Guest { hub, slot } = *subj
                 && hub == self_id
                 && rec.has_checkin()
-                && !rec.is_dismissed_live(&old_blk)
+                && !rec.is_dismissed_live(&old_blk, &old_sidelined)
             {
                 let origin = self.guest_rows.origin_of(slot, rec.inc, rec.seq);
                 local_guests.push((
@@ -2092,11 +2177,11 @@ impl HubServerState {
             Option<Fingerprint>,
         )> = Vec::new();
         for (bkey, rec) in &self.runtime.state.committed.board {
-            if bkey.author != self_id || !rec.has_open_body {
+            if bkey.author != self_id || !rec.has_open_body() {
                 continue;
             }
             let is_closed =
-                rec.author_closed || rec.coord_closers.iter().any(|c| !old_blk.contains(c));
+                rec.is_author_closed() || !rec.coord_closers_live(&old_sidelined).is_empty();
             if is_closed {
                 continue;
             }
@@ -2108,7 +2193,7 @@ impl HubServerState {
                 rec.post_kind,
                 rec.q_code,
                 rec.urgency,
-                rec.is_confirmed_live(&old_blk),
+                rec.is_confirmed_live(&bkey.author, &old_sidelined),
                 rec.geo,
                 rec.place.clone(),
                 rec.body.clone(),
@@ -2199,7 +2284,9 @@ impl HubServerState {
         let injected_disk_fail = std::mem::take(&mut self.runtime.inject_disk_fail_next);
 
         let new_fid = hex::encode(new_channel_id);
-        let new_state = OpsState::new(new_cfg, self.observed_epoch);
+        let mut new_state = OpsState::new(new_cfg, self.observed_epoch);
+        // C16: commitments already proven to be the peer's own stay valid across channels.
+        new_state.committed.self_burn_commits = old_self_burn_commits;
         self.runtime.flock_id_hex = new_fid;
         self.runtime.state = new_state;
         // Re-apply verified PQ burn preimage proofs before unioning `old_blk` so both
@@ -2437,7 +2524,6 @@ impl HubServerState {
         self.trickle_repairs.clear();
         self.sent_sub_digests.clear();
         self.sub_digest_awaiting_reply = [false; 8];
-        self.known_roster_vouches.clear();
         self.last_roster_vouch_announce = None;
         self.has_dynamic_roster_vouches = true;
         for tx in resigned_txs {
@@ -2714,7 +2800,7 @@ impl HubServerState {
         dedup_multi_hub_echoes_with_guest_rows(
             &raw,
             self.runtime.state.config.self_id,
-            &self.runtime.state.config.hub_relays,
+            &self.runtime.state.effective_roster().hub_relays,
             &self.post_owners,
             Some(&self.guest_rows),
         )
@@ -2770,95 +2856,169 @@ impl HubServerState {
     }
 
     /// Verify and apply an inbound or operator-issued `0x25 PqBurnRevocationV1` through the
-    /// `P4` WAL gate (`D14`, `PQ-1`). Returns the `0x26`-wrapped (or bare) `0x25` frame if this
-    /// Hub newly committed the revocation and should relay it across transports.
-    pub fn ingest_pq_burn(
-        &mut self,
-        burn: PqBurnRevocationV1,
-        now: Instant,
-    ) -> Result<Option<Vec<u8>>, OpsRuntimeError> {
+    /// `P4` WAL gate (`D14`, `PQ-1`).
+    pub fn ingest_pq_burn(&mut self, burn: PqBurnRevocationV1, now: Instant) -> PqBurnOutcome {
         if burn.flock_tag != FlockTag::derive(&self.runtime.state.config.channel_id) {
-            return Ok(None);
+            return PqBurnOutcome::Rejected;
         }
+        let (target, preimage) = (burn.target, burn.preimage);
         let fid = self.runtime.flock_id_hex.clone();
         let persistence = &mut self.persistence;
-        let _ = self.runtime.drive_event_with_persist(
-            OpsEvent::ReceivePqBurn {
-                target: burn.target,
-                preimage: burn.preimage,
-            },
+        let res = self.runtime.drive_event_with_persist(
+            OpsEvent::ReceivePqBurn { target, preimage },
             |pending| {
                 if let Some(p) = persistence.as_mut() {
                     p.save_pending_ops(&fid, pending)?;
                 }
                 Ok(())
             },
-        )?;
-        let burns = self.runtime.drain_outbound_pq_burns();
-        if burns.is_empty() {
-            return Ok(None);
+        );
+        if let Err(e) = res {
+            log_unsaved_block(target, &e);
+            return PqBurnOutcome::NotSavedYet;
         }
-        if let Some(p) = self.persistence.as_mut() {
-            p.sync_runtime(&self.runtime)?;
+        if let Some(released) = self.runtime.drain_outbound_pq_burns().first() {
+            self.link.note_heard(now);
+            return PqBurnOutcome::Applied(self.wrap_wire_frame(released.encode().to_vec()));
         }
-        self.link.note_heard(now);
-        let wrapped = self.wrap_wire_frame(burns[0].encode().to_vec());
-        Ok(Some(wrapped))
+        if self.runtime.state.committed.pq_burn_proofs.get(&target) == Some(&preimage) {
+            PqBurnOutcome::AlreadyApplied
+        } else {
+            PqBurnOutcome::Rejected
+        }
     }
 
-    /// Apply a local operator-initiated PQ emergency burn (`--pq-burn` or `/desk`) and enqueue
-    /// immediate `0x25` broadcast across all attached radios + UDP peers (`D14`, `P4`).
+    /// Apply a local operator-initiated PQ emergency burn (`/desk` or a `C17` retry) and, once it
+    /// is saved, enqueue its `0x25` broadcast across all attached radios + UDP peers (`D14`, `P4`).
     pub fn trigger_local_pq_burn(
         &mut self,
         target: PeerId,
         preimage: [u8; 32],
         now: Instant,
-    ) -> Result<bool, OpsRuntimeError> {
+    ) -> PqBurnOutcome {
         let burn = PqBurnRevocationV1::new(&self.runtime.state.config.channel_id, target, preimage);
-        if let Some(wrapped) = self.ingest_pq_burn(burn, now)? {
+        let outcome = self.ingest_pq_burn(burn, now);
+        if let PqBurnOutcome::Applied(wrapped) = &outcome {
             self.push_rf_control(wrapped.clone());
-            self.push_udp_control(None, wrapped);
-            return Ok(true);
+            self.push_udp_control(None, wrapped.clone());
         }
-        Ok(false)
+        outcome
     }
 
-    /// Build `0x26`-wrapped (or bare) `0x28 RosterVouchV1` endorsement frames for all currently
-    /// authorized, unblocked channel peers (`F-04`), including this Hub's own public
-    /// `pq_burn_commit` (`peer_pk == self_id`) when registered so linked peers learn burn commits.
+    /// Permanently block `peer` (`P6`). The block is active on return; [`BlockOutcome`] says
+    /// whether it also reached the disk (`C17`). Errors only if nothing was blocked.
+    pub fn block_peer(&mut self, peer: PeerId) -> Result<BlockOutcome, OpsRuntimeError> {
+        if peer == self.runtime.state.config.self_id {
+            return Err(OpsRuntimeError::Operation(
+                "cannot block this Hub's own key".into(),
+            ));
+        }
+        let fid = self.runtime.flock_id_hex.clone();
+        let persistence = &mut self.persistence;
+        let res = self
+            .runtime
+            .drive_event_with_persist(OpsEvent::BlockPeer { peer }, |pending| {
+                if let Some(p) = persistence.as_mut() {
+                    p.save_pending_ops(&fid, pending)?;
+                }
+                Ok(())
+            });
+        if let Err(e) = res
+            && (self.runtime.unsaved_blocks().contains(&peer)
+                || self.runtime.unsaved_burns().contains_key(&peer))
+        {
+            log_unsaved_block(peer, &e);
+            return Ok(BlockOutcome::NotSavedYet);
+        }
+        Ok(BlockOutcome::Saved)
+    }
+
+    /// Retry every block and burn whose write failed (`C17`). A burn that gets saved is broadcast
+    /// then, not before (`P4`). Returns how many are still unsaved.
+    pub fn retry_unsaved_blocks(&mut self, now: Instant) -> usize {
+        let blocks: Vec<PeerId> = self.runtime.unsaved_blocks().iter().copied().collect();
+        for peer in blocks {
+            if matches!(self.block_peer(peer), Ok(BlockOutcome::Saved)) {
+                eprintln!("lantern: block of {} is now saved", peer.to_hex());
+            }
+        }
+        let burns: Vec<(PeerId, [u8; 32])> = self
+            .runtime
+            .unsaved_burns()
+            .iter()
+            .map(|(p, pre)| (*p, *pre))
+            .collect();
+        for (target, preimage) in burns {
+            if matches!(
+                self.trigger_local_pq_burn(target, preimage, now),
+                PqBurnOutcome::Applied(_)
+            ) {
+                eprintln!(
+                    "lantern: emergency revoke of {} is now saved and sent",
+                    target.to_hex()
+                );
+            }
+        }
+        self.runtime.unsaved_blocks().len() + self.runtime.unsaved_burns().len()
+    }
+
+    /// Build `0x26`-wrapped (or bare) `0x28 RosterVouchV1` frames (`F-04`, `D15`):
+    ///
+    /// 1. fresh vouches signed by this Hub for its own **anchors** only (configured roster,
+    ///    including this Hub itself when it has a public `pq_burn_commit`), and
+    /// 2. every stored lineage edge for a peer this Hub does not anchor, relayed byte-for-byte
+    ///    with its original voucher's signature (never re-signed), while voucher and peer are live,
+    ///    and
+    /// 3. every live peer's self-signed burn commitment, also byte-for-byte and also for anchored
+    ///    peers: receivers accept a commitment only from its owner (`C16`).
     pub fn build_roster_vouch_frames(&self) -> Vec<Vec<u8>> {
         let cfg = &self.runtime.state.config;
-        let blk = &self.runtime.state.blocked_latch;
+        let eff = self.runtime.state.effective_roster();
         let self_id = cfg.self_id;
-        if !cfg.coordinators.contains(&self_id) || blk.contains(&self_id) {
-            return self
-                .known_roster_vouches
-                .iter()
-                .filter(|(p, _)| !blk.contains(p))
-                .map(|(_, v)| self.wrap_wire_frame(v.encode()))
-                .collect();
-        }
-        let peers: BTreeSet<PeerId> = cfg
+        let anchors: BTreeSet<PeerId> = cfg
             .members
             .iter()
             .chain(cfg.coordinators.iter())
             .chain(cfg.hub_relays.iter())
             .copied()
-            .filter(|p| !blk.contains(p) && (*p != self_id || cfg.pq_burn_commits.contains_key(p)))
             .collect();
-        let mut out = Vec::with_capacity(peers.len());
-        for peer_pk in peers {
-            let is_coord = cfg.coordinators.contains(&peer_pk);
-            let is_hub = cfg.hub_relays.contains(&peer_pk);
-            let commit = cfg.pq_burn_commits.get(&peer_pk).copied();
-            if let Ok(vouch) = RosterVouchV1::sign(
-                &self.runtime.local_kp,
-                &cfg.channel_id,
-                peer_pk,
-                is_coord,
-                is_hub,
-                commit,
-            ) {
+        let mut out = Vec::new();
+        if eff.is_live_coordinator(&self_id) {
+            for &peer_pk in anchors
+                .iter()
+                .filter(|p| !eff.revoked.contains(p))
+                .filter(|p| **p != self_id || cfg.pq_burn_commits.contains_key(p))
+            {
+                let is_coord = cfg.coordinators.contains(&peer_pk);
+                let is_hub = cfg.hub_relays.contains(&peer_pk);
+                let commit = cfg.pq_burn_commits.get(&peer_pk).copied();
+                if let Ok(vouch) = RosterVouchV1::sign(
+                    &self.runtime.local_kp,
+                    &cfg.channel_id,
+                    peer_pk,
+                    is_coord,
+                    is_hub,
+                    commit,
+                ) {
+                    out.push(self.wrap_wire_frame(vouch.encode()));
+                }
+            }
+        }
+        for (voucher, edges) in &self.runtime.state.committed.roster_vouches {
+            if *voucher == self_id || eff.revoked.contains(voucher) {
+                continue;
+            }
+            for (peer, vouch) in edges {
+                let sent_as_self_commit = voucher == peer && vouch.pq_burn_commit.is_some();
+                if anchors.contains(peer) || eff.revoked.contains(peer) || sent_as_self_commit {
+                    continue;
+                }
+                out.push(self.wrap_wire_frame(vouch.encode()));
+            }
+        }
+        let local_tag = FlockTag::derive(&cfg.channel_id);
+        for ((peer, _), vouch) in &self.runtime.state.committed.self_burn_commits {
+            if *peer != self_id && eff.is_live_coordinator(peer) && vouch.flock_tag == local_tag {
                 out.push(self.wrap_wire_frame(vouch.encode()));
             }
         }
@@ -2867,7 +3027,9 @@ impl HubServerState {
 
     fn maybe_catchup_roster_vouches(&mut self, now: Instant) -> Vec<Vec<u8>> {
         const ROSTER_VOUCH_ANNOUNCE_COOLDOWN: Duration = Duration::from_secs(30);
-        if !self.has_dynamic_roster_vouches || self.runtime.state.config.members.len() <= 2 {
+        if !self.has_dynamic_roster_vouches
+            || self.runtime.state.effective_roster().members.len() <= 2
+        {
             return Vec::new();
         }
         if self
@@ -2895,121 +3057,85 @@ impl HubServerState {
         self.build_roster_vouch_frames()
     }
 
-    /// Verify and apply an inbound `0x28 RosterVouchV1` (`F-04`) against currently unblocked
-    /// channel coordinators, persisting newly endorsed peers (and optional `pq_burn_commit`s)
-    /// into `OpsConfig` and the `LNVT1` vault.
+    /// Verify and join an inbound `0x28 RosterVouchV1` (`F-04`) into the pure-core lineage edge
+    /// set (`D15`) through the `P4` WAL gate (`D16`). The configured anchors are never touched.
+    ///
+    /// A newly stored vouch is returned for relay **byte-for-byte with its original signature**:
+    /// re-signing would replace East's lineage with this Hub's and defeat `D15` revocation.
     pub fn ingest_roster_vouch(
         &mut self,
         vouch: RosterVouchV1,
         now: Instant,
     ) -> Result<RosterVouchOutcome, OpsRuntimeError> {
-        let cid = self.runtime.state.config.channel_id;
-        if vouch.flock_tag != FlockTag::derive(&cid) {
-            return Ok(RosterVouchOutcome::Rejected);
-        }
-        let blk = &self.runtime.state.blocked_latch;
-        if blk.contains(&vouch.peer_pk) {
-            return Ok(RosterVouchOutcome::Rejected);
-        }
-        let coords = &self.runtime.state.config.coordinators;
-        let Ok(voucher_pk) = vouch.verify_against_coordinators(&cid, coords, blk) else {
+        let before = self.runtime.state.committed.clone();
+        let fid = self.runtime.flock_id_hex.clone();
+        let persistence = &mut self.persistence;
+        self.runtime.drive_event_with_persist(
+            OpsEvent::ReceiveRosterVouch {
+                vouch: vouch.clone(),
+            },
+            |pending| {
+                if let Some(p) = persistence.as_mut() {
+                    p.save_pending_ops(&fid, pending)?;
+                }
+                Ok(())
+            },
+        )?;
+        let self_signed_in = |store: &lantern_ops::CommittedOpsStore| {
+            vouch.pq_burn_commit.is_some_and(|commit| {
+                store.self_burn_commits.get(&(vouch.peer_pk, commit)) == Some(&vouch)
+            })
+        };
+        let stored_by = |store: &lantern_ops::CommittedOpsStore| {
+            if self_signed_in(store) {
+                return Some(vouch.peer_pk);
+            }
+            store.roster_vouches.iter().find_map(|(voucher, out)| {
+                (voucher.prefix8() == vouch.voucher_prefix8
+                    && out.get(&vouch.peer_pk) == Some(&vouch))
+                .then_some(*voucher)
+            })
+        };
+        let Some(voucher_pk) = stored_by(&self.runtime.state.committed) else {
             return Ok(RosterVouchOutcome::Rejected);
         };
+        let newly_stored = stored_by(&before).is_none();
+
         self.pending_link_approvals.remove(&voucher_pk);
         self.pending_link_approvals.remove(&vouch.peer_pk);
-
         self.has_dynamic_roster_vouches = true;
-        let cfg = &self.runtime.state.config;
-        let was_member = cfg.members.contains(&vouch.peer_pk);
-        let was_coord = cfg.coordinators.contains(&vouch.peer_pk);
-        let was_hub = cfg.hub_relays.contains(&vouch.peer_pk);
-        let had_commit = cfg.pq_burn_commits.contains_key(&vouch.peer_pk);
-
-        let need_member = !was_member;
-        let need_coord = vouch.is_coord && !was_coord;
-        let need_hub = vouch.is_hub && !was_hub;
-        let need_commit = vouch.pq_burn_commit.is_some() && !had_commit;
-
-        self.known_roster_vouches
-            .entry(vouch.peer_pk)
-            .or_insert_with(|| vouch.clone());
-
-        if !(need_member || need_coord || need_hub || need_commit) {
+        if !newly_stored {
             return Ok(RosterVouchOutcome::AlreadyKnownVerified);
         }
 
-        let mut members = cfg.members.clone();
-        let mut coordinators = cfg.coordinators.clone();
-        let mut hub_relays = cfg.hub_relays.clone();
-        if !was_member {
-            validate_peer_key_and_prefix8(vouch.peer_pk, &members)?;
-            members.insert(vouch.peer_pk);
-        }
-        if vouch.is_coord {
-            coordinators.insert(vouch.peer_pk);
-        }
-        if vouch.is_hub {
-            hub_relays.insert(vouch.peer_pk);
-        }
-        self.runtime.drive_event_with_persist(
-            OpsEvent::ConfigureRoster {
-                members,
-                coordinators,
-                hub_relays,
-            },
-            |_| Ok(()),
-        )?;
-        if let Some(commit) = vouch.pq_burn_commit {
-            let _ = self.runtime.drive_event_with_persist(
+        // C16: also keep the owner's commitment with the vault's public ones, so invites carry it.
+        if let Some(commit) = vouch.pq_burn_commit
+            && voucher_pk == vouch.peer_pk
+            && !self
+                .runtime
+                .state
+                .config
+                .pq_burn_commits
+                .contains_key(&vouch.peer_pk)
+        {
+            self.runtime.drive_event_with_persist(
                 OpsEvent::RegisterPqBurnCommit {
                     peer: vouch.peer_pk,
                     commit,
                 },
                 |_| Ok(()),
-            );
-        }
-        if let Some(ref mut p) = self.persistence {
-            p.sync_runtime(&self.runtime)?;
+            )?;
+            if let Some(ref mut p) = self.persistence {
+                p.sync_runtime(&self.runtime)?;
+            }
         }
         self.discovered_hubs.remove(&vouch.peer_pk);
         self.udp_repair_cooldown.clear();
         self.rf_repair_backoff.clear();
         self.last_roster_vouch_announce = None;
         self.link.note_heard(now);
-
-        let self_id = self.runtime.state.config.self_id;
-        let relay_vouch = if self.runtime.state.config.coordinators.contains(&self_id)
-            && !self.runtime.state.blocked_latch.contains(&self_id)
-        {
-            let commit = self
-                .runtime
-                .state
-                .config
-                .pq_burn_commits
-                .get(&vouch.peer_pk)
-                .copied();
-            RosterVouchV1::sign(
-                &self.runtime.local_kp,
-                &cid,
-                vouch.peer_pk,
-                self.runtime
-                    .state
-                    .config
-                    .coordinators
-                    .contains(&vouch.peer_pk),
-                self.runtime
-                    .state
-                    .config
-                    .hub_relays
-                    .contains(&vouch.peer_pk),
-                commit,
-            )
-            .unwrap_or(vouch)
-        } else {
-            vouch
-        };
         Ok(RosterVouchOutcome::NewlyApplied(
-            self.wrap_wire_frame(relay_vouch.encode()),
+            self.wrap_wire_frame(vouch.encode()),
         ))
     }
 
@@ -3306,6 +3432,12 @@ fn page_start(title: &str, ctx: &PageCtx<'_>) -> String {
             "<div class=dbar><span>● Staff desk{who}</span><a href=/desk>Desk tools</a></div>"
         ));
     }
+    if ctx.catching_up {
+        out.push_str(&format!(
+            "<p class=bad role=alert>{}</p>",
+            html_escape(CATCHING_UP_MSG)
+        ));
+    }
     out
 }
 
@@ -3467,26 +3599,48 @@ pub fn sync_blob_dir_pins(
     Ok(newly_pinned)
 }
 
-/// Permanently block `peer` on this Hub, flushing `blocked_latch` durably to `LNVT1` (`P6`).
-pub fn block_peer_durable(state: &mut HubServerState, peer: PeerId) -> Result<(), OpsRuntimeError> {
-    if peer == state.runtime.state.config.self_id {
-        return Err(OpsRuntimeError::Operation(
-            "cannot block this Hub's own key".into(),
-        ));
+/// Result of blocking a peer (`C17`). The block is active either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockOutcome {
+    Saved,
+    /// The write failed. A restart before a retry succeeds forgets the block.
+    NotSavedYet,
+}
+
+/// Result of applying a `0x25` emergency burn (`D14`, `C17`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PqBurnOutcome {
+    /// Wrong channel, or the preimage opens no accepted commitment. Nothing changed.
+    Rejected,
+    /// This exact burn was already saved. Nothing to relay.
+    AlreadyApplied,
+    /// Newly applied and saved. Carries the wrapped `0x25` frame to relay.
+    Applied(Vec<u8>),
+    /// The block is active, but the write failed, so nothing may be relayed yet (`P4`).
+    NotSavedYet,
+}
+
+fn log_unsaved_block(peer: PeerId, err: &OpsRuntimeError) {
+    eprintln!(
+        "lantern: {} is blocked but NOT SAVED, a restart would forget it; will retry: {err}",
+        peer.to_hex()
+    );
+}
+
+/// How often [`run_block_retry_loop`] retries blocks that could not be saved.
+pub const UNSAVED_BLOCK_RETRY: Duration = Duration::from_secs(10);
+
+/// Retry unsaved blocks every `period` until cancelled (`C17`). Idle ticks touch no storage.
+pub async fn run_block_retry_loop(state: Arc<Mutex<HubServerState>>, period: Duration) {
+    let mut interval = tokio::time::interval(period);
+    loop {
+        interval.tick().await;
+        let mut guard = match state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.retry_unsaved_blocks(Instant::now());
     }
-    let mut persistence = state.persistence.take();
-    let fid = state.runtime.flock_id_hex.clone();
-    let res = state
-        .runtime
-        .drive_event_with_persist(OpsEvent::BlockPeer { peer }, |pending| {
-            if let Some(ref mut p) = persistence {
-                p.save_pending_ops(&fid, pending)?;
-            }
-            Ok(())
-        });
-    state.persistence = persistence;
-    res?;
-    Ok(())
 }
 
 /// Per-request context shared by every page renderer.
@@ -3516,6 +3670,12 @@ pub struct PageCtx<'a> {
     pub remote_peers: &'a [PeerId],
     /// Nearby unlinked Hubs heard over radio/UDP (`0x23 HubBeaconV1`, `D13`), shown on `/desk`.
     pub discovered_hubs: &'a [DiscoveredHub],
+    /// Hubs blocked in memory whose write failed, shown on `/desk` (`C17`).
+    pub unsaved_blocks: &'a [PeerId],
+    /// Hubs burned in memory whose write failed, so other halls weren't told (`C17`).
+    pub unsaved_burns: &'a [PeerId],
+    /// Restored from a backup and still holding new entries (`C4`, `H5`).
+    pub catching_up: bool,
     /// Address to show guests for coming back to the board (set on `GET /` only).
     pub board_addr: Option<BoardAddr>,
 }
@@ -3926,9 +4086,11 @@ fn render_desk_guest_actions(row: &CheckInView, ctx: &PageCtx<'_>, redirect: &st
         return String::new();
     };
     let hidden = format!(
-        "<input type=hidden name=csrf value=\"{}\"><input type=hidden name=hub value=\"{}\"><input type=hidden name=slot value=\"{slot}\"><input type=hidden name=redirect value=\"{redirect}\">",
+        "<input type=hidden name=csrf value=\"{}\"><input type=hidden name=hub value=\"{}\"><input type=hidden name=slot value=\"{slot}\"><input type=hidden name=inc value={}><input type=hidden name=seq value={}><input type=hidden name=redirect value=\"{redirect}\">",
         html_escape(ctx.csrf_nonce),
         hub.to_hex(),
+        row.inc,
+        row.seq,
     );
     let mut out = String::from("<div class=ra>");
     if hub == ctx.rights.hub_id && row.status == WelfareStatus::Help {
@@ -4852,7 +5014,12 @@ fn parse_stock_radio_ops_proxy_with_urgency(
 
 /// Commit a locally signed Hub transaction through the P4 WAL gate, sync the vault, and enqueue
 /// the newly committed transaction for eager UDP + RF push (`<10ms` LAN / `<2s` LoRa latency).
+///
+/// Every new local entry passes here, so this is where a restored Hub holds them (`C4`, `H5`).
 fn commit_hub_local_tx(hub: &mut HubServerState, tx: SignedOpsTxV1) -> Result<(), OpsRuntimeError> {
+    if hub.catching_up {
+        return Err(OpsRuntimeError::CatchingUp);
+    }
     let eager_copy = tx.clone();
     if hub.persistence.is_none() {
         hub.runtime
@@ -5376,9 +5543,9 @@ fn ingest_stock_radio_ops_text_with_origin(
                 .retain(|_, seen| now.saturating_duration_since(*seen) < RADIO_AID_ECHO_TTL);
             let still_open_on_hub = hub.runtime.state.committed.board.iter().any(|(bk, rec)| {
                 bk.author == self_id
-                    && rec.has_open_body
-                    && !rec.author_closed
-                    && rec.coord_closers.is_empty()
+                    && rec.has_open_body()
+                    && !rec.is_author_closed()
+                    && rec.coord_closers_live(&BTreeSet::new()).is_empty()
                     && rec.post_kind == kind
                     && rec.q_code == q_code
                     && rec.body == body
@@ -6550,9 +6717,30 @@ fn page_ctx<'a>(
         coordinator_name,
         remote_peers,
         discovered_hubs: &[],
+        unsaved_blocks: &[],
+        unsaved_burns: &[],
+        catching_up: state.catching_up,
         board_addr: None,
     }
 }
+
+/// Shown to guests while a restored Hub holds new entries (`C4`, `H5`).
+const CATCHING_UP_MSG: &str = "This hall was restored from a backup and is still catching up, so it can't save new entries yet. If you need help, tell staff at the desk now.";
+
+/// Forms that create local entries. [`commit_hub_local_tx`] is the real gate; this only gives a
+/// clear answer before the form is processed.
+const ENTRY_FORMS: [&str; 10] = [
+    "/checkin",
+    "/post",
+    "/close",
+    "/assign",
+    "/match-claim",
+    "/team",
+    "/desk/bulletin",
+    "/desk/rescan-blobs",
+    "/desk/resolve-guest",
+    "/desk/link-hub",
+];
 
 /// Compute the per-session CSRF token rendered into HTML forms for `(cookies, viewer)`.
 fn session_csrf_token(state: &HubServerState, cookies: &HubCookies, viewer: Viewer) -> String {
@@ -6685,16 +6873,25 @@ pub enum DeskNotice {
     None,
     WrongPin,
     LockedOut,
-    FerryImported { added: usize, total: usize },
+    FerryImported {
+        added: usize,
+        total: usize,
+    },
     FerryInvalid,
-    PeersPaired { added: usize },
+    PeersPaired {
+        added: usize,
+    },
     PairInvalid,
     BulletinUpdated,
     BulletinCleared,
     BulletinInvalid,
-    BlobsRescanned { pinned: usize },
+    BlobsRescanned {
+        pinned: usize,
+    },
     BlobsNoDir,
     PeerBlocked,
+    /// Blocked, but the write failed; the page's own warning says what is still unsaved (`C17`).
+    PeerBlockActive,
     PeerBlockInvalid,
     PqBurned,
     PqBurnInvalid,
@@ -6702,6 +6899,8 @@ pub enum DeskNotice {
     HubLinkWaiting,
     HubLinked,
     HubLinkInvalid,
+    CatchUpFinished,
+    CatchUpNotSaved,
 }
 
 /// Parse the `/desk` query string. Unknown notices are rejected, not ignored.
@@ -6739,10 +6938,12 @@ pub fn parse_desk_notice(raw_query: &str) -> Result<DeskNotice, HubQueryError> {
                 Ok(DeskNotice::BlobsRescanned { pinned })
             }
             "blocked" => Ok(DeskNotice::PeerBlocked),
+            "block_active" => Ok(DeskNotice::PeerBlockActive),
             "pq_burn" => Ok(DeskNotice::PqBurned),
             "scan" => Ok(DeskNotice::HubScanSent),
             "link_wait" => Ok(DeskNotice::HubLinkWaiting),
             "linked" => Ok(DeskNotice::HubLinked),
+            "opened" => Ok(DeskNotice::CatchUpFinished),
             other => Err(HubQueryError::UnknownStatus(other.to_string())),
         };
     }
@@ -6757,6 +6958,7 @@ pub fn parse_desk_notice(raw_query: &str) -> Result<DeskNotice, HubQueryError> {
         Some("block") => Ok(DeskNotice::PeerBlockInvalid),
         Some("pq_burn") => Ok(DeskNotice::PqBurnInvalid),
         Some("link") => Ok(DeskNotice::HubLinkInvalid),
+        Some("opened") => Ok(DeskNotice::CatchUpNotSaved),
         Some(other) => Err(HubQueryError::UnknownStatus(other.to_string())),
     }
 }
@@ -6804,6 +7006,7 @@ fn desk_notice_banner(notice: DeskNotice) -> Option<(bool, String)> {
         DeskNotice::PeerBlocked => {
             ok("✓ Hub revoked: its future updates will be dropped and its rows marked unverified.")
         }
+        DeskNotice::PeerBlockActive => ok("✓ That Hub is blocked here now."),
         DeskNotice::PeerBlockInvalid => bad("Could not revoke that Hub ID."),
         DeskNotice::PqBurned => ok(
             "✓ Emergency revoke sent: the stolen Hub is permanently quarantined across radio, Wi-Fi and sync files.",
@@ -6818,8 +7021,49 @@ fn desk_notice_banner(notice: DeskNotice) -> Option<(bool, String)> {
             "✓ Link approved here. Ask the coordinator at the other hall to tap <b>Link &amp; sync</b> on their desk (after checking the two match words).",
         ),
         DeskNotice::HubLinked => ok("✓ Hall linked: boards and check-ins are merging now."),
+        DeskNotice::CatchUpFinished => ok("✓ This Hub is taking new entries again."),
+        DeskNotice::CatchUpNotSaved => bad(
+            "This Hub couldn&#39;t write to its storage, so it is still holding new entries. Try again.",
+        ),
         DeskNotice::HubLinkInvalid => bad("Could not link that nearby Hub. Scan again and retry."),
     }
+}
+
+/// Desk warnings for blocks that are active but not on disk yet (`C17`). Rendered from live state,
+/// so they stay on the page until a retry succeeds.
+fn unsaved_block_warnings(ctx: &PageCtx<'_>) -> String {
+    // One paragraph per kind, however many Hubs, to stay inside the first-load budget.
+    let names = |peers: &[PeerId]| {
+        peers
+            .iter()
+            .map(|p| html_escape(&short_peer(p, ctx.petnames)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut out = String::new();
+    if !ctx.unsaved_blocks.is_empty() {
+        out.push_str(&format!(
+            "<p class=bad role=alert>Blocked, but not saved yet: <b>{}</b>. This Hub can&#39;t write to its storage and keeps retrying. If it restarts before the save works, block them again.</p>",
+            names(ctx.unsaved_blocks)
+        ));
+    }
+    if !ctx.unsaved_burns.is_empty() {
+        out.push_str(&format!(
+            "<p class=bad role=alert>Emergency revoke active here, but not saved yet: <b>{}</b>. Other halls haven&#39;t been told. This Hub can&#39;t write to its storage and keeps retrying. Keep the burn code: if the Hub restarts before the save works, enter it again.</p>",
+            names(ctx.unsaved_burns)
+        ));
+    }
+    out
+}
+
+/// Desk control that opens a restored Hub without waiting for a neighbour (`C4`, `H5`).
+fn catch_up_controls(ctx: &PageCtx<'_>, csrf: &str) -> String {
+    if !ctx.catching_up {
+        return String::new();
+    }
+    format!(
+        "<h2>Catching up</h2><p>New entries open by themselves once another hall confirms this Hub has everything. If no hall is in reach, upload a sync file from one below, then open now. Entries made here after the backup may be replaced if this Hub opens without them.</p><form class=ra method=post action=/desk/finish-catch-up>{csrf}<button class=dng>Open now anyway</button></form>"
+    )
 }
 
 /// Render `GET /desk`: the PIN form, or the signed-in desk tools, grouped by how often they are
@@ -6866,7 +7110,8 @@ pub fn render_desk_page_html(
         "any post made at this Hub (posts from the mesh can only be closed by their author, because this Hub isn&#39;t a coordinator)"
     };
     out.push_str(&format!(
-        "<h1>Desk tools</h1>{banner}<p class=hint>Desk mode is on in this browser. You can close {scope}. It turns off by itself after {} hours, or when you sign out.</p>",
+        "<h1>Desk tools</h1>{banner}{}<p class=hint>Desk mode is on in this browser. You can close {scope}. It turns off by itself after {} hours, or when you sign out.</p>",
+        unsaved_block_warnings(ctx) + &catch_up_controls(ctx, &csrf),
         DESK_SESSION_TTL.as_secs() / 3600
     ));
 
@@ -7019,6 +7264,9 @@ fn parse_post_target_key(
         return Err(bad("invalid close key"));
     }
     let pfx = hex::decode(parts[0]).map_err(|_| bad("invalid author prefix"))?;
+    if pfx.is_empty() {
+        return Err(bad("invalid author prefix"));
+    }
     let slot = parts[1].parse::<u8>().map_err(|_| bad("invalid slot"))?;
     let slot_inc = parts[2]
         .parse::<u32>()
@@ -7026,15 +7274,13 @@ fn parse_post_target_key(
     let slot_seq = parts[3]
         .parse::<u32>()
         .map_err(|_| bad("invalid slot_seq"))?;
-    let author = state
-        .runtime
-        .state
-        .config
-        .members
-        .iter()
-        .find(|p| p.0.starts_with(&pfx))
-        .copied()
-        .ok_or_else(|| HttpResponse::text("404 Not Found", "author not found"))?;
+    let eff_members = state.runtime.state.effective_roster().members;
+    let mut matches = eff_members.iter().filter(|p| p.0.starts_with(&pfx));
+    let author = match (matches.next(), matches.next()) {
+        (Some(&only), None) => only,
+        (Some(_), Some(_)) => return Err(bad("ambiguous author prefix")),
+        (None, _) => return Err(HttpResponse::text("404 Not Found", "author not found")),
+    };
     Ok((author, slot, slot_inc, slot_seq))
 }
 
@@ -7116,14 +7362,18 @@ fn handle_request(
     let theme = req.cookies.theme;
     let req_csrf = session_csrf_token(state, &req.cookies, viewer);
     let remote_peers: Vec<PeerId> = {
-        let cfg = &state.runtime.state.config;
-        let blk = &state.runtime.state.blocked_latch;
-        cfg.members
+        let self_id = state.runtime.state.config.self_id;
+        let eff = state.runtime.state.effective_roster();
+        eff.members
             .iter()
             .copied()
-            .filter(|p| *p != cfg.self_id && !blk.contains(p))
+            .filter(|p| *p != self_id && !eff.revoked.contains(p))
             .collect()
     };
+
+    if state.catching_up && req.method == "POST" && ENTRY_FORMS.contains(&req.path.as_str()) {
+        return HttpResponse::html_error("503 Service Unavailable", CATCHING_UP_MSG);
+    }
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => {
@@ -7387,6 +7637,12 @@ fn handle_request(
                 now,
             );
             ctx.discovered_hubs = &discovered;
+            let unsaved_blocks: Vec<PeerId> =
+                state.runtime.unsaved_blocks().iter().copied().collect();
+            let unsaved_burns: Vec<PeerId> =
+                state.runtime.unsaved_burns().keys().copied().collect();
+            ctx.unsaved_blocks = &unsaved_blocks;
+            ctx.unsaved_burns = &unsaved_burns;
             HttpResponse::html(render_desk_page_html(&ctx, &view, notice))
         }
         ("GET", "/s.css") => {
@@ -7835,14 +8091,13 @@ fn handle_request(
             if rec.slot_inc != slot_inc || rec.slot_seq != slot_seq {
                 return HttpResponse::html_error("404 Not Found", "That post has been replaced.");
             }
-            let already_closed = rec.author_closed
-                || rec
-                    .coord_closers
-                    .iter()
-                    .any(|c| !state.runtime.state.blocked_latch.contains(c));
+            let already_closed = rec.is_author_closed()
+                || !rec
+                    .coord_closers_live(&state.runtime.state.sidelined_set())
+                    .is_empty();
             let self_id = state.runtime.state.config.self_id;
             let Ok(next_lamport) =
-                rec.next_assign_lamport_for(self_id, &state.runtime.state.blocked_latch)
+                rec.next_assign_lamport_for(self_id, &state.runtime.state.sidelined_set())
             else {
                 return HttpResponse::html_error(
                     "400 Bad Request",
@@ -7880,24 +8135,28 @@ fn handle_request(
                     slot_seq,
                 });
             }
-            let tx = match state.runtime.state.build_local_tx(
-                &state.runtime.local_kp,
-                state.observed_epoch,
-                &atoms,
-            ) {
-                Ok(t) => t,
-                Err(e) => {
+            // One transaction per standing (`C23`): closing the Hub's own post does not need the
+            // coordinator role that assigning does, so the two cannot share a signature.
+            for group in lantern_ops::split_by_standing(&self_id, &atoms) {
+                let tx = match state.runtime.state.build_local_tx(
+                    &state.runtime.local_kp,
+                    state.observed_epoch,
+                    &group,
+                ) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return HttpResponse::html_error(
+                            "400 Bad Request",
+                            &format!("Could not save assignment: {e}"),
+                        );
+                    }
+                };
+                if let Err(e) = commit_hub_local_tx(state, tx) {
                     return HttpResponse::html_error(
-                        "400 Bad Request",
+                        "500 Internal Server Error",
                         &format!("Could not save assignment: {e}"),
                     );
                 }
-            };
-            if let Err(e) = commit_hub_local_tx(state, tx) {
-                return HttpResponse::html_error(
-                    "500 Internal Server Error",
-                    &format!("Could not save assignment: {e}"),
-                );
             }
             if task_state == TaskState::Unassigned {
                 state
@@ -7973,12 +8232,12 @@ fn handle_request(
 
             let self_id = state.runtime.state.config.self_id;
             let Ok(need_lamport) =
-                need_rec.next_assign_lamport_for(self_id, &state.runtime.state.blocked_latch)
+                need_rec.next_assign_lamport_for(self_id, &state.runtime.state.sidelined_set())
             else {
                 return HttpResponse::html_error("400 Bad Request", "Need counter overflow.");
             };
             let Ok(offer_lamport) =
-                offer_rec.next_assign_lamport_for(self_id, &state.runtime.state.blocked_latch)
+                offer_rec.next_assign_lamport_for(self_id, &state.runtime.state.sidelined_set())
             else {
                 return HttpResponse::html_error("400 Bad Request", "Offer counter overflow.");
             };
@@ -8021,24 +8280,28 @@ fn handle_request(
                 });
             }
 
-            let tx = match state.runtime.state.build_local_tx(
-                &state.runtime.local_kp,
-                state.observed_epoch,
-                &atoms,
-            ) {
-                Ok(t) => t,
-                Err(e) => {
+            // One transaction per post author (`C23`): a transaction that marked two authors'
+            // posts would be held back whole if either author lost their lineage.
+            for group in lantern_ops::split_by_standing(&self_id, &atoms) {
+                let tx = match state.runtime.state.build_local_tx(
+                    &state.runtime.local_kp,
+                    state.observed_epoch,
+                    &group,
+                ) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return HttpResponse::html_error(
+                            "400 Bad Request",
+                            &format!("Could not lock match: {e}"),
+                        );
+                    }
+                };
+                if let Err(e) = commit_hub_local_tx(state, tx) {
                     return HttpResponse::html_error(
-                        "400 Bad Request",
-                        &format!("Could not lock match: {e}"),
+                        "500 Internal Server Error",
+                        &format!("Could not save match: {e}"),
                     );
                 }
-            };
-            if let Err(e) = commit_hub_local_tx(state, tx) {
-                return HttpResponse::html_error(
-                    "500 Internal Server Error",
-                    &format!("Could not save match: {e}"),
-                );
             }
 
             if !direction.is_empty() {
@@ -8339,6 +8602,9 @@ fn handle_request(
             let raw_peer = form.get("peer").map(String::as_str).unwrap_or("");
             match state.pair_peer_or_invite(raw_peer) {
                 Ok(added) => HttpResponse::redirect(&format!("/desk?ok=pair&n={added}")),
+                Err(OpsRuntimeError::CatchingUp) => {
+                    HttpResponse::html_error("503 Service Unavailable", CATCHING_UP_MSG)
+                }
                 Err(_) => HttpResponse::redirect("/desk?e=pair"),
             }
         }
@@ -8470,18 +8736,33 @@ fn handle_request(
                 Some("/roll") => "/roll",
                 _ => "/?notice=resolved",
             };
+            let (Some(target_inc), Some(target_seq)) = (
+                form.get("inc").and_then(|s| s.parse::<u32>().ok()),
+                form.get("seq").and_then(|s| s.parse::<u64>().ok()),
+            ) else {
+                return HttpResponse::html_error("400 Bad Request", "Invalid entry version.");
+            };
+            let Some(existing) = state
+                .runtime
+                .state
+                .committed
+                .roll_call
+                .get(&SubjectKey::Guest { hub, slot })
+                .filter(|r| r.has_checkin())
+                .cloned()
+            else {
+                return HttpResponse::html_error("404 Not Found", "Check-in row not found.");
+            };
+            // C15: act only on the exact entry staff were looking at. The slot may have been
+            // reused for another guest since the page was loaded.
+            if (existing.inc, existing.seq) != (target_inc, target_seq) {
+                return HttpResponse::html_error(
+                    "409 Conflict",
+                    "This entry changed after you opened the page, so nothing was done. Go back to the Roll Call, refresh, and check it again.",
+                );
+            }
             let self_id = state.runtime.state.config.self_id;
             let atom = if action == "safe" && hub == self_id {
-                let Some(existing) = state
-                    .runtime
-                    .state
-                    .committed
-                    .roll_call
-                    .get(&SubjectKey::Guest { hub, slot })
-                    .cloned()
-                else {
-                    return HttpResponse::html_error("404 Not Found", "Check-in row not found.");
-                };
                 let note = if existing.note.is_empty() {
                     "Resolved at desk".to_string()
                 } else {
@@ -8499,36 +8780,12 @@ fn handle_request(
                 } else {
                     ClearQuarantineAction::Dismiss
                 };
-                let existing = state
-                    .runtime
-                    .state
-                    .committed
-                    .roll_call
-                    .get(&SubjectKey::Guest { hub, slot });
-                let target_inc = form
-                    .get("inc")
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .or_else(|| existing.map(|r| r.inc))
-                    .unwrap_or(0);
-                let target_seq = form
-                    .get("seq")
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .or_else(|| existing.map(|r| r.seq))
-                    .unwrap_or(0);
-                if target_inc > 0 && target_seq > 0 {
-                    OpsAtom::SetGuestDisposition {
-                        action: disp_action,
-                        hub,
-                        slot,
-                        target_inc,
-                        target_seq,
-                    }
-                } else {
-                    OpsAtom::ClearQuarantine {
-                        action: disp_action,
-                        hub,
-                        slot,
-                    }
+                OpsAtom::SetGuestDisposition {
+                    action: disp_action,
+                    hub,
+                    slot,
+                    target_inc,
+                    target_seq,
                 }
             } else {
                 return HttpResponse::html_error("400 Bad Request", "Unsupported resolve action.");
@@ -8554,6 +8811,23 @@ fn handle_request(
             }
             HttpResponse::redirect(redirect_to)
         }
+        ("POST", "/desk/finish-catch-up") => {
+            if viewer != Viewer::Desk {
+                return HttpResponse::html_error(
+                    "403 Forbidden",
+                    "Sign in at /desk first to open this Hub.",
+                );
+            }
+            let form = parse_form_urlencoded(&req.body);
+            if let Err(resp) = require_csrf(state, &req.cookies, viewer, CsrfScope::DeskOnly, &form)
+            {
+                return resp;
+            }
+            match state.finish_catch_up() {
+                Ok(()) => HttpResponse::redirect("/desk?ok=opened"),
+                Err(_) => HttpResponse::redirect("/desk?e=opened"),
+            }
+        }
         ("POST", "/desk/block-peer") => {
             if viewer != Viewer::Desk {
                 return HttpResponse::html_error(
@@ -8570,8 +8844,9 @@ fn handle_request(
             else {
                 return HttpResponse::redirect("/desk?e=block");
             };
-            match block_peer_durable(state, peer) {
-                Ok(()) => HttpResponse::redirect("/desk?ok=blocked"),
+            match state.block_peer(peer) {
+                Ok(BlockOutcome::Saved) => HttpResponse::redirect("/desk?ok=blocked"),
+                Ok(BlockOutcome::NotSavedYet) => HttpResponse::redirect("/desk?ok=block_active"),
                 Err(_) => HttpResponse::redirect("/desk?e=block"),
             }
         }
@@ -8595,18 +8870,13 @@ fn handle_request(
                 return HttpResponse::redirect("/desk?e=pq_burn");
             }
             let outcome = state.trigger_local_pq_burn(target, preimage, now);
-            let already_burned = state
-                .runtime
-                .state
-                .committed
-                .pq_burn_proofs
-                .get(&target)
-                .is_some_and(|p| p == &preimage);
             zeroize::Zeroize::zeroize(&mut preimage);
             match outcome {
-                Ok(true) => HttpResponse::redirect("/desk?ok=pq_burn"),
-                Ok(false) if already_burned => HttpResponse::redirect("/desk?ok=pq_burn"),
-                _ => HttpResponse::redirect("/desk?e=pq_burn"),
+                PqBurnOutcome::Applied(_) | PqBurnOutcome::AlreadyApplied => {
+                    HttpResponse::redirect("/desk?ok=pq_burn")
+                }
+                PqBurnOutcome::NotSavedYet => HttpResponse::redirect("/desk?ok=block_active"),
+                PqBurnOutcome::Rejected => HttpResponse::redirect("/desk?e=pq_burn"),
             }
         }
         ("GET", path) if is_captive_portal_probe_path(path) => HttpResponse {
@@ -10708,6 +10978,7 @@ pub fn ingest_meshcore_event_with_mode(
                     OpsWireFrame::SyncDigest(digest) => {
                         let local_digest =
                             compute_sync_digest(&state.runtime.state, digest.salt_nonce);
+                        state.note_neighbour_digest(&digest, &local_digest);
                         if digest.flock_tag == local_digest.flock_tag {
                             for burn in compute_repair_pq_burns(&state.runtime.state, &digest) {
                                 outbound_raw.push(state.wrap_wire_frame(burn.encode().to_vec()));
@@ -10823,7 +11094,11 @@ pub fn ingest_meshcore_event_with_mode(
                     }
                     OpsWireFrame::SignedTx(tx) => {
                         let unknown_pq_peer = pq_auth
-                            && !state.runtime.state.config.is_known_principal(&tx.signer)
+                            && !state
+                                .runtime
+                                .state
+                                .effective_roster()
+                                .is_live_principal(&tx.signer)
                             && !state.runtime.state.blocked_latch.contains(&tx.signer);
                         record_overheard_rf_tx(state, &tx, now);
                         let bridge_copy = tx.clone();
@@ -10834,11 +11109,10 @@ pub fn ingest_meshcore_event_with_mode(
                         }
                     }
                     OpsWireFrame::TxHalf(half) => {
-                        let cfg = &state.runtime.state.config;
-                        let blk = &state.runtime.state.blocked_latch;
-                        let res = state.half_reassembler.push_half_authorized(half, |p| {
-                            cfg.is_known_principal(p) && !blk.contains(p)
-                        });
+                        let eff = state.runtime.state.effective_roster();
+                        let res = state
+                            .half_reassembler
+                            .push_half_authorized(half, |p| eff.is_live_principal(p));
                         if let Ok(Some(tx)) = res {
                             record_overheard_rf_tx(state, &tx, now);
                             let bridge_copy = tx.clone();
@@ -10856,7 +11130,7 @@ pub fn ingest_meshcore_event_with_mode(
                         outbound_raw.extend(replies);
                     }
                     OpsWireFrame::PqBurn(burn) => {
-                        if let Some(wrapped) = state.ingest_pq_burn(burn, now)? {
+                        if let PqBurnOutcome::Applied(wrapped) = state.ingest_pq_burn(burn, now) {
                             state.push_udp_control(None, wrapped.clone());
                             outbound_raw.push(wrapped);
                         }
@@ -10947,7 +11221,7 @@ pub fn tx_triage_tier(tx: &SignedOpsTxV1) -> u8 {
             OpsAtomWire::TeamCheckIn { .. }
             | OpsAtomWire::MarkAnswered { .. }
             | OpsAtomWire::ClosePost { .. }
-            | OpsAtomWire::ClearQuarantine { .. }
+            | OpsAtomWire::DismissQuarantined { .. }
             | OpsAtomWire::SetGuestDisposition { .. } => 4,
             OpsAtomWire::MemberCheckIn { .. }
             | OpsAtomWire::GuestCheckIn { .. }
@@ -11398,6 +11672,7 @@ pub fn ingest_udp_datagram(
             } else {
                 return Ok(Vec::new());
             }
+            state.note_neighbour_digest(&digest, &local_matching);
             for burn in compute_repair_pq_burns(&state.runtime.state, &digest) {
                 outbound.push((src, state.wrap_wire_frame(burn.encode().to_vec())));
             }
@@ -11446,7 +11721,11 @@ pub fn ingest_udp_datagram(
         }
         OpsWireFrame::SignedTx(tx) => {
             let unknown_pq_peer = pq_authenticated
-                && !state.runtime.state.config.is_known_principal(&tx.signer)
+                && !state
+                    .runtime
+                    .state
+                    .effective_roster()
+                    .is_live_principal(&tx.signer)
                 && !state.runtime.state.blocked_latch.contains(&tx.signer);
             absorb_and_relay_udp_tx(state, peer_table, src, tx, reply_salt, now, &mut outbound)?;
             if unknown_pq_peer && peer_table.is_known(src, now) {
@@ -11456,11 +11735,10 @@ pub fn ingest_udp_datagram(
             }
         }
         OpsWireFrame::TxHalf(half) => {
-            let cfg = &state.runtime.state.config;
-            let blk = &state.runtime.state.blocked_latch;
+            let eff = state.runtime.state.effective_roster();
             let res = state
                 .half_reassembler
-                .push_half_authorized(half, |p| cfg.is_known_principal(p) && !blk.contains(p));
+                .push_half_authorized(half, |p| eff.is_live_principal(p));
             if let Ok(Some(tx)) = res {
                 absorb_and_relay_udp_tx(
                     state,
@@ -11476,8 +11754,11 @@ pub fn ingest_udp_datagram(
         OpsWireFrame::HubBeacon(beacon) => {
             let pk = beacon.hub_pk;
             let replies = state.ingest_hub_beacon(beacon, Some(src), now)?;
-            if state.runtime.state.config.members.contains(&pk)
-                && !state.runtime.state.blocked_latch.contains(&pk)
+            if state
+                .runtime
+                .state
+                .effective_roster()
+                .is_live_principal(&pk)
             {
                 peer_table.touch(src, now);
             }
@@ -11495,7 +11776,7 @@ pub fn ingest_udp_datagram(
             }
         }
         OpsWireFrame::PqBurn(burn) => {
-            if let Some(wrapped) = state.ingest_pq_burn(burn, now)? {
+            if let PqBurnOutcome::Applied(wrapped) = state.ingest_pq_burn(burn, now) {
                 peer_table.touch(src, now);
                 state.push_rf_control(wrapped.clone());
                 for peer_addr in peer_table.active_addrs(now) {
@@ -11588,11 +11869,9 @@ fn absorb_and_relay_udp_tx(
         return Ok(());
     };
     let is_verified_roster_tx = {
-        let cfg = &state.runtime.state.config;
-        let blk = &state.runtime.state.blocked_latch;
-        cfg.is_known_principal(&tx.signer)
-            && !blk.contains(&tx.signer)
-            && tx.verify(&cfg.channel_id).is_ok()
+        let eff = state.runtime.state.effective_roster();
+        eff.is_live_principal(&tx.signer)
+            && tx.verify(&state.runtime.state.config.channel_id).is_ok()
     };
     if !is_verified_roster_tx {
         return Ok(());
@@ -12178,7 +12457,11 @@ pub fn run_meshcore_civic_hub<R: RngCore + rand::CryptoRng>(
     let mut hub_state = HubServerState::new(rt, petnames, config, observed_epoch, persistence);
     hub_state.set_ferry_secret(ferry_secret);
     hub_state.persist_ownership_next_to(vault_path)?;
-    if let Some(ref dir) = blob_dir {
+    if hub_state.is_catching_up() {
+        eprintln!(
+            "lantern: restored from a backup; holding new entries until a neighbour confirms this Hub has everything, or staff open it at /desk"
+        );
+    } else if let Some(ref dir) = blob_dir {
         match sync_blob_dir_pins(&mut hub_state, dir) {
             Ok(pinned) if pinned > 0 => {
                 eprintln!(
@@ -12467,6 +12750,11 @@ pub fn run_meshcore_civic_hub<R: RngCore + rand::CryptoRng>(
                 }
             });
         }
+
+        tokio::spawn(run_block_retry_loop(
+            Arc::clone(&hub_state),
+            UNSAVED_BLOCK_RETRY,
+        ));
 
         // Optional shared-state Wi-Fi / Wi-Fi HaLow multi-peer bidirectional UDP sync task.
         if let Some(udp_bind) = civic.udp_bind.clone() {
